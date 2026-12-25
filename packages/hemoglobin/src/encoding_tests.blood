@@ -1,0 +1,54 @@
+namespace hemoglobin
+
+test "credential values use Rust external tags and sorted names" {
+    let wire = r#"{"attrs_values":{"age":{"Known":{"value":"26"}},"height":{"Commitment":{"value":"175","blinding_factor":"15"}},"master_secret":{"Hidden":{"value":"42"}}}}"#
+    let data = std.crypto.Secret.new(std.bytes.of_str(wire))
+    defer data.wipe()
+    let v = Values.decode(data)?
+    defer v.wipe()
+    let encoded = v.encode()?
+    defer encoded.wipe()
+    assert std.crypto.ct_eq(encoded.expose_bytes(), wire)
+    let malformed = std.crypto.Secret.new(std.bytes.of_str(r#"{"attrs_values":{"age":{"Known":{"value":"1"},"Hidden":{"value":"2"}}}}"#))
+    defer malformed.wipe()
+    let result = try Values.decode(malformed)
+    if move result is .Ok(bad) { bad.wipe(); fail Error.Rejected }
+}
+
+test "registry deltas preserve previous accumulator and omit empty sets" {
+    let j = provide { std.sys.Host } { fixture()? }
+    let d = std.json.decode<Delta>(std.json.encode(j.delta))?
+    let .Some(prev) = d.prevAccum else { fail Error.Invalid }
+    assert prev == j.registry.accum
+    let back = Delta { prevAccum: .Some(d.accum.clone()), accum: prev.clone(), issued: [2] }
+    let combined = merge(d, back)?
+    assert combined.issued.is_empty() && combined.revoked.is_empty()
+    assert !std.json.encode(combined).contains("issued")
+    assert (try merge(d, d)).is_err()
+}
+
+test "encoded group values reject wrong dimensions, infinity and damaged coordinates" {
+    assert (try g1("1 01")).is_err()
+    assert (try g2(G2 {}.text())).is_err()
+    assert (try gt(ID.text())).is_err()
+    let bad = TWIST
+    bad.x = bad.x.add(UNIT)
+    assert (try g2(bad.text())).is_err()
+}
+
+@tag("slow")
+test "committed openings are covered by blind correctness proof" {
+    provide { std.sys.Host } {
+        let j = fixture()?
+        let v = Values.new()
+        defer v.wipe()
+        v.commit("age", "26", "42")?
+        v.hidden("master_secret", "91")?
+        let (b, f, proof) = blind(j.pk, j.kp, v, j.offer)?
+        defer f.wipe()
+        let k = Primary.parse(j.pk.p_key)?
+        let _ = check_blind(k, b, proof, j.offer)?
+        proof.r_caps.insert("age", "1")
+        assert (try check_blind(k, b, proof, j.offer)).is_err()
+    }
+}

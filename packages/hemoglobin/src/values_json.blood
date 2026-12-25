@@ -1,0 +1,75 @@
+namespace hemoglobin
+
+// Externally tagged Rust enum. Use option fields so the discriminator
+// stays exactly Known, Hidden or Commitment, including capitalization.
+@derive(std.Json)
+struct SingleValue { value: str }
+@derive(std.Json)
+struct CommittedValue { value: str, blinding_factor: str }
+@derive(std.Json)
+struct EncodedValue {
+    @std.Json(omit_empty: true) Known: Option<SingleValue> = .None,
+    @std.Json(omit_empty: true) Hidden: Option<SingleValue> = .None,
+    @std.Json(omit_empty: true) Commitment: Option<CommittedValue> = .None,
+}
+@derive(std.Json)
+struct EncodedValues { attrs_values: Map<str, EncodedValue> }
+
+fn EncodedValues.wipe(mut wire: EncodedValues) {
+    let entries = wire.attrs_values.values_view_mut()
+    for v in mut entries {
+        let known = std.mem.replace(mut v.Known, .None)
+        let hidden = std.mem.replace(mut v.Hidden, .None)
+        let committed = std.mem.replace(mut v.Commitment, .None)
+        if move known is .Some(x) { std.text.zeroize(mut x.value) }
+        if move hidden is .Some(x) { std.text.zeroize(mut x.value) }
+        if move committed is .Some(x) {
+            std.text.zeroize(mut x.value)
+            std.text.zeroize(mut x.blinding_factor)
+        }
+    }
+}
+
+pub fn Values.encode(v: Values) -> std.crypto.Secret<Vec<u8>> fails { Error } {
+    let names = v.known.keys()
+    names.append_cloned(v.hidden.keys())
+    names.append_cloned(v.committed.keys())
+    names.sort()
+    let wire = EncodedValues { attrs_values: Map.new<str, EncodedValue>() }
+    defer wire.wipe()
+    for name in names {
+        let item = EncodedValue {}
+        if v.known.contains(name) {
+            item.Known = .Some(SingleValue { value: lookup(v.known, name)?.text() })
+        } else if v.hidden.contains(name) {
+            item.Hidden = .Some(SingleValue { value: lookup(v.hidden, name)?.text() })
+        } else {
+            item.Commitment = .Some(CommittedValue {
+                value: lookup(v.committed, name)?.text(), blinding_factor: lookup(v.openings, name)?.text(),
+            })
+        }
+        wire.attrs_values.insert(name.clone(), move item)
+    }
+    secret_json(wire)
+}
+
+pub fn Values.decode(data: std.crypto.Secret<Vec<u8>>) -> Values fails { Error } {
+    let wire = unseal<EncodedValues>(data)?
+    defer wire.wipe()
+    if wire.attrs_values.len() > 250 { fail .Invalid }
+    let v = Values.new()
+    errdefer v.wipe()
+    for name in wire.attrs_values.keys_view() {
+        let .Some(item) = wire.attrs_values.get_view(name) else { fail .Invalid }
+        if item.Known is .Some(x) {
+            if item.Hidden.is_some() || item.Commitment.is_some() { fail .Invalid }
+            v.known(name, x.value)?
+        } else if item.Hidden is .Some(x) {
+            if item.Commitment.is_some() { fail .Invalid }
+            v.hidden(name, x.value)?
+        } else if item.Commitment is .Some(x) {
+            v.commit(name, x.value, x.blinding_factor)?
+        } else { fail .Invalid }
+    }
+    move v
+}

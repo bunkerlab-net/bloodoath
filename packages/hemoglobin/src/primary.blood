@@ -40,16 +40,29 @@ fn Ring.residue(r: Ring, s: str) -> Int fails { Error } {
     r.enter(x)
 }
 fn Ring.exp(r: Ring, a: Int, e: Int, bits: u64) -> Int fails { Error } {
-    if e.bits() > bits { fail .Invalid }
-    let base = if e.neg { r.inverse(a)? } else { a }
+    // Signed messages use a public base. Compute its inverse regardless
+    // of sign, then select without branching on the hidden attribute.
+    if !e.fits(bits) { fail .Invalid }
+    let inverse = r.inverse(a)?
+    let (sign, _) = std.u64.carrying_add(0, 0, e.neg)
+    let base = Int {}
+    for i in 0..r.k { base.w[i] = std.crypto.ct_select_u64(sign, inverse.w[i], a.w[i]) }
     r.power(base, e, bits)
 }
 fn Primary.parse(k: PrimaryKey) -> Primary fails { Error } {
     let n = natural(k.n, 2050)?
-    if n.bits() < 2047 || k.r.is_empty() || k.r.len() > 250 { fail .Invalid }
+    if n.bits() < 2047 || k.r.len() > 250 { fail .Invalid }
     let ring = Ring.new(n)?
     let bases = Map.new<str, Int>()
     for name in k.r.keys_view() { bases.insert(name.clone(), ring.residue(field(k.r, name)?)?) }
+    if k.rms is .Some(rms) {
+        if rms != "0" {
+            if bases.contains("master_secret") { fail .Invalid }
+            bases.insert("master_secret", ring.residue(rms)?)
+        }
+    }
+    if bases.is_empty() || bases.len() > 250 { fail .Invalid }
+    for b in bases.values_view() { if b.eq(ring.one) { fail .Invalid } }
     let s = ring.residue(k.s)?
     let z = ring.residue(k.z)?
     let context = ring.residue(k.rctxt)?

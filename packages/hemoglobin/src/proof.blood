@@ -41,8 +41,8 @@ pub fn verify(statements: [Statement], common: [str], proof: Proof, nonce: str) 
         validate_statement(s, k)?
         let eq = p.primary_proof.eq_proof
         for name in common {
-            let response = field(eq.m, name)?
-            if response != field(proof.proofs[0].primary_proof.eq_proof.m, name)? { fail .Rejected }
+            let response = eq.response(name)?
+            if response != proof.proofs[0].primary_proof.eq_proof.response(name)? { fail .Rejected }
         }
         if p.non_revoc_proof is .Some(nr) {
             verify_non_revocation(s, nr, reduce_scalar(natural(eq.m2, 2433)?), reduce_scalar(c), mut transcript)?
@@ -56,7 +56,7 @@ pub fn verify(statements: [Statement], common: [str], proof: Proof, nonce: str) 
                 let expected = s.request.predicates[j]
                 if !used[j] && expected.same(item.predicate) { used[j] = true; break true }
             } else { false }
-            if !found || field(eq.m, item.predicate.attr_name)? != item.mj { fail .Rejected }
+            if !found || eq.response(item.predicate.attr_name)? != item.mj { fail .Rejected }
             verify_predicate(k, item, c, mut transcript)?
         }
     }
@@ -71,7 +71,14 @@ pub fn verify(statements: [Statement], common: [str], proof: Proof, nonce: str) 
 priv fn verify_equality(k: Primary, req: Request, eq: Equality, c: Int, mut t: Transcript) fails { Error } {
     let r = k.ring
     let a = r.residue(eq.a_prime)?
-    if eq.revealed_attrs.len() != req.revealed_attrs.len() || eq.m.len() + eq.revealed_attrs.len() != k.bases.len() { fail .Rejected }
+    let count = eq.m.len()
+    if eq.m1 is .Some(m1) {
+        if m1 != "0" {
+            if eq.m.contains("master_secret") { fail .Invalid }
+            count += 1
+        }
+    }
+    if eq.revealed_attrs.len() != req.revealed_attrs.len() || count + eq.revealed_attrs.len() != k.bases.len() { fail .Rejected }
     t.commit(r.leave(a))
     let target = r.power(a, bit_at(596), 597)
     let tau = r.power(a, natural(eq.e, 457)?, 457)
@@ -82,7 +89,7 @@ priv fn verify_equality(k: Primary, req: Request, eq: Equality, c: Int, mut t: T
         if req.revealed_attrs.contains(name) {
             target = r.product(target, r.exp(base, attribute(field(eq.revealed_attrs, name)?)?, 256)?)
         } else {
-            tau = r.product(tau, r.exp(base, decimal(field(eq.m, name)?)?, 593)?)
+            tau = r.product(tau, r.exp(base, decimal(eq.response(name)?)?, 593)?)
         }
     }
     let adjust = r.power(r.product(target, r.inverse(k.z)?), c, 256)
@@ -127,4 +134,11 @@ priv fn verify_predicate(k: Primary, p: Inequality, c: Int, mut t: Transcript) f
     let tau = k.commitment(decimal(p.mj)?, 593, v, 2385)?
     corrected(r, tau, target, c)?.append(mut t.tau)
     corrected(r, q, delta, c)?.append(mut t.tau)
+}
+
+fn Equality.response(eq: Equality, name: str) -> view str fails { Error } {
+    if name == "master_secret" {
+        if eq.m1 is .Some(m1) { if m1 != "0" { return m1 } }
+    }
+    field(eq.m, name)?
 }
