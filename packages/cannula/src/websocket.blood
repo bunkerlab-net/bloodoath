@@ -1,0 +1,118 @@
+/// WebSockets, with Blood's `http.WsConn` over a connection that [[Ground.dial]] checked.
+namespace cannula
+
+fn Ground.socket(g: Ground, request: Request) -> Socket
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Fault }
+{
+    let url = http.ws_parse_url(request.url) catch { _ => fail Fault.BadUrl }
+    let limit_ms = std.num.min(g.config.total_timeout_ms, request.limit_ms)
+    let max = std.num.min(g.config.max_response_bytes, request.max_bytes)
+    let headers: Vec<(str, str)> = Vec.new()
+    for h in request.headers.entries() { headers.push((h.name.clone(), std.text.from_utf8_lossy(h.value.view_of()))) }
+    if request.headers.get("User-Agent") is .None { headers.push(("User-Agent", "Oath")) }
+    let random = std.sys.Random.bytes(16) catch { std.os.Errno { .. } => fail Fault.NoEntropy }
+    if random.len() != 16 { fail Fault.NoEntropy }
+    let nonce: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { nonce[i] = random[i] }
+    let host = if url.port == http.default_port(url.scheme) { url.host.clone() } else { "${url.host}:${url.port}" }
+    let limits = http.WsClientConfig { max_frame_bytes: max, max_message_bytes: max }
+    let client = http.WsClient.connect(host, url.target, nonce, headers.view_of(), .None, limits) catch { _ => fail Fault.BadRequest }
+    let deadline = deadline_in(limit_ms)
+    let socket = g.dial(url, request.administrator, deadline)?
+    match move try http.WsConn.from_socket(move socket, move client, deadline) {
+        .Ok(conn) => Socket { live: .Some(move conn), script: [], limit_ms, closed: .None },
+        .Err(fault) => fail broken(fault),
+    }
+}
+
+priv fn broken(fault: http.WsConnError) -> Fault {
+    match fault {
+        .Protocol(.TooLarge { max, .. }) => Fault.TooLarge { limit: max },
+        .Protocol(.BadUpgrade { status, .. }) => Fault.Refused { status },
+        .Protocol(.InvalidState) => Fault.Closed,
+        .Protocol(_) => Fault.Garbled { why: "the server does not speak WebSocket" },
+        .Transport(.Timeout {}) => Fault.TimedOut { phase: .Read },
+        .Transport(_) => Fault.Dropped,
+    }
+}
+
+fn Socket.push(mut s: Socket, message: Message)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Fault }
+{
+    if s.closed is .Some(_) { fail Fault.Closed }
+    let deadline = deadline_in(s.limit_ms)
+    let taken = move s.live
+    let .Some(conn) = move taken else {
+        s.live = .None
+        fail Fault.Closed
+    }
+    let sent: Result<(), http.WsConnError> = try {
+        match message {
+            .Text(text) => conn.send_text(text, deadline)?,
+            .Binary(bytes) => conn.send_binary(bytes.view_of(), deadline)?,
+        }
+    }
+    s.live = .Some(move conn)
+    if sent is .Err(fault) {
+        match fault {
+            .Transport(.Timeout {}) => fail Fault.TimedOut { phase: .Write },
+            other => fail broken(other),
+        }
+    }
+}
+
+fn Socket.pull(mut s: Socket, limit_ms: u64) -> Option<Incoming>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Fault }
+{
+    if s.closed is .Some(code) { return .Some(.Closed { code }) }
+    let taken = move s.live
+    let .Some(conn) = move taken else {
+        s.live = .None
+        fail Fault.Closed
+    }
+    let got = try pump(mut conn, deadline_in(limit_ms))
+    s.live = .Some(move conn)
+    match move got {
+        .Ok(incoming) => {
+            if incoming is .Some(.Closed { code }) { s.closed = .Some(code) }
+            incoming
+        }
+        .Err(fault) => fail fault,
+    }
+}
+
+priv fn pump(mut conn: http.WsConn, deadline: u64) -> Option<Incoming>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Fault }
+{
+    loop {
+        match move try conn.next_event(deadline) {
+            .Ok(event) => {
+                let .Some(event) = move event else { return .Some(.Closed { code: 1006 }) }
+                match move event {
+                    .Message(.Text(text)) => return .Some(.Message(.Text(text))),
+                    .Message(.Binary(bytes)) => return .Some(.Message(.Binary(bytes))),
+                    .Closed(how) => return .Some(.Closed { code: close_code(how) }),
+                    .Ping(_) | .Pong(_) | .Opened { .. } => if std.sys.Clock.now() >= deadline { return .None },
+                }
+            }
+            .Err(fault) => match fault {
+                .Transport(.Timeout {}) => return .None,
+                other => fail broken(other),
+            },
+        }
+    }
+}
+
+priv fn close_code(how: http.WsClosed) -> u16 {
+    match how {
+        .Clean(.Status { code, .. }) => code,
+        .Clean(.NoStatus) => 1005,
+        .Abnormal => 1006,
+    }
+}
+
+/// Says goodbye and waits for the answer, for no longer than the limit of the call that opened it.
+fn Socket.finish(move s: Socket) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let Socket { live, limit_ms, .. } = move s
+    if move live is .Some(conn) { conn.close(http.WsClose.normal(), limit_ms) }
+}

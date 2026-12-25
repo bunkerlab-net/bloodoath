@@ -1,0 +1,161 @@
+/// WebSockets against the server of [[staged]].
+namespace cannula
+
+/// Accepts the upgrade and then sends every message back. Some texts are commands: `ping` sends a ping
+/// first and `ponged` after the pong, `bye` closes with code 4000, `gone` leaves without a word and `huge`
+/// announces a message of 3 MiB.
+fn Stage.echo(s: Stage, mut socket: http.Socket, mut rx: std.bytes.Bytes, request: str) needs { Props } {
+    let name = "\r\nSec-WebSocket-Key: "
+    let at = (request.find(name) ?? return) + name.len()
+    let end = request.find_from("\r\n", at) ?? return
+    let accept = http.websocket_accept_key(request[at..end].clone())
+    if !s.tell(mut socket, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n") { return }
+    loop {
+        match http.ws_decode_frame(rx.view_of(), 1_048_576) {
+            .Incomplete => if !s.listen_more(mut socket, mut rx) { return },
+            .Frame { frame, consumed } => {
+                rx.consume(consumed)
+                // A client must mask what it sends.
+                if !frame.masked || !s.answer_frame(mut socket, frame) { return }
+            }
+            _ => return,
+        }
+    }
+}
+
+priv fn Stage.frame(s: Stage, mut socket: http.Socket, opcode: u8, payload: [u8]) -> bool needs { Props } {
+    s.tell_bytes(mut socket, http.ws_encode_frame(true, opcode, payload, .None).view_of())
+}
+
+priv fn Stage.answer_frame(s: Stage, mut socket: http.Socket, frame: http.WsFrame) -> bool needs { Props } {
+    let payload = std.text.from_utf8_lossy(frame.payload.view_of())
+    if frame.opcode == http.WS_OPCODE_CLOSE {
+        s.heard.with { mut all => all.push("close") }
+        let _ = s.frame(mut socket, http.WS_OPCODE_CLOSE, frame.payload.view_of())
+        return false
+    }
+    if frame.opcode == http.WS_OPCODE_PONG { return s.frame(mut socket, http.WS_OPCODE_TEXT, std.bytes.of_str("ponged").view_of()) }
+    if payload == "ping" { return s.frame(mut socket, http.WS_OPCODE_PING, []) }
+    if payload == "bye" {
+        let _ = s.frame(mut socket, http.WS_OPCODE_CLOSE, [0x0f, 0xa0])
+        return false
+    }
+    if payload == "gone" { return false }
+    if payload == "huge" { return s.tell_bytes(mut socket, [0x82, 127, 0, 0, 0, 0, 0, 0x30, 0, 0]) }
+    s.frame(mut socket, frame.opcode, frame.payload.view_of())
+}
+
+priv fn show_incoming(incoming: Option<Incoming>) -> str {
+    match incoming {
+        .None => "nothing",
+        .Some(.Message(.Text(text))) => "text $text",
+        .Some(.Message(.Binary(bytes))) => "binary ${bytes.len()}",
+        .Some(.Closed { code }) => "closed $code",
+    }
+}
+
+/// Sends `message` and returns what comes back, or the name of the fault.
+priv fn turn(mut socket: Socket, message: Message) -> str needs { Cannula } {
+    try {
+        Cannula.transmit(mut socket, message)?
+        show_incoming(Cannula.receive(mut socket, 500)?)
+    } catch { fault => fault.name() }
+}
+
+priv fn next(mut socket: Socket, limit_ms: u64) -> str needs { Cannula } {
+    try { show_incoming(Cannula.receive(mut socket, limit_ms)?) } catch { fault => fault.name() }
+}
+
+/// Opens a WebSocket, sends the messages one by one, and closes it.
+priv fn talk(request: Request, messages: Vec<Message>) -> Vec<str> needs { Cannula } {
+    let out: Vec<str> = Vec.new()
+    match move try Cannula.open(request) {
+        .Ok(socket) => {
+            for message in messages { out.push(turn(mut socket, message.clone())) }
+            Cannula.close(move socket)
+        }
+        .Err(fault) => out.push(fault.name()),
+    }
+    out
+}
+
+priv fn echo_at(port: u16) -> Request { Request.get("ws://127.0.0.1:$port/didcomm").from_administrator() }
+
+test "a WebSocket carries messages both ways, and answers pings" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Cannula.Live(Config {}) } {
+        let (seen, heard) = staged([.Echo], { port =>
+            talk(echo_at(port).with_header("X-Id", "7") ?? echo_at(port), [.Text("hello"), .Binary([0, 1, 255]), .Text("ping"), .Text("x".repeat(70_000))])
+        })?
+        assert seen[..3].to_vec() == ["text hello", "binary 3", "text ponged"] && seen[3] == "text ${"x".repeat(70_000)}"
+        assert heard[0].starts_with("GET /didcomm HTTP/1.1\r\nHost: 127.0.0.1:") && heard[0].contains("X-Id: 7") && heard[0].contains("User-Agent: Oath")
+        assert heard[1] == "close"
+    }
+}
+
+priv fn quiet_and_closed(port: u16) -> Vec<str> needs { Cannula, std.sys.Clock } {
+    let out: Vec<str> = Vec.new()
+    match move try Cannula.open(echo_at(port)) {
+        .Ok(socket) => {
+            let began = std.sys.Clock.now()
+            out.push(next(mut socket, 100))
+            out.push("${elapsed_ms(began) >= 90 && elapsed_ms(began) < 500}")
+            // Nothing is lost by the wait.
+            out.push(turn(mut socket, .Text("still here")))
+            out.push(turn(mut socket, .Text("bye")))
+            out.push(next(mut socket, 100))
+            out.push(turn(mut socket, .Text("late")))
+            Cannula.close(move socket)
+        }
+        .Err(fault) => out.push(fault.name()),
+    }
+    out
+}
+
+test "receive waits no longer than its limit, and a close is told" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Cannula.Live(Config {}) } {
+        let (seen, _) = staged([.Echo], { port => quiet_and_closed(port) })?
+        assert seen == ["nothing", "true", "text still here", "closed 4000", "closed 4000", "closed"]
+        let (gone, _) = staged([.Echo], { port => talk(echo_at(port), [.Text("gone")]) })?
+        assert gone == ["closed 1006"]
+    }
+}
+
+test "a WebSocket keeps the limits and the address rules" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { Cannula.Live(Config {}) } {
+            let (seen, _) = staged([.Echo, .Echo, .Say(OK), .Mute], { port =>
+                let out = talk(echo_at(port), [.Text("huge")])
+                Vec.append_move(mut out, talk(echo_at(port).at_most(4), [.Text("12345")]))
+                Vec.append_move(mut out, talk(echo_at(port), []))
+                Vec.append_move(mut out, talk(echo_at(port).within(100), []))
+                Vec.append_move(mut out, talk(Request.get("ws://127.0.0.1:$port/"), []))
+                for url in ["ws://127.1:$port/", "wss://[::ffff:127.0.0.1]:$port/", "http://127.0.0.1:$port/", "ws://a@127.0.0.1/"] {
+                    Vec.append_move(mut out, talk(Request.get(url), []))
+                }
+                out
+            })?
+            assert seen == ["too_large", "too_large", "refused", "timeout", "private_address", "private_address", "private_address", "bad_url", "bad_url"]
+        }
+        provide { Cannula.Live(Config { private_hosts: ["127.0.0.1"] }) } {
+            let (seen, _) = staged([.Echo], { port => talk(Request.get("ws://127.0.0.1:$port/"), [.Text("in")]) })?
+            assert seen == ["text in"]
+        }
+    }
+}
+
+priv fn talk_through_self(port: u16) -> Vec<str> needs { Machine } {
+    try {
+        provide { Cannula.Live(Config { public_url: .Some("https://app.example"), self_url: .Some("http://127.0.0.1:$port") }) } {
+            talk(Request.get("wss://app.example/didcomm"), [.Text("home")])
+        }
+    } catch { error => ["$error"] }
+}
+
+test "a WebSocket to the public URL is dialed at self_url" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { Names } {
+            let (seen, heard) = staged([.Echo], { port => talk_through_self(port) })?
+            assert seen == ["text home"] && heard[0].starts_with("GET /didcomm HTTP/1.1\r\nHost: app.example\r\n")
+        }
+    }
+}

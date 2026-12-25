@@ -1,0 +1,135 @@
+/// Opens one connection, to an address that was checked.
+namespace cannula
+
+/// What the layer keeps for all calls. None of it changes.
+struct Ground {
+    config: Config,
+    roots: std.sync.Shared<tls.TrustStore>,
+    public_url: Option<http.Url>,
+    self_url: Option<http.Url>,
+}
+
+fn Ground.start(config: Config) -> Ground needs { std.sys.TlsRoots } fails { BadConfig } {
+    let public_url = own_url(config.public_url, .PublicUrl)?
+    let self_url = own_url(config.self_url, .SelfUrl)?
+    let roots = tls.TrustStore.system() catch { _ => fail BadConfig.SystemRoots }
+    for der in config.authorities { roots.insert_der(der.view_of()) catch { _ => fail BadConfig.Authority } }
+    Ground { config: config.clone(), roots: std.sync.Shared.new(move roots), public_url, self_url }
+}
+
+fn Ground.stop(move g: Ground) {
+    let Ground { roots, .. } = move g
+    std.sync.Shared.release(move roots)
+}
+
+priv fn own_url(url: Option<str>, fault: BadConfig) -> Option<http.Url> fails { BadConfig } {
+    let .Some(text) = url else { return .None }
+    .Some(http.parse_url(text) catch { http.BadUrl { .. } => fail fault })
+}
+
+fn deadline_in(limit_ms: u64) -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now().saturating_add(limit_ms.saturating_mul(1_000_000))
+}
+
+priv fn unbracket(host: str) -> str {
+    if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+}
+
+/// Whether anybody may name this address. Of IPv6, only global unicast counts.
+fn is_public(address: str) -> bool {
+    match http.parse_ip(address) {
+        .Some(.V4 { .. }) => !http.is_private(address),
+        // `3fff::/20` is for documentation, and `http` does not know it yet.
+        .Some(.V6 { hi, .. }) => hi >> 61 == 1 && hi >> 44 != 0x3_fff0 && !http.is_private(address),
+        .None => false,
+    }
+}
+
+/// A new connection for `url`. `trusted` says that an administrator chose it.
+fn Ground.dial(g: Ground, url: http.Url, trusted: bool, deadline: u64) -> http.Socket
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Fault }
+{
+    let connect_by = std.num.min(deadline, deadline_in(g.config.connect_timeout_ms))
+    let name = unbracket(url.host)
+    let to = url.clone()
+    let allowed = trusted || g.config.private_hosts.any({ host => unbracket(host).eq_ignore_ascii_case(name) })
+    if g.public_url is .Some(public_url) && g.self_url is .Some(self_url) && http.same_origin(public_url, url) {
+        to = self_url.clone()
+        allowed = true
+    }
+    let wanted = unbracket(to.host)
+    let addresses: Vec<str> = if http.parse_ip(wanted) is .Some(_) {
+        [wanted]
+    } else {
+        std.sys.Dns.resolve(wanted) catch { _ => fail Fault.NoAddress { host: url.host.clone() } }
+    }
+    if std.sys.Clock.now() >= connect_by { fail Fault.TimedOut { phase: .Lookup } }
+    // The addresses that were checked are the ones that we connect to, so a second lookup changes nothing.
+    if !allowed && !addresses.all({ a => is_public(a) }) { fail Fault.Private { host: url.host.clone() } }
+    let fd = reach(addresses, url.host, to.port, connect_by)?
+    // TLS and the `Host` header keep the name of `url`, also when `self_url` is dialed.
+    secure(move fd, to.scheme is .Https, name, g.roots, connect_by)?
+}
+
+/// Connects to the first address that answers.
+priv fn reach(addresses: Vec<str>, host: str, port: u16, deadline: u64) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Clock } fails { Fault }
+{
+    let last = Fault.NoAddress { host: host.clone() }
+    for i in 0..addresses.len() {
+        let target = std.sys.SocketAddr.parse_ip(addresses[i], port) catch { std.Malformed { .. } => continue }
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail Fault.TimedOut { phase: .Connect } }
+        // An address that does not answer leaves time for the ones after it.
+        let share = std.num.max((deadline - now) / (addresses.len() - i), 1_000_000)
+        let limit = std.os.Timespec { sec: (share / 1_000_000_000).to_i64(), nsec: (share % 1_000_000_000).to_i64() }
+        match move try std.sys.Net.connect(target, .Some(limit)) {
+            .Ok(fd) => return move fd,
+            .Err(fault) => last = if fault.kind is .TimedOut {
+                Fault.TimedOut { phase: .Connect }
+            } else {
+                Fault.Unreachable { host: host.clone(), why: "$fault" }
+            },
+        }
+    }
+    fail last
+}
+
+/// Makes the socket of a connection, and starts TLS for `https` and `wss`.
+priv fn secure(move fd: std.os.Fd, sealed: bool, name: str, roots: std.sync.Shared<tls.TrustStore>, deadline: u64) -> http.Socket
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Fault }
+{
+    if !sealed { return http.Socket.from_fd(move fd) catch { std.sys.IoError { .. } => fail Fault.Dropped } }
+    let hs = start_handshake(move fd, name, roots)?
+    http.Socket.handshake(move hs, deadline) catch {
+        std.sys.IoError { kind, .. } => fail if kind is .TimedOut { Fault.TimedOut { phase: .Handshake } } else { Fault.Dropped },
+        fault => fail sealed_fault(fault, name),
+    }
+}
+
+priv fn start_handshake(move fd: std.os.Fd, name: str, roots: std.sync.Shared<tls.TrustStore>) -> tls.io.Handshake
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { Fault }
+{
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true) catch { std.sys.IoError { .. } => fail Fault.Dropped }
+    let server = tls.ServerName.parse(name) catch { tls.BadServerName {} => fail Fault.Tls { host: name.clone(), why: "the host cannot be on a certificate" } }
+    let random = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => fail Fault.NoEntropy }
+    if random.len() != 32 { fail Fault.NoEntropy }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { seed[i] = random[i] }
+    std.crypto.Wipe.wipe_in_place(mut random)
+    let client = tls.Client.from_shared(move server, std.sync.Shared.share(roots), [], [])
+    let hs = tls.io.Handshake.from_client_manual(client, move fd, seed, std.sys.Clock.wall())
+    std.mem.volatile_zero(mut seed)
+    client.close()
+    hs
+}
+
+fn sealed_fault(fault: tls.Error, host: str) -> Fault {
+    match fault {
+        .Cert { fault: reason, .. } => Fault.Untrusted { host: host.clone(), why: "$reason" },
+        .Truncated { .. } => Fault.Dropped,
+        .Io { .. } => Fault.Dropped,
+        _ => Fault.Tls { host: host.clone(), why: "$fault" },
+    }
+}

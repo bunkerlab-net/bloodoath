@@ -1,0 +1,172 @@
+/// One HTTP/1.1 request and its answer, and the redirects of a `GET`.
+namespace cannula
+
+/// The largest head of an answer.
+priv const MAX_HEAD: u64 = 65_536
+/// How many `1xx` answers may come before the real one.
+priv const MAX_INTERIM: u64 = 8
+priv const MAX_REDIRECTS: u64 = 3
+priv const READ_CHUNK: u64 = 65_536
+
+fn Ground.call(g: Ground, request: Request) -> Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Fault }
+{
+    let deadline = deadline_in(std.num.min(g.config.total_timeout_ms, request.limit_ms))
+    let url = http.parse_url(request.url) catch { http.BadUrl { .. } => fail Fault.BadUrl }
+    let headers = request.headers.clone()
+    let trusted = request.administrator
+    for followed in 0..=MAX_REDIRECTS {
+        let answer = g.exchange(request, headers, url, trusted, deadline)?
+        // A body could hold a secret, so a `GET` with one stays where it was sent.
+        if !(request.method is .Get && request.body.is_empty()) || !http.is_redirect(answer.status) { return answer }
+        let target = answer.headers.get("Location") ?? return answer
+        if followed == MAX_REDIRECTS { break }
+        let next = http.resolve_location(url, target) catch { _ => fail Fault.BadRedirect { why: "the target is not a URL for http or https" } }
+        if url.scheme is .Https && next.scheme is .Http { fail Fault.BadRedirect { why: "it leads from https to http" } }
+        if !http.same_origin(url, next) {
+            headers = harmless(headers)
+            // The server that sent the redirect chose this URL, not the administrator.
+            trusted = false
+        }
+        url = next
+    }
+    fail Fault.BadRedirect { why: "there are too many" }
+}
+
+/// The headers that another origin may see. Any other one could hold a secret.
+priv fn harmless(headers: http.ClientHeaders) -> http.ClientHeaders {
+    let out = http.ClientHeaders.new()
+    for name in ["Accept", "Accept-Encoding", "Accept-Language", "User-Agent", "traceparent", "tracestate"] {
+        if headers.get(name) is .Some(value) { out.set(name, value) ?? () }
+    }
+    out
+}
+
+/// Sends the request on a new connection and reads the answer.
+priv fn Ground.exchange(g: Ground, request: Request, headers: http.ClientHeaders, url: http.Url, trusted: bool, deadline: u64) -> Response
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Fault }
+{
+    // Before the connection, so that a bad header costs nothing.
+    let message = compose(request.method, url, headers, request.body.view_of())?
+    defer message.zeroize()
+    let socket = g.dial(url, trusted, deadline)?
+    defer http.Socket.close_before(move socket, deadline)
+    send_all(mut socket, message, url.host, deadline)?
+    // It may hold secrets.
+    let rx = std.bytes.Bytes.new()
+    defer rx.zeroize()
+    let head = read_head(mut socket, mut rx, request.method is .Head, url.host, deadline)?
+    let answered = http.from_fetch_headers(head.headers) catch { _ => fail Fault.Garbled { why: "a header is not HTTP" } }
+    if !(head.framing is .Empty) && is_packed(answered) && headers.get("Accept-Encoding") is .None {
+        fail Fault.Garbled { why: "the answer is compressed, although nobody asked for that" }
+    }
+    rx.consume(head.body_start)
+    let limit = std.num.min(g.config.max_response_bytes, request.max_bytes)
+    let body = read_body(mut socket, mut rx, head.framing, limit, url.host, deadline)?
+    Response { status: head.status, headers: answered, body }
+}
+
+/// The bytes of the request.
+priv fn compose(method: http.Method, url: http.Url, headers: http.ClientHeaders, body: [u8]) -> std.bytes.Bytes fails { Fault } {
+    let lines = ""
+    defer std.text.zeroize(mut lines)
+    for h in headers.entries() {
+        lines.push(h.name)
+        lines.push(": ")
+        lines.push(std.text.from_utf8_lossy(h.value.view_of()))
+        lines.push("\r\n")
+    }
+    if headers.get("User-Agent") is .None { lines.push("User-Agent: Oath\r\n") }
+    // Without this line a server may pack its answer in any way.
+    if headers.get("Accept-Encoding") is .None { lines.push("Accept-Encoding: identity\r\n") }
+    let head = http.format_request_head(method, url, "*/*", lines, body.len(), false) catch { http.BadUrl { .. } => fail Fault.BadRequest }
+    defer std.text.zeroize(mut head)
+    let out = std.bytes.Bytes.with_capacity(head.len() + body.len())
+    out.push_str(head)
+    out.push_bytes(body)
+    out
+}
+
+priv fn send_all(mut socket: http.Socket, message: std.bytes.Bytes, host: str, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault }
+{
+    socket.write_all(message.view_of(), deadline) catch {
+        std.sys.IoError { kind, .. } => fail if kind is .TimedOut { Fault.TimedOut { phase: .Write } } else { Fault.Dropped },
+        fault => fail sealed_fault(fault, host),
+    }
+}
+
+/// Appends what arrives to `rx`. Returns false at the end of the connection.
+priv fn hear(mut socket: http.Socket, mut rx: std.bytes.Bytes, host: str, deadline: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault }
+{
+    // A server that never stops sending would otherwise never let a read wait.
+    if std.sys.Clock.now() >= deadline { fail Fault.TimedOut { phase: .Read } }
+    let got = socket.read(mut rx, READ_CHUNK, deadline) catch {
+        std.sys.IoError { kind, .. } => fail if kind is .TimedOut { Fault.TimedOut { phase: .Read } } else { Fault.Dropped },
+        fault => fail sealed_fault(fault, host),
+    }
+    got > 0
+}
+
+/// Reads until the head of the answer is whole. The body starts at `body_start` in `rx`.
+priv fn read_head(mut socket: http.Socket, mut rx: std.bytes.Bytes, bodiless: bool, host: str, deadline: u64) -> http.ReplyHead
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault }
+{
+    let scanned: u64 = 0
+    let interim: u64 = 0
+    loop {
+        match try http.scan_head(rx.view_of(), mut scanned) {
+            .Ok(end) => {
+                if end > MAX_HEAD { fail Fault.Garbled { why: "the head is too large" } }
+                let head = http.parse_reply_head(rx.view_range(0, end), bodiless) catch { http.BadReply { .. } => fail Fault.Garbled { why: "the head is not HTTP" } }
+                if head.status >= 200 { return head }
+                interim += 1
+                if head.status == 101 || interim > MAX_INTERIM { fail Fault.Garbled { why: "the server does not come to an answer" } }
+                rx.consume(end)
+                scanned = 0
+                continue
+            }
+            .Err(_) => if rx.len() > MAX_HEAD { fail Fault.Garbled { why: "the head is too large" } },
+        }
+        if !hear(mut socket, mut rx, host, deadline)? { fail Fault.Dropped }
+    }
+}
+
+priv fn read_body(mut socket: http.Socket, mut rx: std.bytes.Bytes, framing: http.BodyFraming, limit: u64, host: str, deadline: u64) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault }
+{
+    match framing {
+        .Empty => [],
+        .Sized { len } => {
+            if len > limit { fail Fault.TooLarge { limit } }
+            while rx.len() < len { if !hear(mut socket, mut rx, host, deadline)? { fail Fault.Dropped } }
+            rx.view_range(0, len).to_vec()
+        }
+        .Chunked => {
+            let decoder = http.ChunkedDecoder.new()
+            let body = std.bytes.Bytes.new()
+            loop {
+                let used = decoder.feed_bounded(rx.view_of(), mut body, limit) catch {
+                    http.BadReply { .. } => fail Fault.Garbled { why: "a chunk is not HTTP" },
+                    http.BodyTooLarge { .. } => fail Fault.TooLarge { limit },
+                }
+                rx.consume(used)
+                if decoder.is_done() { break }
+                if !hear(mut socket, mut rx, host, deadline)? { fail Fault.Dropped }
+            }
+            std.bytes.Bytes.into_vec(move body)
+        }
+        .UntilClose => {
+            loop {
+                if rx.len() > limit { fail Fault.TooLarge { limit } }
+                if !hear(mut socket, mut rx, host, deadline)? { break }
+            }
+            rx.view_of().to_vec()
+        }
+    }
+}
+
+priv fn is_packed(headers: http.ClientHeaders) -> bool {
+    headers.get_all("Content-Encoding").any({ v => !v.trim().is_empty() && !v.trim().eq_ignore_ascii_case("identity") })
+}

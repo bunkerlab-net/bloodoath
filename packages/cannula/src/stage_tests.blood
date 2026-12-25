@@ -1,0 +1,197 @@
+/// A scripted server on this machine, for the tests of this package. No test goes further than that.
+namespace cannula
+
+/// How often a waiting server looks whether the test is over.
+priv const GLANCE_MS: u64 = 20
+priv const PATIENCE_MS: u64 = 2_000
+
+/// What the server needs from the machine.
+bundle Props = { std.sys.Net, std.sys.Poll, std.sys.Clock }
+
+/// What a function needs that provides [[Cannula.Live]] under a test's own names.
+bundle Machine = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+
+/// What the server does with one connection. `PORT` in a text becomes its own port.
+enum Act {
+    /// Reads a request, sends the text and closes.
+    Say(str),
+    /// Sends the text one byte at a time, with a pause after each.
+    Drip(str),
+    /// Sends the first text and then the second one until the client leaves.
+    Flood(str, str),
+    /// Holds the connection without a word, until the test ends.
+    Mute,
+    /// Reads a request and closes.
+    HangUp,
+    /// Accepts a WebSocket and sends back what it gets. See [[Stage.echo]] for its commands.
+    Echo,
+}
+
+struct Stage {
+    listener: std.os.Fd,
+    port: u16,
+    heard: std.sync.Mutex<Vec<str>>,
+    over: std.sync.Atomic<bool>,
+}
+
+fn Stage.open() -> Stage needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    Stage { listener: move listener, port, heard: std.sync.Mutex.new(Vec.new<str>()), over: std.sync.Atomic.new(false) }
+}
+
+/// Ends the server and returns the requests that it got.
+fn Stage.close(move s: Stage) -> Vec<str> needs { std.sys.Net } {
+    let Stage { listener, heard, .. } = move s
+    std.sys.Net.close_quiet(move listener)
+    std.sync.Mutex.into_inner(move heard)
+}
+
+/// The next connection, unless the test ends before.
+fn Stage.accept_soon(s: Stage) -> Option<std.os.Fd> needs { Props } {
+    let poller = std.sys.Poll.open() ?? return .None
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register_fd(mut poller, s.listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) ?? return .None
+    let events: Vec<std.sys.PollEvent> = []
+    while !s.over.load(.Acquire) {
+        if (std.sys.Poll.wait(mut poller, mut events, .Some(GLANCE_MS * 1_000_000)) ?? 0) > 0 {
+            return match move try std.sys.Net.accept(s.listener) { .Ok(fd) => .Some(move fd), .Err(_) => .None }
+        }
+    }
+    .None
+}
+
+/// Takes one act for each connection, in the order in which they come.
+fn Stage.play(s: Stage, acts: Vec<Act>) needs { Props } {
+    let held: Vec<http.Socket> = Vec.new_linear()
+    for act in acts {
+        let .Some(fd) = s.accept_soon() else { break }
+        let socket = match move try http.Socket.from_fd(move fd) { .Ok(socket) => move socket, .Err(_) => break }
+        s.perform(mut socket, act)
+        if act is .Mute { held.push_linear(move socket) } else { socket.close_before(0u64) }
+    }
+    while !s.over.load(.Acquire) && !held.is_empty() { std.sys.Clock.sleep(std.time.millis(GLANCE_MS.to_i64())) }
+    Vec.drain_with(move held) { move socket => socket.close_before(0u64) }
+}
+
+/// Appends what arrives. Returns false when the client is gone or the test is over.
+fn Stage.listen_more(s: Stage, mut socket: http.Socket, mut rx: std.bytes.Bytes) -> bool needs { Props } {
+    while !s.over.load(.Acquire) {
+        let got = socket.read(mut rx, 65_536, deadline_in(GLANCE_MS)) catch {
+            std.sys.IoError { kind, .. } => if kind is .TimedOut { continue } else { return false },
+            tls.Error.Io { .. } | tls.Error.Truncated { .. } | tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } => return false,
+        }
+        return got > 0
+    }
+    false
+}
+
+priv fn body_length(head: str) -> u64 {
+    let name = "\r\nContent-Length: "
+    let at = (head.find(name) ?? return 0) + name.len()
+    let end = head.find_from("\r\n", at) ?? head.len()
+    std.text.parse_u64(head[at..end]) ?? 0
+}
+
+/// Reads the head and body of one request, and remembers them.
+fn Stage.next_request(s: Stage, mut socket: http.Socket, mut rx: std.bytes.Bytes) -> Option<str> needs { Props } {
+    loop {
+        let text = std.text.from_utf8_lossy(rx.view_of())
+        if (try text.find("\r\n\r\n")) is .Ok(end) {
+            let total = end + 4 + body_length(text[..end].clone())
+            if rx.len() >= total {
+                rx.consume(total)
+                let request = text[..total].clone()
+                s.heard.with { mut all => all.push(request.clone()) }
+                return .Some(request)
+            }
+        }
+        if !s.listen_more(mut socket, mut rx) { return .None }
+    }
+}
+
+fn Stage.tell_bytes(s: Stage, mut socket: http.Socket, bytes: [u8]) -> bool needs { Props } {
+    let sent: Option<()> = try socket.write_all(bytes, deadline_in(PATIENCE_MS))
+    sent is .Some(_)
+}
+
+fn Stage.tell(s: Stage, mut socket: http.Socket, text: str) -> bool needs { Props } {
+    s.tell_bytes(mut socket, std.bytes.of_str(text.replace("PORT", "${s.port}")).view_of())
+}
+
+fn Stage.perform(s: Stage, mut socket: http.Socket, act: Act) needs { Props } {
+    if act is .Mute { return }
+    let rx = std.bytes.Bytes.new()
+    let .Some(request) = s.next_request(mut socket, mut rx) else { return }
+    match act {
+        .Say(text) => { let _ = s.tell(mut socket, text) }
+        .Drip(text) => {
+            for i in 0..text.len() {
+                if s.over.load(.Acquire) || !s.tell(mut socket, text[i..i + 1].clone()) { return }
+                std.sys.Clock.sleep(std.time.millis(GLANCE_MS.to_i64()))
+            }
+        }
+        .Flood(first, rest) => {
+            if !s.tell(mut socket, first) { return }
+            while !s.over.load(.Acquire) && s.tell(mut socket, rest) {}
+        }
+        .Echo => s.echo(mut socket, mut rx, request),
+        .Mute | .HangUp => {}
+    }
+}
+
+/// Runs `body` with the port of a server that takes `acts`. Returns its result and what the server heard.
+fn staged(acts: Vec<Act>, body: |u16| -> Vec<str>) -> (Vec<str>, Vec<str>) needs { Props, std.tasks.Tasks } fails { std.sys.IoError } {
+    let stage = Stage.open()?
+    let result = scope {
+        let playing = fork { stage.play(acts) }
+        let result = body(stage.port)
+        stage.over.store(true, .Release)
+        playing.join_ok()
+        result
+    }
+    (result, stage.close())
+}
+
+/// The answer as text, or the name of the fault.
+fn outcome(request: Request) -> str needs { Cannula } {
+    try {
+        let answer = Cannula.send(request)?
+        "${answer.status} ${std.text.from_utf8_lossy(answer.body.view_of())}"
+    } catch { fault => fault.name() }
+}
+
+/// The fault of a call that must not succeed.
+fn fault_of(request: Request) -> Fault needs { Cannula } {
+    try {
+        let _ = Cannula.send(request)?
+        Fault.Closed
+    } catch { fault => fault }
+}
+
+/// An address from somebody else.
+fn strange(port: u16) -> Request { Request.get("http://127.0.0.1:$port/a?code=secret") }
+
+/// The same call as an administrator may make it.
+fn here(port: u16) -> Request { strange(port).from_administrator() }
+
+fn elapsed_ms(since: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - since) / 1_000_000 }
+
+const OK: str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
+
+fn redirect(status: u16, target: str) -> str { "HTTP/1.1 $status Moved\r\nLocation: $target\r\nContent-Length: 0\r\n\r\n" }
+
+/// Names that need no name server.
+layer Names: std.sys.Dns {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        match host {
+            "both.example" => ["192.0.32.7", "10.0.0.7"],
+            "inside.example" => ["127.0.0.1"],
+            "metadata.example" => ["169.254.169.254"],
+            "six.example" => ["::1"],
+            "zone.example" => ["fe80::1%eth0"],
+            _ => fail std.sys.DnsError.NotFound { host: host.clone() },
+        }
+    }
+}

@@ -1,0 +1,16 @@
+/// The layer that goes over the network.
+namespace cannula
+
+pub layer Cannula.Live(config: Config): Cannula
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { BadConfig }
+{
+    let ground: Ground = Ground.start(config)?
+    defer Ground.stop(move ground)
+
+    fn send(request: Request) -> Response fails { Fault } { ground.call(request)? }
+    fn open(request: Request) -> Socket fails { Fault } { ground.socket(request)? }
+    fn transmit(mut socket: Socket, message: Message) fails { Fault } { socket.push(message)? }
+    fn receive(mut socket: Socket, limit_ms: u64) -> Option<Incoming> fails { Fault } { socket.pull(limit_ms)? }
+    fn close(move socket: Socket) { socket.finish() }
+}

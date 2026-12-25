@@ -1,0 +1,93 @@
+/// A [[Cannula]] for the tests of other packages. It touches no network.
+///
+///     provide { cannula.Cannula.Canned([.Answer(answer)]) } {
+///         run()?
+///         assert cannula.Recorded.calls()[0].url == "https://issuer.example/token"
+///     }
+namespace cannula
+
+/// What the test layer does with one call to `send` or `open`, in the order of the calls.
+pub enum Reply {
+    /// An answer to `send`. `open` refuses the WebSocket with its status.
+    Answer(Response),
+    Fail(Fault),
+    /// Accepts a WebSocket, on which these arrive one by one. After the last one nothing arrives.
+    Accept(Vec<Incoming>),
+}
+
+/// What the test layer was asked to do.
+pub shareable service Recorded {
+    /// The requests of `send` and `open`. The test layer checks neither their URL nor their address.
+    fn calls() -> Vec<Request>
+    /// The messages that were sent on all WebSockets.
+    fn sent() -> Vec<Message>
+}
+
+priv struct Tape {
+    /// The next one last.
+    replies: Vec<Reply>,
+    calls: Vec<Request>,
+    sent: Vec<Message>,
+}
+
+priv fn reel(replies: Vec<Reply>) -> std.sync.Mutex<Tape> {
+    let next = replies.clone()
+    next.reverse()
+    std.sync.Mutex.new(Tape { replies: next, calls: [], sent: [] })
+}
+
+priv fn discard(move tape: std.sync.Mutex<Tape>) { let _ = std.sync.Mutex.into_inner(move tape) }
+
+/// Notes the request and takes the next reply. A test with too few replies fails as if nobody answered.
+priv fn play(tape: std.sync.Mutex<Tape>, request: Request) -> Reply fails { Fault } {
+    let next: Option<Reply> = tape.with { mut t =>
+        t.calls.push(request.clone())
+        try { .Some(t.replies.pop()?) } catch { std.NotFound { .. } => .None }
+    }
+    next ?? fail Fault.Unreachable { host: "", why: "the test has no reply left" }
+}
+
+priv fn answer(tape: std.sync.Mutex<Tape>, request: Request) -> Response fails { Fault } {
+    match move play(tape, request)? {
+        .Answer(response) => response,
+        .Fail(fault) => fail fault,
+        .Accept(_) => fail Fault.Garbled { why: "the test answers with a WebSocket" },
+    }
+}
+
+priv fn accept(tape: std.sync.Mutex<Tape>, request: Request) -> Socket fails { Fault } {
+    match move play(tape, request)? {
+        .Accept(incoming) => {
+            incoming.reverse()
+            Socket { live: .None, script: incoming, limit_ms: 0, closed: .None }
+        }
+        .Answer(response) => fail Fault.Refused { status: response.status },
+        .Fail(fault) => fail fault,
+    }
+}
+
+priv fn take(tape: std.sync.Mutex<Tape>, mut socket: Socket, message: Message) fails { Fault } {
+    if socket.closed is .Some(_) { fail Fault.Closed }
+    tape.with { mut t => t.sent.push(message.clone()) }
+}
+
+priv fn deliver(mut socket: Socket) -> Option<Incoming> {
+    if socket.closed is .Some(code) { return .Some(.Closed { code }) }
+    let next = try { socket.script.pop()? } catch { std.NotFound { .. } => return .None }
+    if next is .Closed { code } { socket.closed = .Some(code) }
+    .Some(next)
+}
+
+pub layer Cannula.Canned(replies: Vec<Reply>): Cannula, Recorded needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let tape: std.sync.Mutex<Tape> = reel(replies)
+    defer discard(move tape)
+
+    fn send(request: Request) -> Response fails { Fault } { answer(tape, request)? }
+    fn open(request: Request) -> Socket fails { Fault } { accept(tape, request)? }
+    fn transmit(mut socket: Socket, message: Message) fails { Fault } { take(tape, mut socket, message)? }
+    fn receive(mut socket: Socket, _limit_ms: u64) -> Option<Incoming> fails { Fault } { deliver(mut socket) }
+    // A `Socket` can hold a real connection, so closing one asks for what that needs.
+    fn close(move socket: Socket) { socket.finish() }
+    fn calls() -> Vec<Request> { tape.with { mut t => t.calls.clone() } }
+    fn sent() -> Vec<Message> { tape.with { mut t => t.sent.clone() } }
+}

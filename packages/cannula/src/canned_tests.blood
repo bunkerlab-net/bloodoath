@@ -1,0 +1,56 @@
+/// The test layer that other packages use.
+namespace cannula
+
+priv fn answered(status: u16, body: str) -> Reply {
+    .Answer(Response { status, headers: http.ClientHeaders.new(), body: std.bytes.of_str(body) })
+}
+
+test "the canned layer answers in order and records what it was asked" {
+    provide { std.sys.Host, Cannula.Canned([answered(200, "one"), .Fail(.TimedOut { phase: .Read }), answered(404, "")]) } {
+        let post = Request { method: .Post, body: [97], ..Request.get("https://issuer.example/token") }
+        assert [outcome(post), outcome(Request.get("http://127.0.0.1/").from_administrator()), outcome(Request.get("https://a.example/"))]
+            == ["200 one", "timeout", "404 "]
+        // With nothing left, nobody answers.
+        assert outcome(Request.get("https://a.example/more")) == "unreachable"
+        let calls = Recorded.calls()
+        assert [c.url.clone() for c in calls] == ["https://issuer.example/token", "http://127.0.0.1/", "https://a.example/", "https://a.example/more"]
+        assert calls[0].method is .Post && calls[0].body == [97] && calls[1].administrator && !calls[0].administrator
+    }
+}
+
+priv fn hear_out(mut socket: Socket) -> Vec<str> needs { Cannula } {
+    let out: Vec<str> = Vec.new()
+    for _ in 0..3u64 {
+        let got = try Cannula.receive(mut socket, 1_000)
+        out.push(match got {
+            .Ok(.Some(.Message(.Text(text)))) => text.clone(),
+            .Ok(.Some(.Closed { code })) => "closed $code",
+            .Ok(.None) => "nothing",
+            _ => "other",
+        })
+    }
+    out
+}
+
+test "the canned layer plays a WebSocket" {
+    let script: Vec<Incoming> = [.Message(.Text("first")), .Closed { code: 1000 }]
+    provide { std.sys.Host, Cannula.Canned([.Accept(script), .Accept([]), answered(403, "")]) } {
+        let socket = Cannula.open(Request.get("ws://peer.example/"))?
+        assert (try Cannula.transmit(mut socket, .Text("sent"))) is .Ok(_)
+        assert hear_out(mut socket) == ["first", "closed 1000", "closed 1000"]
+        assert (try Cannula.transmit(mut socket, .Text("late"))) is .Err(.Closed)
+        Cannula.close(move socket)
+        let quiet = Cannula.open(Request.get("ws://peer.example/"))?
+        assert hear_out(mut quiet) == ["nothing", "nothing", "nothing"]
+        Cannula.close(move quiet)
+        let refused: str = match move try Cannula.open(Request.get("ws://peer.example/")) {
+            .Ok(socket) => {
+                Cannula.close(move socket)
+                "open"
+            }
+            .Err(fault) => "$fault",
+        }
+        assert refused == "Fault.Refused { status: 403 }"
+        assert Recorded.sent() == [Message.Text("sent")] && Recorded.calls().len() == 3
+    }
+}

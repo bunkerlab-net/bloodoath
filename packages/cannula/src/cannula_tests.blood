@@ -1,0 +1,298 @@
+/// `send` against servers that are slow, down, greedy or sly.
+namespace cannula
+
+test "private addresses are refused, however they are written" {
+    provide { std.sys.Host, Cannula.Live(Config {}) } {
+        // The system's resolver reads the short and the hex forms as numbers, without asking anybody.
+        for host in [
+            "127.0.0.1", "10.1.2.3", "169.254.169.254", "0.0.0.0", "[::1]", "[::ffff:127.0.0.1]", "[0:0:0:0:0:ffff:7f00:1]", "[fe80::1]",
+            "127.1", "0x7f.1", "0177.0.0.1", "2130706433", "localhost", "LOCALHOST",
+        ] {
+            assert outcome(Request.get("http://$host/")) == "private_address"
+            assert outcome(Request.get("https://$host/")) == "private_address"
+        }
+    }
+}
+
+test "a name is judged by all of its addresses" {
+    provide { std.sys.Host } {
+        provide { Names, Cannula.Live(Config {}) } {
+            for host in ["inside.example", "metadata.example", "six.example", "both.example", "zone.example"] {
+                assert fault_of(Request.get("http://$host/")) == Fault.Private { host: host.clone() }
+            }
+            assert outcome(Request.get("http://nowhere.example/")) == "no_address"
+        }
+    }
+}
+
+/// Answers once for `once.example`, as a name server that changes its mind would.
+priv layer Once: std.sys.Dns {
+    let asked: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        if host == "once.example" && asked.fetch_add(1, .AcqRel) == 0 { return ["127.0.0.1"] }
+        fail std.sys.DnsError.NotFound { host: host.clone() }
+    }
+}
+
+test "the mark and private_hosts allow a private address, and the address that was checked is dialed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { Once, Cannula.Live(Config { private_hosts: ["once.example"] }) } {
+            let (seen, heard) = staged([.Say(OK), .Say(OK)], { port =>
+                [outcome(Request.get("http://once.example:$port/")), outcome(here(port)), outcome(strange(port))]
+            })?
+            assert seen == ["200 hi", "200 hi", "private_address"]
+            assert heard[0].starts_with("GET / HTTP/1.1\r\nHost: once.example:") && heard[1].starts_with("GET /a?code=secret HTTP/1.1\r\nHost: 127.0.0.1:")
+        }
+        provide { Names, Cannula.Live(Config { private_hosts: ["Inside.Example", "::1"] }) } {
+            let (seen, _) = staged([.Say(OK)], { port => [outcome(Request.get("http://inside.example:$port/")), outcome(strange(port))] })?
+            assert seen == ["200 hi", "private_address"]
+            // An IPv6 address needs no brackets in the list. Nothing listens there, but the call was let through.
+            assert outcome(Request.get("http://[::1]:1/")) == "unreachable"
+        }
+    }
+}
+
+test "a redirect cannot lead to a private address" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { Names, Cannula.Live(Config { private_hosts: ["127.0.0.1"] }) } {
+            let targets = ["http://127.0.0.2:1/", "http://metadata.example/latest", "//[::1]/", "http://inside.example:PORT/"]
+            let (seen, _) = staged([.Say(redirect(302, target)) for target in targets], { port => [outcome(strange(port)) for _ in 0..4u64] })?
+            assert seen == ["private_address", "private_address", "private_address", "private_address"]
+        }
+        // The server chose where the redirect leads, so the mark of the administrator does not count there.
+        provide { Names, Cannula.Live(Config {}) } {
+            let (seen, heard) = staged([.Say(redirect(302, "http://inside.example:PORT/b")), .Say(redirect(302, "/b")), .Say(OK)], { port =>
+                [outcome(here(port)), outcome(here(port))]
+            })?
+            assert seen == ["private_address", "200 hi"] && heard.len() == 3
+        }
+    }
+}
+
+test "only a GET follows redirects, and at most three" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Cannula.Live(Config {}) } {
+        let hop = redirect(302, "/a")
+        let script: Vec<Act> = [.Say(hop.clone()) for _ in 0..3u64]
+        script.push(.Say(OK))
+        for _ in 0..4u64 { script.push(.Say(hop.clone())) }
+        script.push(.Say(redirect(307, "/b")))
+        script.push(.Say(redirect(303, "/b")))
+        let (seen, heard) = staged(script, { port =>
+            [outcome(here(port)), outcome(here(port)), outcome(Request { method: .Post, body: [97], ..here(port) }), outcome(Request { method: .Head, ..here(port) })]
+        })?
+        assert seen == ["200 hi", "bad_redirect", "307 ", "303 "] && heard.len() == 10
+        let (odd, _) = staged([.Say(redirect(302, "ftp://127.0.0.1/")), .Say("HTTP/1.1 302 Found\r\nContent-Length: 0\r\n\r\n")], { port => [outcome(here(port)), outcome(here(port))] })?
+        assert odd == ["bad_redirect", "302 "]
+    }
+}
+
+test "Authorization and other secrets stay at their origin" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { Names, Cannula.Live(Config { private_hosts: ["127.0.0.1", "inside.example"] }) } {
+            let (seen, heard) = staged([.Say(redirect(302, "/b")), .Say(redirect(302, "http://inside.example:PORT/c")), .Say(OK)], { port =>
+                let request = here(port)
+                request.headers.set("Authorization", "Bearer hunter2") ?? ()
+                request.headers.set("X-Vault-Token", "hunter2") ?? ()
+                request.headers.set("Accept", "text/plain") ?? ()
+                [outcome(request)]
+            })?
+            assert seen == ["200 hi"]
+            assert [h.contains("Authorization: Bearer hunter2") for h in heard] == [true, true, false]
+            assert !heard[2].contains("hunter2") && heard[2].contains("Accept: text/plain")
+        }
+    }
+}
+
+priv fn post_token(port: u16) -> str needs { Cannula } fails { http.InvalidHeader, std.Malformed, Fault } {
+    let request = Request.post("http://127.0.0.1:$port/token", "application/json", std.bytes.of_str("{}"))?.from_administrator()
+    let answer = Cannula.send(request)?
+    "${answer.status} ${answer.header("x-id") ?? ""} ${answer.text()?} ${answer.is_ok()}"
+}
+
+test "the request arrives as it was made, and every framing of an answer is read" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Cannula.Live(Config {}) } {
+        let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2;x=1\r\nde\r\n0\r\nX-Sum: 1\r\n\r\n"
+        let (seen, heard) = staged([
+            .Say("HTTP/1.1 201 Created\r\nX-Id: 7\r\nContent-Length: 2\r\n\r\nhi"),
+            .Say(chunked),
+            .Say("HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"),
+            .Say("HTTP/1.0 200 OK\r\n\r\nto the end"),
+            .Say("HTTP/1.1 204 No Content\r\n\r\n"),
+        ], { port =>
+            let post = post_token(port) ?? "failed"
+            [post, outcome(here(port)), outcome(here(port)), outcome(here(port)), outcome(here(port))]
+        })?
+        assert seen == ["201 7 hi true", "200 abcde", "404 ", "200 to the end", "204 "]
+        assert heard[0].starts_with("POST /token HTTP/1.1\r\n") && heard[0].ends_with("\r\n\r\n{}")
+        for line in ["Content-Type: application/json", "Content-Length: 2", "Connection: close", "Accept-Encoding: identity", "User-Agent: Oath"] {
+            assert heard[0].contains("\r\n$line\r\n")
+        }
+    }
+}
+
+test "a silent or slow server costs no more than the total limit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Cannula.Live(Config { total_timeout_ms: 250 }) } {
+        let (seen, _) = staged([.Mute, .Drip("HTTP/1.1 200 OK\r\nX-Long: ${"a".repeat(500)}"), .Mute], { port =>
+            let out: Vec<str> = Vec.new()
+            // The last call asks for more time than the config allows.
+            for request in [here(port), here(port), here(port).within(60_000)] {
+                let began = std.sys.Clock.now()
+                let fault = fault_of(request)
+                let ms = elapsed_ms(began)
+                out.push("${fault.name()} ${ms >= 240 && ms < 600}")
+            }
+            out
+        })?
+        assert seen == ["timeout true", "timeout true", "timeout true"]
+    }
+}
+
+test "within lowers the time of one call" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Cannula.Live(Config {}) } {
+        let (seen, _) = staged([.Mute], { port =>
+            let began = std.sys.Clock.now()
+            let fault = fault_of(here(port).within(100))
+            ["${fault == Fault.TimedOut { phase: .Read }} ${elapsed_ms(began) < 500}"]
+        })?
+        assert seen == ["true true"]
+    }
+}
+
+/// A name server that takes its time.
+priv layer Sleepy: std.sys.Dns needs { std.sys.Clock } {
+    fn resolve(_host: str) -> Vec<str> fails { std.sys.DnsError } {
+        std.sys.Clock.sleep(std.time.millis(150))
+        ["127.0.0.1"]
+    }
+}
+
+test "the connect limit covers the name, the connection and the TLS handshake" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { Cannula.Live(Config { connect_timeout_ms: 150 }) } {
+            let (seen, _) = staged([.Mute], { port =>
+                let began = std.sys.Clock.now()
+                let fault = fault_of(Request.get("https://127.0.0.1:$port/").from_administrator())
+                let ms = elapsed_ms(began)
+                ["${fault == Fault.TimedOut { phase: .Handshake }} ${ms >= 140 && ms < 600}"]
+            })?
+            assert seen == ["true true"]
+        }
+        provide { Sleepy, Cannula.Live(Config { connect_timeout_ms: 50 }) } {
+            assert fault_of(Request.get("http://slow.example/").from_administrator()) == Fault.TimedOut { phase: .Lookup }
+        }
+    }
+}
+
+test "an answer may only be as large as the limit, whatever its framing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { Cannula.Live(Config { max_response_bytes: 100_000 }) } {
+            let (seen, _) = staged([
+                .Say("HTTP/1.1 200 OK\r\nContent-Length: 100001\r\n\r\n"),
+                .Flood("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", "1000\r\n${"x".repeat(4096)}\r\n"),
+                .Flood("HTTP/1.1 200 OK\r\n\r\n", "x".repeat(4096)),
+                .Flood("HTTP/1.1 200 OK\r\n", "X-Header: ${"x".repeat(4096)}\r\n"),
+                .Say(OK),
+                .Say(OK),
+            ], { port => [outcome(here(port)), outcome(here(port)), outcome(here(port)), outcome(here(port)), outcome(here(port).at_most(1)), outcome(here(port).at_most(2))] })?
+            assert seen == ["too_large", "too_large", "too_large", "garbled", "too_large", "200 hi"]
+        }
+        // The default is 2 MiB, and a call cannot ask for more.
+        provide { Cannula.Live(Config {}) } {
+            let (seen, _) = staged([.Say("HTTP/1.1 200 OK\r\nContent-Length: 2097153\r\n\r\n")], { port => [outcome(here(port).at_most(3_000_000))] })?
+            assert seen == ["too_large"]
+        }
+    }
+}
+
+test "a damaged or unclear answer is refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Cannula.Live(Config {}) } {
+        let cases: Vec<(str, str)> = [
+            ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", "garbled"),
+            ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nhi", "garbled"),
+            ("HTTP/1.1 200 OK\r\nContent-Length: +2\r\n\r\nhi", "garbled"),
+            ("HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551616\r\n\r\n", "garbled"),
+            ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n", "garbled"),
+            ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nab", "dropped"),
+            ("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhi", "dropped"),
+            ("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 2\r\n\r\nhi", "garbled"),
+            ("HTTP/1.1 101 Switching Protocols\r\n\r\n", "garbled"),
+            ("SSH-2.0-OpenSSH\r\n\r\n", "garbled"),
+            ("", "dropped"),
+        ]
+        let (seen, _) = staged([.Say(case.0.clone()) for case in cases], { port => [outcome(here(port)) for _ in 0..11u64] })?
+        assert seen == [case.1.clone() for case in cases]
+    }
+}
+
+test "a failed call is not repeated" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Cannula.Live(Config {}) } {
+        let (seen, heard) = staged([.HangUp, .Say(OK)], { port => [outcome(here(port))] })?
+        assert seen == ["dropped"] && heard.len() == 1
+    }
+}
+
+test "bad URLs, bad headers and closed ports are told apart, without saying what was sent" {
+    assert (try Request.get("http://a.example/").with_header("X-A", "a\r\nX-Evil: 1")) is .Err(_)
+    provide { std.sys.Host, Cannula.Live(Config {}) } {
+        for url in ["ftp://127.0.0.1/", "ws://127.0.0.1/", "http://user@127.0.0.1/", "/a", "http://127.0.0.1/a b", "http://127.0.0.1:0/", "http://a.example\r\n/"] {
+            assert outcome(Request.get(url)) == "bad_url"
+        }
+        let listener = Stage.open()?
+        let port = listener.port
+        let _ = listener.close()
+        for name in ["Host", "Content-Length", "Transfer-Encoding"] {
+            let request = here(port)
+            request.headers.set(name, "secret") ?? ()
+            assert outcome(request) == "bad_request"
+        }
+        let request = here(port)
+        request.headers.set("Authorization", "Bearer secret") ?? ()
+        let fault = fault_of(request)
+        assert fault.name() == "unreachable" && !"$fault".contains("secret")
+    }
+}
+
+/// Calls the server of the test by the public name of an application that is configured to be there.
+priv fn through_self(port: u16, public_url: str) -> Vec<str> needs { Machine } fails { BadConfig } {
+    provide { Cannula.Live(Config { public_url: .Some(public_url.clone()), self_url: .Some("http://127.0.0.1:$port") }) } {
+        [outcome(Request.get("$public_url/a")), outcome(Request.get("http://inside.example:$port/"))]
+    }
+}
+
+priv fn by_both_names(port: u16) -> Vec<str> needs { Machine } {
+    let out: Vec<str> = Vec.new()
+    for public_url in ["http://app.example:8443", "https://app.example"] {
+        Vec.append_move(mut out, through_self(port, public_url) ?? ["config"])
+    }
+    out
+}
+
+test "the public URL is dialed at self_url, with its Host header unchanged" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { Names } {
+            let (seen, heard) = staged([.Say(OK), .Say(OK)], { port => by_both_names(port) })?
+            // Only the public origin is rerouted: another private name is still refused.
+            assert seen == ["200 hi", "private_address", "200 hi", "private_address"]
+            assert heard[0].starts_with("GET /a HTTP/1.1\r\nHost: app.example:8443\r\n")
+            assert heard[1].starts_with("GET /a HTTP/1.1\r\nHost: app.example\r\n")
+        }
+        provide { Names, Cannula.Live(Config { public_url: .Some("http://inside.example") }) } {
+            assert outcome(Request.get("http://inside.example/")) == "private_address"
+        }
+    }
+}
+
+priv fn start_error(config: Config) -> str needs { std.sys.Host } {
+    try {
+        provide { Cannula.Live(config.clone()) } { "started" }
+    } catch { error => "$error" }
+}
+
+test "a layer does not start with a config that it cannot keep" {
+    provide { std.sys.Host } {
+        assert start_error(Config { public_url: .Some("app.example") }) == "BadConfig.PublicUrl"
+        assert start_error(Config { self_url: .Some("ftp://app.example") }) == "BadConfig.SelfUrl"
+        assert start_error(Config { authorities: [[1, 2, 3]] }) == "BadConfig.Authority"
+    }
+}

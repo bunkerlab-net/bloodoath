@@ -1,0 +1,191 @@
+/// Every call to another server goes through `cannula`.
+///
+///     let answer = cannula.Cannula.send(cannula.Request.get(url))?
+///
+/// Such a call cannot reach a private network. An address that an administrator chose may lead there, and
+/// the caller must say so:
+///
+///     cannula.Cannula.send(cannula.Request.get(url).from_administrator())?
+///
+/// No failed call is repeated, because the server may have done its work.
+namespace cannula
+
+pub struct Config {
+    /// Hosts that may be on private addresses, as they stand in a URL. An IPv6 address needs no brackets.
+    pub private_hosts: Vec<str> = [],
+    /// The application's own URL.
+    pub public_url: Option<str> = .None,
+    /// Where to dial for `public_url` instead. A pod often cannot reach its own public name.
+    pub self_url: Option<str> = .None,
+    /// The time to look up, connect and finish the TLS handshake.
+    pub connect_timeout_ms: u64 = 5_000,
+    /// The time for a call with all its redirects, and for each message that a WebSocket sends.
+    pub total_timeout_ms: u64 = 10_000,
+    /// The largest body of an answer, or message of a WebSocket.
+    pub max_response_bytes: u64 = 2_097_152,
+    /// Certificate authorities to trust beside the system's, as DER.
+    pub authorities: Vec<Vec<u8>> = [],
+}
+
+/// Why [[Cannula.Live]] cannot start.
+@derive(Copy, Eq, Show)
+pub enum BadConfig {
+    PublicUrl,
+    SelfUrl,
+    /// One of `authorities` is not a certificate.
+    Authority,
+    SystemRoots,
+}
+
+pub struct Request {
+    pub method: http.Method = .Get,
+    pub url: str,
+    pub headers: http.ClientHeaders = http.ClientHeaders.new(),
+    pub body: Vec<u8> = [],
+    /// An administrator chose the URL. See [[Request.from_administrator]].
+    pub administrator: bool = false,
+    /// The time for the whole call, if it is less than what the config allows.
+    pub limit_ms: u64 = std.u64.MAX,
+    /// The largest answer, if it is less than what the config allows.
+    pub max_bytes: u64 = std.u64.MAX,
+}
+
+pub fn Request.get(url: str) -> Request { Request { url: url.clone() } }
+
+pub fn Request.post(url: str, content_type: str, move body: Vec<u8>) -> Request fails { http.InvalidHeader } {
+    Request { method: .Post, url: url.clone(), body }.with_header("Content-Type", content_type)?
+}
+
+pub fn Request.with_header(move r: Request, name: str, value: str) -> Request fails { http.InvalidHeader } {
+    r.headers.set(name, value)?
+    r
+}
+
+/// Says that an administrator chose the URL, so it may lead to a private network. Never use it for a URL
+/// that a user, a client or another server gave. A redirect to another origin loses the mark.
+pub fn Request.from_administrator(move r: Request) -> Request {
+    r.administrator = true
+    r
+}
+
+pub fn Request.at_most(move r: Request, bytes: u64) -> Request {
+    r.max_bytes = bytes
+    r
+}
+
+pub fn Request.within(move r: Request, limit_ms: u64) -> Request {
+    r.limit_ms = limit_ms
+    r
+}
+
+/// What the server answered. A status of 400 or more is an answer too.
+pub struct Response {
+    pub status: u16,
+    pub headers: http.ClientHeaders,
+    pub body: Vec<u8>,
+}
+
+pub fn Response.is_ok(r: Response) -> bool { r.status >= 200 && r.status < 300 }
+
+pub fn Response.header(r: Response, name: str) -> Option<str> { r.headers.get(name) }
+
+pub fn Response.text(r: Response) -> str fails { std.Malformed } { std.text.from_utf8_slice(r.body.view_of())? }
+
+/// What was in progress when a time limit passed.
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    /// Asking for the address of the host name.
+    Lookup,
+    Connect,
+    Handshake,
+    Write,
+    /// The server has the request, or a part of it.
+    Read,
+}
+
+/// Why there is no answer. No text in here ever holds a path, a query, a header or a body.
+@derive(Eq, Show)
+pub enum Fault {
+    /// The URL is not one for `http` or `https`, or for `ws` or `wss` with a WebSocket.
+    BadUrl,
+    /// The method or a header may not be sent.
+    BadRequest,
+    NoAddress { host: str },
+    /// The host leads to a private or special address, and nothing allows that.
+    Private { host: str },
+    TimedOut { phase: Phase },
+    Unreachable { host: str, why: str },
+    /// The certificate of the server was refused.
+    Untrusted { host: str, why: str },
+    Tls { host: str, why: str },
+    /// The connection ended before the answer was complete.
+    Dropped,
+    /// The answer is not HTTP, or a frame is not WebSocket.
+    Garbled { why: str },
+    TooLarge { limit: u64 },
+    BadRedirect { why: str },
+    /// The server did not accept the WebSocket.
+    Refused { status: u16 },
+    /// The WebSocket is closed.
+    Closed,
+    NoEntropy,
+}
+
+/// The short name for logs and metrics.
+pub fn Fault.name(f: Fault) -> str {
+    match f {
+        .BadUrl => "bad_url",
+        .BadRequest => "bad_request",
+        .NoAddress { .. } => "no_address",
+        .Private { .. } => "private_address",
+        .TimedOut { .. } => "timeout",
+        .Unreachable { .. } => "unreachable",
+        .Untrusted { .. } => "untrusted_certificate",
+        .Tls { .. } => "tls",
+        .Dropped => "dropped",
+        .Garbled { .. } => "garbled",
+        .TooLarge { .. } => "too_large",
+        .BadRedirect { .. } => "bad_redirect",
+        .Refused { .. } => "refused",
+        .Closed => "closed",
+        .NoEntropy => "no_entropy",
+    }
+}
+
+/// A message of a WebSocket. It has no `Show`, so that it does not end up in a log.
+@derive(Eq)
+pub enum Message {
+    Text(str),
+    Binary(Vec<u8>),
+}
+
+/// What arrives on a WebSocket. Pings are answered and not passed on.
+@derive(Eq)
+pub enum Incoming {
+    Message(Message),
+    /// 1005 means that the server gave no code, and 1006 that it went away without a word.
+    Closed { code: u16 },
+}
+
+/// One open WebSocket, for one task at a time. Hand it to [[Cannula.close]] at the end.
+pub struct Socket {
+    /// The connection, unless the test layer made this one.
+    priv live: Option<http.WsConn>,
+    /// What the test layer lets arrive, the next one last.
+    priv script: Vec<Incoming>,
+    priv limit_ms: u64,
+    /// The code, after the other side closed.
+    priv closed: Option<u16>,
+}
+
+pub shareable service Cannula {
+    /// Sends one request and reads the whole answer. Only a `GET` follows redirects.
+    fn send(request: Request) -> Response fails { Fault }
+    /// Opens a WebSocket to a `ws` or `wss` URL. The method and body of the request do not count.
+    fn open(request: Request) -> Socket fails { Fault }
+    fn transmit(mut socket: Socket, message: Message) fails { Fault }
+    /// Waits for at most `limit_ms`. `None` means that nothing whole arrived in that time. Pings are
+    /// answered only in here, so call it often.
+    fn receive(mut socket: Socket, limit_ms: u64) -> Option<Incoming> fails { Fault }
+    fn close(move socket: Socket)
+}
