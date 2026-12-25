@@ -24,6 +24,10 @@ hk install --mise
 `scripts/run-local.sh` runs the demo with OpenBao and SQLite at <http://localhost:8080>. So far it shows two buttons and
 checks its own health: accounts and credentials come later. `oath-demo --help` lists the settings.
 
+`scripts/cluster-up.sh` makes a local Kind cluster with Istio and OpenBao, and prints the Tilt command that runs three
+replicas of the demo with PostgreSQL at <http://oath.localhost:8080>. `scripts/cluster-down.sh` removes it. The chart in
+`deploy/helm/oath-demo` knows the Kubernetes login only: a wrapped SecretID works once, so replicas can't share one.
+
 - [Architecture](docs/architecture.md): the rules, and what each package owns
 - [Storage](packages/marrow/README.md)
 - [Cryptography](packages/clot/README.md)

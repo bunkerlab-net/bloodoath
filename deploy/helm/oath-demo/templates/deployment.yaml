@@ -1,0 +1,134 @@
+{{- $ports := .Values.containerPorts -}}
+{{- if eq (int $ports.http) (int $ports.management) }}{{ fail "HTTP and management ports must differ" }}{{ end -}}
+{{- $shutdown := .Values.shutdown -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  {{- include "oath-demo.metadata" (dict "context" .) | nindent 2 }}
+spec:
+  {{- if not .Values.autoscaling.enabled }}
+  replicas: {{ .Values.replicaCount }}
+  {{- end }}
+  minReadySeconds: 5
+  strategy:
+    {{- toYaml .Values.updateStrategy | nindent 4 }}
+  selector:
+    matchLabels:
+      {{- include "oath-demo.selector" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- $labels := include "oath-demo.selector" . | fromYaml }}
+        {{- merge $labels (dict "sidecar.istio.io/inject" "true") .Values.commonLabels | toYaml | nindent 8 }}
+      annotations:
+        sidecar.istio.io/nativeSidecar: "true"
+        sidecar.istio.io/rewriteAppHTTPProbers: "true"
+        prometheus.istio.io/merge-metrics: "false"
+        {{- if not .Values.metrics.serviceMonitor.enabled }}
+        prometheus.io/scrape: "true"
+        prometheus.io/scheme: https
+        prometheus.io/path: /metrics
+        prometheus.io/port: {{ $ports.management | quote }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "oath-demo.serviceAccountName" . | quote }}
+      automountServiceAccountToken: false
+      # The variables that Kubernetes makes for a Service named oath would look like settings.
+      enableServiceLinks: false
+      {{- with concat .Values.global.imagePullSecrets .Values.image.pullSecrets | uniq }}
+      imagePullSecrets:
+        {{- range . }}
+        - name: {{ . | quote }}
+        {{- end }}
+      {{- end }}
+      {{- if .Values.podSecurityContext.enabled }}
+      securityContext:
+        {{- omit .Values.podSecurityContext "enabled" | toYaml | nindent 8 }}
+      {{- end }}
+      # Round up the application deadline, then leave ten seconds for the native sidecar.
+      terminationGracePeriodSeconds: {{ add 10 (div (add $shutdown.delayMs $shutdown.drainMs 25000 999) 1000) }}
+      {{- with include "oath-demo.affinity" . | trim }}
+      affinity:
+        {{- . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- range . }}
+        {{- $selector := dict "matchLabels" (include "oath-demo.selector" $ | fromYaml) }}
+        {{- list (merge (dict) . (dict "labelSelector" $selector)) | toYaml | nindent 8 }}
+        {{- end }}
+      {{- end }}
+      volumes:
+        # OpenBao accepts this token for the login and nothing else does. The kubelet renews it.
+        - name: openbao-token
+          projected:
+            sources:
+              - serviceAccountToken: {path: token, audience: {{ .Values.openbao.audience | quote }}, expirationSeconds: 600}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      containers:
+        - name: oath-demo
+          image: {{ include "oath-demo.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- if .Values.containerSecurityContext.enabled }}
+          securityContext:
+            {{- omit .Values.containerSecurityContext "enabled" | toYaml | nindent 12 }}
+          {{- end }}
+          ports:
+            - {name: http, containerPort: {{ $ports.http }}}
+            - {name: http-management, containerPort: {{ $ports.management }}}
+          env:
+            - name: OATH_DB_URL
+              valueFrom:
+                secretKeyRef:
+                  {{- include "oath-demo.databaseSecret" . | nindent 18 }}
+            - name: OATH_PUBLIC_URL
+              value: {{ include "oath-demo.hostname" . | quote }}
+            # A pod often can't reach its own public name.
+            - name: OATH_SELF_URL
+              value: "http://127.0.0.1:{{ $ports.http }}"
+            - name: OATH_HTTP_PORT
+              value: {{ $ports.http | quote }}
+            - name: OATH_MANAGEMENT_PORT
+              value: {{ $ports.management | quote }}
+            - name: OATH_BAO_URL
+              value: {{ .Values.openbao.url | quote }}
+            - name: OATH_BAO_AUTH
+              value: kubernetes
+            - name: OATH_BAO_ROLE
+              value: {{ .Values.openbao.role | quote }}
+            {{- with .Values.outbound.privateHosts }}
+            - name: OATH_OUTBOUND_PRIVATE_HOSTS
+              value: {{ join "," . | quote }}
+            {{- end }}
+            - name: OATH_LOG_FORMAT
+              value: {{ .Values.logFormat | quote }}
+            - name: OATH_LOG_LEVEL
+              value: {{ .Values.logLevel | quote }}
+            - name: OATH_SHUTDOWN_DELAY_MS
+              value: {{ $shutdown.delayMs | quote }}
+            - name: OATH_SHUTDOWN_TIMEOUT_MS
+              value: {{ $shutdown.drainMs | quote }}
+            {{- with .Values.extraEnvVars }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- if or .Values.extraEnvVarsCM .Values.extraEnvVarsSecret }}
+          envFrom:
+            {{- with .Values.extraEnvVarsCM }}
+            - configMapRef: {name: {{ . | quote }}}
+            {{- end }}
+            {{- with .Values.extraEnvVarsSecret }}
+            - secretRef: {name: {{ . | quote }}}
+            {{- end }}
+          {{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - {name: openbao-token, mountPath: /var/run/secrets/openbao, readOnly: true}
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- include "oath-demo.probe" (dict "context" . "name" "startupProbe" "path" "/health/started") | nindent 10 }}
+          {{- include "oath-demo.probe" (dict "context" . "name" "readinessProbe" "path" "/health/ready") | nindent 10 }}
+          {{- include "oath-demo.probe" (dict "context" . "name" "livenessProbe" "path" "/health/live") | nindent 10 }}

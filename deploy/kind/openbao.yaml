@@ -1,0 +1,107 @@
+# OpenBao for the local cluster only: one server, without TLS, and its unseal key is in a Secret beside it.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: openbao
+  namespace: openbao
+---
+# OpenBao asks the cluster whether a service account token is genuine.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: openbao-token-review
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:auth-delegator
+subjects:
+  - {kind: ServiceAccount, name: openbao, namespace: openbao}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openbao
+  namespace: openbao
+data:
+  config.hcl: |
+    api_addr     = "http://openbao.openbao.svc:8200"
+    cluster_addr = "http://127.0.0.1:8201"
+    storage "raft" {
+      path    = "/data"
+      node_id = "openbao-0"
+    }
+    seal "static" {
+      current_key_id = "local"
+      current_key    = "file:///seal/key"
+    }
+    listener "tcp" {
+      address     = "0.0.0.0:8200"
+      tls_disable = true
+    }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: openbao
+  namespace: openbao
+spec:
+  selector: {app.kubernetes.io/name: openbao}
+  ports:
+    - {name: http, port: 8200}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: openbao
+  namespace: openbao
+spec:
+  serviceName: openbao
+  selector:
+    matchLabels: {app.kubernetes.io/name: openbao}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: openbao}
+    spec:
+      serviceAccountName: openbao
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 100
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: openbao
+          image: docker.io/openbao/openbao:2.7.4
+          command: [bao, server, -config=/config/config.hcl]
+          env:
+            - {name: BAO_ADDR, value: 'http://127.0.0.1:8200'}
+          ports:
+            - {name: http, containerPort: 8200}
+          # A server that nobody initialized yet counts as ready, so that the script can do it.
+          readinessProbe:
+            httpGet: {path: '/v1/sys/health?uninitcode=204&standbyok=true', port: http}
+            periodSeconds: 2
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {memory: 256Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: data, mountPath: /data}
+            - {name: config, mountPath: /config, readOnly: true}
+            - {name: seal, mountPath: /seal, readOnly: true}
+      volumes:
+        - name: config
+          configMap: {name: openbao}
+        - name: seal
+          secret: {secretName: openbao-seal}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests: {storage: 1Gi}
