@@ -1,0 +1,265 @@
+/// Queries made to be expensive. Each must end at a limit, and soon. The JSON here is written with single
+/// quotes, which `quoted` turns into double ones.
+namespace receptor
+
+/// What stopped a call: the limit, or what else happened.
+priv fn stopped<T>(move outcome: Result<T, Fault>) -> str {
+    match outcome {
+        .Ok(_) => "nothing",
+        .Err(fault) => if fault is .TooMuch { what } { what.clone() } else { "$fault" },
+    }
+}
+
+priv fn quoted(text: view str) -> str { text.to_owned().replace("'", "\"") }
+
+priv fn json(text: view str) -> std.json.Value fails { Fault } {
+    parse_json(quoted(text), Limits { text: 100000000, depth: 200 })?
+}
+
+/// `count` copies of a text with commas between.
+priv fn copies(count: u64, text: str) -> str {
+    let parts: Vec<str> = []
+    for _ in 0..count { parts.push(text.clone()) }
+    std.text.join(parts, ",")
+}
+
+/// `count` texts `before` n `after`, with commas between.
+priv fn numbered(count: u64, before: str, after: str) -> str {
+    let parts: Vec<str> = []
+    for i in 0..count { parts.push("$before$i$after") }
+    std.text.join(parts, ",")
+}
+
+priv fn held(count: u64, claims: std.json.Value) -> Vec<Credential> {
+    let out: Vec<Credential> = []
+    for i in 0..count {
+        out.push(Credential { id: "c$i", format: .SdJwtDc, claims: claims.clone(), types: ["urn:t"], holder_bound: true })
+    }
+    out
+}
+
+priv fn holding(count: u64, claims: str) -> Vec<Credential> fails { Fault } { held(count, json(claims)?) }
+
+// ---- DCQL ------------------------------------------------------------------------------------------
+
+priv fn sd_query(id: view str, rest: view str) -> str {
+    "{'id':'$id','format':'dc+sd-jwt','meta':{'vct_values':['urn:t']},'multiple':true$rest}"
+}
+
+priv fn sd_queries(count: u64, rest: str) -> str {
+    let many: Vec<str> = []
+    for i in 0..count { many.push(sd_query("q$i", rest)) }
+    std.text.join(many, ",")
+}
+
+priv fn dcql_match(query: str, credentials: Vec<Credential>) -> str fails { Fault } {
+    let q = dcql.parse_text(quoted(query), Limits {})?
+    stopped(try dcql.match_credentials(q, credentials.view_of(), Limits {}))
+}
+
+priv fn dcql_parse(query: str) -> str {
+    stopped(try dcql.parse_text(quoted(query), Limits {}))
+}
+
+test "a query with too many parts is refused when it is read" {
+    let plain = sd_query("q", "")
+    let queries = sd_queries(65, "")
+    assert dcql_parse("{'credentials':[$queries]}") == "credentials"
+
+    let sets = copies(65, "{'options':[['q']]}")
+    assert dcql_parse("{'credentials':[$plain],'credential_sets':[$sets]}") == "credential_sets"
+
+    let options = copies(65, "['q']")
+    assert dcql_parse("{'credentials':[$plain],'credential_sets':[{'options':[$options]}]}") == "options"
+
+    let claims = numbered(257, "{'path':['a", "']}")
+    let wide = sd_query("q", ",'claims':[$claims]")
+    assert dcql_parse("{'credentials':[$wide]}") == "claims"
+
+    let steps = copies(33, "null")
+    let deep = sd_query("q", ",'claims':[{'path':['a',$steps]}]")
+    assert dcql_parse("{'credentials':[$deep]}") == "path"
+}
+
+test "claim sets over many claims and credentials end at the work limit" {
+    let claims = numbered(256, "{'id':'i", "','path':['a']}")
+    let ids = numbered(256, "'i", "'")
+    let sets = copies(64, "[$ids]")
+    let query = sd_query("q", ",'claims':[$claims],'claim_sets':[$sets]")
+    assert dcql_match("{'credentials':[$query]}", holding(1000, "{'a':1}")?)? == "work"
+}
+
+test "many queries with multiple over many credentials end at the work limit" {
+    let queries = sd_queries(64, ",'claims':[{'path':['a']},{'path':['b']},{'path':['c']}]")
+    let credentials = holding(10000, "{'a':1,'b':2,'c':3}")?
+    assert dcql_match("{'credentials':[$queries]}", credentials)? == "work"
+    assert dcql_match("{'credentials':[$queries]}", holding(10001, "{}")?)? == "credentials"
+}
+
+test "wildcards over wide claims end at the work limit" {
+    let numbers = copies(100000, "1")
+    let claims = numbered(256, "{'id':'i", "','path':['a',null],'values':[2]}")
+    let query = sd_query("q", ",'claims':[$claims]")
+    assert dcql_match("{'credentials':[$query]}", holding(1, "{'a':[$numbers]}")?)? == "work"
+}
+
+test "a long claim name over many items ends at the work limit" {
+    let name = "n".repeat(200000)
+    let numbers = copies(20000, "1")
+    let query = sd_query("q", ",'claims':[{'path':['$name',null]}]")
+    let q = dcql.parse_text(quoted("{'credentials':[$query]}"), Limits {})?
+    let selective: Vec<Vec<Step>> = []
+    selective.push([.Key { name: name.clone() }, .Index { at: 0 }])
+    let credential = Credential {
+        id: "c", format: .SdJwtDc, claims: json("{'$name':[$numbers]}")?, types: ["urn:t"],
+        holder_bound: true, selective: move selective,
+    }
+    let credentials: Vec<Credential> = []
+    credentials.push(move credential)
+    assert stopped(try dcql.match_credentials(q, credentials.view_of(), Limits {})) == "work"
+}
+
+test "long values that are asked of many credentials end at the work limit" {
+    let value = "v".repeat(1000)
+    let values = copies(256, "'$value'")
+    let query = sd_query("q", ",'claims':[{'path':['a'],'values':[$values]}]")
+    assert dcql_match("{'credentials':[$query]}", holding(10000, "{'a':'b'}")?)? == "work"
+}
+
+test "selection among thousands of options stays quick" {
+    let queries = sd_queries(64, "")
+    let ids = numbered(4, "'q", "'")
+    let options = copies(64, "[$ids]")
+    let sets = copies(64, "{'options':[$options]}")
+    let q = dcql.parse_text(quoted("{'credentials':[$queries],'credential_sets':[$sets]}"), Limits {})?
+    let credentials = holding(150, "{}")?
+    let result = dcql.match_credentials(q, credentials.view_of(), Limits {})?
+    assert result.can_be_satisfied
+    let unusable: Vec<str> = []
+    for c in credentials { unusable.push(c.id.clone()) }
+    let outcome = try dcql.select_credentials(result, credentials.view_of(), unusable.view_of())
+    assert outcome is .Err(.Unsatisfied { .. })
+    assert dcql.select_credentials(result, credentials.view_of(), [])?.len() == 4
+}
+
+// ---- Presentation Exchange -------------------------------------------------------------------------
+
+/// A definition with one descriptor that has these fields.
+priv fn definition_of(fields: str) -> str {
+    "{'id':'d','input_descriptors':[{'id':'a','constraints':{'fields':[$fields]}}]}"
+}
+
+priv fn pex_match(definition: str, credentials: Vec<Credential>) -> str fails { Fault } {
+    let d = pex.parse_text(quoted(definition), Limits { text: 100000000 })?
+    stopped(try pex.match_credentials(d, credentials.view_of(), Limits {}))
+}
+
+priv fn pex_parse(definition: str) -> str {
+    stopped(try pex.parse_text(quoted(definition), Limits {}))
+}
+
+priv fn filtered(filter: str) -> str { definition_of("{'path':['$$.a'],'filter':$filter}") }
+
+test "descendant paths over wide and deep claims end at the work limit" {
+    let numbers = copies(30000, "1")
+    let wide = definition_of("{'path':['$$..*'],'filter':{'type':'string'}}")
+    assert pex_match(wide, holding(100, "{'a':[$numbers]}")?)? == "work"
+
+    let claims = "1"
+    for _ in 0..28 { claims = "{'a':$claims,'b':[1,2]}" }
+    let repeated = definition_of("{'path':['$$..*..*..*..*..*..*'],'filter':{'type':'null'}}")
+    assert pex_match(repeated, holding(1, claims)?)? == "work"
+}
+
+test "many descriptors and fields over many credentials end at the work limit" {
+    let fields = numbered(64, "{'path':['$$.a", "','$$.a']}")
+    let descriptors: Vec<str> = []
+    for i in 0..64 { descriptors.push("{'id':'d$i','constraints':{'fields':[$fields]}}") }
+    let all = std.text.join(descriptors, ",")
+    assert pex_match("{'id':'d','input_descriptors':[$all]}", holding(1000, "{'a':1}")?)? == "work"
+}
+
+test "too many requirements, nested or not, are refused when they are read" {
+    let nested = "{'rule':'pick','count':1,'from':'g'}"
+    for _ in 0..65 { nested = "{'rule':'pick','count':1,'from_nested':[$nested]}" }
+    let flat = copies(65, "{'rule':'all','from':'g'}")
+    let pairs = copies(2, "{'rule':'all','from':'g'}")
+    for _ in 0..6 { pairs = copies(2, "{'rule':'pick','min':1,'from_nested':[$pairs]}") }
+    let all: Vec<str> = []
+    all.push(move nested)
+    all.push(move flat)
+    all.push(move pairs)
+    for requirements in all {
+        let outcome = pex_parse("{'id':'d','submission_requirements':[$requirements],'input_descriptors':[{'id':'a','group':['g'],'constraints':{}}]}")
+        assert outcome == "submission_requirements" || outcome == "depth"
+    }
+}
+
+test "a filter that refers to itself, or doubles with each reference, is refused" {
+    let circle = "{'$$defs':{'a':{'$$ref':'#/$$defs/a'}},'$$ref':'#/$$defs/a'}"
+    assert pex_parse(filtered(circle)) == "filter"
+    assert pex_parse(filtered("{'type':'string','allOf':[{'$$ref':'#'}]}")) == "filter"
+
+    let links: Vec<str> = []
+    for i in 0..24 {
+        let next = i + 1
+        links.push("'a$i':{'allOf':[{'$$ref':'#/$$defs/a$next'},{'$$ref':'#/$$defs/a$next'}]}")
+    }
+    links.push("'a24':{'type':'string'}")
+    let defs = std.text.join(links, ",")
+    assert pex_parse(filtered("{'$$defs':{$defs},'$$ref':'#/$$defs/a0'}")) == "filter"
+}
+
+test "towers and crowds of subschemas end at a limit" {
+    for keyword in ["not", "allOf", "anyOf", "oneOf"] {
+        let filter = "{'type':'string'}"
+        for _ in 0..100 {
+            filter = if keyword == "not" { "{'not':$filter}" } else { "{'$keyword':[$filter]}" }
+        }
+        let outcome = pex_parse(filtered(filter))
+        assert outcome == "depth" || outcome == "filter"
+    }
+    let never = copies(4000, "{'const':0}")
+    let always = copies(4000, "{}")
+    let credentials = holding(10000, "{'a':1}")?
+    assert pex_match(filtered("{'anyOf':[$never]}"), credentials)? == "work"
+    assert pex_match(filtered("{'oneOf':[$never]}"), credentials)? == "work"
+    assert pex_match(filtered("{'allOf':[$always]}"), credentials)? == "work"
+}
+
+test "huge enums and arrays end at a limit" {
+    let many = numbered(257, "", "")
+    assert pex_parse(filtered("{'enum':[$many]}")) == "filter"
+
+    let choices = numbered(256, "", "")
+    let same = copies(100000, "255")
+    assert pex_match(filtered("{'type':'array','items':{'enum':[$choices]}}"), holding(2, "{'a':[$same]}")?)? == "work"
+    let numbers = numbered(100000, "", "")
+    assert pex_match(filtered("{'type':'array','uniqueItems':true}"), holding(1, "{'a':[$numbers]}")?)? == "work"
+}
+
+test "a pattern that backtracks elsewhere ends at a limit on long text" {
+    let nested = filtered("{'type':'string','pattern':'^(a+)+$$'}")
+    let long = "a".repeat(65537)
+    assert pex_match(nested, holding(1, "{'a':'$long'}")?)? == "text for a pattern"
+    let text = "a".repeat(60000)
+    assert pex_match(nested, holding(1000, "{'a':'$text!'}")?)? == "work"
+
+    // Bounded repetitions make many states, and each is charged for each byte.
+    let states = filtered("{'type':'string','pattern':'a[ab]{0,200}b'}")
+    assert pex_match(states, holding(1000, "{'a':'$text'}")?)? == "work"
+}
+
+test "too many patterns are refused when they are read" {
+    let fields = copies(65, "{'path':['$$.a'],'filter':{'type':'string','pattern':'a'}}")
+    assert pex_parse(definition_of(fields)) == "patterns"
+}
+
+test "a huge submission and huge paths are refused" {
+    let entries = copies(10000, "{'id':'a','format':'vc+sd-jwt','path':'$$'}")
+    let submission = json("{'id':'s','definition_id':'d','descriptor_map':[$entries]}")?
+    let outcome = try pex.parse_submission(submission, Limits {})
+    assert outcome is .Err(.TooMuch { .. })
+    let union = copies(100000, "'a'")
+    assert stopped(try jsonpath.parse("$$[$union]", Limits {})) != "nothing"
+}

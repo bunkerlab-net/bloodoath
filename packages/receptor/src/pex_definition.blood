@@ -1,0 +1,591 @@
+/// A presentation definition of DIF Presentation Exchange 1 or 2, read by the rules of `@animo-id/pex`
+/// 6.1.1: [[receptor.pex.parse]] by its schemas, which selection needs, and
+/// [[receptor.pex.Definition.validate]] by the rules that Credo's `validatePresentationDefinition` adds.
+namespace receptor.pex
+
+@derive(Copy, Eq, Show)
+pub enum Version { V1, V2 }
+
+@derive(Copy, Eq, Show)
+pub enum Optionality { Required, Preferred }
+
+@derive(Copy, Eq, Show)
+pub enum Rule { All, Pick }
+
+/// A JSONPath as written, and as parsed.
+pub struct FieldPath {
+    pub text: str,
+    path: receptor.jsonpath.Path,
+}
+
+pub struct Field {
+    pub id: Option<str>,
+    pub paths: Vec<FieldPath>,
+    pub filter: Option<std.json.Value>,
+    schema: Option<receptor.Schema>,
+    pub predicate: Option<Optionality>,
+    pub optional: bool,
+    /// What the filter asks for and the engine can't do. Applying the filter fails with it.
+    problem: Option<receptor.Fault>,
+    pub intent_to_retain: Option<bool>,
+    pub name: Option<str>,
+    pub purpose: Option<str>,
+}
+
+@derive(Eq, Show)
+pub struct HolderSubject { pub field_id: Vec<str>, pub directive: Optionality }
+
+pub struct Constraints {
+    pub limit_disclosure: Option<Optionality>,
+    pub fields: Vec<Field>,
+    pub subject_is_issuer: Option<Optionality>,
+    /// `is_holder`, `same_subject` and `statuses` are read and not checked, as in Credo.
+    pub is_holder: Vec<HolderSubject>,
+    pub same_subject: Vec<HolderSubject>,
+    pub statuses: Option<std.json.Value>,
+}
+
+/// A `schema` entry of version 1.
+@derive(Eq, Show)
+pub struct SchemaUri { pub uri: str, pub required: Option<bool> }
+
+pub struct InputDescriptor {
+    pub id: str,
+    pub name: Option<str>,
+    pub purpose: Option<str>,
+    pub group: Vec<str>,
+    pub schema: Vec<SchemaUri>,
+    /// The formats that the descriptor allows, with their algorithms or proof types.
+    pub format: Option<std.json.Value>,
+    pub constraints: Option<Constraints>,
+}
+
+pub struct SubmissionRequirement {
+    pub name: Option<str>,
+    pub purpose: Option<str>,
+    pub rule: Rule,
+    pub count: Option<u64>,
+    pub min: Option<u64>,
+    pub max: Option<u64>,
+    pub from: Option<str>,
+    pub from_nested: Vec<SubmissionRequirement>,
+}
+
+pub struct Definition {
+    pub id: str,
+    pub name: Option<str>,
+    pub purpose: Option<str>,
+    pub version: Version,
+    pub format: Option<std.json.Value>,
+    pub input_descriptors: Vec<InputDescriptor>,
+    pub submission_requirements: Vec<SubmissionRequirement>,
+}
+
+priv fn bad(what: view str, at: view str) -> receptor.Fault { receptor.invalid(what, at) }
+
+pub fn parse_text(text: str, limits: receptor.Limits) -> Definition fails { receptor.Fault } {
+    parse(receptor.parse_json(text, limits)?, limits)?
+}
+
+/// Reads a definition: as version 2 if it fits its schema, else as version 1.
+pub fn parse(value: std.json.Value, limits: receptor.Limits) -> Definition fails { receptor.Fault } {
+    let meter = receptor.Meter.new(limits.clone())
+    meter.weigh(value, 0)?
+    try {
+        parse_as(value, .V2, limits)?
+    } catch {
+        e => try { parse_as(value, .V1, limits)? } catch { _ => fail e },
+    }
+}
+
+/// The members of an object, which may have no other than the allowed ones.
+priv fn members(value: std.json.Value, allowed: Vec<str>, what: view str) fails { receptor.Fault } {
+    let .Object { keys, .. } = value else { fail bad("not an object", what) }
+    for i in 0..keys.len() {
+        if !allowed.contains(keys[i]) { fail bad("unknown property", keys[i]) }
+    }
+}
+
+priv fn text_of(value: std.json.Value, what: view str) -> str fails { receptor.Fault } {
+    let .Some(text) = value.as_str() else { fail bad("not a string", what) }
+    text
+}
+
+priv fn optional_text(value: std.json.Value, name: str) -> Option<str> fails { receptor.Fault } {
+    let .Some(given) = value.get_view(name) else { return .None }
+    .Some(text_of(given, name)?)
+}
+
+priv fn required_text(value: std.json.Value, name: str) -> str fails { receptor.Fault } {
+    let .Some(given) = value.get_view(name) else { fail bad("property is missing", name) }
+    text_of(given, name)?
+}
+
+priv fn list_of(value: std.json.Value, what: view str, limit: u64) -> u64 fails { receptor.Fault } {
+    if !value.is_array() { fail bad("not a list", what) }
+    if value.len() > limit { fail receptor.too_much(what) }
+    value.len()
+}
+
+priv fn texts(value: std.json.Value, what: view str, limit: u64) -> Vec<str> fails { receptor.Fault } {
+    let count = list_of(value, what, limit)?
+    let out: Vec<str> = []
+    for i in 0..count {
+        let .Some(entry) = value.at_view(i) else { break }
+        out.push(text_of(entry, what)?)
+    }
+    out
+}
+
+priv fn optionality(value: std.json.Value, name: str) -> Option<Optionality> fails { receptor.Fault } {
+    let .Some(given) = value.get_view(name) else { return .None }
+    .Some(optionality_of(given, name)?)
+}
+
+priv fn optionality_of(value: std.json.Value, what: view str) -> Optionality fails { receptor.Fault } {
+    match text_of(value, what)? {
+        "required" => .Required,
+        "preferred" => .Preferred,
+        _ => fail bad("neither required nor preferred", what),
+    }
+}
+
+priv fn parse_as(value: std.json.Value, version: Version, limits: receptor.Limits) -> Definition fails { receptor.Fault } {
+    let allowed: Vec<str> = ["id", "name", "purpose", "format", "submission_requirements", "input_descriptors"]
+    if version == .V2 { allowed.push("frame") }
+    members(value, allowed, "presentation_definition")?
+    if value.get_view("frame") is .Some(frame) && !frame.is_object() { fail bad("not an object", "frame") }
+    let format: Option<std.json.Value> = .None
+    if value.get_view("format") is .Some(given) {
+        check_format(given, version, limits)?
+        format = .Some(given.to_owned())
+    }
+    let requirements: Vec<SubmissionRequirement> = []
+    if value.get_view("submission_requirements") is .Some(given) {
+        let count = list_of(given, "submission_requirements", limits.sets)?
+        let total: u64 = 0
+        for i in 0..count {
+            let .Some(entry) = given.at_view(i) else { break }
+            requirements.push(requirement(entry, limits, mut total, 0)?)
+        }
+    }
+    let .Some(list) = value.get_view("input_descriptors") else { fail bad("property is missing", "input_descriptors") }
+    let count = list_of(list, "input_descriptors", limits.queries)?
+    let descriptors: Vec<InputDescriptor> = []
+    let tally = receptor.Tally {}
+    for i in 0..count {
+        let .Some(entry) = list.at_view(i) else { break }
+        descriptors.push(input_descriptor(entry, version, limits, mut tally)?)
+    }
+    Definition {
+        id: required_text(value, "id")?,
+        name: optional_text(value, "name")?,
+        purpose: optional_text(value, "purpose")?,
+        version,
+        format: move format,
+        input_descriptors: move descriptors,
+        submission_requirements: move requirements,
+    }
+}
+
+priv fn check_format(value: std.json.Value, version: Version, limits: receptor.Limits) fails { receptor.Fault } {
+    let .Object { keys, values } = value else { fail bad("not an object", "format") }
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let key: view str = keys[i]
+        let lists: Vec<str> = []
+        match key {
+            "vc+sd-jwt" => {
+                members(values[i], ["sd-jwt_alg_values", "kb-jwt_alg_values"], key)?
+                for name in ["sd-jwt_alg_values", "kb-jwt_alg_values"] {
+                    if values[i].get_view(name) is .Some(given) {
+                        if texts(given, name, limits.claims)?.len() == 0 { fail bad("empty list", name) }
+                    }
+                }
+                continue
+            }
+            "jwt" | "jwt_vc" | "jwt_vc_json" | "jwt_vp" | "jwt_vp_json" => lists.push("alg"),
+            "mso_mdoc" => {
+                if version == .V1 { fail bad("unknown format", key) }
+                lists.push("alg")
+            }
+            "ldp_vc" | "ldp_vp" | "ldp" => lists.push("proof_type"),
+            "di_vc" | "di_vp" | "di" => {
+                lists.push("proof_type")
+                lists.push("cryptosuite")
+            }
+            _ => fail bad("unknown format", key),
+        }
+        members(values[i], lists, key)?
+        for name in lists {
+            let .Some(given) = values[i].get_view(name) else { fail bad("property is missing", name) }
+            if texts(given, name, limits.claims)?.len() == 0 { fail bad("empty list", name) }
+        }
+    }
+}
+
+priv fn count_of(value: std.json.Value, name: str, at_least: u64) -> Option<u64> fails { receptor.Fault } {
+    let .Some(given) = value.get_view(name) else { return .None }
+    let .Some(n) = given.as_u64() else { fail bad("not a whole number", name) }
+    if n < at_least { fail bad("too small", name) }
+    .Some(n)
+}
+
+priv fn requirement(value: std.json.Value, limits: receptor.Limits, mut total: u64, depth: u64) -> SubmissionRequirement fails { receptor.Fault } {
+    total += 1
+    if total > limits.sets || depth >= limits.depth { fail receptor.too_much("submission_requirements") }
+    members(value, ["name", "purpose", "rule", "count", "min", "max", "from", "from_nested"], "submission_requirements")?
+    let rule: Rule = match required_text(value, "rule")? {
+        "all" => .All,
+        "pick" => .Pick,
+        _ => fail bad("neither all nor pick", "rule"),
+    }
+    let from = optional_text(value, "from")?
+    let nested: Vec<SubmissionRequirement> = []
+    if value.get_view("from_nested") is .Some(given) {
+        let count = list_of(given, "from_nested", limits.sets)?
+        if count == 0 { fail bad("empty list", "from_nested") }
+        for i in 0..count {
+            let .Some(entry) = given.at_view(i) else { break }
+            nested.push(requirement(entry, limits, mut total, depth + 1)?)
+        }
+    }
+    if from.is_some() == (nested.len() > 0) { fail bad("needs exactly one of from and from_nested", "submission_requirements") }
+    SubmissionRequirement {
+        name: optional_text(value, "name")?,
+        purpose: optional_text(value, "purpose")?,
+        rule,
+        count: count_of(value, "count", 1)?,
+        min: count_of(value, "min", 0)?,
+        max: count_of(value, "max", 0)?,
+        from: move from,
+        from_nested: move nested,
+    }
+}
+
+priv fn input_descriptor(value: std.json.Value, version: Version, limits: receptor.Limits, mut tally: receptor.Tally) -> InputDescriptor fails { receptor.Fault } {
+    let allowed: Vec<str> = ["id", "name", "purpose", "group", "issuance", "constraints"]
+    allowed.push(if version == .V1 { "schema" } else { "format" })
+    members(value, allowed, "input_descriptors")?
+    if value.get_view("issuance") is .Some(given) {
+        let count = list_of(given, "issuance", limits.options)?
+        for i in 0..count {
+            let .Some(entry) = given.at_view(i) else { break }
+            if !entry.is_object() { fail bad("not an object", "issuance") }
+            let _ = optional_text(entry, "manifest")?
+        }
+    }
+    let schema: Vec<SchemaUri> = []
+    if version == .V1 {
+        let .Some(given) = value.get_view("schema") else { fail bad("property is missing", "schema") }
+        let count = list_of(given, "schema", limits.options)?
+        for i in 0..count {
+            let .Some(entry) = given.at_view(i) else { break }
+            members(entry, ["uri", "required"], "schema")?
+            let required: Option<bool> = .None
+            if entry.get_view("required") is .Some(flag) {
+                let .Some(is_required) = flag.as_bool() else { fail bad("not true or false", "required") }
+                required = .Some(is_required)
+            }
+            schema.push(SchemaUri { uri: required_text(entry, "uri")?, required })
+        }
+    }
+    let format: Option<std.json.Value> = .None
+    if value.get_view("format") is .Some(given) {
+        check_format(given, version, limits)?
+        format = .Some(given.to_owned())
+    }
+    let constraints: Option<Constraints> = .None
+    if value.get_view("constraints") is .Some(given) { constraints = .Some(constraints_of(given, version, limits, mut tally)?) }
+    let group: Vec<str> = []
+    if value.get_view("group") is .Some(given) { group = texts(given, "group", limits.sets)? }
+    InputDescriptor {
+        id: required_text(value, "id")?,
+        name: optional_text(value, "name")?,
+        purpose: optional_text(value, "purpose")?,
+        group: move group,
+        schema: move schema,
+        format: move format,
+        constraints: move constraints,
+    }
+}
+
+priv fn holder_subjects(value: std.json.Value, name: str, limits: receptor.Limits) -> Vec<HolderSubject> fails { receptor.Fault } {
+    let out: Vec<HolderSubject> = []
+    let .Some(given) = value.get_view(name) else { return out }
+    let count = list_of(given, name, limits.claims)?
+    for i in 0..count {
+        let .Some(entry) = given.at_view(i) else { break }
+        members(entry, ["field_id", "directive"], name)?
+        let .Some(ids) = entry.get_view("field_id") else { fail bad("property is missing", "field_id") }
+        let .Some(directive) = entry.get_view("directive") else { fail bad("property is missing", "directive") }
+        out.push(HolderSubject { field_id: texts(ids, "field_id", limits.claims)?, directive: optionality_of(directive, "directive")? })
+    }
+    out
+}
+
+priv fn constraints_of(value: std.json.Value, version: Version, limits: receptor.Limits, mut tally: receptor.Tally) -> Constraints fails { receptor.Fault } {
+    members(value, ["limit_disclosure", "statuses", "fields", "subject_is_issuer", "is_holder", "same_subject"], "constraints")?
+    let statuses: Option<std.json.Value> = .None
+    if value.get_view("statuses") is .Some(given) {
+        if !given.is_object() { fail bad("not an object", "statuses") }
+        for name in ["active", "suspended", "revoked"] {
+            let .Some(status) = given.get_view(name) else { continue }
+            if !status.is_object() { fail bad("not an object", name) }
+            if status.get_view("directive") is .Some(directive) {
+                let text = text_of(directive, "directive")?
+                if !(text == "required" || text == "allowed" || text == "disallowed") { fail bad("unknown directive", text) }
+            }
+        }
+        statuses = .Some(given.to_owned())
+    }
+    let fields: Vec<Field> = []
+    if value.get_view("fields") is .Some(given) {
+        let count = list_of(given, "fields", limits.claims)?
+        for i in 0..count {
+            let .Some(entry) = given.at_view(i) else { break }
+            fields.push(field(entry, version, limits, mut tally)?)
+        }
+    }
+    Constraints {
+        limit_disclosure: optionality(value, "limit_disclosure")?,
+        fields: move fields,
+        subject_is_issuer: optionality(value, "subject_is_issuer")?,
+        is_holder: holder_subjects(value, "is_holder", limits)?,
+        same_subject: holder_subjects(value, "same_subject", limits)?,
+        statuses: move statuses,
+    }
+}
+
+priv fn field(value: std.json.Value, version: Version, limits: receptor.Limits, mut tally: receptor.Tally) -> Field fails { receptor.Fault } {
+    let allowed: Vec<str> = ["id", "path", "purpose", "filter", "predicate"]
+    if version == .V2 {
+        allowed.push("optional")
+        allowed.push("intent_to_retain")
+        allowed.push("name")
+    }
+    members(value, allowed, "fields")?
+    let .Some(given) = value.get_view("path") else { fail bad("property is missing", "path") }
+    let paths: Vec<FieldPath> = []
+    let written = texts(given, "path", limits.options)?
+    for i in 0..written.len() {
+        let path = receptor.jsonpath.parse(with_quoted_at(written[i]), limits)?
+        paths.push(FieldPath { text: written[i].clone(), path: move path })
+    }
+    let filter: Option<std.json.Value> = .None
+    let schema: Option<receptor.Schema> = .None
+    let problem: Option<receptor.Fault> = .None
+    if value.get_view("filter") is .Some(given) {
+        if !given.is_object() { fail bad("not an object", "filter") }
+        if version == .V1 { check_v1_filter(given)? }
+        schema = .Some(receptor.Schema.compile(given, given, limits, mut tally, mut problem, 0)?)
+        filter = .Some(given.to_owned())
+    }
+    let predicate = optionality(value, "predicate")?
+    if predicate.is_some() && filter.is_none() { fail bad("a predicate needs a filter", "predicate") }
+    let optional = false
+    if value.get_view("optional") is .Some(flag) {
+        let .Some(is_optional) = flag.as_bool() else { fail bad("not true or false", "optional") }
+        optional = is_optional
+    }
+    let intent: Option<bool> = .None
+    if value.get_view("intent_to_retain") is .Some(flag) {
+        let .Some(is_retained) = flag.as_bool() else { fail bad("not true or false", "intent_to_retain") }
+        intent = .Some(is_retained)
+    }
+    Field {
+        id: optional_text(value, "id")?,
+        paths: move paths,
+        filter: move filter,
+        schema: move schema,
+        problem: move problem,
+        predicate,
+        optional,
+        intent_to_retain: intent,
+        name: optional_text(value, "name")?,
+        purpose: optional_text(value, "purpose")?,
+    }
+}
+
+/// The filter of version 1, which has a `type` and few other keywords.
+priv fn check_v1_filter(value: std.json.Value) fails { receptor.Fault } {
+    members(value, ["type", "format", "pattern", "minimum", "minLength", "maxLength", "exclusiveMinimum", "exclusiveMaximum", "maximum", "const", "_const", "enum", "_enum", "not"], "filter")?
+    let _ = required_text(value, "type")?
+    if value.get_view("not") is .Some(inner) && !(inner.is_object() && inner.len() > 0) { fail bad("not an object with a property", "not") }
+}
+
+/// `@context` and other names with `@` are no JSONPath names, so the library quotes them: `$.@context`
+/// becomes `$['@context']`.
+priv fn with_quoted_at(path: view str) -> str {
+    if !path.contains("@") { return path.to_owned() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < path.len() {
+        if path.byte(i) != '@' {
+            out.push_byte(path.byte(i))
+            i += 1
+            continue
+        }
+        let end = i + 1
+        while end < path.len() && is_word(path.byte(end)) { end += 1 }
+        let size = out.len()
+        let written: [u8] = out.view_of()
+        let is_quoted = size >= 2 && written[size - 2] == '[' && (written[size - 1] == '\'' || written[size - 1] == '"')
+        let drop: u64 = if size >= 2 && written[size - 2] == '.' && written[size - 1] == '.' { 0 } else if size >= 1 && written[size - 1] == '.' { 1 } else { 0 }
+        let is_rewritten = end > i + 1 && !is_quoted && (i == 1 || (size >= 1 && written[size - 1] == '.'))
+        if is_rewritten {
+            let kept = out.view_of()[0..size - drop].to_vec()
+            out.clear()
+            out.push_bytes(kept)
+            out.push_str("['")
+            out.push_str(path[i..end])
+            out.push_str("']")
+        } else {
+            out.push_str(path[i..end])
+        }
+        i = end
+    }
+    // Only ASCII is added to a text that was UTF-8.
+    try { out.to_str()? } catch { std.Malformed { .. } => path.to_owned() }
+}
+
+priv fn is_word(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' }
+
+/// `alg` values that the library knows.
+priv fn is_known_alg(alg: view str) -> bool {
+    match alg {
+        "HS256" | "HS384" | "HS512" | "RS256" | "RS384" | "RS512" | "ES256" | "ES384" | "ES512" | "ES256K" | "EdDSA"
+        | "PS256" | "PS384" | "PS512" | "none" | "RSA1_5" | "RSA-OAEP" | "RSA-OAEP-256" | "A128KW" | "A192KW" | "A256KW"
+        | "dir" | "ECDH-ES" | "ECDH-ES+A128KW" | "ECDH-ES+A192KW" | "ECDH-ES+A256KW" | "A128GCMKW" | "A192GCMKW"
+        | "A256GCMKW" | "PBES2-HS256+A128KW" | "PBES2-HS384+A192KW" | "PBES2-HS512+A256KW" => true,
+        _ => false,
+    }
+}
+
+priv fn is_known_proof_type(name: view str) -> bool {
+    match name {
+        "Ed25519VerificationKey2018" | "Ed25519Signature2018" | "Ed25519Signature2020" | "RsaSignature2018"
+        | "EcdsaSecp256k1Signature2019" | "EcdsaSecp256k1RecoverySignature2020" | "JsonWebSignature2020"
+        | "GpgSignature2020" | "JcsEd25519Signature2020" | "BbsBlsSignature2020" | "Bls12381G2Key2020"
+        | "DataIntegrityProof" => true,
+        _ => false,
+    }
+}
+
+priv fn not_empty(text: Option<str>, what: view str) fails { receptor.Fault } {
+    if text is .Some(given) && given.len() == 0 { fail bad("must not be empty", what) }
+}
+
+priv fn check_algorithms(format: Option<std.json.Value>) fails { receptor.Fault } {
+    let .Some(value) = format else { return }
+    let .Object { keys, values } = value else { return }
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let is_jwt = keys[i].starts_with("jwt")
+        let .Some(list) = values[i].get_view(if is_jwt { "alg" } else { "proof_type" }) else { continue }
+        for j in 0..list.len() {
+            let .Some(name) = list.at_view(j) else { break }
+            let text = text_of(name, "format")?
+            if !(if is_jwt { is_known_alg(text) } else { is_known_proof_type(text) }) { fail bad("unknown algorithm or proof type", text) }
+        }
+    }
+}
+
+priv fn check_from(requirements: Vec<SubmissionRequirement>, groups: Set<str>) fails { receptor.Fault } {
+    for r in requirements {
+        if r.from is .Some(from) && from.len() > 0 && !groups.contains(from) { fail bad("no input descriptor is in the group", from) }
+        // The library reads a `max` of zero as a rule that nothing can meet.
+        if r.rule == .Pick && r.max == .Some(0) { fail bad("max must be positive", "submission_requirements") }
+        check_from(r.from_nested, groups)?
+    }
+}
+
+priv fn number_or_text(value: std.json.Value) -> bool { value.is_number() || value.is_str() }
+
+/// The keywords that the library allows in a filter.
+priv fn check_filter_shape(value: std.json.Value, version: Version) fails { receptor.Fault } {
+    let .Object { keys, values } = value else { fail bad("not an object", "filter") }
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let name: view str = keys[i]
+        let given: view std.json.Value = values[i]
+        let is_allowed = match name {
+            "type" | "pattern" | "format" => given.is_str(),
+            "const" | "_const" => number_or_text(given) || given.is_bool(),
+            "enum" | "_enum" => {
+                let all = given.is_array() && given.len() > 0
+                for j in 0..given.len() {
+                    let .Some(entry) = given.at_view(j) else { break }
+                    if !number_or_text(entry) { all = false }
+                }
+                all
+            }
+            "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" => number_or_text(given),
+            "minLength" | "maxLength" => given.is_number(),
+            "not" => given.is_object(),
+            "formatMinimum" | "formatMaximum" | "formatExclusiveMinimum" | "formatExclusiveMaximum" => version == .V2 && given.is_str(),
+            "contains" => {
+                if version == .V2 { check_filter_shape(given, version)? }
+                version == .V2
+            }
+            "items" => {
+                if version == .V2 {
+                    if given.is_array() {
+                        for j in 0..given.len() {
+                            let .Some(entry) = given.at_view(j) else { break }
+                            check_filter_shape(entry, version)?
+                        }
+                    } else {
+                        check_filter_shape(given, version)?
+                    }
+                }
+                version == .V2 && !(given.is_array() && given.len() == 0)
+            }
+            _ => false,
+        }
+        if !is_allowed { fail bad("a filter may not have this", name) }
+    }
+}
+
+/// Credo's `validatePresentationDefinition`: the rules that the library adds to its schemas.
+pub fn Definition.validate(d: Definition) fails { receptor.Fault } {
+    if d.id.len() == 0 { fail bad("must not be empty", "id") }
+    not_empty(d.name, "name")?
+    not_empty(d.purpose, "purpose")?
+    check_algorithms(d.format)?
+    let ids: Set<str> = Set.new()
+    let field_ids: Set<str> = Set.new()
+    let groups: Set<str> = Set.new()
+    for descriptor in d.input_descriptors {
+        if descriptor.id.len() == 0 { fail bad("must not be empty", "input descriptor id") }
+        if !ids.insert(descriptor.id.clone()) { fail bad("input descriptor ids must be unique", descriptor.id) }
+        not_empty(descriptor.name, "input descriptor name")?
+        for group in descriptor.group { groups.insert(group.clone()) }
+        if d.version == .V1 {
+            not_empty(descriptor.purpose, "input descriptor purpose")?
+            let has_uri = false
+            for entry in descriptor.schema { if entry.uri.len() > 0 { has_uri = true } }
+            if !has_uri { fail bad("input descriptor should have a schema uri", descriptor.id) }
+        }
+        let .Some(constraints) = descriptor.constraints else { continue }
+        if constraints.statuses is .Some(statuses) {
+            if statuses.get_view("active") is .None && statuses.get_view("revoked") is .None && statuses.get_view("suspended") is .None {
+                fail bad("unknown status property", descriptor.id)
+            }
+        }
+        let own: Set<str> = Set.new()
+        for field in constraints.fields {
+            if field.id is .Some(id) {
+                own.insert(id.clone())
+                if id.len() > 0 && !field_ids.insert(id.clone()) { fail bad("field ids must be unique", id) }
+            }
+            if field.paths.len() == 0 { fail bad("a field needs a path", descriptor.id) }
+            not_empty(field.purpose, "field purpose")?
+            if field.filter is .Some(filter) { check_filter_shape(filter, d.version)? }
+        }
+        for subject in constraints.is_holder {
+            for id in subject.field_id { if !own.contains(id) { fail bad("field_id must be the id of a field", id) } }
+        }
+        for subject in constraints.same_subject {
+            for id in subject.field_id { if !own.contains(id) { fail bad("field_id must be the id of a field", id) } }
+        }
+    }
+    check_from(d.submission_requirements, groups)?
+}

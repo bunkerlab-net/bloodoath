@@ -1,0 +1,277 @@
+/// The cases of Credo 0.7.5, `modules/dif-presentation-exchange/__tests__`, on descriptions of its
+/// credentials. The external `ldp_vp` and `jwt_vp` submissions at the end are of a later Credo. The JSON
+/// is written with single quotes. The README lists the cases that don't apply.
+namespace receptor.pex
+
+priv fn read(text: view str) -> std.json.Value fails { receptor.Fault } {
+    receptor.parse_json(text.to_owned().replace("'", "\""), receptor.Limits {})?
+}
+
+priv fn definition(text: str) -> Definition fails { receptor.Fault } { parse(read(text)?, receptor.Limits {})? }
+
+priv fn same(a: std.json.Value, b: std.json.Value) -> bool fails { receptor.Fault } {
+    let meter = receptor.Meter.new(receptor.Limits {})
+    meter.equal(a, b, 0)?
+}
+
+// The description of the PID that Credo's SD-JWT record holds: three claims can be left out. `extra` is
+// added here, so that there is something to leave out.
+priv const PID_PAYLOAD: str = "'address':{},'age_equal_or_over':{},'birthdate':'1964-08-12','cnf':{'jwk':{'crv':'P-256','kty':'EC','x':'x','y':'y'}},'exp':1733571327,'family_name':'MUSTERMANN','given_name':'ERIKA','iat':1732361727,'iss':'https://demo.pid-issuer.bundesdruckerei.de/c1','issuing_authority':'DE','issuing_country':'DE','place_of_birth':{},'vct':'https://example.bmi.bund.de/credential/pid/1.0'"
+
+priv fn pid_sd_jwt() -> receptor.Credential fails { receptor.Fault } {
+    let selective: Vec<Vec<receptor.Step>> = []
+    for name in ["given_name", "family_name", "birthdate", "extra"] {
+        let path: Vec<receptor.Step> = []
+        path.push(.Key { name: name.clone() })
+        selective.push(move path)
+    }
+    receptor.Credential { id: "sd-jwt", format: .SdJwtDc, claims: read("{$PID_PAYLOAD,'extra':'withheld'}")?, holder_bound: true, selective: move selective }
+}
+
+priv fn mdoc(id: str, doctype: str, namespaces: str) -> receptor.Credential fails { receptor.Fault } {
+    receptor.Credential { id: id.clone(), format: .MsoMdoc, claims: read(namespaces)?, types: [doctype.clone()], holder_bound: true }
+}
+
+priv fn pid_mdoc() -> receptor.Credential fails { receptor.Fault } {
+    mdoc("mdoc", "eu.europa.ec.eudi.pid.1", "{'eu.europa.ec.eudi.pid.1':{'birth_date':'1984-01-26','age_in_years':40,'family_name':'Mustermann'}}")?
+}
+
+priv fn random_mdoc() -> receptor.Credential fails { receptor.Fault } {
+    mdoc("random", "org.iso.18013.5.1.mDL", "{'hello':{'world':'from-mdoc','secret':'value','nicer':'dicer'}}")?
+}
+
+priv fn holding(with_random: bool) -> Vec<receptor.Credential> fails { receptor.Fault } {
+    let out: Vec<receptor.Credential> = []
+    out.push(pid_sd_jwt()?)
+    out.push(pid_mdoc()?)
+    if with_random { out.push(random_mdoc()?) }
+    out
+}
+
+/// One line for each requirement: rule, count, whether it is met, and the credentials of each entry.
+priv fn summary(request: CredentialsForRequest, credentials: Vec<receptor.Credential>) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in request.requirements {
+        let rule = if r.rule == .All { "all" } else { "pick" }
+        let line = "$rule ${r.needs_count} ${r.is_requirement_satisfied}:"
+        for entry in r.submission_entry {
+            let found: Vec<str> = []
+            for c in entry.verifiable_credentials { found.push(c.record.clone()) }
+            line = "$line ${entry.input_descriptor_id}=${std.text.join(found, ",")}"
+        }
+        out.push(move line)
+    }
+    out
+}
+
+/// What the entry of a descriptor discloses of its first credential.
+priv fn disclosed(request: CredentialsForRequest, descriptor: str) -> std.json.Value {
+    for r in request.requirements {
+        for entry in r.submission_entry {
+            if entry.input_descriptor_id == descriptor && entry.verifiable_credentials.len() > 0 {
+                if entry.verifiable_credentials[0].disclosed_payload is .Some(found) { return found.clone() }
+            }
+        }
+    }
+    std.json.Value.Null
+}
+
+// ---- The car rental ----------------------------------------------------------------------------------
+
+priv const SD: str = "'format':{'vc+sd-jwt':{'sd-jwt_alg_values':['ES256'],'kb-jwt_alg_values':['ES256']}}"
+priv const ISO: str = "'format':{'mso_mdoc':{'alg':['ES256']}}"
+priv const LICENCE: str = "bf8669f4-0cf3-4d16-b72b-b47eb702a7cd"
+priv const PID: str = "99fce09b-a0d3-415b-b8a7-3eab8829babc"
+
+priv fn rental(requirements: str) -> Definition fails { receptor.Fault } {
+    let licence = "{'id':'$LICENCE',$SD,'group':['A'],'constraints':{'limit_disclosure':'required','fields':[{'path':['$$.document_number']},{'path':['$$.portrait']},{'path':['$$.issue_date']},{'path':['$$.expiry_date']},{'path':['$$.issuing_country']},{'path':['$$.issuing_authority']},{'path':['$$.driving_priviliges']},{'path':['$$.vct'],'filter':{'type':'string','enum':['https://example.eudi.ec.europa.eu/mdl/1']}}]}}"
+    let pid = "{'id':'$PID',$SD,'group':['B'],'constraints':{'limit_disclosure':'required','fields':[{'path':['$$.given_name']},{'path':['$$.family_name']},{'path':['$$.birthdate']},{'path':['$$.vct'],'filter':{'type':'string','enum':['https://example.bmi.bund.de/credential/pid/1.0','urn:eu.europa.ec.eudi:pid:1']}},{'path':['$$.iss'],'filter':{'type':'string','enum':['https://demo.pid-issuer.bundesdruckerei.de/c','https://demo.pid-issuer.bundesdruckerei.de/c1','https://demo.pid-issuer.bundesdruckerei.de/b1']}}]}}"
+    let birth = "{'id':'eu.europa.ec.eudi.pid.1',$ISO,'group':['C'],'constraints':{'limit_disclosure':'required','fields':[{'intent_to_retain':false,'path':[\"$$['eu.europa.ec.eudi.pid.1']['birth_date']\"]}]}}"
+    let hello = "{'id':'org.iso.18013.5.1.mDL',$ISO,'group':['D'],'constraints':{'limit_disclosure':'required','fields':[{'intent_to_retain':false,'path':[\"$$['hello']['world']\"]}]}}"
+    let text = "{'id':'1ad8ea6e','name':'PID and MDL - Rent a Car (vc+sd-jwt)','purpose':'To secure your car reservations',$requirements'input_descriptors':[$licence,$pid,$birth,$hello]}"
+    // The paths of mdoc elements hold single quotes, which stay.
+    let kept = text.replace("\"$$['eu.europa.ec.eudi.pid.1']['birth_date']\"", "`1`").replace("\"$$['hello']['world']\"", "`2`")
+        .replace("'", "\"")
+        .replace("`1`", "\"$$['eu.europa.ec.eudi.pid.1']['birth_date']\"").replace("`2`", "\"$$['hello']['world']\"")
+    parse_text(kept, receptor.Limits {})?
+}
+
+priv fn check_rental(d: Definition, first: str, second: str, fourth: str) -> CredentialsForRequest fails { receptor.Fault } {
+    let credentials = holding(false)?
+    let request = match_credentials(d, credentials.view_of(), receptor.Limits {})?
+    let lines = summary(request, credentials)
+    assert !request.are_requirements_satisfied
+    assert request.name == .Some("PID and MDL - Rent a Car (vc+sd-jwt)")
+    assert lines.len() == 4
+    assert lines[0] == "$first 1 false: $LICENCE="
+    assert lines[1] == "$second 1 true: $PID=sd-jwt"
+    assert lines[2] == "pick 1 true: eu.europa.ec.eudi.pid.1=mdoc"
+    assert lines[3] == "$fourth 1 false: org.iso.18013.5.1.mDL="
+    assert same(disclosed(request, PID.clone()), read("{$PID_PAYLOAD}")?)?
+    assert same(disclosed(request, "eu.europa.ec.eudi.pid.1"), read("{'eu.europa.ec.eudi.pid.1':{'birth_date':'1984-01-26'}}")?)?
+    request
+}
+
+test "two credentials are asked for, and only one is held" {
+    let _ = check_rental(rental("")?, "pick", "pick", "pick")?
+}
+
+test "the same with submission requirements" {
+    let requirements = "'submission_requirements':[{'rule':'pick','count':1,'from':'A'},{'rule':'all','from':'B'},{'rule':'pick','count':1,'from':'C'},{'rule':'all','from':'D'}],"
+    let _ = check_rental(rental(requirements)?, "pick", "all", "all")?
+}
+
+// ---- The age check -----------------------------------------------------------------------------------
+
+/// The two mdoc descriptors, with these groups and fields.
+priv fn age_check(requirements: str, first: str, second: str) -> Definition fails { receptor.Fault } {
+    let text = """
+        {"id":"OverAgeCheck","purpose":"Age check","submission_requirements":[REQUIREMENTS],"input_descriptors":[
+        {"name":"Mdoc proof of age and photo","id":"eu.europa.ec.eudi.pid.1","group":["FIRST"],"format":{"mso_mdoc":{"alg":["EdDSA","ES256"]}},
+         "constraints":{"limit_disclosure":"required","fields":[{"path":["$$['eu.europa.ec.eudi.pid.1']['age_in_years']"],"intent_to_retain":false}]}},
+        {"name":"Driving licence Mdoc date of birth and photo","id":"org.iso.18013.5.1.mDL","group":["SECOND"],"format":{"mso_mdoc":{"alg":["EdDSA","ES256"]}},
+         "constraints":{"limit_disclosure":"required","fields":[FIELDS{"path":["$$['hello']['world']"],"intent_to_retain":false}]}}]}
+        """
+    let fields = if second == "optional" { r#"{"optional":true,"path":["$['hello']['not_available']"],"intent_to_retain":false},"# } else { "" }
+    let group = if second == "optional" { first.clone() } else { second.clone() }
+    let asked: str = requirements.replace("'", "\"")
+    parse_text(text.replace("REQUIREMENTS", asked).replace("FIRST", first).replace("SECOND", group).replace("FIELDS", fields), receptor.Limits {})?
+}
+
+priv const PICK_ONE: str = "{'name':'Proof of age and photo','rule':'pick','count':1,'from':'validAgeCheckInputDescriptor'}"
+
+/// One of two mdocs that both fit is asked for, and the first is presented.
+priv fn one_of_two(d: Definition) fails { receptor.Fault } {
+    let credentials = holding(true)?
+    let request = match_credentials(d, credentials.view_of(), receptor.Limits {})?
+    assert request.are_requirements_satisfied
+    let lines = summary(request, credentials)
+    assert lines.len() == 1
+    assert lines[0] == "pick 1 true: eu.europa.ec.eudi.pid.1=mdoc org.iso.18013.5.1.mDL=random"
+    assert request.requirements[0].name == .Some("Proof of age and photo")
+    assert same(disclosed(request, "eu.europa.ec.eudi.pid.1"), read("{'eu.europa.ec.eudi.pid.1':{'age_in_years':40}}")?)?
+    assert same(disclosed(request, "org.iso.18013.5.1.mDL"), read("{'hello':{'world':'from-mdoc'}}")?)?
+
+    let selections = select_credentials(request)?
+    let prepared = prepare_submission(d, selections.view_of(), credentials.view_of(), "s", .External, receptor.Limits {})?
+    assert prepared.submission.id.starts_with("MdocPresentationSubmission")
+    assert prepared.submission.definition_id == "OverAgeCheck"
+    assert prepared.submission.descriptor_map.len() == 1
+    assert prepared.submission.descriptor_map[0].id == "eu.europa.ec.eudi.pid.1"
+    assert prepared.submission.descriptor_map[0].format == "mso_mdoc"
+    assert prepared.submission.descriptor_map[0].path == "$$"
+}
+
+test "one of two mdocs with submission requirements" {
+    one_of_two(age_check(PICK_ONE.clone(), "validAgeCheckInputDescriptor", "validAgeCheckInputDescriptor")?)?
+}
+
+test "optional properties" {
+    one_of_two(age_check(PICK_ONE.clone(), "validAgeCheckInputDescriptor", "optional")?)?
+}
+
+test "two mdocs with submission requirements" {
+    let second = "{'name':'Proof of age and photo 2','rule':'pick','count':1,'from':'validAgeCheckInputDescriptor2'}"
+    let d = age_check("$PICK_ONE,$second", "validAgeCheckInputDescriptor", "validAgeCheckInputDescriptor2")?
+    let credentials = holding(true)?
+    let request = match_credentials(d, credentials.view_of(), receptor.Limits {})?
+    assert request.are_requirements_satisfied
+    let lines = summary(request, credentials)
+    assert lines.len() == 2
+    assert lines[0] == "pick 1 true: eu.europa.ec.eudi.pid.1=mdoc"
+    assert lines[1] == "pick 1 true: org.iso.18013.5.1.mDL=random"
+
+    let selections = select_credentials(request)?
+    let prepared = prepare_submission(d, selections.view_of(), credentials.view_of(), "s", .External, receptor.Limits {})?
+    assert prepared.submission.descriptor_map.len() == 2
+    assert prepared.submission.descriptor_map[0].path == "$$[0]"
+    assert prepared.submission.descriptor_map[1].path == "$$[1]"
+}
+
+// ---- What a verifier takes ---------------------------------------------------------------------------
+
+/// A device response with a licence and a PID, against a definition that asks the PID for `element`.
+priv fn takes_documents(element: str) -> bool fails { receptor.Fault } {
+    let text = """
+        {"id":"random","input_descriptors":[
+        {"id":"org.iso.18013.5.1.mDL","format":{"mso_mdoc":{"alg":["ES256"]}},"constraints":{"limit_disclosure":"required",
+         "fields":[{"path":["$$['org.iso.18013.5.1']['given_name']"],"intent_to_retain":false}]}},
+        {"id":"eu.europa.ec.eudi.pid.1","format":{"mso_mdoc":{"alg":["ES256"]}},"constraints":{"limit_disclosure":"required",
+         "fields":[{"path":["$$['eu.europa.ec.eudi.pid.1']['ELEMENT']"],"intent_to_retain":false}]}}]}
+        """
+    let d = parse_text(text.replace("ELEMENT", element), receptor.Limits {})?
+    let submission = parse_submission(read("{'id':'something','definition_id':'random','descriptor_map':[{'format':'mso_mdoc','id':'eu.europa.ec.eudi.pid.1','path':'$$'},{'format':'mso_mdoc','id':'org.iso.18013.5.1.mDL','path':'$$'}]}")?, receptor.Limits {})?
+    let documents: Vec<receptor.Credential> = []
+    documents.push(mdoc("licence", "org.iso.18013.5.1.mDL", "{'org.iso.18013.5.1':{'given_name':'Erika','family_name':'Mustermann'}}")?)
+    documents.push(mdoc("pid", "eu.europa.ec.eudi.pid.1", "{'eu.europa.ec.eudi.pid.1':{'given_name':'Erika','family_name':'Mustermann'}}")?)
+    let presented: Presented = .One(Presentation { format: .MsoMdoc, credentials: move documents })
+    (try check_submission(d, submission, presented, .External, receptor.Limits {})).is_ok()
+}
+
+test "several mdocs in one device response, valid and not" {
+    assert takes_documents("family_name")?
+    assert !takes_documents("family_name22")?
+}
+
+test "a W3C presentation with a predicate is taken" {
+    let d = definition("{'id':'5591656f','name':'Age Verification','purpose':'We need to verify your age','input_descriptors':[{'id':'age-verification','name':'A specific type of VC + Issuer','purpose':'We want a VC of this type','schema':[{'uri':'https://www.w3.org/2018/credentials/v1'}],'constraints':{'limit_disclosure':'required','fields':[{'path':['$$.issuer'],'filter':{'type':'string','const':'did:indy:local:LjgpST2rjsoxYegQDRm7EL'}},{'path':['$$.credentialSubject.name']},{'path':['$$.credentialSubject.height']},{'path':['$$.credentialSubject.age'],'predicate':'required','filter':{'type':'number','minimum':18}}]}}]}")?
+    let credential = receptor.Credential {
+        id: "vc", format: .LdpVc,
+        claims: read("{'@context':['https://www.w3.org/2018/credentials/v1','https://w3id.org/security/data-integrity/v2'],'type':['VerifiableCredential'],'issuer':'did:indy:local:LjgpST2rjsoxYegQDRm7EL','credentialSubject':{'height':173,'age':true,'name':'John'}}")?,
+        proof_types: ["DataIntegrityProof.anoncreds-2023"],
+    }
+    let credentials: Vec<receptor.Credential> = []
+    credentials.push(move credential)
+    let submission = parse_submission(read("{'id':'yv4krfh8','definition_id':'5591656f','descriptor_map':[{'id':'age-verification','format':'di_vp','path':'$$.verifiableCredential[0]'}]}")?, receptor.Limits {})?
+    let presented: Presented = .One(Presentation { format: .DiVp, credentials: move credentials })
+    assert check_submission(d, submission, presented, .Presentation, receptor.Limits {})?.len() == 1
+}
+
+// ---- ldp_vp and jwt_vp with an external submission ---------------------------------------------------
+
+priv const DEGREE: str = "{'id':'degree-definition','input_descriptors':[{'id':'phd','constraints':{'fields':[{'path':['$$.credentialSubject.degree.type','$$.vc.credentialSubject.degree.type'],'filter':{'type':'string','const':'PhDDegree'}}]}}]}"
+
+priv fn degree(format: receptor.ClaimFormat, kind: str) -> receptor.Credential fails { receptor.Fault } {
+    receptor.Credential { id: kind.clone(), format, claims: read("{'credentialSubject':{'id':'did:example:holder','degree':{'type':'$kind'}}}")? }
+}
+
+/// Whether a submission with these `path` and `path_nested` is taken for a presentation of these two.
+priv fn takes_degree(outer: receptor.ClaimFormat, path: str, nested: str, first: str, second: str) -> Option<u64> fails { receptor.Fault } {
+    let is_jwt = outer == .JwtVp
+    let inner: receptor.ClaimFormat = if is_jwt { .JwtVc } else { .LdpVc }
+    let credentials: Vec<receptor.Credential> = []
+    credentials.push(degree(inner, first.clone())?)
+    credentials.push(degree(inner, second.clone())?)
+    let wire = if is_jwt { "jwt_vp" } else { "ldp_vp" }
+    let nested_format = if is_jwt { "jwt_vc" } else { "ldp_vc" }
+    let entry = if nested.len() == 0 {
+        "{'id':'phd','format':'vc+sd-jwt','path':'$path'}"
+    } else {
+        "{'id':'phd','format':'$wire','path':'$path','path_nested':{'id':'phd','format':'$nested_format','path':'$nested'}}"
+    }
+    let submission = parse_submission(read("{'id':'submission','definition_id':'degree-definition','descriptor_map':[$entry]}")?, receptor.Limits {})?
+    let d = definition(DEGREE.clone())?
+    let presented: Presented = .One(Presentation { format: outer, credentials: move credentials })
+    match (try check_submission(d, submission, presented, .External, receptor.Limits {})) {
+        .Ok(found) => .Some(found[0].credential),
+        .Err(_) => .None,
+    }
+}
+
+test "a credential outside of verifiableCredential is refused" {
+    for (format, path, nested) in [
+        (receptor.ClaimFormat.LdpVp, "$$", "$$.fakeCred"),
+        (receptor.ClaimFormat.LdpVp, "$$.fakeCred", ""),
+        (receptor.ClaimFormat.JwtVp, "$$", "$$.vp.jwt.payload.additionalClaims.fakeCred"),
+        (receptor.ClaimFormat.JwtVp, "$$.jwt.payload.additionalClaims.fakeCred", ""),
+    ] {
+        assert takes_degree(format, path.clone(), nested.clone(), "PhDDegree", "PhDDegree")? == .None
+    }
+}
+
+test "the credential that path_nested points at is the one evaluated" {
+    for (format, nested) in [(receptor.ClaimFormat.LdpVp, "$$.verifiableCredential[1]"), (receptor.ClaimFormat.JwtVp, "$$.vp.verifiableCredential[1]")] {
+        assert takes_degree(format, "$$", nested.clone(), "PhDDegree", "BachelorDegree")? == .None
+        assert takes_degree(format, "$$", nested.clone(), "BachelorDegree", "PhDDegree")? == .Some(1)
+    }
+}

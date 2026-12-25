@@ -1,0 +1,90 @@
+/// `testdata/jsonpath.json` holds what `@astronautlabs/jsonpath` 1.1.2 selects, in its order, and which
+/// paths it refuses.
+namespace receptor.jsonpath
+
+/// The library writes a position that was asked for by name, as in `['0']`, as a name. We give the
+/// position. So names and positions are written alike here, and the claims decide which it is.
+priv fn rendered(path: Vec<receptor.Step>) -> str {
+    let out = "$$"
+    for step in path {
+        out = match step {
+            .Key { name } => "$out/$name",
+            .Index { at } => "$out/$at",
+        }
+    }
+    out
+}
+
+/// The same for a path of the library, whose names are texts and whose positions are numbers.
+priv fn recorded(path: std.json.Value) -> str {
+    let out = "$$"
+    for i in 0..path.len() {
+        let .Some(step) = path.at_view(i) else { break }
+        out = if step.as_str() is .Some(name) { "$out/$name" } else { "$out/${step.as_u64() ?? 0}" }
+    }
+    out
+}
+
+priv fn selected(path: str, claims: std.json.Value) -> Option<str> fails { receptor.Fault } {
+    let parsed = try parse(path, receptor.Limits {})
+    let .Ok(p) = move parsed else { return .None }
+    let found: Vec<str> = []
+    let queried = try p.query(claims, receptor.Limits {})
+    let .Ok(paths) = move queried else { return .None }
+    for steps in paths { found.push(rendered(steps)) }
+    .Some(std.text.join(found, " "))
+}
+
+test "paths select what the library selects, in its order, and are refused where it refuses them" {
+    provide { std.sys.Host } {
+        let data = std.json.Value.parse(std.sys.Fs.read_text("packages/receptor/testdata/jsonpath.json")?)?
+        let claims = if data.get_view("claims") is .Some(found) { found.to_owned() } else { std.json.Value.Null }
+        let cases = if data.get_view("cases") is .Some(found) { found.to_owned() } else { std.json.Value.Null }
+        let failures: Vec<str> = []
+        for i in 0..cases.len() {
+            let .Some(case) = cases.at_view(i) else { break }
+            let .Some(written) = case.get_view("path") else { continue }
+            let path: str = (written.as_str() ?? "").clone()
+            let expected: Option<str> = if case.get_view("found") is .Some(found) {
+                let paths: Vec<str> = []
+                for j in 0..found.len() {
+                    if found.at_view(j) is .Some(steps) { paths.push(recorded(steps.to_owned())) }
+                }
+                .Some(std.text.join(paths, " "))
+            } else {
+                .None
+            }
+            let got = selected(path.clone(), claims)?
+            if got != expected { failures.push("$path: ${got ?? "refused"}, not ${expected ?? "refused"}") }
+        }
+        for line in failures { dbg(line.clone()) }
+        assert cases.len() > 80
+        assert failures.len() == 0
+    }
+}
+
+/// Is the path refused, and as what the package doesn't do?
+priv fn is_unsupported(path: str) -> bool {
+    match (try parse(path, receptor.Limits {})) {
+        .Ok(_) => false,
+        .Err(fault) => fault is .Unsupported { .. },
+    }
+}
+
+test "expressions that run code, and a slice or union after `..`, are refused as unsupported" {
+    for path in [
+        "$$.a[(@.length-1)]", "$$.a[?(@.b)]", "$$..[?(@.b==1)]", "$$[(1)]", "$$[?(true)]", "$$..(@.length)", "$$.(a)",
+        "$$..[1:2]", "$$..['a','b']", "$$..[0,1]",
+    ] {
+        assert is_unsupported(path.clone())
+    }
+}
+
+test "a path that is too long, or has too many parts, is refused" {
+    let limits = receptor.Limits {}
+    let long = "$$.${"a".repeat(1100)}"
+    assert (try parse(long, limits)).is_err()
+    let deep = "$$${".a".repeat(33)}"
+    assert (try parse(deep, limits)).is_err()
+    assert (try parse("$$${".a".repeat(32)}", limits)).is_ok()
+}

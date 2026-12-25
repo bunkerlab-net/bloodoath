@@ -1,0 +1,263 @@
+/// Damaged input for everything that reads it. A trap ends the process, so these tests pass when they
+/// finish. The good inputs are those of `testdata/`. `blood test packages/receptor --seeds 1000`
+/// searches longer.
+namespace receptor
+
+/// Values that no schema expects where they appear.
+priv const ODD: [str; 24] = [
+    "null", "true", "false", "0", "-1", "1.5", "18446744073709551615", "9223372036854775807", "-9223372036854775808",
+    "123456789012345678901234567890123456789012345678901234567890", "1e308", "-0.0", "\"\"", "\"a\"", "\"$\"",
+    "\"$[-99999999999999999999]\"", "[]", "{}", "[null]", "[[]]", "[\"a\",\"a\"]", "{\"a\":null}", "[0,-1,18446744073709551615]",
+    "{\"id\":\"a\",\"path\":[null]}",
+]
+
+/// Names that mean something somewhere.
+priv const NAMES: [str; 20] = [
+    "id", "path", "values", "claims", "format", "meta", "options", "filter", "type", "group", "rule", "from",
+    "from_nested", "path_nested", "$$ref", "items", "count", "min", "vct", "@context",
+]
+
+/// Parts that JSON and JSONPath treat specially.
+priv const PARTS: [str; 24] = [
+    "{", "}", "[", "]", "\"", ",", ":", ".", "..", "*", "$$", "'", "\\", "?", "(", ")", "@", "-", "99999999999999999999",
+    "-1", "::", "null", " ", "é",
+]
+
+priv fn odd(mut r: std.rand.Rng) -> std.json.Value {
+    if r.below(12) == 0 {
+        // Deeper than the limit, and less deep than what a JSON reader refuses.
+        let deep: std.json.Value = .Null
+        for i in 0..40 + r.below(60) {
+            let items: Vec<std.json.Value> = []
+            items.push(move deep)
+            deep = if i % 2 == 0 { list_value(move items) } else { entry_of("a", list_value(move items)) }
+        }
+        return deep
+    }
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(ODD[r.below(ODD.len())].clone())
+    parsed ?? .Null
+}
+
+/// A copy with some parts of the wrong type, missing, doubled, renamed or out of order.
+priv fn mutated(value: std.json.Value, mut r: std.rand.Rng, rate: u64, depth: u64) -> std.json.Value {
+    if r.below(rate) == 0 { return odd(mut r) }
+    if depth > 24 { return value.clone() }
+    match value {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                match r.below(rate) {
+                    0 => {}
+                    1 => {
+                        out.push(items[i].clone())
+                        out.push(mutated(items[i], mut r, rate, depth + 1))
+                    }
+                    2 => out.push(mutated(items[r.below(items.len())], mut r, rate, depth + 1)),
+                    _ => out.push(mutated(items[i], mut r, rate, depth + 1)),
+                }
+            }
+            list_value(move out)
+        }
+        .Object { keys, values } => {
+            let names: Vec<str> = []
+            let out: Vec<std.json.Value> = []
+            for i in 0..std.num.min(keys.len(), values.len()) {
+                let change = r.below(rate * 2)
+                if change == 0 { continue }
+                names.push(if change == 1 { NAMES[r.below(NAMES.len())].clone() } else { keys[i].clone() })
+                out.push(mutated(values[i], mut r, rate, depth + 1))
+                if change == 2 {
+                    names.push(keys[i].clone())
+                    out.push(odd(mut r))
+                }
+            }
+            if r.below(rate) == 0 {
+                names.push(NAMES[r.below(NAMES.len())].clone())
+                out.push(odd(mut r))
+            }
+            object_value(move names, move out)
+        }
+        _ => value.clone(),
+    }
+}
+
+/// A text with some of its characters cut, doubled, moved or replaced.
+priv fn damaged_text(mut r: std.rand.Rng, good: str) -> str {
+    let out = good.clone()
+    for _ in 0..1 + r.below(4) {
+        let at = out.floor_char_boundary(r.below(out.len() + 1))
+        let to = out.floor_char_boundary(std.num.min(out.len(), at + r.below(12)))
+        let end = std.num.max(at, to)
+        let head: str = out[0..at].clone()
+        let middle: str = out[at..end].clone()
+        let tail: str = out[end..out.len()].clone()
+        let part: str = PARTS[r.below(PARTS.len())].clone()
+        out = match r.below(5) {
+            0 => head,
+            1 => "$head$tail",
+            2 => "$head$part$tail",
+            3 => "$head$middle$middle$tail",
+            _ => "$tail$middle$head",
+        }
+    }
+    out
+}
+
+priv fn described_badly(c: Credential, mut r: std.rand.Rng) -> Credential {
+    let formats: [ClaimFormat; 8] = [.SdJwtDc, .SdJwtW3cVc, .MsoMdoc, .JwtVc, .LdpVc, .LdpVp, .Jwt, .DiVc]
+    let selective: Vec<Vec<Step>> = []
+    for path in c.selective {
+        let copy = path.clone()
+        if r.below(3) == 0 { copy.push(.Index { at: std.u64.MAX }) }
+        selective.push(move copy)
+    }
+    selective.push([])
+    selective.push([.Key { name: NAMES[r.below(NAMES.len())].clone() }, .Index { at: r.below(3) }])
+    let payload: Option<std.json.Value> = if c.jwt_payload is .Some(found) { .Some(mutated(found, mut r, 8, 0)) } else { .None }
+    let proofs: Vec<str> = []
+    if r.below(2) == 0 { proofs = c.proof_types.clone() }
+    let types: Vec<str> = []
+    if r.below(3) != 0 { types = c.types.clone() }
+    Credential {
+        id: if r.below(8) == 0 { "" } else { c.id.clone() },
+        format: if r.below(4) == 0 { formats[r.below(formats.len())] } else { c.format },
+        claims: mutated(c.claims, mut r, 8, 0),
+        jwt_payload: move payload,
+        types: move types,
+        proof_types: move proofs,
+        holder_bound: r.below(2) == 0,
+        authorities: c.authorities.clone(),
+        selective: move selective,
+    }
+}
+
+/// Every way to use a query that was read.
+priv fn use_query(q: dcql.Query, credentials: Vec<Credential>, mut r: std.rand.Rng) {
+    let bad: Vec<Credential> = []
+    for c in credentials { bad.push(described_badly(c, mut r)) }
+    let matched = try dcql.match_credentials(q, bad.view_of(), Limits {})
+    if matched is .Ok(result) {
+        let _ = try dcql.select_credentials(result, bad.view_of(), [])
+        // The result of other credentials must be refused, not trusted.
+        let _ = try dcql.select_credentials(result, credentials.view_of(), [])
+        let _ = try dcql.select_credentials(result, [], [])
+    }
+    let presented: Vec<dcql.PresentedCredentials> = []
+    for cq in q.credentials {
+        let list: Vec<Credential> = []
+        for c in bad { if r.below(2) == 0 { list.push(c.clone()) } }
+        presented.push(dcql.PresentedCredentials { query_id: if r.below(10) == 0 { "other" } else { cq.id.clone() }, credentials: move list })
+    }
+    let _ = try dcql.check_presentation(q, presented.view_of(), Limits {})
+}
+
+test "damaged DCQL queries and credentials never trap" (seed: u64) {
+    provide { std.sys.Host } {
+        let r = std.rand.seeded(seed)
+        let cases = dcql.lines_of("dcql.jsonl")?
+        for _ in 0..120 {
+            let case: view std.json.Value = cases[r.below(cases.len())]
+            let .Some(query) = case.get_view("query") else { continue }
+            let credentials: Vec<Credential> = []
+            if case.get_view("credentials") is .Some(given) {
+                for i in 0..given.len() {
+                    if given.at_view(i) is .Some(one) { credentials.push(dcql.described(one.to_owned(), i)) }
+                }
+            }
+            let good = query.to_owned()
+            for _ in 0..3 {
+                let rate = 6 + r.below(30)
+                let bad = mutated(good, mut r, rate, 0)
+                let parsed = try dcql.parse(bad, Limits {})
+                if parsed is .Ok(q) { use_query(q, credentials, mut r) }
+            }
+            let _ = try dcql.parse_text(damaged_text(mut r, query.encode()), Limits {})
+            if (try dcql.parse(query.to_owned(), Limits {})) is .Ok(q) { use_query(q, credentials, mut r) }
+        }
+    }
+}
+
+/// Every way to use a definition that was read.
+priv fn use_definition(d: pex.Definition, credentials: Vec<Credential>, mut r: std.rand.Rng) {
+    let _ = try d.validate()
+    let bad: Vec<Credential> = []
+    for c in credentials { bad.push(if r.below(3) == 0 { c.clone() } else { described_badly(c, mut r) }) }
+    let matched = try pex.match_credentials(d, bad.view_of(), Limits {})
+    let .Ok(request) = move matched else { return }
+    let selected = try pex.select_credentials(request)
+    let .Ok(selection) = move selected else { return }
+    for location in [pex.Location.Presentation, pex.Location.External] {
+        // The credentials that were matched, and others than those.
+        let _ = try pex.prepare_submission(d, selection.view_of(), [], "s", location, Limits {})
+        let prepared = try pex.prepare_submission(d, selection.view_of(), bad.view_of(), "s", location, Limits {})
+        let .Ok(made) = move prepared else { continue }
+        let json = made.submission.to_json()
+        for _ in 0..4 {
+            let rate = 5 + r.below(20)
+            let damaged = mutated(json, mut r, rate, 0)
+            let parsed = try pex.parse_submission(damaged, Limits {})
+            if parsed is .Ok(submission) { check(d, submission, bad, location, mut r) }
+        }
+        check(d, made.submission, bad, location, mut r)
+    }
+}
+
+priv fn check(d: pex.Definition, submission: pex.Submission, credentials: Vec<Credential>, location: pex.Location, mut r: std.rand.Rng) {
+    let formats: [ClaimFormat; 5] = [.JwtVp, .LdpVp, .DiVp, .SdJwtDc, .MsoMdoc]
+    let all: Vec<pex.Presentation> = []
+    for _ in 0..1 + r.below(3) {
+        let held: Vec<Credential> = []
+        for c in credentials { if r.below(2) == 0 { held.push(c.clone()) } }
+        all.push(pex.Presentation { format: formats[r.below(formats.len())], credentials: move held })
+    }
+    let presented: pex.Presented = .Many(move all)
+    let _ = try pex.check_submission(d, submission, presented, location, Limits {})
+}
+
+test "damaged definitions, submissions and credentials never trap" (seed: u64) {
+    provide { std.sys.Host } {
+        let r = std.rand.seeded(seed)
+        let pool = pex.pool()?
+        let cases = pex.cases_of("select")?
+        for _ in 0..40 {
+            let case: view std.json.Value = cases[r.below(cases.len())]
+            let .Some(definition) = case.get_view("definition") else { continue }
+            let credentials: Vec<Credential> = []
+            for _ in 0..5 {
+                if pool.at_view(r.below(pool.len())) is .Some(one) { credentials.push(pex.credential_of(one.to_owned())) }
+            }
+            let good = definition.to_owned()
+            for _ in 0..3 {
+                let rate = 8 + r.below(30)
+                let bad = mutated(good, mut r, rate, 0)
+                let parsed = try pex.parse(bad, Limits {})
+                if parsed is .Ok(d) { use_definition(d, credentials, mut r) }
+            }
+            let _ = try pex.parse_text(damaged_text(mut r, definition.encode()), Limits {})
+            if (try pex.parse(definition.to_owned(), Limits {})) is .Ok(d) { use_definition(d, credentials, mut r) }
+        }
+    }
+}
+
+test "damaged paths never trap" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let good: [str; 8] = [
+        "$$.a[0].b", "$$..name", "$$['a','b'][1:3]", "$$.*[-1:]", "$$[0,1,'c']", "$$..*", "$$['@context'][::-1]",
+        "$$[-99999999999:99999999999:-9223372036854775808]",
+    ]
+    let claims = std.json.Value.parse("""
+        {"a":[{"b":1},{"b":[2,3,4]}],"name":{"name":["x",{"name":null}]},"c":[[],[[1]],{}],"@context":["u","v"],"0":{"-1":1}}
+        """) ?? .Null
+    let read: u64 = 0
+    for _ in 0..1500 {
+        let path = damaged_text(mut r, good[r.below(good.len())].clone())
+        let parsed = try jsonpath.parse(path, Limits {})
+        if parsed is .Ok(p) {
+            read += 1
+            let _ = try p.query(claims, Limits {})
+            let _ = try p.query(mutated(claims, mut r, 6, 0), Limits {})
+        }
+    }
+    // Some damage leaves a path that reads, so that the queries above ran.
+    assert read > 0
+}

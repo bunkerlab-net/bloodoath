@@ -1,0 +1,268 @@
+/// `testdata/dcql.jsonl` holds what `dcql` 3.0.1 answered to the calls of its own test suite, the DCQL
+/// examples of OpenID4VP 1.0 and edge cases. See the NOTICE.
+namespace receptor.dcql
+
+priv struct Missing {}
+
+fn field(value: std.json.Value, name: str) -> std.json.Value {
+    if value.get_view(name) is .Some(found) { found.to_owned() } else { .Null }
+}
+
+fn texts_of(value: std.json.Value) -> Vec<str> { receptor.strings_of(value) }
+
+fn numbers_of(value: std.json.Value) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..value.len() {
+        if value.at_view(i) is .Some(entry) { out.push(entry.as_u64() ?? std.u64.MAX) }
+    }
+    out
+}
+
+fn item(value: std.json.Value, at: u64) -> std.json.Value {
+    if value.at_view(at) is .Some(found) { found.to_owned() } else { .Null }
+}
+
+fn lines_of(name: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let out: Vec<std.json.Value> = []
+    for line in std.sys.Fs.read_text("packages/receptor/testdata/$name")?.lines() {
+        if line.len() > 0 { out.push(std.json.Value.parse(line)?) }
+    }
+    out
+}
+
+/// The description of a credential that `dcql` takes.
+fn described(given: std.json.Value, index: u64) -> receptor.Credential {
+    let name = field(given, "credential_format").as_str() ?? ""
+    let is_w3c = given.get_view("type") is .Some(_)
+    let format: receptor.ClaimFormat = match name {
+        "mso_mdoc" => .MsoMdoc,
+        "jwt_vc_json" => .JwtVc,
+        "ldp_vc" => .LdpVc,
+        _ => if is_w3c { .SdJwtW3cVc } else { .SdJwtDc },
+    }
+    let types: Vec<str> = if format == .MsoMdoc {
+        texts_of(field(given, "doctype"))
+    } else if is_w3c {
+        texts_of(field(given, "type"))
+    } else {
+        texts_of(field(given, "vct"))
+    }
+    let authorities: Vec<receptor.Authority> = []
+    if given.get_view("authority") is .Some(authority) {
+        let kind = field(authority, "type").as_str() ?? ""
+        for value in texts_of(field(authority, "values")) { authorities.push(receptor.Authority { kind: kind.clone(), value: value.clone() }) }
+    }
+    receptor.Credential {
+        id: "credential-$index",
+        format,
+        claims: field(given, if format == .MsoMdoc { "namespaces" } else { "claims" }),
+        types: move types,
+        holder_bound: field(given, "cryptographic_holder_binding").as_bool() ?? false,
+        authorities: move authorities,
+    }
+}
+
+/// Where Credo differs from `dcql` on purpose: an SD-JWT VC answers both SD-JWT formats, and an mdoc is
+/// always bound to its holder.
+fn is_credos(cq: CredentialQuery, given: std.json.Value) -> bool {
+    let name = field(given, "credential_format").as_str() ?? ""
+    if name == "mso_mdoc" { return field(given, "cryptographic_holder_binding").as_bool() == .Some(false) }
+    if given.get_view("vct") is .None { return false }
+    (name == "dc+sd-jwt" && cq.format == .VcSdJwt) || (name == "vc+sd-jwt" && cq.format == .DcSdJwt)
+}
+
+fn query_of(value: std.json.Value) -> Query fails { receptor.Fault } { parse(value, receptor.Limits {})? }
+
+fn indexes(claims: Vec<Claim>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for claim in claims { out.push(claim.claim_index) }
+    out
+}
+
+/// The claims result against what `dcql` answered. `.None` when they agree.
+fn claims_differ(found: ClaimsResult, wanted: std.json.Value) -> Option<str> fails { receptor.Fault } {
+    if found.success != (field(wanted, "ok").as_bool() ?? false) { return .Some("claims success") }
+    if indexes(found.valid_claims) != numbers_of(field(wanted, "valid")) { return .Some("valid claims") }
+    // Without claims queries `dcql` leaves both lists out.
+    if indexes(found.failed_claims) != numbers_of(field(wanted, "failed")) { return .Some("failed claims") }
+    let sets = field(wanted, "sets")
+    if found.valid_claim_sets.len() + found.failed_claim_sets.len() != sets.len() { return .Some("number of claim sets") }
+    let meter = receptor.Meter.new(receptor.Limits {})
+    for i in 0..sets.len() {
+        let expected = item(sets, i)
+        let is_valid = field(expected, "ok").as_bool() ?? false
+        if is_valid != (i < found.valid_claim_sets.len()) { return .Some("claim set success") }
+        let set: view ClaimSet = if is_valid { found.valid_claim_sets[i] } else { found.failed_claim_sets[i - found.valid_claim_sets.len()] }
+        let index = field(expected, "index").as_u64()
+        if set.claim_set_index != index { return .Some("claim set index") }
+        if set.valid_claim_indexes != numbers_of(field(expected, "valid")) { return .Some("claim set valid claims") }
+        if set.failed_claim_indexes != numbers_of(field(expected, "failed")) { return .Some("claim set failed claims") }
+        if is_valid && !meter.equal(set.output, field(expected, "output"), 0)? {
+            return .Some("claim set output ${set.output.encode()}")
+        }
+    }
+    .None
+}
+
+/// The results of one credential query against what `dcql` answered for each credential.
+fn match_differs(cq: CredentialQuery, credentials: std.json.Value, wanted: std.json.Value, is_presented: bool) -> Option<str> fails { receptor.Fault } {
+    let meter = receptor.Meter.new(receptor.Limits {})
+    let results = field(wanted, "credentials")
+    if results.len() != credentials.len() { return .Some("number of results") }
+    for i in 0..credentials.len() {
+        let given = item(credentials, i)
+        if is_credos(cq, given) { continue }
+        let credential = described(given, i)
+        let expected = item(results, i)
+        let meta = meta_of_credential(cq, credential, mut meter)?
+        if meta.success != (field(expected, "meta").as_bool() ?? false) { return .Some("meta of credential $i") }
+        let authorities = authorities_of(cq, credential, mut meter)?
+        if authorities.success != (field(expected, "authority").as_bool() ?? false) { return .Some("authority of credential $i") }
+        let matched: Option<u64> = if authorities.valid_trusted_authority is .Some(found) { .Some(found.trusted_authority_index) } else { .None }
+        if matched != field(expected, "matched_authority").as_u64() { return .Some("matched authority of credential $i") }
+        let claims = claims_of(cq, credential, is_presented, mut meter)?
+        if claims_differ(claims, field(expected, "claims"))? is .Some(why) { return .Some("credential $i: $why") }
+    }
+    .None
+}
+
+fn are_all_credos(q: Query, credentials: std.json.Value) -> bool {
+    for cq in q.credentials {
+        for i in 0..credentials.len() { if is_credos(cq, item(credentials, i)) { return true } }
+    }
+    false
+}
+
+fn options_text(sets: Option<Vec<CredentialSetResult>>) -> str {
+    let .Some(found) = sets else { return "null" }
+    let out: Vec<std.json.Value> = []
+    for set in found {
+        let options: Vec<std.json.Value> = []
+        for option in set.matching_options {
+            let ids: Vec<std.json.Value> = []
+            for id in option { ids.push(receptor.text_value(id.clone())) }
+            options.push(receptor.list_value(move ids))
+        }
+        out.push(receptor.list_value(move options))
+    }
+    receptor.list_value(move out).encode()
+}
+
+fn query_case(case: std.json.Value) -> Option<str> fails { receptor.Fault } {
+    let q = query_of(field(case, "query"))?
+    let given = field(case, "credentials")
+    let credentials: Vec<receptor.Credential> = []
+    for i in 0..given.len() { credentials.push(described(item(given, i), i)) }
+    let result = match_credentials(q, credentials.view_of(), receptor.Limits {})?
+    let expected = field(case, "expect")
+    let matches = field(expected, "matches")
+    if result.credential_matches.len() != matches.len() { return .Some("number of matches") }
+    for i in 0..q.credentials.len() {
+        let wanted = item(matches, i)
+        if match_differs(q.credentials[i], given, wanted, false)? is .Some(why) { return .Some("${q.credentials[i].id}: $why") }
+    }
+    if are_all_credos(q, given) { return .None }
+    for i in 0..q.credentials.len() {
+        if result.credential_matches[i].success != (field(item(matches, i), "ok").as_bool() ?? false) { return .Some("match success") }
+    }
+    if result.can_be_satisfied != (field(expected, "can").as_bool() ?? false) { return .Some("can_be_satisfied") }
+    let sets = options_text(result.credential_sets)
+    if sets != field(expected, "sets").encode() { return .Some("matching options $sets") }
+    .None
+}
+
+fn presentation_case(case: std.json.Value) -> Option<str> fails { receptor.Fault } {
+    let q = query_of(field(case, "query"))?
+    let presentation = field(case, "presentation")
+    let .Object { keys, values } = presentation else { return .Some("presentation is not an object") }
+    let presented: Vec<PresentedCredentials> = []
+    let is_differing = false
+    for k in 0..keys.len() {
+        let list: std.json.Value = if values[k].is_array() { values[k].clone() } else { receptor.list_value([values[k].clone()]) }
+        let credentials: Vec<receptor.Credential> = []
+        for i in 0..list.len() {
+            let given = item(list, i)
+            credentials.push(described(given, i))
+            for cq in q.credentials { if cq.id == keys[k] && is_credos(cq, given) { is_differing = true } }
+        }
+        presented.push(PresentedCredentials { query_id: keys[k].clone(), credentials: move credentials })
+    }
+    if is_differing { return .None }
+    let expected = field(case, "expect")
+    let outcome = try check_presentation(q, presented.view_of(), receptor.Limits {})
+    if expected.is_null() {
+        return match outcome {
+            .Err(.Invalid { .. }) => .None,
+            _ => .Some("expected a refusal of the presentation"),
+        }
+    }
+    let can = field(expected, "can").as_bool() ?? false
+    match outcome {
+        .Ok(result) => if !can { return .Some("accepted, and dcql refuses") } else if options_text(result.credential_sets) != field(expected, "sets").encode() {
+            return .Some("matching options")
+        },
+        .Err(.Unsatisfied { .. }) => if can { return .Some("refused, and dcql accepts") },
+        .Err(fault) => return .Some("fault $fault"),
+    }
+    let matches = field(expected, "matches")
+    for entry in presented {
+        for cq in q.credentials {
+            if cq.id != entry.query_id { continue }
+            for m in 0..matches.len() {
+                let wanted = item(matches, m)
+                if field(wanted, "id").as_str() != .Some(cq.id.clone()) { continue }
+                let list = field(presentation, cq.id)
+                let given: std.json.Value = if list.is_array() { list } else { receptor.list_value([list]) }
+                if match_differs(cq, given, wanted, true)? is .Some(why) { return .Some("${cq.id}: $why") }
+            }
+        }
+    }
+    .None
+}
+
+fn claims_case(case: std.json.Value) -> Option<str> fails { receptor.Fault } {
+    let q = query_of(receptor.entry_of("credentials", receptor.list_value([field(case, "query")])))?
+    let given = field(case, "credential")
+    if is_credos(q.credentials[0], given) { return .None }
+    let meter = receptor.Meter.new(receptor.Limits {})
+    let presented = field(case, "presented").as_bool() ?? false
+    let found = claims_of(q.credentials[0], described(given, 0), presented, mut meter)?
+    claims_differ(found, field(case, "expect"))?
+}
+
+fn rules_case(case: std.json.Value) -> Option<str> {
+    let wanted = field(case, "ok").as_bool() ?? false
+    // `dcql` reads an array as an empty `meta` object. The specification wants an object.
+    if field(case, "query").encode().contains(r#""meta":[]"#) { return .None }
+    let outcome = try query_of(field(case, "query"))
+    if outcome.is_ok() == wanted { return .None }
+    match outcome {
+        .Ok(_) => .Some("accepted a query that dcql refuses: ${field(case, "query").encode()}"),
+        .Err(fault) => .Some("refused ${field(case, "query").encode()}: $fault"),
+    }
+}
+
+test "the answers are those of dcql 3.0.1" {
+    provide { std.sys.Host } {
+        let cases = lines_of("dcql.jsonl")?
+        let failures: Vec<str> = []
+        for i in 0..cases.len() {
+            let case: view std.json.Value = cases[i]
+            let kind = field(case, "kind").as_str() ?? ""
+            let outcome: Result<Option<str>, receptor.Fault> = match kind {
+                "query" => try query_case(case),
+                "presentation" => try presentation_case(case),
+                "claims" => try claims_case(case),
+                _ => .Ok(rules_case(case)),
+            }
+            match outcome {
+                .Ok(.None) => {}
+                .Ok(.Some(why)) => failures.push("line ${i + 1} ($kind): $why"),
+                .Err(fault) => failures.push("line ${i + 1} ($kind): fault $fault"),
+            }
+        }
+        for line in failures { dbg(line.clone()) }
+        assert cases.len() > 300
+        assert failures.len() == 0
+    }
+}

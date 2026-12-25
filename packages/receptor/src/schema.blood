@@ -1,0 +1,843 @@
+/// The JSON Schema of a field filter. Presentation Exchange allows few keywords in a filter, and `@animo-id/pex`
+/// applies them as Ajv does with `ajv-formats`: draft 7, unknown keywords and formats ignored. Inside
+/// `not`, any schema may stand, so the other common keywords work too.
+namespace receptor
+
+/// The bits of `type`.
+priv const NULL: u8 = 1
+priv const BOOLEAN: u8 = 2
+priv const INTEGER: u8 = 4
+priv const NUMBER: u8 = 8
+priv const STRING: u8 = 16
+priv const ARRAY: u8 = 32
+priv const OBJECT: u8 = 64
+
+@derive(Copy, Eq)
+priv enum Format {
+    Date,
+    Time,
+    DateTime,
+    Duration,
+    Uri,
+    Email,
+    Hostname,
+    Ipv4,
+    Uuid,
+    JsonPointer,
+    Int32,
+    Int64,
+}
+
+priv struct Bound { value: str, is_exclusive: bool }
+
+/// A compiled schema.
+struct Schema {
+    /// The schema `false`.
+    is_never: bool = false,
+    /// Zero allows every type.
+    types: u8 = 0,
+    constant: Option<std.json.Value> = .None,
+    choices: Option<Vec<std.json.Value>> = .None,
+    minimum: Option<f64> = .None,
+    maximum: Option<f64> = .None,
+    above: Option<f64> = .None,
+    below: Option<f64> = .None,
+    multiple_of: Option<f64> = .None,
+    min_length: u64 = 0,
+    max_length: u64 = std.u64.MAX,
+    /// Boxed: a matcher is large, and `compile` keeps a schema on the stack for each level.
+    pattern: Option<Box<regex.Matcher>> = .None,
+    weight: u64 = 0,
+    format: Option<Format> = .None,
+    format_minimum: Option<Bound> = .None,
+    format_maximum: Option<Bound> = .None,
+    /// One schema for every item, or with `is_tuple` one for each position.
+    items: Vec<Schema> = [],
+    is_tuple: bool = false,
+    /// What is allowed after the positions of a tuple.
+    rest: Vec<Schema> = [],
+    contains: Vec<Schema> = [],
+    negated: Vec<Schema> = [],
+    all_of: Vec<Schema> = [],
+    any_of: Vec<Schema> = [],
+    one_of: Vec<Schema> = [],
+    names: Vec<str> = [],
+    properties: Vec<Schema> = [],
+    additional: Vec<Schema> = [],
+    required: Vec<str> = [],
+    min_items: u64 = 0,
+    max_items: u64 = std.u64.MAX,
+    is_unique: bool = false,
+    min_properties: u64 = 0,
+    max_properties: u64 = std.u64.MAX,
+}
+
+/// `pattern_of` on the heap, so that no matcher stands on the stack of `compile`, which recurses.
+priv fn boxed_pattern(given: std.json.Value, limits: Limits) -> Box<regex.Matcher> fails { Fault } {
+    Box.new(pattern_of(given, limits)?)
+}
+
+/// What the filters of one definition hold together, against its limits.
+struct Tally { nodes: u64 = 0, patterns: u64 = 0 }
+
+/// About how many states a pattern can have: its length times the largest number of each bound `{n,m}`.
+/// An engine that can't build a deterministic automaton visits so many for each byte of a text.
+priv fn weight_of(pattern: view str) -> u64 {
+    let weight = std.num.clamp(pattern.len(), 1, 16384)
+    let bound: u64 = 0
+    let is_bound = false
+    for i in 0..pattern.len() {
+        let b = pattern.byte(i)
+        if b == '{' {
+            is_bound = true
+            bound = 0
+        } else if is_bound && b >= '0' && b <= '9' {
+            bound = std.num.min(bound * 10 + (b - '0').to_u64(), 16384)
+        } else if is_bound && b != ',' {
+            weight = std.num.min(weight * std.num.max(bound, 1), 16384)
+            is_bound = false
+        }
+    }
+    weight
+}
+
+priv fn bad(what: view str, at: view str) -> Fault { invalid(what, at) }
+
+/// Keeps the first thing that a filter asks for and that can't be done.
+priv fn note(mut problem: Option<Fault>, move fault: Fault) {
+    if problem is .None { problem = .Some(move fault) }
+}
+
+/// Compiles a schema. What draft 7 itself refuses fails here. What the engine can't do, such as a pattern
+/// with look around or a reference outside of the filter, goes into `problem`: the library meets it only when
+/// it applies the filter to a claim, and a filter must never be looser than the verifier wrote it.
+///
+/// A `$$ref` of the form `#/..` into `root`, the whole filter, is compiled in its place. Recursion ends at
+/// the depth limit, and `count` bounds what references can multiply.
+fn Schema.compile(value: std.json.Value, root: std.json.Value, limits: Limits, mut count: Tally, mut problem: Option<Fault>, depth: u64) -> Schema fails { Fault } {
+    count.nodes += 1
+    if count.nodes > limits.filters || depth > limits.depth { fail too_much("filter") }
+    let out = Schema {}
+    if value.as_bool() is .Some(is_any) {
+        out.is_never = !is_any
+        return out
+    }
+    let .Object { keys, values } = value else { fail bad("filter is not a schema", "") }
+    for i in 0..std.num.min(keys.len(), values.len()) {
+        let name: view str = keys[i]
+        let given: view std.json.Value = values[i]
+        match name {
+            "type" => out.types = types_of(given)?,
+            "const" | "_const" => out.constant = .Some(given.to_owned()),
+            "enum" | "_enum" => {
+                let .List { items } = given else { fail bad("enum is not a list", "") }
+                if items.len() > limits.claims { fail too_much("filter") }
+                let choices: Vec<std.json.Value> = []
+                for j in 0..items.len() { choices.push(items[j].clone()) }
+                out.choices = .Some(move choices)
+            }
+            "minimum" => out.minimum = .Some(number_of(name, given)?),
+            "maximum" => out.maximum = .Some(number_of(name, given)?),
+            "exclusiveMinimum" => out.above = .Some(number_of(name, given)?),
+            "exclusiveMaximum" => out.below = .Some(number_of(name, given)?),
+            "multipleOf" => {
+                let step = number_of(name, given)?
+                if !(step > 0.0) { fail bad("multipleOf is not positive", "") }
+                out.multiple_of = .Some(step)
+            }
+            "minLength" => out.min_length = size_of(name, given)?,
+            "maxLength" => out.max_length = size_of(name, given)?,
+            "minItems" => out.min_items = size_of(name, given)?,
+            "maxItems" => out.max_items = size_of(name, given)?,
+            "minProperties" => out.min_properties = size_of(name, given)?,
+            "maxProperties" => out.max_properties = size_of(name, given)?,
+            "uniqueItems" => out.is_unique = given.as_bool() == .Some(true),
+            "pattern" => {
+                count.patterns += 1
+                if count.patterns > limits.patterns { fail too_much("patterns") }
+                match (try boxed_pattern(given, limits)) {
+                    .Ok(matcher) => {
+                        out.pattern = .Some(move matcher)
+                        out.weight = weight_of(given.as_str() ?? "")
+                    }
+                    .Err(fault) => note(mut problem, move fault),
+                }
+            }
+            "format" => match (try format_of(given)) {
+                .Ok(format) => out.format = format,
+                .Err(fault) => note(mut problem, move fault),
+            }
+            "formatMinimum" => out.format_minimum = .Some(Bound { value: text_of(name, given)?, is_exclusive: false }),
+            "formatMaximum" => out.format_maximum = .Some(Bound { value: text_of(name, given)?, is_exclusive: false }),
+            "formatExclusiveMinimum" => out.format_minimum = .Some(Bound { value: text_of(name, given)?, is_exclusive: true }),
+            "formatExclusiveMaximum" => out.format_maximum = .Some(Bound { value: text_of(name, given)?, is_exclusive: true }),
+            "items" => {
+                if given is .List { items } {
+                    out.is_tuple = true
+                    for j in 0..items.len() { out.items.push(Schema.compile(items[j], root, limits, mut count, mut problem, depth + 1)?) }
+                } else {
+                    out.items.push(Schema.compile(given, root, limits, mut count, mut problem, depth + 1)?)
+                }
+            }
+            "additionalItems" => out.rest.push(Schema.compile(given, root, limits, mut count, mut problem, depth + 1)?),
+            "contains" => out.contains.push(Schema.compile(given, root, limits, mut count, mut problem, depth + 1)?),
+            "not" => out.negated.push(Schema.compile(given, root, limits, mut count, mut problem, depth + 1)?),
+            "allOf" | "anyOf" | "oneOf" => {
+                let .List { items } = given else { fail bad("not a list of schemas", name) }
+                if items.len() == 0 { fail bad("empty list of schemas", name) }
+                let parts: Vec<Schema> = []
+                for j in 0..items.len() { parts.push(Schema.compile(items[j], root, limits, mut count, mut problem, depth + 1)?) }
+                if name == "allOf" {
+                    for part in move parts { out.all_of.push(move part) }
+                } else if name == "anyOf" { out.any_of = move parts } else { out.one_of = move parts }
+            }
+            "$$ref" => match local_target(root, given) {
+                .Some(target) => out.all_of.push(Schema.compile(target, root, limits, mut count, mut problem, depth + 1)?),
+                .None => note(mut problem, unsupported("a reference that is not a JSON pointer into the filter")),
+            }
+            "properties" => {
+                let .Object { keys: names, values: parts } = given else { fail bad("properties is not an object", "") }
+                for j in 0..std.num.min(names.len(), parts.len()) {
+                    out.names.push(names[j].clone())
+                    out.properties.push(Schema.compile(parts[j], root, limits, mut count, mut problem, depth + 1)?)
+                }
+            }
+            "additionalProperties" => out.additional.push(Schema.compile(given, root, limits, mut count, mut problem, depth + 1)?),
+            "required" => {
+                if !given.is_array() { fail bad("required is not a list", "") }
+                out.required = strings_of(given)
+            }
+            "nullable" => {}
+            "$$dynamicRef" | "$$recursiveRef" | "patternProperties" | "propertyNames" | "dependencies"
+            | "dependentRequired" | "dependentSchemas" | "if" | "then" | "else" | "unevaluatedProperties"
+            | "unevaluatedItems" | "prefixItems" | "minContains" | "maxContains" => note(mut problem, unsupported("a keyword of a filter: $name")),
+            _ => {}
+        }
+    }
+    // Ajv adds `null` to the types of a nullable schema.
+    if out.types != 0 && value.get_view("nullable") is .Some(nullable) && nullable.as_bool() == .Some(true) { out.types = out.types | NULL }
+    if out.format_minimum is .Some(_) || out.format_maximum is .Some(_) {
+        let is_ordered = if out.format is .Some(f) { f == .Date || f == .Time || f == .DateTime } else { false }
+        if !is_ordered { note(mut problem, bad("a format bound needs the format date, time or date-time", "")) }
+    }
+    out
+}
+
+/// What `#`, or `#/` and a JSON pointer, names inside of the filter.
+priv fn local_target(root: std.json.Value, given: std.json.Value) -> Option<std.json.Value> {
+    let text = given.as_str()?
+    if !text.starts_with("#") { return .None }
+    let at = root.clone()
+    if text.len() == 1 { return .Some(move at) }
+    if !text.starts_with("#/") { return .None }
+    let pointer: str = text[2..text.len()].clone()
+    for segment in pointer.split("/") {
+        let token = segment.replace("~1", "/").replace("~0", "~")
+        let next = match at {
+            .Object { .. } => at.get_view(token)?.to_owned(),
+            .List { items } => {
+                let number: Option<i64> = try std.num.parse_i64(token)
+                let index = number?
+                if index < 0 { return .None }
+                if index.to_u64() >= items.len() { return .None }
+                items[index.to_u64()].clone()
+            }
+            _ => return .None,
+        }
+        at = move next
+    }
+    .Some(move at)
+}
+
+priv fn types_of(given: std.json.Value) -> u8 fails { Fault } {
+    let names = strings_of(given)
+    if names.len() == 0 || (given.is_array() && names.len() != given.len()) { fail bad("type is not a type name", "") }
+    let types: u8 = 0
+    for name in names {
+        types = types | match name {
+            "null" => NULL,
+            "boolean" => BOOLEAN,
+            "integer" => INTEGER,
+            "number" => NUMBER,
+            "string" => STRING,
+            "array" => ARRAY,
+            "object" => OBJECT,
+            _ => fail bad("unknown type", name),
+        }
+    }
+    types
+}
+
+priv fn number_of(name: view str, given: std.json.Value) -> f64 fails { Fault } {
+    let .Some(n) = given.as_f64() else { fail bad("bound is not a number", name) }
+    n
+}
+
+priv fn size_of(name: view str, given: std.json.Value) -> u64 fails { Fault } {
+    if given.as_u64() is .Some(n) { return n }
+    fail bad("length is not a whole number", name)
+}
+
+priv fn text_of(name: view str, given: std.json.Value) -> str fails { Fault } {
+    let .Some(text) = given.as_str() else { fail bad("not a string", name) }
+    text
+}
+
+/// The engine never backtracks, and refuses back references and look around.
+priv fn pattern_of(given: std.json.Value, limits: Limits) -> regex.Matcher fails { Fault } {
+    let .Some(text) = given.as_str() else { fail bad("pattern is not a string", "") }
+    if text.len() > limits.pattern { fail too_much("pattern") }
+    compile_pattern(text)?
+}
+
+priv fn compile_pattern(text: str) -> regex.Matcher fails { Fault } {
+    // `\d`, `\w` and `\s` are ASCII, as in JavaScript. Named properties need the full tables.
+    let options = regex.CompileOptions {}
+    let compiled: Option<regex.Matcher> = if text.contains(r#"\p"#) || text.contains(r#"\P"#) {
+        try { .Some(regex.Matcher.compile(text, options)?) } catch { regex.Refused { .. } => .None }
+    } else {
+        try { .Some(regex.Matcher.compile_with_unicode(text, regex.ascii(), options)?) } catch { regex.Refused { .. } => .None }
+    }
+    let .Some(matcher) = move compiled else { fail bad("pattern is not supported", text) }
+    matcher
+}
+
+/// The formats of `ajv-formats` that are checked. Its other formats are refused, and unknown ones ignored.
+priv fn format_of(given: std.json.Value) -> Option<Format> fails { Fault } {
+    let .Some(name) = given.as_str() else { fail bad("format is not a string", "") }
+    match name {
+        "date" => .Some(.Date),
+        "time" => .Some(.Time),
+        "date-time" => .Some(.DateTime),
+        "duration" => .Some(.Duration),
+        "uri" => .Some(.Uri),
+        "email" => .Some(.Email),
+        "hostname" => .Some(.Hostname),
+        "ipv4" => .Some(.Ipv4),
+        "uuid" => .Some(.Uuid),
+        "json-pointer" => .Some(.JsonPointer),
+        "int32" => .Some(.Int32),
+        "int64" => .Some(.Int64),
+        "float" | "double" | "password" | "binary" => .None,
+        "uri-reference" | "uri-template" | "url" | "ipv6" | "regex" | "byte" | "iso-time" | "iso-date-time"
+        | "relative-json-pointer" | "json-pointer-uri-fragment" => fail unsupported("the format $name"),
+        _ => .None,
+    }
+}
+
+fn Schema.accepts(s: Schema, value: std.json.Value, mut meter: Meter, depth: u64) -> bool fails { Fault } {
+    meter.spend(1)?
+    if depth > meter.limits.depth { fail too_much("depth") }
+    if s.is_never { return false }
+    if s.types != 0 && s.types & type_bits(value) == 0 { return false }
+    if s.constant is .Some(wanted) && !meter.equal(wanted, value, 0)? { return false }
+    if s.choices is .Some(choices) {
+        let is_found = false
+        for i in 0..choices.len() {
+            if meter.equal(choices[i], value, 0)? { is_found = true; break }
+        }
+        if !is_found { return false }
+    }
+    if value.is_number() && !s.accepts_number(value) { return false }
+    match value {
+        .Str { value: text } => if !s.accepts_text(text, mut meter)? { return false },
+        .List { items } => {
+            if items.len() < s.min_items || items.len() > s.max_items { return false }
+            for i in 0..items.len() {
+                if !s.is_tuple && s.items.len() == 1 {
+                    if !s.items[0].accepts(items[i], mut meter, depth + 1)? { return false }
+                } else if s.is_tuple && i < s.items.len() {
+                    if !s.items[i].accepts(items[i], mut meter, depth + 1)? { return false }
+                } else if s.is_tuple && s.rest.len() == 1 {
+                    if !s.rest[0].accepts(items[i], mut meter, depth + 1)? { return false }
+                }
+            }
+            if s.contains.len() == 1 {
+                let is_found = false
+                for i in 0..items.len() {
+                    if s.contains[0].accepts(items[i], mut meter, depth + 1)? { is_found = true; break }
+                }
+                if !is_found { return false }
+            }
+            if s.is_unique {
+                for i in 0..items.len() {
+                    for j in i + 1..items.len() {
+                        if meter.equal(items[i], items[j], 0)? { return false }
+                    }
+                }
+            }
+        }
+        .Object { keys, values } => {
+            if keys.len() < s.min_properties || keys.len() > s.max_properties { return false }
+            for name in s.required {
+                if meter.member(value, name)? is .None { return false }
+            }
+            for i in 0..s.names.len() {
+                if meter.member(value, s.names[i])? is .Some(found) {
+                    if !s.properties[i].accepts(found, mut meter, depth + 1)? { return false }
+                }
+            }
+            if s.additional.len() == 1 {
+                for i in 0..std.num.min(keys.len(), values.len()) {
+                    meter.spend(1 + s.names.len() / 16)?
+                    if !s.names.contains(keys[i]) && !s.additional[0].accepts(values[i], mut meter, depth + 1)? { return false }
+                }
+            }
+        }
+        _ => {}
+    }
+    for part in s.all_of {
+        if !part.accepts(value, mut meter, depth + 1)? { return false }
+    }
+    if s.any_of.len() > 0 {
+        let is_found = false
+        for part in s.any_of {
+            if part.accepts(value, mut meter, depth + 1)? { is_found = true; break }
+        }
+        if !is_found { return false }
+    }
+    if s.one_of.len() > 0 {
+        let found: u64 = 0
+        for part in s.one_of {
+            if part.accepts(value, mut meter, depth + 1)? { found += 1 }
+        }
+        if found != 1 { return false }
+    }
+    if s.negated.len() == 1 && s.negated[0].accepts(value, mut meter, depth + 1)? { return false }
+    true
+}
+
+priv fn type_bits(value: std.json.Value) -> u8 {
+    match value {
+        .Null => NULL,
+        .Bool { .. } => BOOLEAN,
+        .Number { .. } => {
+            let is_whole = if value.as_f64() is .Some(n) { is_integral(n) } else { false }
+            if is_whole { NUMBER | INTEGER } else { NUMBER }
+        }
+        .Str { .. } => STRING,
+        .List { .. } => ARRAY,
+        .Object { .. } => OBJECT,
+    }
+}
+
+/// Whether a number has no fraction. Every double beyond 2^53 is whole.
+priv fn is_integral(n: f64) -> bool {
+    if n > 9007199254740992.0 || n < -9007199254740992.0 { return true }
+    n.to_i64().to_f64() == n
+}
+
+priv fn Schema.accepts_number(s: Schema, value: std.json.Value) -> bool {
+    let .Some(n) = value.as_f64() else { return false }
+    if s.minimum is .Some(bound) && n < bound { return false }
+    if s.maximum is .Some(bound) && n > bound { return false }
+    if s.above is .Some(bound) && n <= bound { return false }
+    if s.below is .Some(bound) && n >= bound { return false }
+    if s.multiple_of is .Some(step) && !is_integral(n / step) { return false }
+    if s.format == .Some(.Int32) && !(is_integral(n) && n >= -2147483648.0 && n <= 2147483647.0) { return false }
+    if s.format == .Some(.Int64) && !is_integral(n) { return false }
+    true
+}
+
+priv fn Schema.accepts_text(s: Schema, text: view str, mut meter: Meter) -> bool fails { Fault } {
+    meter.spend(1 + text.len() / 16)?
+    if s.min_length > 0 || s.max_length != std.u64.MAX {
+        let length: u64 = 0
+        for _ in text.chars() { length += 1 }
+        if length < s.min_length || length > s.max_length { return false }
+    }
+    if s.pattern is .Some(boxed) {
+        let matcher: view regex.Matcher = boxed.view()
+        if text.len() > meter.limits.subject { fail too_much("text for a pattern") }
+        // A deterministic automaton reads each byte once. The other engine reads it once for each state.
+        meter.spend(if regex.Matcher.uses_pike(matcher) { text.len() * (1 + s.weight / 4) } else { text.len() })?
+        if !regex.is_match(matcher, text.to_owned()) { return false }
+    }
+    let .Some(format) = s.format else { return true }
+    if !is_format(format, text, mut meter)? { return false }
+    if s.format_minimum is .Some(bound) {
+        let order = compare(format, text, bound.value)
+        if order is .Some(n) && (n < 0 || (bound.is_exclusive && n == 0)) { return false }
+    }
+    if s.format_maximum is .Some(bound) {
+        let order = compare(format, text, bound.value)
+        if order is .Some(n) && (n > 0 || (bound.is_exclusive && n == 0)) { return false }
+    }
+    true
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// The number that the digits from `from` to `to` write.
+priv fn digits(text: view str, from: u64, to: u64) -> Option<u32> {
+    if to > text.len() || from >= to || to - from > 8 { return .None }
+    let n: u32 = 0
+    for i in from..to {
+        let b = text.byte(i)
+        if !is_digit(b) { return .None }
+        n = n * 10 + (b - '0').to_u32()
+    }
+    .Some(n)
+}
+
+priv fn byte_is(text: view str, at: u64, wanted: u8) -> bool { at < text.len() && text.byte(at) == wanted }
+
+priv fn is_leap(year: u32) -> bool { year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) }
+
+priv fn days_in(year: u32, month: u32) -> u32 {
+    match month {
+        2 => if is_leap(year) { 29 } else { 28 },
+        4 | 6 | 9 | 11 => 30,
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        _ => 0,
+    }
+}
+
+/// `YYYY-MM-DD` at the start of the text.
+priv fn date_at(text: view str) -> Option<(u32, u32, u32)> {
+    if !byte_is(text, 4, '-') || !byte_is(text, 7, '-') { return .None }
+    let .Some(year) = digits(text, 0, 4) else { return .None }
+    let .Some(month) = digits(text, 5, 7) else { return .None }
+    let .Some(day) = digits(text, 8, 10) else { return .None }
+    if day < 1 || day > days_in(year, month) { return .None }
+    .Some((year, month, day))
+}
+
+@derive(Copy)
+priv struct Clock {
+    hour: u32,
+    minute: u32,
+    second: u32,
+    /// The bytes of the fraction, with its point.
+    fraction_from: u64,
+    fraction_to: u64,
+    /// Minutes that the zone is ahead of UTC, and `.None` without a zone.
+    offset: Option<i64>,
+}
+
+/// `HH:MM:SS`, an optional fraction and an optional zone, from `from` to the end.
+priv fn clock_at(text: view str, from: u64) -> Option<Clock> {
+    if !byte_is(text, from + 2, ':') || !byte_is(text, from + 5, ':') { return .None }
+    let .Some(hour) = digits(text, from, from + 2) else { return .None }
+    let .Some(minute) = digits(text, from + 3, from + 5) else { return .None }
+    let .Some(second) = digits(text, from + 6, from + 8) else { return .None }
+    if !((hour <= 23 && minute <= 59 && second <= 59) || (hour == 23 && minute == 59 && second == 60)) { return .None }
+    let at = from + 8
+    let fraction_from = at
+    if byte_is(text, at, '.') {
+        at += 1
+        let start = at
+        while at < text.len() && is_digit(text.byte(at)) { at += 1 }
+        if at == start { return .None }
+    }
+    let fraction_to = at
+    let offset: Option<i64> = .None
+    if at < text.len() {
+        let .Some(minutes) = zone_at(text, at) else { return .None }
+        offset = .Some(minutes)
+    }
+    .Some(Clock { hour, minute, second, fraction_from, fraction_to, offset })
+}
+
+/// `Z`, `+HH`, `+HHMM` or `+HH:MM` to the end.
+priv fn zone_at(text: view str, at: u64) -> Option<i64> {
+    let b = text.byte(at)
+    if (b == 'z' || b == 'Z') && at + 1 == text.len() { return .Some(0) }
+    if b != '+' && b != '-' { return .None }
+    let .Some(hours) = digits(text, at + 1, at + 3) else { return .None }
+    let next = at + 3
+    let minutes: u32 = 0
+    if next < text.len() {
+        let from = if byte_is(text, next, ':') { next + 1 } else { next }
+        if from + 2 != text.len() { return .None }
+        let .Some(found) = digits(text, from, from + 2) else { return .None }
+        minutes = found
+    }
+    let total = hours.to_i64() * 60 + minutes.to_i64()
+    .Some(if b == '-' { -total } else { total })
+}
+
+priv fn is_date_time(text: view str) -> bool {
+    text.len() > 10 && date_at(text) is .Some(_) && (text.byte(10) == 't' || text.byte(10) == 'T' || text.byte(10) == ' ')
+        && (if clock_at(text, 11) is .Some(clock) { clock.offset is .Some(_) } else { false })
+}
+
+priv fn is_format(format: Format, text: view str, mut meter: Meter) -> bool fails { Fault } {
+    meter.spend(text.len())?
+    match format {
+        .Date => text.len() == 10 && date_at(text) is .Some(_),
+        .Time => clock_at(text, 0) is .Some(_),
+        .DateTime => is_date_time(text),
+        .Duration => is_duration(text),
+        .Uri => is_uri(text),
+        .Email => is_email(text),
+        .Hostname => is_hostname(text),
+        .Ipv4 => is_ipv4(text),
+        .Uuid => is_uuid(text),
+        .JsonPointer => is_json_pointer(text),
+        .Int32 | .Int64 => true,
+    }
+}
+
+/// How `a` stands to `b`, as `ajv-formats` compares them. A time is compared as written, without its zone.
+priv fn compare(format: Format, a: view str, b: view str) -> Option<i64> {
+    match format {
+        .Date => .Some(order_of(a, b)),
+        .Time => compare_time(a, 0, b, 0),
+        .DateTime => {
+            if !is_date_time(a) || !is_date_time(b) { return .None }
+            let by_date = order_of(a[0..10], b[0..10])
+            if by_date != 0 { .Some(by_date) } else { compare_time(a, 11, b, 11) }
+        }
+        _ => .None,
+    }
+}
+
+priv fn order_of(a: view str, b: view str) -> i64 {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        if a.byte(i) < b.byte(i) { return -1 }
+        if a.byte(i) > b.byte(i) { return 1 }
+    }
+    if a.len() < b.len() { -1 } else if a.len() > b.len() { 1 } else { 0 }
+}
+
+priv fn compare_time(a: view str, from: u64, b: view str, other: u64) -> Option<i64> {
+    let .Some(x) = clock_at(a, from) else { return .None }
+    let .Some(y) = clock_at(b, other) else { return .None }
+    let left = x.hour * 3600 + x.minute * 60 + x.second
+    let right = y.hour * 3600 + y.minute * 60 + y.second
+    if left != right { return .Some(if left < right { -1 } else { 1 }) }
+    .Some(order_of(a[x.fraction_from..x.fraction_to], b[y.fraction_from..y.fraction_to]))
+}
+
+/// RFC 3339, appendix A.
+priv fn is_duration(text: view str) -> bool {
+    if text.len() < 3 && !(text.len() == 2) { return false }
+    if !byte_is(text, 0, 'P') { return false }
+    let at: u64 = 1
+    let in_time = false
+    let units = "YMD"
+    let unit: u64 = 0
+    let parts: u64 = 0
+    while at < text.len() {
+        if text.byte(at) == 'T' && !in_time {
+            in_time = true
+            units = "HMS"
+            unit = 0
+            at += 1
+            if at >= text.len() { return false }
+            continue
+        }
+        let start = at
+        while at < text.len() && is_digit(text.byte(at)) { at += 1 }
+        if at == start || at >= text.len() { return false }
+        let mark = text.byte(at)
+        at += 1
+        if mark == 'W' && !in_time { return parts == 0 && at == text.len() }
+        while unit < units.len() && units.byte(unit) != mark { unit += 1 }
+        if unit == units.len() { return false }
+        unit += 1
+        parts += 1
+    }
+    parts > 0
+}
+
+priv fn is_alphanumeric(b: u8) -> bool { is_digit(b) || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+/// A scheme, a colon and no white space. A path or a colon must follow, so that `a:` alone is none.
+priv fn is_uri(text: view str) -> bool {
+    if !text.contains("/") && !text.contains(":") { return false }
+    if text.len() == 0 || !is_alphanumeric(text.byte(0)) || is_digit(text.byte(0)) { return false }
+    let at: u64 = 1
+    while at < text.len() && (is_alphanumeric(text.byte(at)) || text.byte(at) == '+' || text.byte(at) == '-' || text.byte(at) == '.') { at += 1 }
+    if !byte_is(text, at, ':') { return false }
+    for i in at + 1..text.len() {
+        let b = text.byte(i)
+        if b == ' ' || (b >= 9 && b <= 13) { return false }
+    }
+    true
+}
+
+/// Labels of letters, digits and inner hyphens, each at most 63 bytes.
+priv fn is_labels(text: view str, from: u64) -> bool {
+    let length: u64 = 0
+    let last: u8 = '.'
+    for i in from..text.len() {
+        let b = text.byte(i)
+        if b == '.' {
+            if length == 0 || last == '-' { return false }
+            length = 0
+        } else if is_alphanumeric(b) || (b == '-' && length > 0) {
+            length += 1
+            if length > 63 { return false }
+        } else {
+            return false
+        }
+        last = b
+    }
+    last != '-'
+}
+
+priv fn is_hostname(text: view str) -> bool {
+    if text.len() == 0 || text.len() > 254 || text.byte(0) == '.' { return false }
+    if text.len() == 254 && text.byte(253) != '.' { return false }
+    is_labels(text, 0)
+}
+
+priv fn is_email(text: view str) -> bool {
+    let at: u64 = 0
+    let last: u8 = '.'
+    while at < text.len() && text.byte(at) != '@' {
+        let b = text.byte(at)
+        if b == '.' {
+            if last == '.' { return false }
+        } else if !(is_alphanumeric(b) || "!#$$%&'*+/=?^_`{|}~-".contains(text[at..at + 1])) {
+            return false
+        }
+        last = b
+        at += 1
+    }
+    if at == 0 || at + 1 >= text.len() || last == '.' { return false }
+    // At least two labels, and no dot at the end.
+    let domain: view str = text[at + 1..text.len()]
+    domain.contains(".") && !domain.ends_with(".") && !domain.starts_with("-") && is_labels(domain, 0)
+}
+
+priv fn is_ipv4(text: view str) -> bool {
+    let parts: u64 = 0
+    let at: u64 = 0
+    loop {
+        let start = at
+        while at < text.len() && is_digit(text.byte(at)) { at += 1 }
+        if at - start > 3 { return false }
+        let .Some(n) = digits(text, start, at) else { return false }
+        if n > 255 { return false }
+        parts += 1
+        if at == text.len() { return parts == 4 }
+        if text.byte(at) != '.' || parts == 4 { return false }
+        at += 1
+    }
+}
+
+priv fn is_hex(b: u8) -> bool { is_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') }
+
+priv fn is_uuid(text: view str) -> bool {
+    let from: u64 = if text.len() == 45 && (text.starts_with("urn:uuid:") || text.starts_with("URN:UUID:")) { 9 } else { 0 }
+    if text.len() != from + 36 { return false }
+    for i in 0..36 {
+        let b = text.byte(from + i)
+        let is_dash = i == 8 || i == 13 || i == 18 || i == 23
+        if is_dash { if b != '-' { return false } } else if !is_hex(b) { return false }
+    }
+    true
+}
+
+priv fn is_json_pointer(text: view str) -> bool {
+    if text.len() == 0 { return true }
+    if text.byte(0) != '/' { return false }
+    for i in 0..text.len() {
+        if text.byte(i) == '~' && !byte_is(text, i + 1, '0') && !byte_is(text, i + 1, '1') { return false }
+    }
+    true
+}
+
+/// Days from 1970-01-01 to a date, and back (Howard Hinnant's algorithms).
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = (if y >= 0 { y } else { y - 399 }) / 400
+    let yoe = y - era * 400
+    let shifted = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * shifted + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+priv fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let shifted = (5 * doy + 2) / 153
+    let day = doy - (153 * shifted + 2) / 5 + 1
+    let month = if shifted < 10 { shifted + 3 } else { shifted - 9 }
+    let year = yoe + era * 400
+    (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
+priv fn padded(n: i64, width: u64) -> str {
+    let out = "$n"
+    while out.len() < width { out = "0$out" }
+    out
+}
+
+/// What the library tests a `date` filter on: the day in UTC of a date, a date and time, or a count of
+/// milliseconds. A text that is no such thing stays as it is, and then is no date.
+priv fn utc_day(value: std.json.Value) -> Option<str> {
+    let days: i64 = 0
+    match value {
+        .Number { .. } => {
+            let .Some(millis) = value.as_i64() else { return .None }
+            if millis > 8640000000000000 || millis < -8640000000000000 { return .None }
+            days = millis / 86400000
+            if millis % 86400000 < 0 { days -= 1 }
+        }
+        .Str { value: text } => {
+            let text: view str = text
+            let year: u32 = digits(text, 0, 4) ?? return .None
+            let month: u32 = 1
+            let day: u32 = 1
+            if text.len() >= 7 {
+                if !byte_is(text, 4, '-') { return .None }
+                month = digits(text, 5, 7) ?? return .None
+            } else if text.len() != 4 {
+                return .None
+            }
+            if text.len() >= 10 {
+                if !byte_is(text, 7, '-') { return .None }
+                day = digits(text, 8, 10) ?? return .None
+            } else if text.len() > 7 {
+                return .None
+            }
+            if day < 1 || day > days_in(year, month) { return .None }
+            days = days_from_civil(year.to_i64(), month.to_i64(), day.to_i64())
+            if text.len() > 10 {
+                if !(text.byte(10) == 'T' || text.byte(10) == ' ') || !byte_is(text, 13, ':') { return .None }
+                let hour: u32 = digits(text, 11, 13) ?? return .None
+                let minute: u32 = digits(text, 14, 16) ?? return .None
+                if hour > 23 || minute > 59 { return .None }
+                let at: u64 = 16
+                if byte_is(text, at, ':') {
+                    let .Some(_) = digits(text, 17, 19) else { return .None }
+                    at = 19
+                    if byte_is(text, at, '.') {
+                        at += 1
+                        while at < text.len() && is_digit(text.byte(at)) { at += 1 }
+                    }
+                }
+                // Without a zone, the time counts as UTC.
+                let offset: i64 = 0
+                if at < text.len() { offset = zone_at(text, at) ?? return .None }
+                let minutes = hour.to_i64() * 60 + minute.to_i64() - offset
+                if minutes < 0 { days -= 1 }
+                if minutes >= 1440 { days += 1 }
+            }
+        }
+        _ => return .None,
+    }
+    let (year, month, day) = civil_from_days(days)
+    if year < 0 || year > 9999 { return .None }
+    let y = padded(year, 4)
+    let m = padded(month, 2)
+    let d = padded(day, 2)
+    .Some("$y-$m-$d")
+}
+
+/// Whether the filter of a field accepts a value, with the library's change of a value for `date`.
+fn Schema.accepts_field(s: Schema, value: std.json.Value, mut meter: Meter) -> bool fails { Fault } {
+    if value.as_str() is .Some(text) { meter.spend(text.len() / 16)? }
+    if s.format == .Some(.Date) {
+        if utc_day(value) is .Some(day) { return s.accepts(text_value(move day), mut meter, 0)? }
+    }
+    s.accepts(value, mut meter, 0)?
+}

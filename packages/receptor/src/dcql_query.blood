@@ -1,0 +1,389 @@
+/// A DCQL query, with the rules of `dcql` 3.0.1, which Credo 0.7.5 uses.
+namespace receptor.dcql
+
+/// The formats that a credential query can name.
+@derive(Copy, Eq, Show)
+pub enum QueryFormat {
+    MsoMdoc,
+    DcSdJwt,
+    /// An SD-JWT VC, or with `type_values` a W3C credential secured as an SD-JWT.
+    VcSdJwt,
+    JwtVcJson,
+    LdpVc,
+}
+
+pub fn QueryFormat.name(f: QueryFormat) -> str {
+    match f {
+        .MsoMdoc => "mso_mdoc",
+        .DcSdJwt => "dc+sd-jwt",
+        .VcSdJwt => "vc+sd-jwt",
+        .JwtVcJson => "jwt_vc_json",
+        .LdpVc => "ldp_vc",
+    }
+}
+
+priv fn format_named(name: view str) -> Option<QueryFormat> {
+    match name {
+        "mso_mdoc" => .Some(.MsoMdoc),
+        "dc+sd-jwt" => .Some(.DcSdJwt),
+        "vc+sd-jwt" => .Some(.VcSdJwt),
+        "jwt_vc_json" => .Some(.JwtVcJson),
+        "ldp_vc" => .Some(.LdpVc),
+        _ => .None,
+    }
+}
+
+/// What `meta` asks about the type of the credential.
+@derive(Eq)
+pub enum Meta {
+    Mdoc { doctype_value: Option<str> },
+    SdJwt { vct_values: Option<Vec<str>> },
+    /// One of these sets of types, all of its members.
+    W3c { type_values: Vec<Vec<str>> },
+}
+
+/// One component of a claims path pointer. `null` selects every element.
+@derive(Eq, Show)
+pub enum PathElement {
+    Key { name: str },
+    Index { at: u64 },
+    All,
+}
+
+pub struct ClaimQuery {
+    pub id: Option<str>,
+    /// For mdoc the namespace and the element.
+    pub path: Vec<PathElement>,
+    pub values: Option<Vec<std.json.Value>>,
+    pub intent_to_retain: Option<bool>,
+}
+
+@derive(Eq, Show)
+pub struct TrustedAuthorityQuery { pub kind: str, pub values: Vec<str> }
+
+pub struct CredentialQuery {
+    pub id: str,
+    pub format: QueryFormat,
+    pub meta: Meta,
+    pub claims: Option<Vec<ClaimQuery>>,
+    pub claim_sets: Option<Vec<Vec<str>>>,
+    pub require_cryptographic_holder_binding: bool,
+    pub multiple: bool,
+    pub trusted_authorities: Vec<TrustedAuthorityQuery>,
+}
+
+pub struct CredentialSetQuery {
+    pub options: Vec<Vec<str>>,
+    pub required: bool,
+    pub purpose: Option<std.json.Value>,
+}
+
+pub struct Query {
+    pub credentials: Vec<CredentialQuery>,
+    pub credential_sets: Option<Vec<CredentialSetQuery>>,
+}
+
+priv fn bad(what: view str, at: view str) -> receptor.Fault { receptor.invalid(what, at) }
+
+/// Reads and checks a query from its JSON text.
+pub fn parse_text(text: str, limits: receptor.Limits) -> Query fails { receptor.Fault } {
+    parse(receptor.parse_json(text, limits)?, limits)?
+}
+
+/// Reads and checks a query. Members that no rule names are ignored.
+pub fn parse(value: std.json.Value, limits: receptor.Limits) -> Query fails { receptor.Fault } {
+    let meter = receptor.Meter.new(limits.clone())
+    meter.weigh(value, 0)?
+    if !value.is_object() { fail bad("query is not an object", "") }
+    let .Some(list) = value.get_view("credentials") else { fail bad("credentials is missing", "") }
+    let count = non_empty_list(list, "credentials", limits.queries)?
+    let credentials: Vec<CredentialQuery> = []
+    let ids: Set<str> = Set.new()
+    for i in 0..count {
+        let .Some(entry) = list.at_view(i) else { break }
+        let query = credential_query(entry, limits)?
+        if !ids.insert(query.id.clone()) { fail bad("duplicate credential query id", query.id) }
+        credentials.push(move query)
+    }
+    let sets: Option<Vec<CredentialSetQuery>> = .None
+    if value.get_view("credential_sets") is .Some(given) {
+        let count = non_empty_list(given, "credential_sets", limits.sets)?
+        let parsed: Vec<CredentialSetQuery> = []
+        for i in 0..count {
+            let .Some(entry) = given.at_view(i) else { break }
+            parsed.push(credential_set(entry, ids, limits)?)
+        }
+        sets = .Some(move parsed)
+    }
+    Query { credentials: move credentials, credential_sets: move sets }
+}
+
+/// The length of a list that must have at least one entry.
+priv fn non_empty_list(value: std.json.Value, what: view str, limit: u64) -> u64 fails { receptor.Fault } {
+    if !value.is_array() { fail bad("not a list", what) }
+    let count = value.len()
+    if count == 0 { fail bad("empty list", what) }
+    if count > limit { fail receptor.too_much(what) }
+    count
+}
+
+priv fn text_of(value: std.json.Value, what: view str) -> str fails { receptor.Fault } {
+    let .Some(text) = value.as_str() else { fail bad("not a string", what) }
+    text
+}
+
+/// `^[a-zA-Z0-9_-]+$`
+priv fn id_of(value: std.json.Value, what: view str) -> str fails { receptor.Fault } {
+    let id = text_of(value, what)?
+    if id.len() == 0 { fail bad("empty id", what) }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-') {
+            fail bad("an id may only hold letters, digits, _ and -", id)
+        }
+    }
+    id
+}
+
+priv fn flag_of(value: std.json.Value, name: str, default: bool) -> bool fails { receptor.Fault } {
+    let .Some(given) = value.get_view(name) else { return default }
+    let .Some(flag) = given.as_bool() else { fail bad("not true or false", name) }
+    flag
+}
+
+priv fn credential_query(value: std.json.Value, limits: receptor.Limits) -> CredentialQuery fails { receptor.Fault } {
+    if !value.is_object() { fail bad("credential query is not an object", "") }
+    let .Some(given_id) = value.get_view("id") else { fail bad("id is missing", "credentials") }
+    let id = id_of(given_id, "id")?
+    let .Some(given_format) = value.get_view("format") else { fail bad("format is missing", id) }
+    let name = text_of(given_format, "format")?
+    let .Some(format) = format_named(name) else { fail bad("unknown format", name) }
+    let meta = meta_of(value.get_view("meta"), format, id, limits)?
+    let claims: Option<Vec<ClaimQuery>> = .None
+    let claim_ids: Set<str> = Set.new()
+    if value.get_view("claims") is .Some(given) {
+        let count = non_empty_list(given, "claims", limits.claims)?
+        let parsed: Vec<ClaimQuery> = []
+        for i in 0..count {
+            let .Some(entry) = given.at_view(i) else { break }
+            let claim = claim_query(entry, format, limits)?
+            if claim.id is .Some(claim_id) { claim_ids.insert(claim_id.clone()) }
+            parsed.push(move claim)
+        }
+        claims = .Some(move parsed)
+    }
+    let claim_sets: Option<Vec<Vec<str>>> = .None
+    if value.get_view("claim_sets") is .Some(given) {
+        let count = non_empty_list(given, "claim_sets", limits.options)?
+        let parsed: Vec<Vec<str>> = []
+        for i in 0..count {
+            let .Some(entry) = given.at_view(i) else { break }
+            let size = non_empty_list(entry, "claim_sets", limits.claims)?
+            let set: Vec<str> = []
+            for j in 0..size {
+                let .Some(member) = entry.at_view(j) else { break }
+                let claim_id = id_of(member, "claim_sets")?
+                if !claim_ids.contains(claim_id) { fail bad("claim set names an undefined claim id", claim_id) }
+                set.push(move claim_id)
+            }
+            parsed.push(move set)
+        }
+        claim_sets = .Some(move parsed)
+    }
+    let authorities: Vec<TrustedAuthorityQuery> = []
+    if value.get_view("trusted_authorities") is .Some(given) {
+        let count = non_empty_list(given, "trusted_authorities", limits.options)?
+        for i in 0..count {
+            let .Some(entry) = given.at_view(i) else { break }
+            authorities.push(trusted_authority(entry, limits)?)
+        }
+    }
+    CredentialQuery {
+        format,
+        meta: move meta,
+        claims: move claims,
+        claim_sets: move claim_sets,
+        require_cryptographic_holder_binding: flag_of(value, "require_cryptographic_holder_binding", true)?,
+        multiple: flag_of(value, "multiple", false)?,
+        trusted_authorities: move authorities,
+        id: move id,
+    }
+}
+
+priv fn strings_in(value: std.json.Value, what: view str, limit: u64) -> Vec<str> fails { receptor.Fault } {
+    if !value.is_array() { fail bad("not a list", what) }
+    if value.len() > limit { fail receptor.too_much(what) }
+    let out: Vec<str> = []
+    for i in 0..value.len() {
+        let .Some(entry) = value.at_view(i) else { break }
+        out.push(text_of(entry, what)?)
+    }
+    out
+}
+
+priv fn meta_of(given: Option<view std.json.Value>, format: QueryFormat, id: view str, limits: receptor.Limits) -> Meta fails { receptor.Fault } {
+    if given is .Some(value) && !value.is_object() { fail bad("meta is not an object", id) }
+    // A `vc+sd-jwt` query asks for a W3C credential when it names types.
+    let asks_types = if given is .Some(value) { value.get_view("type_values") is .Some(_) } else { false }
+    if format == .JwtVcJson || format == .LdpVc || (format == .VcSdJwt && asks_types) {
+        let .Some(value) = given else { fail bad("meta is missing", id) }
+        let .Some(sets) = value.get_view("type_values") else { fail bad("type_values is missing", id) }
+        let count = non_empty_list(sets, "type_values", limits.options)?
+        let type_values: Vec<Vec<str>> = []
+        for i in 0..count {
+            let .Some(entry) = sets.at_view(i) else { break }
+            let types = strings_in(entry, "type_values", limits.claims)?
+            if types.len() == 0 { fail bad("empty list", "type_values") }
+            type_values.push(move types)
+        }
+        return .W3c { type_values: move type_values }
+    }
+    if format == .MsoMdoc {
+        let doctype: Option<str> = .None
+        if given is .Some(value) && value.get_view("doctype_value") is .Some(wanted) { doctype = .Some(text_of(wanted, "doctype_value")?) }
+        return .Mdoc { doctype_value: move doctype }
+    }
+    let vcts: Option<Vec<str>> = .None
+    if given is .Some(value) && value.get_view("vct_values") is .Some(wanted) { vcts = .Some(strings_in(wanted, "vct_values", limits.claims)?) }
+    .SdJwt { vct_values: move vcts }
+}
+
+priv fn claim_query(value: std.json.Value, format: QueryFormat, limits: receptor.Limits) -> ClaimQuery fails { receptor.Fault } {
+    if !value.is_object() { fail bad("claims query is not an object", "") }
+    let id: Option<str> = .None
+    if value.get_view("id") is .Some(given) { id = .Some(id_of(given, "claims id")?) }
+    let values: Option<Vec<std.json.Value>> = .None
+    if value.get_view("values") is .Some(given) {
+        if !given.is_array() { fail bad("not a list", "values") }
+        if given.len() > limits.claims { fail receptor.too_much("values") }
+        let parsed: Vec<std.json.Value> = []
+        for i in 0..given.len() {
+            let .Some(entry) = given.at_view(i) else { break }
+            if !(entry.is_str() || entry.is_bool() || is_whole(entry)) { fail bad("a value is a string, an integer or true or false", "values") }
+            parsed.push(entry.to_owned())
+        }
+        values = .Some(move parsed)
+    }
+    let intent: Option<bool> = .None
+    let path: Vec<PathElement> = []
+    if format == .MsoMdoc {
+        let space = value.get_view("namespace")
+        let name = value.get_view("claim_name")
+        let is_named = if space is .Some(a) && name is .Some(b) { a.is_str() && b.is_str() } else { false }
+        if is_named {
+            let .Some(a) = value.get_view("namespace") else { fail bad("namespace is missing", "") }
+            let .Some(b) = value.get_view("claim_name") else { fail bad("claim_name is missing", "") }
+            path.push(.Key { name: text_of(a, "namespace")? })
+            path.push(.Key { name: text_of(b, "claim_name")? })
+        } else {
+            let .Some(given) = value.get_view("path") else { fail bad("path is missing", "claims") }
+            if !given.is_array() || given.len() < 2 { fail bad("an mdoc path holds a namespace and an element", "path") }
+            // As `dcql`, which drops what follows the two.
+            for i in 0..2 {
+                let .Some(entry) = given.at_view(i) else { break }
+                path.push(.Key { name: text_of(entry, "path")? })
+            }
+            if value.get_view("intent_to_retain") is .Some(flag) {
+                let .Some(is_retained) = flag.as_bool() else { fail bad("not true or false", "intent_to_retain") }
+                intent = .Some(is_retained)
+            }
+        }
+    } else {
+        let .Some(given) = value.get_view("path") else { fail bad("path is missing", "claims") }
+        let count = non_empty_list(given, "path", limits.path)?
+        for i in 0..count {
+            let .Some(entry) = given.at_view(i) else { break }
+            path.push(path_element(entry)?)
+        }
+    }
+    ClaimQuery { id: move id, path: move path, values: move values, intent_to_retain: intent }
+}
+
+/// Whether a value is a number without a fraction, which JavaScript calls an integer.
+priv fn is_whole(value: std.json.Value) -> bool {
+    if value.as_i64() is .Some(_) || value.as_u64() is .Some(_) { return true }
+    let .Some(n) = value.as_f64() else { return false }
+    n > -9007199254740992.0 && n < 9007199254740992.0 && n.to_i64().to_f64() == n
+}
+
+priv fn path_element(value: std.json.Value) -> PathElement fails { receptor.Fault } {
+    if value.is_null() { return .All }
+    if value.as_str() is .Some(name) { return .Key { name } }
+    if is_whole(value) {
+        if value.as_u64() is .Some(at) { return .Index { at } }
+        if value.as_f64() is .Some(n) && n >= 0.0 { return .Index { at: n.to_u64() } }
+    }
+    fail bad("a path holds strings, non-negative integers and null", "path")
+}
+
+priv fn trusted_authority(value: std.json.Value, limits: receptor.Limits) -> TrustedAuthorityQuery fails { receptor.Fault } {
+    if !value.is_object() { fail bad("trusted authority is not an object", "") }
+    let .Some(given_kind) = value.get_view("type") else { fail bad("type is missing", "trusted_authorities") }
+    let kind = text_of(given_kind, "type")?
+    if !(kind == "aki" || kind == "etsi_tl" || kind == "openid_federation") { fail bad("unknown type of trusted authority", kind) }
+    let .Some(given) = value.get_view("values") else { fail bad("values is missing", kind) }
+    let count = non_empty_list(given, "trusted_authorities values", limits.claims)?
+    let values = strings_in(given, "trusted_authorities values", count)?
+    for entry in values {
+        if kind == "aki" {
+            if !is_base64url(entry) { fail bad("must be base64url", entry) }
+        } else if !is_web_url(entry) {
+            fail bad("must be a http or https URL", entry)
+        }
+    }
+    TrustedAuthorityQuery { kind: move kind, values: move values }
+}
+
+/// `^(?:[\w-]{4})*(?:[\w-]{2}(?:==)?|[\w-]{3}=?)?$`
+priv fn is_base64url(text: view str) -> bool {
+    let length = text.len()
+    while length > 0 && text.byte(length - 1) == '=' && text.len() - length < 2 { length -= 1 }
+    let padding = text.len() - length
+    for i in 0..length {
+        let b = text.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-') { return false }
+    }
+    match length % 4 {
+        0 => padding == 0,
+        2 => padding == 0 || padding == 2,
+        3 => padding <= 1,
+        _ => false,
+    }
+}
+
+/// An absolute URL of the web: a scheme, a host and no white space.
+priv fn is_web_url(text: view str) -> bool {
+    let rest: view str = if text.starts_with("https://") {
+        text[8..text.len()]
+    } else if text.starts_with("http://") {
+        text[7..text.len()]
+    } else {
+        return false
+    }
+    if rest.len() == 0 || rest.starts_with("/") || rest.starts_with("?") || rest.starts_with("#") { return false }
+    for i in 0..rest.len() {
+        if rest.byte(i) <= ' ' { return false }
+    }
+    true
+}
+
+priv fn credential_set(value: std.json.Value, ids: Set<str>, limits: receptor.Limits) -> CredentialSetQuery fails { receptor.Fault } {
+    if !value.is_object() { fail bad("credential set is not an object", "") }
+    let .Some(given) = value.get_view("options") else { fail bad("options is missing", "credential_sets") }
+    let count = non_empty_list(given, "options", limits.options)?
+    let options: Vec<Vec<str>> = []
+    for i in 0..count {
+        let .Some(entry) = given.at_view(i) else { break }
+        let option = strings_in(entry, "options", limits.queries)?
+        for id in option {
+            if !ids.contains(id) { fail bad("credential set names an undefined credential query id", id) }
+        }
+        options.push(move option)
+    }
+    let purpose: Option<std.json.Value> = .None
+    if value.get_view("purpose") is .Some(given) {
+        if !(given.is_str() || given.is_number() || given.is_object()) { fail bad("a purpose is a string, a number or an object", "purpose") }
+        purpose = .Some(given.to_owned())
+    }
+    CredentialSetQuery { options: move options, required: flag_of(value, "required", true)?, purpose: move purpose }
+}

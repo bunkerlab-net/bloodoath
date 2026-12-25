@@ -1,0 +1,500 @@
+/// The `presentation_submission`: how Credo makes it for chosen credentials, and how a verifier checks
+/// one against the definition and what was presented.
+namespace receptor.pex
+
+/// Credo's `DifPresentationExchangeSubmissionLocation`: inside of the presentation, or beside it.
+@derive(Copy, Eq, Show)
+pub enum Location { Presentation, External }
+
+@derive(Eq, Show)
+pub struct NestedDescriptor { pub id: str, pub format: str, pub path: str }
+
+@derive(Eq, Show)
+pub struct Descriptor {
+    pub id: str,
+    pub format: str,
+    pub path: str,
+    /// The chain of `path_nested`, from the outside in.
+    pub path_nested: Vec<NestedDescriptor> = [],
+}
+
+@derive(Eq, Show)
+pub struct Submission {
+    pub id: str,
+    pub definition_id: str,
+    pub descriptor_map: Vec<Descriptor>,
+}
+
+/// The formats that a submission may name.
+priv fn is_submission_format(format: view str) -> bool {
+    match format {
+        "jwt" | "jwt_vc" | "jwt_vc_json" | "jwt_vp" | "jwt_vp_json" | "ldp" | "ldp_vc" | "ldp_vp" | "di" | "di_vc"
+        | "di_vp" | "vc+sd-jwt" | "mso_mdoc" => true,
+        _ => false,
+    }
+}
+
+priv fn property(value: std.json.Value, name: str, limits: receptor.Limits) -> str fails { receptor.Fault } {
+    let .Some(given) = value.get_view(name) else { fail bad("property is missing", name) }
+    let .Some(text) = given.as_str() else { fail bad("not a string", name) }
+    if text.len() > limits.pattern { fail receptor.too_much(name) }
+    text
+}
+
+/// Reads a submission and checks it by the rules of Credo's `validatePresentationSubmission`.
+pub fn parse_submission(value: std.json.Value, limits: receptor.Limits) -> Submission fails { receptor.Fault } {
+    let meter = receptor.Meter.new(limits.clone())
+    meter.weigh(value, 0)?
+    if !value.is_object() { fail bad("not an object", "presentation_submission") }
+    let .Some(list) = value.get_view("descriptor_map") else { fail bad("property is missing", "descriptor_map") }
+    if !list.is_array() { fail bad("not a list", "descriptor_map") }
+    if list.len() > limits.claims { fail receptor.too_much("descriptor_map") }
+    let descriptors: Vec<Descriptor> = []
+    for i in 0..list.len() {
+        let .Some(entry) = list.at_view(i) else { break }
+        let nested: Vec<NestedDescriptor> = []
+        let inner: view std.json.Value = entry
+        while inner.get_view("path_nested") is .Some(next) {
+            if nested.len() >= limits.depth { fail receptor.too_much("path_nested") }
+            nested.push(NestedDescriptor {
+                id: property(next, "id", limits)?,
+                format: property(next, "format", limits)?,
+                path: property(next, "path", limits)?,
+            })
+            inner = next
+        }
+        descriptors.push(Descriptor {
+            id: property(entry, "id", limits)?,
+            format: property(entry, "format", limits)?,
+            path: property(entry, "path", limits)?,
+            path_nested: move nested,
+        })
+    }
+    let submission = Submission {
+        id: property(value, "id", limits)?,
+        definition_id: property(value, "definition_id", limits)?,
+        descriptor_map: move descriptors,
+    }
+    submission.validate(limits)?
+    submission
+}
+
+pub fn Submission.validate(s: Submission, limits: receptor.Limits) fails { receptor.Fault } {
+    if s.id.len() == 0 { fail bad("must not be empty", "id") }
+    if s.definition_id.len() == 0 { fail bad("must not be empty", "definition_id") }
+    if s.descriptor_map.len() == 0 { fail bad("must not be empty", "descriptor_map") }
+    if s.descriptor_map.len() > limits.claims { fail receptor.too_much("descriptor_map") }
+    for d in s.descriptor_map {
+        if !is_submission_format(d.format) { fail bad("unknown format", d.format) }
+        let _ = receptor.jsonpath.parse(d.path, limits)?
+        for nested in d.path_nested {
+            if nested.id != d.id { fail bad("path_nested must have the same id", d.id) }
+            if !is_submission_format(nested.format) { fail bad("unknown format", nested.format) }
+            let _ = receptor.jsonpath.parse(nested.path, limits)?
+        }
+    }
+}
+
+priv fn push_text(name: str, text: str, mut keys: Vec<str>, mut values: Vec<std.json.Value>) {
+    keys.push(name.clone())
+    values.push(receptor.text_value(text.clone()))
+}
+
+/// The JSON of a submission.
+pub fn Submission.to_json(s: Submission) -> std.json.Value {
+    let descriptors: Vec<std.json.Value> = []
+    for d in s.descriptor_map {
+        let keys: Vec<str> = []
+        let values: Vec<std.json.Value> = []
+        push_text("id", d.id, mut keys, mut values)
+        push_text("format", d.format, mut keys, mut values)
+        push_text("path", d.path, mut keys, mut values)
+        let inner: Option<std.json.Value> = .None
+        for i in 0..d.path_nested.len() {
+            let nested: view NestedDescriptor = d.path_nested[d.path_nested.len() - 1 - i]
+            let inner_keys: Vec<str> = []
+            let inner_values: Vec<std.json.Value> = []
+            push_text("id", nested.id, mut inner_keys, mut inner_values)
+            push_text("format", nested.format, mut inner_keys, mut inner_values)
+            push_text("path", nested.path, mut inner_keys, mut inner_values)
+            if std.mem.replace(mut inner, .None) is .Some(below) {
+                inner_keys.push("path_nested")
+                inner_values.push(move below)
+            }
+            inner = .Some(receptor.object_value(move inner_keys, move inner_values))
+        }
+        if move inner is .Some(below) {
+            keys.push("path_nested")
+            values.push(move below)
+        }
+        descriptors.push(receptor.object_value(move keys, move values))
+    }
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    push_text("id", s.id, mut keys, mut values)
+    push_text("definition_id", s.definition_id, mut keys, mut values)
+    keys.push("descriptor_map")
+    values.push(receptor.list_value(move descriptors))
+    receptor.object_value(move keys, move values)
+}
+
+/// One presentation that the caller has to build.
+pub struct PlannedPresentation {
+    /// `jwt_vp`, `ldp_vp`, `dc+sd-jwt` or `mso_mdoc`.
+    pub format: receptor.ClaimFormat,
+    /// W3C: the subject whose credentials it holds.
+    pub subject_id: Option<str>,
+    /// The credentials, in the order that the submission counts them.
+    pub credentials: Vec<EntryCredential>,
+}
+
+pub struct PreparedSubmission {
+    pub submission: Submission,
+    pub location: Location,
+    pub presentations: Vec<PlannedPresentation>,
+}
+
+/// A presentation while it is planned: its credentials, and which descriptor each answers.
+priv struct Group {
+    planned: PlannedPresentation,
+    answers: Vec<(str, u64)>,
+}
+
+priv fn planned_format(format: receptor.ClaimFormat) -> receptor.ClaimFormat {
+    match format {
+        .JwtVc => .JwtVp,
+        .LdpVc => .LdpVp,
+        other => other,
+    }
+}
+
+priv fn descriptor_of(definition: Definition, id: str) -> Option<u64> {
+    for d in 0..definition.input_descriptors.len() {
+        if definition.input_descriptors[d].id == id { return .Some(d) }
+    }
+    .None
+}
+
+/// Groups the chosen credentials into presentations as Credo does: one for each SD-JWT VC and mdoc, and
+/// one for the W3C credentials of each format and subject.
+priv fn group(definition: Definition, selections: [Selection], credentials: [receptor.Credential], mut meter: receptor.Meter) -> Vec<Group> fails { receptor.Fault } {
+    let groups: Vec<Group> = []
+    // Where the presentation of a W3C format and subject is.
+    let places: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for selection in selections {
+        let .Some(d) = descriptor_of(definition, selection.input_descriptor_id) else {
+            fail bad("the definition has no such input descriptor", selection.input_descriptor_id)
+        }
+        for chosen in selection.credentials {
+            meter.spend(1)?
+            let at = chosen.input_credential_index
+            if at >= credentials.len() || credentials[at].id != chosen.record {
+                fail bad("these are not the credentials that were matched", chosen.record)
+            }
+            let found = fit(definition, definition.input_descriptors[d], credentials[at], mut meter)?
+            if found.reason is .Some(reason) {
+                fail .Unsatisfied { why: "a chosen credential does not fit its input descriptor: $reason" }
+            }
+            let format = planned_format(credentials[at].format)
+            let subject: Option<str> = .None
+            let key: Option<str> = .None
+            if is_w3c(credentials[at].format) {
+                let subjects = subject_ids(credentials[at])
+                if subjects.len() > 0 { subject = .Some(subjects[0].clone()) }
+                let name = format.name()
+                key = if subject is .Some(id) { .Some("$name $id") } else { .Some(move name) }
+            }
+            let into: Option<u64> = if key is .Some(k) { std.BTreeMap.get_cloned(places, k) } else { .None }
+            let entry = EntryCredential {
+                claim_format: chosen.claim_format,
+                record: chosen.record.clone(),
+                input_credential_index: at,
+                disclosed_payload: chosen.disclosed_payload.clone(),
+            }
+            if into is .Some(g) {
+                let position: Option<u64> = .None
+                for i in 0..groups[g].planned.credentials.len() {
+                    if groups[g].planned.credentials[i].input_credential_index == at { position = .Some(i); break }
+                }
+                if position is .None {
+                    position = .Some(groups[g].planned.credentials.len())
+                    groups[g].planned.credentials.push(move entry)
+                }
+                groups[g].answers.push((selection.input_descriptor_id.clone(), position ?? 0))
+                continue
+            }
+            if key is .Some(k) { places.insert(k.clone(), groups.len()) }
+            let list: Vec<EntryCredential> = []
+            list.push(move entry)
+            let answers: Vec<(str, u64)> = []
+            answers.push((selection.input_descriptor_id.clone(), 0))
+            groups.push(Group { planned: PlannedPresentation { format, subject_id: move subject, credentials: move list }, answers: move answers })
+        }
+    }
+    groups
+}
+
+priv fn is_data_integrity(c: receptor.Credential) -> bool {
+    for proof in c.proof_types { if proof.starts_with("DataIntegrityProof.") { return true } }
+    false
+}
+
+priv fn names_data_integrity(format: std.json.Value) -> bool {
+    format.get_view("di") is .Some(_) || format.get_view("di_vc") is .Some(_) || format.get_view("di_vp") is .Some(_)
+}
+
+/// The format that a submission gives a W3C credential: `di_vc` when the definition allows Data
+/// Integrity and the credential has such a proof.
+priv fn credential_format(definition: Definition, d: u64, c: receptor.Credential) -> str {
+    if c.format == .JwtVc { return "jwt_vc" }
+    let allows_it = if definition.format is .Some(format) { names_data_integrity(format) } else { false }
+    let descriptor_allows_it = if definition.input_descriptors[d].format is .Some(format) { names_data_integrity(format) } else { true }
+    if allows_it && descriptor_allows_it && is_data_integrity(c) { "di_vc" } else { "ldp_vc" }
+}
+
+/// Makes the `presentation_submission` for the chosen credentials and says which presentations to build,
+/// as Credo's `createPresentation`. `credentials` are the ones that were matched, and `id` is a new id
+/// for the submission.
+pub fn prepare_submission(definition: Definition, selections: [Selection], credentials: [receptor.Credential], id: str, location: Location, limits: receptor.Limits) -> PreparedSubmission fails { receptor.Fault } {
+    let meter = receptor.Meter.new(limits.clone())
+    let groups = group(definition, selections, credentials, mut meter)?
+    if groups.len() == 0 { fail bad("No verifiable presentations created", definition.id) }
+    for g in groups {
+        if location == .External { continue }
+        if g.planned.format == .SdJwtDc {
+            fail bad("Presentation submission location cannot be set to presentation when creating a presentation with an SD-JWT VC", definition.id)
+        }
+        if g.planned.format == .MsoMdoc { fail bad("Only EXTERNAL DifPresentationExchangeSubmissionLocation supported for mdoc presentations", definition.id) }
+    }
+    let descriptors: Vec<Descriptor> = []
+    for g in 0..groups.len() {
+        let path = if groups.len() > 1 && location == .External { "$$[$g]" } else { "$$" }
+        // In the order of the definition, as the library lists them.
+        let answered: Set<str> = Set.new()
+        for d in 0..definition.input_descriptors.len() {
+            let wanted: str = definition.input_descriptors[d].id.clone()
+            for (name, position) in groups[g].answers {
+                meter.spend(1)?
+                if name != wanted || !answered.insert("$position $name") { continue }
+                let entry: view EntryCredential = groups[g].planned.credentials[position]
+                let format = groups[g].planned.format
+                if format == .SdJwtDc || format == .MsoMdoc {
+                    let wire = if format == .SdJwtDc { "vc+sd-jwt" } else { "mso_mdoc" }
+                    descriptors.push(Descriptor { id: wanted.clone(), format: wire, path: path.clone() })
+                    continue
+                }
+                let credential = credential_format(definition, d, credentials[entry.input_credential_index])
+                if location == .Presentation {
+                    descriptors.push(Descriptor { id: wanted.clone(), format: move credential, path: "$$.verifiableCredential[$position]" })
+                    continue
+                }
+                let presented = if format == .JwtVp { "jwt_vp" } else if credential == "di_vc" { "di_vp" } else { "ldp_vp" }
+                let nested = if format == .JwtVp { "$$.vp.verifiableCredential[$position]" } else { "$$.verifiableCredential[$position]" }
+                descriptors.push(Descriptor {
+                    id: wanted.clone(),
+                    format: presented,
+                    path: path.clone(),
+                    path_nested: [NestedDescriptor { id: wanted.clone(), format: move credential, path: move nested }],
+                })
+            }
+        }
+    }
+    let submission_id = if groups[0].planned.format == .MsoMdoc { "MdocPresentationSubmission $id" } else { id.clone() }
+    let presentations: Vec<PlannedPresentation> = []
+    for g in move groups {
+        let Group { planned, .. } = move g
+        presentations.push(move planned)
+    }
+    PreparedSubmission {
+        submission: Submission { id: move submission_id, definition_id: definition.id.clone(), descriptor_map: move descriptors },
+        location,
+        presentations: move presentations,
+    }
+}
+
+/// A presentation as a verifier reads it: its format (`jwt_vp`, `ldp_vp`, `di_vp`, `dc+sd-jwt` or
+/// `mso_mdoc`) and the credentials in it, each with its own format.
+pub struct Presentation {
+    pub format: receptor.ClaimFormat,
+    pub credentials: Vec<receptor.Credential>,
+}
+
+/// What was presented: one presentation, or a list, which paths of a submission index.
+pub enum Presented {
+    One(Presentation),
+    Many(Vec<Presentation>),
+}
+
+/// The credential that an entry of a submission answers its input descriptor with.
+@derive(Eq, Show)
+pub struct CheckedDescriptor {
+    pub input_descriptor_id: str,
+    pub presentation: u64,
+    pub credential: u64,
+}
+
+priv fn unsatisfied(why: str) -> receptor.Fault { .Unsatisfied { why: receptor.excerpt_long(why) } }
+
+priv fn presented_count(presented: Presented) -> u64 {
+    match presented {
+        .One(_) => 1,
+        .Many(list) => list.len(),
+    }
+}
+
+priv fn presentation_at(presented: Presented, at: u64) -> Option<view Presentation> {
+    match presented {
+        .One(one) => if at == 0 { .Some(one) } else { .None },
+        .Many(list) => list.get_view(at),
+    }
+}
+
+/// The presentation that the path of a descriptor selects. A path must name a presentation itself, never
+/// something inside of one.
+priv fn presentation_of(path: str, presented: Presented, skeleton: std.json.Value, limits: receptor.Limits, mut meter: receptor.Meter) -> u64 fails { receptor.Fault } {
+    let found = receptor.jsonpath.parse(path, limits)?.find(skeleton, mut meter)?
+    if found.len() == 1 {
+        match presented {
+            .One(_) => if found[0].len() == 0 { return 0 },
+            .Many(_) => if found[0].len() == 1 && found[0][0] is .Index { at } { return at },
+        }
+    }
+    fail unsatisfied("Unable to extract presentation at path '$path'")
+}
+
+/// The position in a path that is exactly `prefix[n]`.
+priv fn position_in(path: view str, prefix: view str) -> Option<u64> {
+    if !path.starts_with(prefix) || !path.ends_with("]") || path.len() < prefix.len() + 2 { return .None }
+    let at = prefix.len() + 1
+    if path.byte(prefix.len()) != '[' || path.len() - at - 1 == 0 || path.len() - at - 1 > 9 { return .None }
+    let n: u64 = 0
+    for i in at..path.len() - 1 {
+        let b = path.byte(i)
+        if b < '0' || b > '9' { return .None }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    .Some(n)
+}
+
+priv fn wire_format(format: receptor.ClaimFormat) -> str {
+    match format {
+        .SdJwtDc => "vc+sd-jwt",
+        other => other.name(),
+    }
+}
+
+priv fn is_w3c_presentation(format: receptor.ClaimFormat) -> bool { format == .JwtVp || format == .LdpVp || format == .DiVp }
+
+/// Which credential of which presentation a descriptor points at.
+priv fn locate(d: Descriptor, presented: Presented, skeleton: std.json.Value, location: Location, limits: receptor.Limits, mut meter: receptor.Meter) -> (u64, u64) fails { receptor.Fault } {
+    let id: view str = d.id
+    if location == .Presentation {
+        let .Some(presentation) = presentation_at(presented, 0) else { fail unsatisfied("no presentation") }
+        if !(presented is .One(_)) || !is_w3c_presentation(presentation.format) {
+            fail unsatisfied("a submission inside of a presentation needs one W3C presentation")
+        }
+        let position = position_in(d.path, "$$.verifiableCredential")
+        if position is .None && presentation.format == .JwtVp { position = position_in(d.path, "$$.vp.verifiableCredential") }
+        let .Some(c) = position else { fail unsatisfied("Unable to extract credential for submission descriptor '$id'") }
+        if c >= presentation.credentials.len() { fail unsatisfied("Unable to extract credential for submission descriptor '$id'") }
+        return (0, c)
+    }
+    let p = presentation_of(d.path, presented, skeleton, limits, mut meter)?
+    let .Some(presentation) = presentation_at(presented, p) else { fail unsatisfied("Unable to extract presentation for submission descriptor '$id'") }
+    let format = presentation.format
+    // The library reads a Data Integrity presentation as `ldp_vp`, and names it `di_vp` itself.
+    let is_data_integrity_pair = (format == .LdpVp || format == .DiVp) && (d.format == "ldp_vp" || d.format == "di_vp")
+    if d.format != wire_format(format) && !is_data_integrity_pair {
+        fail unsatisfied("The presentation of submission descriptor '$id' does not have its format")
+    }
+    if is_w3c_presentation(format) {
+        if d.path_nested.len() != 1 { fail unsatisfied("Submission descriptor '$id' needs one 'path_nested'") }
+        let nested: view NestedDescriptor = d.path_nested[0]
+        let prefix: view str = if format == .JwtVp { "$$.vp.verifiableCredential" } else { "$$.verifiableCredential" }
+        let .Some(c) = position_in(nested.path, prefix) else { fail unsatisfied("Unable to extract credential for submission descriptor '$id'") }
+        if c >= presentation.credentials.len() { fail unsatisfied("Unable to extract credential for submission descriptor '$id'") }
+        return (p, c)
+    }
+    if d.path_nested.len() > 0 { fail unsatisfied("Submission descriptor '$id' may not have 'path_nested'") }
+    if format == .MsoMdoc {
+        for c in 0..presentation.credentials.len() {
+            meter.spend(1)?
+            if presentation.credentials[c].types.len() > 0 && presentation.credentials[c].types[0] == d.id { return (p, c) }
+        }
+        fail unsatisfied("Unable to extract the mdoc document with doctype '$id'")
+    }
+    if format != .SdJwtDc || presentation.credentials.len() == 0 {
+        fail unsatisfied("Presentation format is not supported with DIF Presentation Exchange")
+    }
+    (p, 0)
+}
+
+/// Whether the descriptors that a submission answers meet a requirement, and if not, why.
+priv fn is_met(definition: Definition, r: SubmissionRequirement, given: Set<str>, mut meter: receptor.Meter) -> bool fails { receptor.Fault } {
+    let members: u64 = 0
+    let met: u64 = 0
+    if r.from is .Some(group) {
+        for d in definition.input_descriptors {
+            meter.spend(1)?
+            if !d.group.contains(group) { continue }
+            members += 1
+            if given.contains(d.id) { met += 1 }
+        }
+    } else {
+        for nested in r.from_nested {
+            members += 1
+            if is_met(definition, nested, given, mut meter)? { met += 1 }
+        }
+    }
+    if r.rule == .All { return met == members }
+    if r.count is .Some(n) && met != n { return false }
+    if r.min is .Some(n) && met < n { return false }
+    if r.max is .Some(n) && met > n { return false }
+    // As Credo's holder, which picks one when a rule sets no number.
+    !(r.count is .None && r.min is .None && met == 0)
+}
+
+/// Credo's `validatePresentation` and the extraction of what each descriptor was answered with: every
+/// entry must point at a credential that fits its input descriptor, and the entries must meet the
+/// definition. The caller has verified the presentations and their credentials.
+pub fn check_submission(definition: Definition, submission: Submission, presented: Presented, location: Location, limits: receptor.Limits) -> Vec<CheckedDescriptor> fails { receptor.Fault } {
+    submission.validate(limits)?
+    if submission.definition_id != definition.id { fail unsatisfied("the submission is for another presentation definition") }
+    let meter = receptor.Meter.new(limits.clone())
+    let count = presented_count(presented)
+    if count > limits.credentials { fail receptor.too_much("presentations") }
+    // Stands for the presentations, so that a path can select one of them and nothing else.
+    let skeleton: std.json.Value = if presented is .One(_) {
+        receptor.object_value([], [])
+    } else {
+        let items: Vec<std.json.Value> = []
+        for _ in 0..count { items.push(.Null) }
+        receptor.list_value(move items)
+    }
+    let given: Set<str> = Set.new()
+    let out: Vec<CheckedDescriptor> = []
+    for d in submission.descriptor_map {
+        meter.spend(1)?
+        let id: view str = d.id
+        let .Some(at) = descriptor_of(definition, d.id) else { fail unsatisfied("the definition has no input descriptor '$id'") }
+        let (p, c) = locate(d, presented, skeleton, location, limits, mut meter)?
+        let .Some(presentation) = presentation_at(presented, p) else { fail unsatisfied("no presentation for '$id'") }
+        let found = fit(definition, definition.input_descriptors[at], presentation.credentials[c], mut meter)?
+        if found.reason is .Some(reason) { fail unsatisfied("input descriptor '$id': $reason") }
+        given.insert(d.id.clone())
+        out.push(CheckedDescriptor { input_descriptor_id: d.id.clone(), presentation: p, credential: c })
+    }
+    if definition.submission_requirements.len() == 0 {
+        for d in definition.input_descriptors {
+            let id: view str = d.id
+            if !given.contains(d.id) { fail unsatisfied("the submission does not answer input descriptor '$id'") }
+        }
+    } else {
+        for i in 0..definition.submission_requirements.len() {
+            if !is_met(definition, definition.submission_requirements[i], given, mut meter)? {
+                fail unsatisfied("the submission does not meet submission requirement $i")
+            }
+        }
+    }
+    out
+}

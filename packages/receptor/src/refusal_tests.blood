@@ -1,0 +1,253 @@
+/// Answers that a verifier must refuse. The JSON here is written with single quotes.
+namespace receptor
+
+priv fn read(text: view str) -> std.json.Value fails { Fault } {
+    parse_json(text.to_owned().replace("'", "\""), Limits {})?
+}
+
+priv fn sd_jwt(claims: view str, vct: view str) -> Credential fails { Fault } {
+    let authorities: Vec<Authority> = []
+    authorities.push(Authority { kind: "aki", value: "K1" })
+    Credential { id: "c", format: .SdJwtDc, claims: read(claims)?, types: [vct.to_owned()], holder_bound: true, authorities: move authorities }
+}
+
+priv fn good() -> Credential fails { Fault } { sd_jwt("{'vct':'urn:t','iss':'https://issuer','name':'Ada','age':36}", "urn:t")? }
+
+// ---- DCQL ------------------------------------------------------------------------------------------
+
+priv const WANTED: str = "{'id':'a','format':'dc+sd-jwt','meta':{'vct_values':['urn:t']},'trusted_authorities':[{'type':'aki','values':['K1']}],'claims':[{'path':['name'],'values':['Ada']},{'path':['age']}]}"
+
+priv fn answer(query_id: str, move credentials: Vec<Credential>) -> dcql.PresentedCredentials {
+    dcql.PresentedCredentials { query_id: query_id.clone(), credentials: move credentials }
+}
+
+priv fn one(c: Credential) -> Vec<Credential> {
+    let out: Vec<Credential> = []
+    out.push(c.clone())
+    out
+}
+
+priv fn two(c: Credential) -> Vec<Credential> {
+    let out = one(c)
+    out.push(c.clone())
+    out
+}
+
+/// Whether `check_presentation` accepts the answers to a query with these credential queries.
+priv fn accepts(queries: str, answers: Vec<dcql.PresentedCredentials>) -> bool fails { Fault } {
+    let q = dcql.parse(read("{'credentials':[$queries]}")?, Limits {})?
+    (try dcql.check_presentation(q, answers.view_of(), Limits {})).is_ok()
+}
+
+priv fn accepts_one(queries: str, id: str, c: Credential) -> bool fails { Fault } {
+    let answers: Vec<dcql.PresentedCredentials> = []
+    answers.push(answer(id.clone(), one(c)))
+    accepts(queries, answers)?
+}
+
+test "a presentation that has what was asked is accepted" {
+    assert accepts_one(WANTED.clone(), "a", good()?)?
+}
+
+test "a presentation without a required claim or with another value is refused" {
+    let without_age = sd_jwt("{'vct':'urn:t','name':'Ada'}", "urn:t")?
+    assert !accepts_one(WANTED.clone(), "a", without_age)?
+    let without_name = sd_jwt("{'vct':'urn:t','age':36}", "urn:t")?
+    assert !accepts_one(WANTED.clone(), "a", without_name)?
+    let other = sd_jwt("{'vct':'urn:t','name':'Eve','age':36}", "urn:t")?
+    assert !accepts_one(WANTED.clone(), "a", other)?
+    let not_text = sd_jwt("{'vct':'urn:t','name':['Ada'],'age':36}", "urn:t")?
+    assert !accepts_one(WANTED.clone(), "a", not_text)?
+}
+
+test "a presentation of another format, type or authority is refused" {
+    let other_type = sd_jwt("{'vct':'urn:other','name':'Ada','age':36}", "urn:other")?
+    assert !accepts_one(WANTED.clone(), "a", other_type)?
+
+    let c = good()?
+    let as_mdoc = Credential { id: "c", format: .MsoMdoc, claims: c.claims.clone(), types: ["urn:t"], holder_bound: true, authorities: c.authorities.clone() }
+    assert !accepts_one(WANTED.clone(), "a", as_mdoc)?
+    let as_w3c = Credential { id: "c", format: .LdpVc, claims: c.claims.clone(), types: ["urn:t"], holder_bound: true, authorities: c.authorities.clone() }
+    assert !accepts_one(WANTED.clone(), "a", as_w3c)?
+
+    let no_authority = Credential { id: "c", format: .SdJwtDc, claims: c.claims.clone(), types: ["urn:t"], holder_bound: true }
+    assert !accepts_one(WANTED.clone(), "a", no_authority)?
+    for wrong in [("aki", "K2"), ("etsi_tl", "K1")] {
+        let authorities: Vec<Authority> = []
+        authorities.push(Authority { kind: wrong.0.clone(), value: wrong.1.clone() })
+        let issued_elsewhere = Credential { id: "c", format: .SdJwtDc, claims: c.claims.clone(), types: ["urn:t"], holder_bound: true, authorities: move authorities }
+        assert !accepts_one(WANTED.clone(), "a", issued_elsewhere)?
+    }
+}
+
+test "several answers need multiple, and only the queries that were asked can be answered" {
+    let c = good()?
+    let answers: Vec<dcql.PresentedCredentials> = []
+    answers.push(answer("a", two(c)))
+    assert !accepts(WANTED.clone(), answers)?
+
+    let listed_twice: Vec<dcql.PresentedCredentials> = []
+    listed_twice.push(answer("a", one(c)))
+    listed_twice.push(answer("a", one(c)))
+    assert !accepts(WANTED.clone(), listed_twice)?
+
+    let extra: Vec<dcql.PresentedCredentials> = []
+    extra.push(answer("a", one(c)))
+    extra.push(answer("b", one(c)))
+    assert !accepts(WANTED.clone(), extra)?
+
+    assert !accepts(WANTED.clone(), [])?
+    let empty: Vec<dcql.PresentedCredentials> = []
+    empty.push(answer("a", []))
+    assert !accepts(WANTED.clone(), empty)?
+}
+
+test "one bad credential among several refuses the answer" {
+    let queries = "{'id':'a','format':'dc+sd-jwt','meta':{'vct_values':['urn:t']},'multiple':true,'claims':[{'path':['name']}]}"
+    let credentials = two(good()?)
+    credentials.push(sd_jwt("{'vct':'urn:t'}", "urn:t")?)
+    let answers: Vec<dcql.PresentedCredentials> = []
+    answers.push(answer("a", move credentials))
+    assert !accepts(queries, answers)?
+}
+
+test "a required query without an answer refuses the presentation" {
+    let second = "{'id':'b','format':'dc+sd-jwt','meta':{'vct_values':['urn:t']}}"
+    assert !accepts_one("$WANTED,$second", "a", good()?)?
+}
+
+/// As Credo after 0.7.5: only a credential bound to a key or to its subject counts as holder-bound.
+test "a credential that is bound to no holder is refused unless the query allows it" {
+    let c = good()?
+    let unbound = Credential { id: "c", format: .SdJwtDc, claims: c.claims.clone(), types: ["urn:t"], authorities: c.authorities.clone() }
+    assert !accepts_one(WANTED.clone(), "a", unbound.clone())?
+    let allows = "{'id':'a','format':'dc+sd-jwt','meta':{'vct_values':['urn:t']},'require_cryptographic_holder_binding':false}"
+    assert accepts_one(allows, "a", unbound)?
+
+    let w3c = "{'id':'a','format':'jwt_vc_json','meta':{'type_values':[['T']]}}"
+    let subjectless = Credential { id: "c", format: .JwtVc, claims: read("{'credentialSubject':{}}")?, types: ["T"] }
+    assert !accepts_one(w3c, "a", subjectless)?
+}
+
+// ---- Presentation Exchange -------------------------------------------------------------------------
+
+priv const NAME: str = "{'id':'name','format':{'vc+sd-jwt':{}},'constraints':{'fields':[{'path':['$$.name'],'filter':{'type':'string','const':'Ada'}},{'path':['$$.iss'],'filter':{'type':'string','const':'https://issuer'}}]}}"
+priv const ADULT: str = "{'id':'adult','constraints':{'fields':[{'path':['$$.age'],'filter':{'type':'integer','minimum':18}}]}}"
+
+priv fn presented_one(format: ClaimFormat, c: Credential) -> pex.Presented {
+    .One(pex.Presentation { format, credentials: one(c) })
+}
+
+priv fn presented_many(format: ClaimFormat, first: Credential, second: Credential) -> pex.Presented {
+    let all: Vec<pex.Presentation> = []
+    all.push(pex.Presentation { format, credentials: one(first) })
+    all.push(pex.Presentation { format, credentials: one(second) })
+    .Many(move all)
+}
+
+priv fn entry(id: view str, format: view str, path: view str) -> str { "{'id':'$id','format':'$format','path':'$path'}" }
+
+/// Whether `check_submission` accepts these entries for a definition with these descriptors.
+priv fn takes(descriptors: view str, entries: view str, presented: pex.Presented) -> bool fails { Fault } {
+    let d = pex.parse(read("{'id':'d','input_descriptors':[$descriptors]}")?, Limits {})?
+    let submission = read("{'id':'s','definition_id':'d','descriptor_map':[$entries]}")?
+    let parsed = try pex.parse_submission(submission, Limits {})
+    let .Ok(s) = move parsed else { return false }
+    (try pex.check_submission(d, s, presented, .External, Limits {})).is_ok()
+}
+
+test "a submission that answers what was asked is accepted" {
+    let entries = "${entry("name", "vc+sd-jwt", "$$")},${entry("adult", "vc+sd-jwt", "$$")}"
+    assert takes("$NAME,$ADULT", entries, presented_one(.SdJwtDc, good()?))?
+}
+
+test "a submission with a missing claim, another value or another issuer is refused" {
+    let name = entry("name", "vc+sd-jwt", "$$")
+    for claims in [
+        "{'iss':'https://issuer'}", "{'name':'Eve','iss':'https://issuer'}", "{'name':'Ada'}",
+        "{'name':'Ada','iss':'https://elsewhere'}", "{'name':1,'iss':'https://issuer'}",
+    ] {
+        assert !takes(NAME.clone(), name, presented_one(.SdJwtDc, sd_jwt(claims, "urn:t")?))?
+    }
+}
+
+test "a submission with another format than the descriptor allows is refused" {
+    let mdoc = Credential { id: "c", format: .MsoMdoc, claims: good()?.claims.clone(), types: ["name"] }
+    assert !takes(NAME.clone(), entry("name", "mso_mdoc", "$$"), presented_one(.MsoMdoc, mdoc))?
+    // The entry names a format that the presentation doesn't have.
+    assert !takes(NAME.clone(), entry("name", "jwt_vp", "$$"), presented_one(.SdJwtDc, good()?))?
+}
+
+test "a submission must answer each descriptor, and none that was not asked" {
+    let name = entry("name", "vc+sd-jwt", "$$")
+    assert !takes("$NAME,$ADULT", name.clone(), presented_one(.SdJwtDc, good()?))?
+    let extra = "$name,${entry("other", "vc+sd-jwt", "$$")}"
+    assert !takes(NAME.clone(), extra, presented_one(.SdJwtDc, good()?))?
+}
+
+test "two descriptors can't share a credential that satisfies only one" {
+    let child = sd_jwt("{'vct':'urn:t','iss':'https://issuer','name':'Ada','age':12}", "urn:t")?
+    let grown = sd_jwt("{'vct':'urn:t','age':40}", "urn:t")?
+    let both = "${entry("name", "vc+sd-jwt", "$$[0]")},${entry("adult", "vc+sd-jwt", "$$[0]")}"
+    assert !takes("$NAME,$ADULT", both, presented_many(.SdJwtDc, child.clone(), grown.clone()))?
+    let each = "${entry("name", "vc+sd-jwt", "$$[0]")},${entry("adult", "vc+sd-jwt", "$$[1]")}"
+    assert takes("$NAME,$ADULT", each, presented_many(.SdJwtDc, child, grown))?
+}
+
+/// As Credo after 0.7.5: a `path` must lead to a presentation, not to something inside of one.
+test "a path that does not lead to one of the presentations is refused" {
+    let c = good()?
+    for path in ["$$.name", "$$[0]", "$$..*", "$$.vp", "$$.verifiableCredential[0]"] {
+        assert !takes(NAME.clone(), entry("name", "vc+sd-jwt", path), presented_one(.SdJwtDc, c))?
+    }
+    for path in ["$$", "$$[2]", "$$[0].name", "$$[*]", "$$[0,1]", "$$..*"] {
+        assert !takes(NAME.clone(), entry("name", "vc+sd-jwt", path), presented_many(.SdJwtDc, c, c))?
+    }
+}
+
+priv const WEB_NAME: str = "{'id':'name','constraints':{'fields':[{'path':['$$.credentialSubject.name','$$.vc.credentialSubject.name'],'filter':{'type':'string','const':'Ada'}}]}}"
+
+priv fn web_credential(format: ClaimFormat, name: str) -> Credential fails { Fault } {
+    Credential { id: "w", format, claims: read("{'credentialSubject':{'name':'$name'}}")? }
+}
+
+priv fn web_entry(format: view str, inner: view str, nested: view str) -> str {
+    "{'id':'name','format':'$format','path':'$$','path_nested':{'id':'name','format':'$inner','path':'$nested'}}"
+}
+
+/// As Credo after 0.7.5: `path_nested` is exactly an index into the credentials of the presentation.
+test "a nested path that has another form than its format's is refused" {
+    for (outer, inner, format, held, exact, other) in [
+        ("jwt_vp", "jwt_vc", ClaimFormat.JwtVp, ClaimFormat.JwtVc, "$$.vp.verifiableCredential[0]", "$$.verifiableCredential[0]"),
+        ("ldp_vp", "ldp_vc", ClaimFormat.LdpVp, ClaimFormat.LdpVc, "$$.verifiableCredential[0]", "$$.vp.verifiableCredential[0]"),
+    ] {
+        let credential = web_credential(held, "Ada")?
+        assert takes(WEB_NAME.clone(), web_entry(outer, inner, exact), presented_one(format, credential))?
+        for nested in [
+            other.clone(), "$$", "$$.verifiableCredential", "$$..verifiableCredential[0]", "$$.vp.verifiableCredential[1]",
+            "$$.verifiableCredential[1]", "$$.verifiableCredential[*]", "$$.verifiableCredential.0", "$$.verifiableCredential[0].credentialSubject",
+            "$$.verifiableCredential[-1]", "$$.verifiableCredential[99999999999999999999]",
+        ] {
+            assert !takes(WEB_NAME.clone(), web_entry(outer, inner, nested), presented_one(format, credential))?
+        }
+        assert !takes(WEB_NAME.clone(), entry("name", outer, "$$"), presented_one(format, credential))?
+        assert !takes(WEB_NAME.clone(), web_entry(outer, inner, exact), presented_one(format, web_credential(held, "Eve")?))?
+    }
+}
+
+test "submission requirements refuse too few and too many answers" {
+    let definition = pex.parse(read("""
+        {'id':'d','submission_requirements':[{'rule':'pick','count':1,'from':'g'}],'input_descriptors':[
+        {'id':'a','group':['g'],'constraints':{}},{'id':'b','group':['g'],'constraints':{}}]}
+        """)?, Limits {})?
+    for (entries, is_accepted) in [
+        (entry("a", "vc+sd-jwt", "$$"), true),
+        ("${entry("a", "vc+sd-jwt", "$$")},${entry("b", "vc+sd-jwt", "$$")}", false),
+    ] {
+        let s = pex.parse_submission(read("{'id':'s','definition_id':'d','descriptor_map':[$entries]}")?, Limits {})?
+        let outcome = try pex.check_submission(definition, s, presented_one(.SdJwtDc, good()?), .External, Limits {})
+        assert outcome.is_ok() == is_accepted
+    }
+    let other = pex.parse_submission(read("{'id':'s','definition_id':'other','descriptor_map':[{'id':'a','format':'vc+sd-jwt','path':'$$'}]}")?, Limits {})?
+    assert (try pex.check_submission(definition, other, presented_one(.SdJwtDc, good()?), .External, Limits {})).is_err()
+}

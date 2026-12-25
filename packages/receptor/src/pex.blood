@@ -1,0 +1,491 @@
+/// Which credentials fit a presentation definition, in the shape of Credo's `DifPexCredentialsForRequest`,
+/// with the checks of `@animo-id/pex` in its order.
+namespace receptor.pex
+
+/// Signature suites whose credentials can leave claims out.
+priv const SELECTIVE_SUITES: [str; 3] = ["BbsBlsSignatureProof2020", "DataIntegrityProof.anoncredsvc-2023", "DataIntegrityProof.anoncreds-2023"]
+
+/// The name that the library has for a format. `.None` for one that Presentation Exchange does not offer
+/// in Credo.
+priv fn library_format(format: receptor.ClaimFormat) -> Option<str> {
+    match format {
+        .JwtVc => .Some("jwt_vc"),
+        .LdpVc => .Some("ldp_vc"),
+        .SdJwtDc => .Some("vc+sd-jwt"),
+        .MsoMdoc => .Some("mso_mdoc"),
+        _ => .None,
+    }
+}
+
+priv fn is_w3c(format: receptor.ClaimFormat) -> bool { format == .JwtVc || format == .LdpVc }
+
+/// Version 1 matches `schema.uri` against what names the type of a credential.
+priv fn has_schema_uri(wanted: Vec<SchemaUri>, c: receptor.Credential, mut meter: receptor.Meter) -> bool fails { receptor.Fault } {
+    let uris: Vec<str> = []
+    if is_w3c(c.format) {
+        if c.claims.get_view("@context") is .Some(context) { collect(context, mut uris, mut meter)? }
+        if c.claims.get_view("credentialSchema") is .Some(schema) {
+            if schema.is_array() {
+                for i in 0..schema.len() {
+                    let .Some(entry) = schema.at_view(i) else { break }
+                    if entry.get_view("id") is .Some(id) { collect(id, mut uris, mut meter)? }
+                }
+            } else if schema.get_view("id") is .Some(id) {
+                collect(id, mut uris, mut meter)?
+            }
+        }
+        if c.claims.get_view("type") is .Some(types) { collect(types, mut uris, mut meter)? }
+    } else if c.format == .SdJwtDc {
+        if c.claims.get_view("vct") is .Some(vct) { collect(vct, mut uris, mut meter)? }
+    }
+    let known: Set<str> = Set.new()
+    for uri in uris { known.insert(uri.clone()) }
+    for entry in wanted {
+        meter.spend(1)?
+        if known.contains(entry.uri) { return true }
+    }
+    false
+}
+
+priv fn collect(value: std.json.Value, mut out: Vec<str>, mut meter: receptor.Meter) fails { receptor.Fault } {
+    meter.spend(1 + value.len())?
+    for text in receptor.strings_of(value) { out.push(text.clone()) }
+}
+
+/// What a descriptor makes of a credential.
+struct Fit {
+    /// Why it does not fit, and `.None` when it does.
+    reason: Option<str>,
+    /// The first claim that the path of each field selects, which an SD-JWT discloses.
+    matched: Vec<Vec<receptor.Step>>,
+}
+
+priv fn refused(move reason: str) -> Fit { Fit { reason: .Some(move reason), matched: [] } }
+
+/// What the paths of fields read: the payload of a JWT, the claims of the others.
+priv fn document_of(c: receptor.Credential) -> view std.json.Value {
+    if c.format == .JwtVc && c.jwt_payload is .Some(payload) { return payload }
+    c.claims
+}
+
+/// The claims that the first path of a field with a result selects.
+priv fn nodes_of(field: Field, document: std.json.Value, mut meter: receptor.Meter) -> Vec<Vec<receptor.Step>> fails { receptor.Fault } {
+    for entry in field.paths {
+        let found = entry.path.find(document, mut meter)?
+        if found.len() > 0 { return found }
+    }
+    []
+}
+
+/// The checks of one input descriptor on one credential, without `limit_disclosure`.
+fn fit(definition: Definition, d: InputDescriptor, c: receptor.Credential, mut meter: receptor.Meter) -> Fit fails { receptor.Fault } {
+    meter.spend(1)?
+    let .Some(format) = library_format(c.format) else { return refused("this format is not used with Presentation Exchange") }
+    if definition.version == .V1 && !has_schema_uri(d.schema, c, mut meter)? { return refused("no schema uri of the input descriptor matches") }
+    if d.format is .Some(allowed) && allowed.get_view(format) is .None { return refused("the input descriptor does not allow the format $format") }
+    let fields: view Vec<Field> = if d.constraints is .Some(constraints) { constraints.fields } else { return Fit { reason: .None, matched: [] } }
+    if c.format == .MsoMdoc {
+        // ISO 18013-7: the descriptor is named by the doctype, and its fields only name elements.
+        if !(c.types.len() > 0 && c.types[0] == d.id) { return refused("the doctype is not the input descriptor id") }
+        for i in 0..fields.len() {
+            if fields[i].filter.is_some() { return refused("a field of an mdoc may not have a filter") }
+            if fields[i].intent_to_retain.is_none() { return refused("a field of an mdoc needs intent_to_retain") }
+        }
+    }
+    let document: view std.json.Value = document_of(c)
+    let matched: Vec<Vec<receptor.Step>> = []
+    for i in 0..fields.len() {
+        let field: view Field = fields[i]
+        let nodes = nodes_of(field, document, mut meter)?
+        let is_met = false
+        for node in nodes {
+            let .Some(value) = meter.value_at(document, node)? else { continue }
+            // As the library, which compiles a filter when it first applies it.
+            if field.problem is .Some(problem) { fail problem.clone() }
+            let passes = if field.schema is .Some(schema) { schema.accepts_field(value, mut meter)? } else { true }
+            // A credential may answer a predicate with `true` in place of the value.
+            if passes || (field.predicate.is_some() && value.as_bool() == .Some(true)) { is_met = true; break }
+        }
+        if !is_met {
+            if nodes.len() > 0 { return refused("the claim of field $i does not pass its filter") }
+            if !field.optional { return refused("no claim at the paths of field $i") }
+        } else if field.predicate.is_some() && !is_range(field) {
+            return refused("only a number or integer filter with a bound can be a predicate")
+        }
+        if nodes.len() > 0 { matched.push(nodes[0].clone()) }
+    }
+    if d.constraints is .Some(constraints) && constraints.subject_is_issuer == .Some(.Required) {
+        meter.spend(1 + subject_ids(c).len())?
+        if !is_self_issued(c) { return refused("the subject is not the issuer") }
+    }
+    Fit { reason: .None, matched: move matched }
+}
+
+priv fn is_range(field: Field) -> bool {
+    let .Some(filter) = field.filter else { return false }
+    let kind = if filter.get_view("type") is .Some(given) { given.as_str() ?? "" } else { "" }
+    (kind == "number" || kind == "integer") && (filter.get_view("minimum") is .Some(_) || filter.get_view("maximum") is .Some(_)
+        || filter.get_view("exclusiveMinimum") is .Some(_) || filter.get_view("exclusiveMaximum") is .Some(_))
+}
+
+/// Every subject id is the issuer, as the library reads it, so a credential without subject ids passes.
+priv fn is_self_issued(c: receptor.Credential) -> bool {
+    let issuer: Option<str> = if c.format == .SdJwtDc {
+        if c.claims.get_view("iss") is .Some(value) { value.as_str() } else { .None }
+    } else if c.claims.get_view("issuer") is .Some(value) {
+        if value.is_str() { value.as_str() } else if value.get_view("id") is .Some(id) { id.as_str() } else { .None }
+    } else {
+        .None
+    }
+    if c.format == .MsoMdoc { return false }
+    for subject in subject_ids(c) {
+        if !(issuer is .Some(name) && name == subject) { return false }
+    }
+    true
+}
+
+fn subject_ids(c: receptor.Credential) -> Vec<str> {
+    let out: Vec<str> = []
+    if c.format == .SdJwtDc {
+        if c.claims.get_view("sub") is .Some(value) && value.as_str() is .Some(id) { out.push(id) }
+        return out
+    }
+    let .Some(subject) = c.claims.get_view("credentialSubject") else { return out }
+    if subject.is_array() {
+        for i in 0..subject.len() {
+            let .Some(entry) = subject.at_view(i) else { break }
+            if entry.get_view("id") is .Some(value) && value.as_str() is .Some(id) && id.len() > 0 { out.push(id) }
+        }
+    } else if subject.get_view("id") is .Some(value) && value.as_str() is .Some(id) && id.len() > 0 {
+        out.push(id)
+    }
+    out
+}
+
+priv fn requires_limit(d: InputDescriptor) -> bool {
+    if d.constraints is .Some(constraints) { constraints.limit_disclosure == .Some(.Required) } else { false }
+}
+
+/// A credential that must disclose less than it holds, and can't, fits no descriptor that requires it.
+priv fn drop_unlimitable(definition: Definition, c: receptor.Credential, mut fits: Vec<bool>) {
+    if c.format == .SdJwtDc || c.format == .MsoMdoc { return }
+    let has_one_proof = c.format == .LdpVc && c.proof_types.len() == 1
+    if has_one_proof {
+        for suite in SELECTIVE_SUITES { if c.proof_types[0] == suite { return } }
+    }
+    let is_required = false
+    for i in 0..fits.len() {
+        if fits[i] && requires_limit(definition.input_descriptors[i]) { is_required = true }
+    }
+    if !is_required { return }
+    // Without a proof of its own, as with a JWT VC, or with several, the library drops the credential altogether.
+    for i in 0..fits.len() {
+        if !has_one_proof || requires_limit(definition.input_descriptors[i]) { fits[i] = false }
+    }
+}
+
+/// One credential that fits an input descriptor.
+pub struct EntryCredential {
+    pub claim_format: receptor.ClaimFormat,
+    pub record: str,
+    /// Its place among the credentials that were given.
+    pub input_credential_index: u64,
+    /// SD-JWT VC: the claims as the verifier receives them. mdoc: the namespaces and elements to
+    /// disclose. `.None` for W3C credentials.
+    pub disclosed_payload: Option<std.json.Value>,
+}
+
+pub struct SubmissionEntry {
+    pub input_descriptor_id: str,
+    pub name: Option<str>,
+    pub purpose: Option<str>,
+    /// Empty when no credential fits.
+    pub verifiable_credentials: Vec<EntryCredential>,
+}
+
+pub struct Requirement {
+    pub is_requirement_satisfied: bool,
+    pub name: Option<str>,
+    pub purpose: Option<str>,
+    pub submission_entry: Vec<SubmissionEntry>,
+    /// How many entries are needed.
+    pub needs_count: u64,
+    pub rule: Rule,
+}
+
+pub struct CredentialsForRequest {
+    pub are_requirements_satisfied: bool,
+    pub requirements: Vec<Requirement>,
+    pub name: Option<str>,
+    pub purpose: Option<str>,
+}
+
+/// What each credential and descriptor make of each other.
+priv struct Matches {
+    /// For each descriptor the places of the credentials that fit it.
+    vcs: Vec<Vec<u64>>,
+    /// For each credential what it discloses, if it is an SD-JWT VC that fits something.
+    disclosed: Vec<Option<std.json.Value>>,
+}
+
+priv fn matches_of(definition: Definition, credentials: [receptor.Credential], mut meter: receptor.Meter) -> Matches fails { receptor.Fault } {
+    let out = Matches { vcs: [], disclosed: [] }
+    for _ in definition.input_descriptors { out.vcs.push([]) }
+    for c in 0..credentials.len() {
+        let fits: Vec<bool> = []
+        let matched: Vec<Vec<Vec<receptor.Step>>> = []
+        for d in definition.input_descriptors {
+            let found = fit(definition, d, credentials[c], mut meter)?
+            fits.push(found.reason.is_none())
+            let Fit { matched: paths, .. } = move found
+            matched.push(move paths)
+        }
+        drop_unlimitable(definition, credentials[c], mut fits)
+        let is_used = false
+        let wanted: Vec<Vec<receptor.Step>> = []
+        for d in 0..fits.len() {
+            if !fits[d] { continue }
+            is_used = true
+            out.vcs[d].push(c)
+            for path in matched[d] { wanted.push(path.clone()) }
+        }
+        let disclosed: Option<std.json.Value> = .None
+        if is_used && credentials[c].format == .SdJwtDc {
+            let disclosure = receptor.disclose(credentials[c].claims, credentials[c].selective, wanted, mut meter)?
+            let receptor.Disclosure { claims, .. } = move disclosure
+            disclosed = .Some(move claims)
+        }
+        out.disclosed.push(move disclosed)
+    }
+    out
+}
+
+/// Whether the library finds a submission requirement unmet, which counts nested rules too.
+priv fn is_unmet(definition: Definition, r: SubmissionRequirement, vcs: Vec<Vec<u64>>, mut meter: receptor.Meter) -> bool fails { receptor.Fault } {
+    let members: u64 = 0
+    let met: u64 = 0
+    if r.from is .Some(group) {
+        for d in 0..definition.input_descriptors.len() {
+            meter.spend(1)?
+            if !definition.input_descriptors[d].group.contains(group) { continue }
+            members += 1
+            if vcs[d].len() > 0 { met += 1 }
+        }
+    } else {
+        for nested in r.from_nested {
+            members += 1
+            if !is_unmet(definition, nested, vcs, mut meter)? { met += 1 }
+        }
+    }
+    if r.rule == .All { return met < members }
+    (if r.min is .Some(n) { met < n } else { false }) || (if r.count is .Some(n) { met < n } else { false })
+}
+
+priv fn entry_of(d: InputDescriptor, found: Vec<u64>, credentials: [receptor.Credential], disclosed: Vec<Option<std.json.Value>>, mut meter: receptor.Meter) -> SubmissionEntry fails { receptor.Fault } {
+    let list: Vec<EntryCredential> = []
+    for c in found {
+        meter.spend(16)?
+        let payload: Option<std.json.Value> = if disclosed[c] is .Some(claims) { .Some(meter.duplicate(claims)?) } else { .None }
+        list.push(EntryCredential {
+            claim_format: credentials[c].format,
+            record: credentials[c].id.clone(),
+            input_credential_index: c,
+            disclosed_payload: move payload,
+        })
+    }
+    SubmissionEntry { input_descriptor_id: d.id.clone(), name: d.name.clone(), purpose: d.purpose.clone(), verifiable_credentials: move list }
+}
+
+priv fn requirement_of(definition: Definition, r: SubmissionRequirement, credentials: [receptor.Credential], matches: Matches, mut meter: receptor.Meter) -> Requirement fails { receptor.Fault } {
+    let .Some(group) = r.from else {
+        fail receptor.unsupported("Presentation definition contains requirement using 'from_nested', which is not supported yet.")
+    }
+    let met: Vec<SubmissionEntry> = []
+    let unmet: Vec<SubmissionEntry> = []
+    let entries: Vec<SubmissionEntry> = []
+    for d in 0..definition.input_descriptors.len() {
+        meter.spend(1)?
+        if !definition.input_descriptors[d].group.contains(group) { continue }
+        let entry = entry_of(definition.input_descriptors[d], matches.vcs[d], credentials, matches.disclosed, mut meter)?
+        if r.rule == .All {
+            entries.push(move entry)
+        } else if entry.verifiable_credentials.len() > 0 {
+            met.push(move entry)
+        } else {
+            unmet.push(move entry)
+        }
+    }
+    let needs: u64 = 0
+    let is_satisfied = true
+    if r.rule == .All {
+        needs = entries.len()
+        for entry in entries { if entry.verifiable_credentials.len() == 0 { is_satisfied = false } }
+    } else {
+        needs = r.count ?? r.min ?? 1
+        is_satisfied = met.len() >= needs
+        // What is missing is listed only when the requirement is not met.
+        if !is_satisfied { for entry in move unmet { met.push(move entry) } }
+        entries = move met
+    }
+    Requirement {
+        is_requirement_satisfied: is_satisfied,
+        name: r.name.clone(),
+        purpose: r.purpose.clone(),
+        submission_entry: move entries,
+        needs_count: needs,
+        rule: r.rule,
+    }
+}
+
+/// Matches the credentials of a holder against a definition, as Credo's `getCredentialsForRequest`.
+pub fn match_credentials(definition: Definition, credentials: [receptor.Credential], limits: receptor.Limits) -> CredentialsForRequest fails { receptor.Fault } {
+    if credentials.len() > limits.credentials { fail receptor.too_much("credentials") }
+    let meter = receptor.Meter.new(limits.clone())
+    let matches = matches_of(definition, credentials, mut meter)?
+    let requirements: Vec<Requirement> = []
+    // The library's own verdict, which the requirements don't replace.
+    let is_refused = definition.input_descriptors.len() == 0
+    if definition.submission_requirements.len() == 0 {
+        for d in 0..definition.input_descriptors.len() {
+            let entry = entry_of(definition.input_descriptors[d], matches.vcs[d], credentials, matches.disclosed, mut meter)?
+            let is_satisfied = entry.verifiable_credentials.len() > 0
+            if !is_satisfied { is_refused = true }
+            let entries: Vec<SubmissionEntry> = []
+            entries.push(move entry)
+            requirements.push(Requirement {
+                is_requirement_satisfied: is_satisfied,
+                name: .None,
+                purpose: .None,
+                submission_entry: move entries,
+                needs_count: 1,
+                rule: .Pick,
+            })
+        }
+    } else {
+        for r in definition.submission_requirements {
+            if is_unmet(definition, r, matches.vcs, mut meter)? { is_refused = true }
+            let found = requirement_of(definition, r, credentials, matches, mut meter)?
+            // A rule that needs nothing discloses nothing.
+            if found.needs_count > 0 { requirements.push(move found) }
+        }
+    }
+    if requirements.len() == 0 {
+        fail receptor.invalid("Presentation Definition does not require any credentials. Optional credentials are not included in the presentation submission.", definition.id)
+    }
+    limit_mdocs(definition, credentials, mut requirements, mut meter)?
+    let are_satisfied = !is_refused
+    for r in requirements { if !r.is_requirement_satisfied { are_satisfied = false } }
+    CredentialsForRequest {
+        are_requirements_satisfied: are_satisfied,
+        requirements: move requirements,
+        name: definition.name.clone(),
+        purpose: definition.purpose.clone(),
+    }
+}
+
+/// An mdoc discloses the elements that the fields of all descriptors that it is listed under name.
+priv fn limit_mdocs(definition: Definition, credentials: [receptor.Credential], mut requirements: Vec<Requirement>, mut meter: receptor.Meter) fails { receptor.Fault } {
+    // Which descriptors each mdoc is listed under, by its place.
+    let listed: std.BTreeMap<u64, Set<str>> = std.BTreeMap.new()
+    for r in requirements {
+        for entry in r.submission_entry {
+            for found in entry.verifiable_credentials {
+                if found.claim_format != .MsoMdoc { continue }
+                meter.spend(1)?
+                let ids: Set<str> = std.BTreeMap.remove(mut listed, found.input_credential_index) ?? Set.new()
+                ids.insert(entry.input_descriptor_id.clone())
+                listed.insert(found.input_credential_index, move ids)
+            }
+        }
+    }
+    let payloads: std.BTreeMap<u64, std.json.Value> = std.BTreeMap.new()
+    while std.BTreeMap.pop_first(mut listed) is .Some(entry) {
+        let (at, ids) = move entry
+        let paths: Vec<Vec<receptor.Step>> = []
+        for d in definition.input_descriptors {
+            if !ids.contains(d.id) { continue }
+            let .Some(constraints) = d.constraints else { continue }
+            for field in constraints.fields {
+                let nodes = nodes_of(field, credentials[at].claims, mut meter)?
+                if nodes.len() > 0 && nodes[0].len() >= 2 { paths.push(nodes[0].slice(0, 2)) }
+            }
+        }
+        payloads.insert(at, elements_of(credentials[at].claims, paths, mut meter)?)
+    }
+    for r in 0..requirements.len() {
+        for e in 0..requirements[r].submission_entry.len() {
+            for v in 0..requirements[r].submission_entry[e].verifiable_credentials.len() {
+                let at = requirements[r].submission_entry[e].verifiable_credentials[v].input_credential_index
+                let .Some(payload) = std.BTreeMap.get_view(payloads, at) else { continue }
+                requirements[r].submission_entry[e].verifiable_credentials[v].disclosed_payload = .Some(meter.duplicate(payload)?)
+            }
+        }
+    }
+}
+
+/// The namespaces with only the elements that the paths name.
+priv fn elements_of(claims: std.json.Value, paths: Vec<Vec<receptor.Step>>, mut meter: receptor.Meter) -> std.json.Value fails { receptor.Fault } {
+    let .Object { keys: spaces, values: elements } = claims else { return receptor.object_value([], []) }
+    let names: Vec<str> = []
+    let kept: Vec<std.json.Value> = []
+    for s in 0..std.num.min(spaces.len(), elements.len()) {
+        let .Object { keys, values } = elements[s] else { continue }
+        let element_names: Vec<str> = []
+        let element_values: Vec<std.json.Value> = []
+        for i in 0..std.num.min(keys.len(), values.len()) {
+            meter.spend(paths.len())?
+            let is_named = false
+            for path in paths {
+                if path.len() == 2 && path[0] is .Key { name: space } && path[1] is .Key { name } {
+                    if space == spaces[s] && name == keys[i] { is_named = true; break }
+                }
+            }
+            if !is_named { continue }
+            element_names.push(keys[i].clone())
+            element_values.push(meter.duplicate(values[i])?)
+        }
+        if element_names.len() == 0 { continue }
+        names.push(spaces[s].clone())
+        kept.push(receptor.object_value(move element_names, move element_values))
+    }
+    receptor.object_value(move names, move kept)
+}
+
+/// The credentials that are to be presented for one input descriptor.
+pub struct Selection {
+    pub input_descriptor_id: str,
+    pub credentials: Vec<EntryCredential>,
+}
+
+/// Credo's default selection: of each requirement the first `needs_count` entries, each with its first
+/// credential.
+pub fn select_credentials(request: CredentialsForRequest) -> Vec<Selection> fails { receptor.Fault } {
+    if !request.are_requirements_satisfied {
+        fail .Unsatisfied { why: "Could not find the required credentials for the presentation submission" }
+    }
+    let out: Vec<Selection> = []
+    let places: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for r in request.requirements {
+        for e in 0..std.num.min(r.needs_count, r.submission_entry.len()) {
+            let id: str = r.submission_entry[e].input_descriptor_id.clone()
+            if r.submission_entry[e].verifiable_credentials.len() == 0 { continue }
+            let first: view EntryCredential = r.submission_entry[e].verifiable_credentials[0]
+            let payload: Option<std.json.Value> = first.disclosed_payload.clone()
+            let chosen = EntryCredential {
+                claim_format: first.claim_format,
+                record: first.record.clone(),
+                input_credential_index: first.input_credential_index,
+                disclosed_payload: move payload,
+            }
+            if std.BTreeMap.get_cloned(places, id) is .Some(at) {
+                out[at].credentials.push(move chosen)
+                continue
+            }
+            places.insert(id.clone(), out.len())
+            let list: Vec<EntryCredential> = []
+            list.push(move chosen)
+            out.push(Selection { input_descriptor_id: move id, credentials: move list })
+        }
+    }
+    out
+}

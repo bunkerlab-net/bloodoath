@@ -1,0 +1,47 @@
+/// How long a selection over 1000 credentials takes. The README has the result and the command.
+namespace receptor
+
+priv fn timed_json(text: str) -> std.json.Value fails { Fault } { parse_json(text.clone().replace("'", "\""), Limits {})? }
+
+/// A wallet of 1000 SD-JWT VCs of 20 claims each, 14 of which can be left out. One in ten is a PID.
+priv fn wallet() -> Vec<Credential> fails { Fault } {
+    let out: Vec<Credential> = []
+    for i in 0..1000 {
+        let vct = if i % 10 == 9 { "urn:pid" } else { "urn:other" }
+        let claims = timed_json("{'vct':'$vct','iss':'https://issuer.example','iat':1700000000,'exp':1900000000,'given_name':'Erika','family_name':'Mustermann','birthdate':'1964-08-12','age':61,'nationalities':['DE','NL','FR'],'address':{'street':'Heidestrasse 17','locality':'Berlin','postal_code':'51147','country':'DE'},'email':'erika@example.com','phone':'+49 30 1234567','document_number':'T22000129','issuing_country':'DE','issuing_authority':'DE','place_of_birth':{'locality':'Berlin'},'birth_family_name':'Gabler','resident':true,'sex':2,'serial':$i}")?
+        let selective: Vec<Vec<Step>> = []
+        for name in ["given_name", "family_name", "birthdate", "age", "nationalities", "address", "email", "phone", "document_number", "place_of_birth", "birth_family_name", "resident", "sex", "serial"] {
+            let path: Vec<Step> = []
+            path.push(.Key { name: name.clone() })
+            selective.push(move path)
+        }
+        out.push(Credential { id: "c$i", format: .SdJwtDc, claims: move claims, types: [vct.clone()], holder_bound: true, selective: move selective })
+    }
+    out
+}
+
+@tag("slow")
+test "a selection over 1000 credentials" {
+    provide { std.sys.Host } {
+        let credentials = wallet()?
+
+        let started = std.sys.Clock.now()
+        let q = dcql.parse(timed_json("{'credentials':[{'id':'pid','format':'dc+sd-jwt','meta':{'vct_values':['urn:pid']},'claims':[{'path':['given_name']},{'path':['family_name']},{'path':['address','locality']},{'path':['nationalities',null]},{'path':['age'],'values':[61]}]}]}")?, Limits {})?
+        let result = dcql.match_credentials(q, credentials.view_of(), Limits {})?
+        let selected = dcql.select_credentials(result, credentials.view_of(), [])?
+        let dcql_us = (std.sys.Clock.now() - started) / 1000
+        assert selected.len() == 1
+        assert selected[0].record == "c9"
+        assert result.credential_matches[0].valid_credentials.len() == 100
+
+        let again = std.sys.Clock.now()
+        let d = pex.parse(timed_json("{'id':'d','input_descriptors':[{'id':'pid','constraints':{'limit_disclosure':'required','fields':[{'path':['$$.vct'],'filter':{'type':'string','const':'urn:pid'}},{'path':['$$.given_name']},{'path':['$$.family_name']},{'path':['$$.address.locality']},{'path':['$$.birthdate'],'filter':{'type':'string','format':'date'}}]}}]}")?, Limits {})?
+        let request = pex.match_credentials(d, credentials.view_of(), Limits {})?
+        let selections = pex.select_credentials(request)?
+        let pex_us = (std.sys.Clock.now() - again) / 1000
+        assert selections.len() == 1
+        assert request.requirements[0].submission_entry[0].verifiable_credentials.len() == 100
+
+        std.sys.Stdio.eprintln("DCQL ${dcql_us} us, Presentation Exchange ${pex_us} us")
+    }
+}

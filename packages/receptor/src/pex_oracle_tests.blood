@@ -1,0 +1,176 @@
+/// `testdata/pex.jsonl` holds what `@animo-id/pex` 6.1.1 with Credo's selection answered for the
+/// presentation definitions of DIF, of pex and of edge cases, on the credentials of
+/// `testdata/pex-pool.json`, and what it says about the submissions of DIF. See the NOTICE.
+namespace receptor.pex
+
+fn member(value: std.json.Value, name: str) -> std.json.Value {
+    if value.get_view(name) is .Some(found) { found.to_owned() } else { .Null }
+}
+
+fn element(value: std.json.Value, at: u64) -> std.json.Value {
+    if value.at_view(at) is .Some(found) { found.to_owned() } else { .Null }
+}
+
+fn name_of(value: std.json.Value) -> str { value.as_str() ?? "" }
+
+fn steps_of(value: std.json.Value) -> Vec<receptor.Step> {
+    let out: Vec<receptor.Step> = []
+    for i in 0..value.len() {
+        let step = element(value, i)
+        if step.as_u64() is .Some(at) { out.push(.Index { at }) } else { out.push(.Key { name: name_of(step) }) }
+    }
+    out
+}
+
+fn credential_of(given: std.json.Value) -> receptor.Credential {
+    let format: receptor.ClaimFormat = receptor.ClaimFormat.parse(name_of(member(given, "format"))) ?? .SdJwtDc
+    let selective: Vec<Vec<receptor.Step>> = []
+    let paths = member(given, "selective")
+    for i in 0..paths.len() { selective.push(steps_of(element(paths, i))) }
+    let payload: Option<std.json.Value> = if given.get_view("jwt_payload") is .Some(found) { .Some(found.to_owned()) } else { .None }
+    receptor.Credential {
+        id: name_of(member(given, "id")),
+        format,
+        claims: member(given, "claims"),
+        jwt_payload: move payload,
+        proof_types: receptor.strings_of(member(given, "proof_types")),
+        selective: move selective,
+    }
+}
+
+fn pool() -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.json.Value.parse(std.sys.Fs.read_text("packages/receptor/testdata/pex-pool.json")?)?
+}
+
+fn cases_of(kind: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let out: Vec<std.json.Value> = []
+    for line in std.sys.Fs.read_text("packages/receptor/testdata/pex.jsonl")?.lines() {
+        if line.len() == 0 { continue }
+        let case = std.json.Value.parse(line)?
+        if name_of(member(case, "kind")) == kind { out.push(move case) }
+    }
+    out
+}
+
+/// What the library answered for one entry of a requirement, against ours.
+fn entry_differs(found: SubmissionEntry, wanted: std.json.Value, disclosed: std.json.Value) -> Option<str> fails { receptor.Fault } {
+    if found.input_descriptor_id != name_of(member(wanted, "inputDescriptorId")) { return .Some("descriptor") }
+    if found.name != member(wanted, "name").as_str() || found.purpose != member(wanted, "purpose").as_str() { return .Some("entry name") }
+    let vcs = member(wanted, "verifiableCredentials")
+    let places: Vec<u64> = []
+    for credential in found.verifiable_credentials { places.push(credential.input_credential_index) }
+    let wanted_places: Vec<u64> = []
+    for i in 0..vcs.len() { wanted_places.push(element(vcs, i).as_u64() ?? std.u64.MAX) }
+    let id: view str = found.input_descriptor_id
+    if places != wanted_places { return .Some("credentials of $id: $places, not $wanted_places") }
+    let meter = receptor.Meter.new(receptor.Limits {})
+    for credential in found.verifiable_credentials {
+        if credential.claim_format != .SdJwtDc { continue }
+        let expected = member(disclosed, "${credential.input_credential_index}")
+        let .Some(payload) = credential.disclosed_payload else { return .Some("no disclosed payload for $id") }
+        if !meter.equal(payload, expected, 0)? {
+            return .Some("disclosed payload of $id: ${payload.encode()}, not ${expected.encode()}")
+        }
+    }
+    .None
+}
+
+fn request_differs(found: CredentialsForRequest, wanted: std.json.Value) -> Option<str> fails { receptor.Fault } {
+    let requirements = member(wanted, "requirements")
+    if found.requirements.len() != requirements.len() { return .Some("${found.requirements.len()} requirements, not ${requirements.len()}") }
+    let disclosed = member(wanted, "disclosed")
+    for i in 0..found.requirements.len() {
+        let r: view Requirement = found.requirements[i]
+        let expected = element(requirements, i)
+        let rule = if r.rule == .All { "all" } else { "pick" }
+        if rule != name_of(member(expected, "rule")) { return .Some("rule of requirement $i") }
+        if member(expected, "needsCount").as_u64() != .Some(r.needs_count) { return .Some("needs_count of requirement $i") }
+        if r.name != member(expected, "name").as_str() || r.purpose != member(expected, "purpose").as_str() { return .Some("requirement name") }
+        if member(expected, "isRequirementSatisfied").as_bool() != .Some(r.is_requirement_satisfied) { return .Some("satisfaction of requirement $i") }
+        let entries = member(expected, "submissionEntry")
+        if r.submission_entry.len() != entries.len() { return .Some("number of entries of requirement $i") }
+        for e in 0..r.submission_entry.len() {
+            if entry_differs(r.submission_entry[e], element(entries, e), disclosed)? is .Some(why) { return .Some(why) }
+        }
+    }
+    if member(wanted, "satisfied").as_bool() != .Some(found.are_requirements_satisfied) { return .Some("are_requirements_satisfied") }
+    .None
+}
+
+fn select_case(case: std.json.Value, credentials: std.json.Value) -> Option<str> {
+    let given = member(case, "definition")
+    let error = name_of(member(case, "error"))
+    let parses = member(case, "parses").as_bool() ?? false
+    let outcome = try parse(given, receptor.Limits {})
+    let definition = match move outcome {
+        .Ok(found) => found,
+        .Err(fault) => {
+            // The library fails on a filter that its JSON Schema engine can't compile only once it applies it.
+            if !parses || error.contains("schema is invalid") { return .None }
+            return .Some("refused a definition that the library reads: $fault")
+        }
+    }
+    if !parses { return .Some("read a definition that the library refuses") }
+    let is_valid = (try definition.validate()).is_ok()
+    if is_valid != (member(case, "valid").as_bool() ?? false) {
+        let why = match (try definition.validate()) {
+            .Ok(_) => "accepted by validate, refused by the library",
+            .Err(fault) => "refused by validate: $fault",
+        }
+        return .Some(why)
+    }
+    let run = member(case, "credentials")
+    let list: Vec<receptor.Credential> = []
+    for i in 0..run.len() { list.push(credential_of(element(credentials, element(run, i).as_u64() ?? 0))) }
+    let found = try match_credentials(definition, list.view_of(), receptor.Limits {})
+    match found {
+        .Ok(request) => {
+            if error.len() > 0 { return .Some("answered where the library fails: $error") }
+            match (try request_differs(request, member(case, "expect"))) {
+                .Ok(why) => why,
+                .Err(fault) => .Some("fault $fault"),
+            }
+        }
+        .Err(.Unsupported { .. }) => if error == "from_nested" { .None } else { .Some("unsupported") },
+        .Err(.Invalid { .. }) => if error == "requires nothing" { .None } else { .Some("invalid where the library says: $error") },
+        .Err(fault) => .Some("fault $fault"),
+    }
+}
+
+test "definitions select what Credo and pex 6.1.1 select" {
+    provide { std.sys.Host } {
+        let credentials = pool()?
+        let cases = cases_of("select")?
+        let failures: Vec<str> = []
+        for i in 0..cases.len() {
+            if select_case(cases[i], credentials) is .Some(why) {
+                let name = name_of(member(cases[i], "name"))
+                failures.push("$name: $why")
+            }
+        }
+        for line in failures { dbg(line.clone()) }
+        assert cases.len() > 200
+        assert failures.len() == 0
+    }
+}
+
+test "the submissions of DIF are read as pex reads them" {
+    provide { std.sys.Host } {
+        let cases = cases_of("submission")?
+        let failures: Vec<str> = []
+        for i in 0..cases.len() {
+            let wanted = member(cases[i], "valid").as_bool() ?? false
+            let outcome = try parse_submission(member(cases[i], "submission"), receptor.Limits {})
+            if outcome.is_ok() == wanted { continue }
+            let name = name_of(member(cases[i], "name"))
+            let why = match outcome {
+                .Ok(_) => "accepted",
+                .Err(fault) => "refused: $fault",
+            }
+            failures.push("$name: $why")
+        }
+        for line in failures { dbg(line.clone()) }
+        assert cases.len() > 10
+        assert failures.len() == 0
+    }
+}

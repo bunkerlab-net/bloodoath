@@ -1,0 +1,138 @@
+/// What an SD-JWT discloses when the claims at some paths are presented, as Credo's `disclosureFrame.ts`
+/// decides it: everything below a wanted claim, what lies on the way to one, and every claim that can't
+/// be left out.
+namespace receptor
+
+struct Disclosure {
+    /// The claims as a verifier receives them. A withheld array element is left out.
+    claims: std.json.Value,
+    /// The shortest paths to the disclosed claims, with the array positions of the credential.
+    paths: Vec<Vec<Step>>,
+}
+
+priv struct Frame {
+    /// Claims that can be left out on their own.
+    hidden: Set<str>,
+    wanted: Set<str>,
+    /// What is above a wanted claim.
+    on_way: Set<str>,
+    disclosed: Set<str>,
+}
+
+/// A text for a path that no other path has.
+priv fn step_key(parent: view str, step: Step) -> str {
+    match step {
+        .Key { name } => "${parent}k${name.len()}:$name",
+        .Index { at } => "${parent}i$at;",
+    }
+}
+
+fn disclose(claims: std.json.Value, selective: [Vec<Step>], wanted: [Vec<Step>], mut meter: Meter) -> Disclosure fails { Fault } {
+    let frame = Frame { hidden: Set.new(), wanted: Set.new(), on_way: Set.new(), disclosed: Set.new() }
+    for path in selective {
+        meter.spend(1 + path.len())?
+        let key = ""
+        for step in path { key = step_key(key, step) }
+        frame.hidden.insert(move key)
+    }
+    for path in wanted {
+        meter.spend(1 + path.len())?
+        let key = ""
+        for i in 0..path.len() {
+            key = step_key(key, path[i])
+            if i + 1 < path.len() { frame.on_way.insert(key.clone()) }
+        }
+        frame.wanted.insert(move key)
+    }
+    let _ = select(claims, "", false, mut frame, mut meter, 0)?
+    let at: Vec<Step> = []
+    let paths: Vec<Vec<Step>> = []
+    let kept: std.json.Value = .Null
+    let _ = keep(claims, "", mut at, mut paths, mut kept, frame, mut meter, 0)?
+    Disclosure { claims: move kept, paths: move paths }
+}
+
+/// Records which hidden claims to disclose below a value, and says whether any claim below is disclosed.
+priv fn select(value: std.json.Value, key: view str, is_wanted: bool, mut frame: Frame, mut meter: Meter, depth: u64) -> bool fails { Fault } {
+    if depth > meter.limits.depth { fail too_much("depth") }
+    let found = false
+    match value {
+        .List { items } => for i in 0..items.len() {
+            meter.spend(1)?
+            let child = step_key(key, .Index { at: i })
+            meter.spend(child.len() / 64)?
+            if select_one(items[i], move child, is_wanted, mut frame, mut meter, depth)? { found = true }
+        }
+        .Object { keys, values } => for i in 0..std.num.min(keys.len(), values.len()) {
+            meter.spend(1)?
+            let child = step_key(key, .Key { name: keys[i].clone() })
+            meter.spend(child.len() / 64)?
+            if select_one(values[i], move child, is_wanted, mut frame, mut meter, depth)? { found = true }
+        }
+        _ => {}
+    }
+    found
+}
+
+priv fn select_one(value: std.json.Value, move key: str, is_wanted: bool, mut frame: Frame, mut meter: Meter, depth: u64) -> bool fails { Fault } {
+    let is_selected = is_wanted || frame.wanted.contains(key)
+    if !is_selected && !frame.on_way.contains(key) { return false }
+    let is_used = select(value, key, is_selected, mut frame, mut meter, depth + 1)?
+    if !is_selected && !is_used { return false }
+    if frame.hidden.contains(key) { frame.disclosed.insert(move key) }
+    true
+}
+
+/// Copies the disclosed part of a value into `kept`, adds its paths, and says whether it is complete.
+priv fn keep(value: std.json.Value, key: view str, mut at: Vec<Step>, mut paths: Vec<Vec<Step>>, mut kept: std.json.Value, frame: Frame, mut meter: Meter, depth: u64) -> bool fails { Fault } {
+    if depth > meter.limits.depth { fail too_much("depth") }
+    meter.spend(1)?
+    let is_complete = true
+    let below: Vec<Vec<Step>> = []
+    match value {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                let child = step_key(key, .Index { at: i })
+                meter.spend(child.len() / 64)?
+                if frame.hidden.contains(child) && !frame.disclosed.contains(child) { is_complete = false; continue }
+                let copy: std.json.Value = .Null
+                at.push(.Index { at: i })
+                if !keep(items[i], child, mut at, mut below, mut copy, frame, mut meter, depth + 1)? { is_complete = false }
+                let _ = at.pop() ?? .Index { at: 0 }
+                out.push(move copy)
+            }
+            kept = list_value(move out)
+        }
+        .Object { keys, values } => {
+            let names: Vec<str> = []
+            let out: Vec<std.json.Value> = []
+            for i in 0..std.num.min(keys.len(), values.len()) {
+                let child = step_key(key, .Key { name: keys[i].clone() })
+                meter.spend(child.len() / 64)?
+                if frame.hidden.contains(child) && !frame.disclosed.contains(child) { is_complete = false; continue }
+                let copy: std.json.Value = .Null
+                at.push(.Key { name: keys[i].clone() })
+                if !keep(values[i], child, mut at, mut below, mut copy, frame, mut meter, depth + 1)? { is_complete = false }
+                let _ = at.pop() ?? .Index { at: 0 }
+                names.push(keys[i].clone())
+                out.push(move copy)
+            }
+            kept = object_value(move names, move out)
+        }
+        _ => {
+            kept = value.clone()
+            meter.path(at)?
+            paths.push(at.clone())
+            return true
+        }
+    }
+    // A complete claim has one path. The claims as a whole have one for each claim.
+    if is_complete && at.len() > 0 {
+        meter.path(at)?
+        paths.push(at.clone())
+    } else {
+        for path in move below { paths.push(move path) }
+    }
+    is_complete
+}

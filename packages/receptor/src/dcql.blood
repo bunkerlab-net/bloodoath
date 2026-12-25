@@ -1,0 +1,739 @@
+/// Which credentials fit a DCQL query, in the shape of Credo's `DcqlQueryResult`, the check that a
+/// verifier makes of a presentation, and Credo's default selection.
+namespace receptor.dcql
+
+/// How one claims query fits one credential.
+pub struct Claim {
+    pub claim_index: u64,
+    pub claim_id: Option<str>,
+    pub success: bool,
+    /// The part of the claims that it selected, and `null` when it failed.
+    pub output: std.json.Value,
+    /// Empty when it succeeded. It names no value of the credential.
+    pub issue: str,
+}
+
+pub struct ClaimSet {
+    /// `.None` for a query without `claim_sets`.
+    pub claim_set_index: Option<u64>,
+    pub success: bool,
+    pub valid_claim_indexes: Vec<u64>,
+    pub failed_claim_indexes: Vec<u64>,
+    /// The merged output of its claims queries. For a selectively disclosable credential it is replaced
+    /// with the claims as a verifier receives them. `null` when it failed.
+    pub output: std.json.Value,
+    /// Selectively disclosable credentials only: what presenting the claim set discloses.
+    pub disclosed_paths: Option<Vec<Vec<receptor.Step>>>,
+}
+
+pub struct ClaimsResult {
+    pub success: bool,
+    pub valid_claims: Vec<Claim>,
+    pub failed_claims: Vec<Claim>,
+    pub valid_claim_sets: Vec<ClaimSet>,
+    pub failed_claim_sets: Vec<ClaimSet>,
+}
+
+/// How the format, the type and the holder binding fit.
+pub struct MetaResult {
+    pub success: bool,
+    /// The format under which the query saw the credential.
+    pub credential_format: str,
+    pub cryptographic_holder_binding: bool,
+    /// The `vct` that matched.
+    pub vct: Option<str>,
+    pub doctype: Option<str>,
+    pub types: Vec<str>,
+    pub issues: Vec<str>,
+}
+
+@derive(Eq, Show)
+pub struct AuthorityMatch {
+    pub trusted_authority_index: u64,
+    pub kind: str,
+    pub value: str,
+}
+
+pub struct AuthorityResult {
+    pub success: bool,
+    pub valid_trusted_authority: Option<AuthorityMatch>,
+    /// One for each entry of the query that did not fit before one did.
+    pub issues: Vec<str>,
+}
+
+pub struct CredentialResult {
+    pub success: bool,
+    /// Its place among the credentials that were given.
+    pub input_credential_index: u64,
+    /// The id of the credential.
+    pub record: str,
+    pub meta: MetaResult,
+    pub trusted_authorities: AuthorityResult,
+    pub claims: ClaimsResult,
+}
+
+pub struct CredentialMatch {
+    pub success: bool,
+    pub credential_query_id: str,
+    pub valid_credentials: Vec<CredentialResult>,
+    pub failed_credentials: Vec<CredentialResult>,
+}
+
+pub struct CredentialSetResult {
+    pub options: Vec<Vec<str>>,
+    pub required: bool,
+    pub purpose: Option<std.json.Value>,
+    /// The options whose credential queries all succeeded.
+    pub matching_options: Vec<Vec<str>>,
+}
+
+pub struct QueryResult {
+    pub can_be_satisfied: bool,
+    /// In the order of the query.
+    pub credential_matches: Vec<CredentialMatch>,
+    pub credential_sets: Option<Vec<CredentialSetResult>>,
+}
+
+/// The match of a credential query.
+pub fn QueryResult.match_of(r: QueryResult, query_id: str) -> Option<view CredentialMatch> {
+    for i in 0..r.credential_matches.len() {
+        if r.credential_matches[i].credential_query_id == query_id { return .Some(r.credential_matches[i]) }
+    }
+    .None
+}
+
+/// Matches the credentials of a holder against a query.
+pub fn match_credentials(q: Query, credentials: [receptor.Credential], limits: receptor.Limits) -> QueryResult fails { receptor.Fault } {
+    if credentials.len() > limits.credentials { fail receptor.too_much("credentials") }
+    let meter = receptor.Meter.new(limits.clone())
+    let matches: Vec<CredentialMatch> = []
+    for cq in q.credentials {
+        let found = new_match(cq.id)
+        for i in 0..credentials.len() {
+            add(mut found, evaluate(cq, credentials[i], i, false, mut meter)?)
+        }
+        matches.push(move found)
+    }
+    let sets = set_results(q, matches, mut meter)?
+    let can_be_satisfied = if sets is .Some(found) {
+        are_sets_satisfied(found)
+    } else {
+        let all = true
+        for found in matches { if !found.success { all = false } }
+        all
+    }
+    QueryResult { can_be_satisfied, credential_matches: move matches, credential_sets: move sets }
+}
+
+priv fn new_match(id: view str) -> CredentialMatch {
+    CredentialMatch { success: false, credential_query_id: id.to_owned(), valid_credentials: [], failed_credentials: [] }
+}
+
+priv fn add(mut found: CredentialMatch, move result: CredentialResult) {
+    if result.success {
+        found.success = true
+        found.valid_credentials.push(move result)
+    } else {
+        found.failed_credentials.push(move result)
+    }
+}
+
+priv fn set_results(q: Query, matches: Vec<CredentialMatch>, mut meter: receptor.Meter) -> Option<Vec<CredentialSetResult>> fails { receptor.Fault } {
+    let .Some(sets) = q.credential_sets else { return .None }
+    let succeeded: Set<str> = Set.new()
+    for found in matches { if found.success { succeeded.insert(found.credential_query_id.clone()) } }
+    let out: Vec<CredentialSetResult> = []
+    for set in sets {
+        let options: Vec<Vec<str>> = []
+        let matching: Vec<Vec<str>> = []
+        for option in set.options {
+            meter.spend(1 + option.len())?
+            let is_matching = true
+            for id in option { if !succeeded.contains(id) { is_matching = false } }
+            if is_matching { matching.push(option.clone()) }
+            options.push(option.clone())
+        }
+        out.push(CredentialSetResult { options: move options, required: set.required, purpose: set.purpose.clone(), matching_options: move matching })
+    }
+    .Some(move out)
+}
+
+priv fn are_sets_satisfied(sets: Vec<CredentialSetResult>) -> bool {
+    for set in sets { if set.required && set.matching_options.len() == 0 { return false } }
+    true
+}
+
+priv fn evaluate(cq: CredentialQuery, credential: receptor.Credential, index: u64, is_presented: bool, mut meter: receptor.Meter) -> CredentialResult fails { receptor.Fault } {
+    // A result takes memory as well as time, so it costs more than a step.
+    meter.spend(16)?
+    let authorities = authorities_of(cq, credential, mut meter)?
+    let claims = claims_of(cq, credential, is_presented, mut meter)?
+    let meta = meta_of_credential(cq, credential, mut meter)?
+    if !is_presented && claims.success && is_selective(credential.format) {
+        disclose_sets(cq, credential, mut claims, mut meter)?
+    }
+    CredentialResult {
+        success: claims.success && authorities.success && meta.success,
+        input_credential_index: index,
+        record: credential.id.clone(),
+        meta: move meta,
+        trusted_authorities: move authorities,
+        claims: move claims,
+    }
+}
+
+priv fn is_selective(format: receptor.ClaimFormat) -> bool { format == .SdJwtDc || format == .SdJwtW3cVc }
+
+priv fn authorities_of(cq: CredentialQuery, credential: receptor.Credential, mut meter: receptor.Meter) -> AuthorityResult fails { receptor.Fault } {
+    let out = AuthorityResult { success: cq.trusted_authorities.len() == 0, valid_trusted_authority: .None, issues: [] }
+    for i in 0..cq.trusted_authorities.len() {
+        let wanted: view TrustedAuthorityQuery = cq.trusted_authorities[i]
+        for authority in credential.authorities {
+            meter.spend(1 + wanted.values.len())?
+            if authority.kind != wanted.kind || !wanted.values.contains(authority.value) { continue }
+            out.success = true
+            out.valid_trusted_authority = .Some(AuthorityMatch {
+                trusted_authority_index: i,
+                kind: authority.kind.clone(),
+                value: authority.value.clone(),
+            })
+            return out
+        }
+        let kind: view str = wanted.kind
+        meter.spend(1 + kind.len() / 16)?
+        out.issues.push("Expected a trusted authority of type '$kind' with one of the values of the query")
+    }
+    out
+}
+
+priv fn meta_of_credential(cq: CredentialQuery, credential: receptor.Credential, mut meter: receptor.Meter) -> MetaResult fails { receptor.Fault } {
+    let format = credential.format
+    let is_bound = format == .MsoMdoc || credential.holder_bound
+    let out = MetaResult {
+        success: false,
+        credential_format: represented_as(format, cq.format),
+        cryptographic_holder_binding: is_bound,
+        vct: .None,
+        doctype: .None,
+        types: [],
+        issues: [],
+    }
+    let wanted_format = cq.format.name()
+    if out.credential_format != wanted_format {
+        let got: view str = out.credential_format
+        out.issues.push("Expected credential format to be '$wanted_format' but received '$got'")
+    }
+    meter.spend(1 + credential.types.len())?
+    match cq.meta {
+        .Mdoc { doctype_value } => {
+            if credential.types.len() > 0 { out.doctype = .Some(credential.types[0].clone()) }
+            if doctype_value is .Some(wanted) && wanted.len() > 0 {
+                if !(out.doctype is .Some(doctype) && doctype == wanted) { out.issues.push("Expected doctype to be '$wanted'") }
+            } else if out.doctype is .None {
+                out.issues.push("Expected doctype to be defined")
+            }
+        }
+        .SdJwt { vct_values } => {
+            // Only an SD-JWT VC has a `vct`: a W3C credential secured as an SD-JWT has types.
+            let is_sd_jwt_vc = format == .SdJwtDc
+            if vct_values is .Some(wanted) {
+                if is_sd_jwt_vc {
+                    for vct in credential.types {
+                        meter.spend(wanted.len())?
+                        if wanted.contains(vct) { out.vct = .Some(vct.clone()); break }
+                    }
+                }
+                if out.vct is .None {
+                    let list = std.text.join(wanted, "' | '")
+                    out.issues.push("Expected vct to be '$list'")
+                }
+            } else if is_sd_jwt_vc && credential.types.len() > 0 {
+                out.vct = .Some(credential.types[0].clone())
+            } else {
+                out.issues.push("Expected vct to be defined")
+            }
+        }
+        .W3c { type_values } => {
+            out.types = credential.types.clone()
+            let has: Set<str> = Set.new()
+            for t in credential.types { has.insert(t.clone()) }
+            let is_found = false
+            for set in type_values {
+                meter.spend(set.len())?
+                let is_included = true
+                for t in set { if !has.contains(t) { is_included = false } }
+                if is_included { is_found = true; break }
+            }
+            if !is_found { out.issues.push("Expected type to include all values of one of the sets of type_values") }
+        }
+    }
+    if cq.require_cryptographic_holder_binding && !is_bound {
+        let id: view str = cq.id
+        out.issues.push("Expected cryptographic_holder_binding to be true (because credential query '$id' requires cryptographic holder binding)")
+    }
+    // The texts repeat what the query asks for, for every credential.
+    for issue in out.issues { meter.spend(1 + issue.len() / 16)? }
+    out.success = out.issues.len() == 0
+    out
+}
+
+/// An SD-JWT VC answers both `dc+sd-jwt` and `vc+sd-jwt`.
+priv fn represented_as(format: receptor.ClaimFormat, wanted: QueryFormat) -> str {
+    match format {
+        .JwtVc => "jwt_vc_json",
+        .SdJwtDc => if wanted == .VcSdJwt { "vc+sd-jwt" } else { "dc+sd-jwt" },
+        .SdJwtW3cVc => "vc+sd-jwt",
+        other => other.name(),
+    }
+}
+
+priv fn claims_of(cq: CredentialQuery, credential: receptor.Credential, is_presented: bool, mut meter: receptor.Meter) -> ClaimsResult fails { receptor.Fault } {
+    let out = ClaimsResult { success: true, valid_claims: [], failed_claims: [], valid_claim_sets: [], failed_claim_sets: [] }
+    let .Some(claims) = cq.claims else {
+        out.valid_claim_sets.push(ClaimSet {
+            claim_set_index: .None,
+            success: true,
+            valid_claim_indexes: [],
+            failed_claim_indexes: [],
+            output: receptor.object_value([], []),
+            disclosed_paths: .None,
+        })
+        return out
+    }
+    // Where the result of each claims query went: its place among the valid or the failed ones.
+    let places: Vec<(bool, u64)> = []
+    for i in 0..claims.len() {
+        let claim: view ClaimQuery = claims[i]
+        meter.spend(1)?
+        let id: Option<str> = claim.id.clone()
+        let found = follow(claim, 0, credential.claims, is_presented, mut meter)?
+        if found is .Some(output) {
+            places.push((true, out.valid_claims.len()))
+            out.valid_claims.push(Claim { claim_index: i, claim_id: move id, success: true, output: output.clone(), issue: "" })
+        } else {
+            places.push((false, out.failed_claims.len()))
+            let issue = issue_of(claim)
+            meter.spend(1 + issue.len() / 16)?
+            out.failed_claims.push(Claim { claim_index: i, claim_id: move id, success: false, output: .Null, issue: move issue })
+        }
+    }
+    if cq.claim_sets is .Some(sets) {
+        for s in 0..sets.len() {
+            let members: Vec<u64> = []
+            for id in sets[s] {
+                meter.spend(claims.len())?
+                // The first claims query with the id that fits, else the first one that does not.
+                let chosen: Option<u64> = .None
+                for i in 0..claims.len() {
+                    if !(claims[i].id is .Some(other) && other == id) { continue }
+                    if places[i].0 { chosen = .Some(i); break }
+                    if chosen is .None { chosen = .Some(i) }
+                }
+                let .Some(i) = chosen else { fail receptor.invalid("claim set names an undefined claim id", id) }
+                members.push(i)
+            }
+            add_set(mut out, .Some(s), members, places, mut meter)?
+        }
+    } else {
+        let members: Vec<u64> = []
+        for claim in out.valid_claims { members.push(claim.claim_index) }
+        for claim in out.failed_claims { members.push(claim.claim_index) }
+        add_set(mut out, .None, members, places, mut meter)?
+    }
+    out.success = out.valid_claim_sets.len() > 0
+    out
+}
+
+priv fn add_set(mut out: ClaimsResult, index: Option<u64>, members: Vec<u64>, places: Vec<(bool, u64)>, mut meter: receptor.Meter) fails { receptor.Fault } {
+    let valid: Vec<u64> = []
+    let failed: Vec<u64> = []
+    for i in members {
+        if places[i].0 { valid.push(i) } else { failed.push(i) }
+    }
+    if failed.len() > 0 {
+        out.failed_claim_sets.push(ClaimSet {
+            claim_set_index: index,
+            success: false,
+            valid_claim_indexes: move valid,
+            failed_claim_indexes: move failed,
+            output: .Null,
+            disclosed_paths: .None,
+        })
+        return
+    }
+    let output = receptor.object_value([], [])
+    for i in valid { output = merged(out.valid_claims[places[i].1].output, move output, mut meter, 0)? }
+    out.valid_claim_sets.push(ClaimSet {
+        claim_set_index: index,
+        success: true,
+        valid_claim_indexes: move valid,
+        failed_claim_indexes: [],
+        output: move output,
+        disclosed_paths: .None,
+    })
+}
+
+priv fn issue_of(claim: ClaimQuery) -> str {
+    let path = ""
+    for element in claim.path {
+        if path.len() > 0 { path.push(".") }
+        let part = match element {
+            .Key { name } => "'$name'",
+            .Index { at } => "$at",
+            .All => "null",
+        }
+        path.push(part)
+    }
+    let .Some(values) = claim.values else { return "Expected claim $path to be defined" }
+    let wanted = ""
+    for value in values {
+        if wanted.len() > 0 { wanted.push(" | ") }
+        let text = if value is .Str { value: s } { "'$s'" } else { value.encode() }
+        wanted.push(text)
+    }
+    "Expected claim $path to be $wanted"
+}
+
+/// The output of a claims query on a value, from the component `i` of its path on. `.None` when it
+/// selects nothing that it asks for.
+priv fn follow(claim: ClaimQuery, i: u64, value: std.json.Value, is_presented: bool, mut meter: receptor.Meter) -> Option<std.json.Value> fails { receptor.Fault } {
+    meter.spend(1)?
+    if i >= claim.path.len() {
+        let fits = if claim.values is .Some(values) {
+            meter.spend(values.len())?
+            let found = false
+            for j in 0..values.len() { if is_same(values[j], value) { found = true; break } }
+            found
+        } else {
+            !value.is_null()
+        }
+        if !fits { return .None }
+        return .Some(meter.duplicate(value)?)
+    }
+    match claim.path[i] {
+        .Key { name } => {
+            if !value.is_object() { return .None }
+            let .Some(child) = meter.member(value, name)? else { return .None }
+            let found = follow(claim, i + 1, child, is_presented, mut meter)?
+            let .Some(output) = found else { return .None }
+            .Some(receptor.entry_of(name, output.clone()))
+        }
+        .Index { at } => {
+            if !value.is_array() { return .None }
+            // A presentation leaves out what it does not disclose, so positions say nothing there.
+            if is_presented {
+                for j in 0..value.len() {
+                    let .Some(child) = value.at_view(j) else { break }
+                    if follow(claim, i + 1, child, is_presented, mut meter)? is .Some(_) { return .Some(meter.duplicate(value)?) }
+                }
+                return .None
+            }
+            let .Some(child) = value.at_view(at) else { return .None }
+            let found = follow(claim, i + 1, child, is_presented, mut meter)?
+            let .Some(output) = found else { return .None }
+            meter.spend(at)?
+            let items: Vec<std.json.Value> = []
+            for _ in 0..at { items.push(.Null) }
+            items.push(output.clone())
+            .Some(receptor.list_value(move items))
+        }
+        .All => {
+            if !value.is_array() { return .None }
+            let items: Vec<std.json.Value> = []
+            let matched: u64 = 0
+            for j in 0..value.len() {
+                let .Some(child) = value.at_view(j) else { break }
+                let found = follow(claim, i + 1, child, is_presented, mut meter)?
+                if found is .Some(output) {
+                    matched += 1
+                    items.push(output.clone())
+                } else {
+                    items.push(.Null)
+                }
+            }
+            if matched == 0 {
+                // `dcql` selects nothing in an empty array, and counts that as success.
+                return if value.len() == 0 { .Some(.Null) } else { .None }
+            }
+            .Some(receptor.list_value(move items))
+        }
+    }
+}
+
+/// Equality of a claim with a value of the query: the same type and the same value.
+priv fn is_same(wanted: std.json.Value, value: std.json.Value) -> bool {
+    match wanted {
+        .Str { value: text } => if value is .Str { value: other } { text == other } else { false },
+        .Bool { value: flag } => value.as_bool() == .Some(flag),
+        .Number { .. } => value.is_number() && receptor.numbers_equal(wanted, value),
+        _ => false,
+    }
+}
+
+/// `deepMerge` of `dcql`: objects and arrays are merged, and a `null` never replaces anything, so that
+/// a `null` at the end of an array adds nothing.
+priv fn merged(source: std.json.Value, move target: std.json.Value, mut meter: receptor.Meter, depth: u64) -> std.json.Value fails { receptor.Fault } {
+    meter.spend(1)?
+    if depth > meter.limits.depth { fail receptor.too_much("depth") }
+    match source {
+        .Object { keys, values } => {
+            let names: Vec<str> = []
+            let parts: Vec<std.json.Value> = []
+            if move target is .Object { keys: old_names, values: old_parts } {
+                names = Vec { items: move old_names }
+                parts = Vec { items: move old_parts }
+            }
+            // Only what was there before can hold a name of the source.
+            let before = std.num.min(names.len(), parts.len())
+            for i in 0..std.num.min(keys.len(), values.len()) {
+                if values[i].is_null() { continue }
+                let at: Option<u64> = .None
+                meter.spend(before / 8)?
+                for j in 0..before { if names[j] == keys[i] { at = .Some(j); break } }
+                if at is .Some(j) {
+                    let old = std.Vec.replace(mut parts, j, .Null) ?? .Null
+                    parts[j] = taken(values[i], move old, mut meter, depth)?
+                } else {
+                    names.push(keys[i].clone())
+                    parts.push(taken(values[i], .Null, mut meter, depth)?)
+                }
+            }
+            receptor.object_value(move names, move parts)
+        }
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            if move target is .List { items: old } { out = Vec { items: move old } }
+            for i in 0..items.len() {
+                if items[i].is_null() { continue }
+                while out.len() <= i { meter.spend(1)?; out.push(.Null) }
+                let old = std.Vec.replace(mut out, i, .Null) ?? .Null
+                out[i] = taken(items[i], move old, mut meter, depth)?
+            }
+            receptor.list_value(move out)
+        }
+        _ => move target,
+    }
+}
+
+/// What a member of the merge becomes.
+priv fn taken(source: std.json.Value, move target: std.json.Value, mut meter: receptor.Meter, depth: u64) -> std.json.Value fails { receptor.Fault } {
+    if source.is_object() || source.is_array() { return merged(source, move target, mut meter, depth + 1)? }
+    meter.spend(1)?
+    source.clone()
+}
+
+/// Puts what each valid claim set discloses into it.
+priv fn disclose_sets(cq: CredentialQuery, credential: receptor.Credential, mut claims: ClaimsResult, mut meter: receptor.Meter) fails { receptor.Fault } {
+    for s in 0..claims.valid_claim_sets.len() {
+        let wanted: Vec<Vec<receptor.Step>> = []
+        if cq.claims is .Some(queries) {
+            for i in claims.valid_claim_sets[s].valid_claim_indexes {
+                let prefix: Vec<receptor.Step> = []
+                claim_paths(queries[i].path, 0, claims.valid_claim_sets[s].output, mut prefix, mut wanted, mut meter)?
+            }
+        }
+        let disclosure = receptor.disclose(credential.claims, credential.selective, wanted, mut meter)?
+        let receptor.Disclosure { claims: kept, paths } = move disclosure
+        claims.valid_claim_sets[s].output = move kept
+        claims.valid_claim_sets[s].disclosed_paths = .Some(move paths)
+    }
+}
+
+/// Credo's `getClaimPathsForDcqlClaimSet`: the paths that a claims path selects in the output of a claim
+/// set, which holds `null` or nothing where nothing was selected.
+fn claim_paths(path: Vec<PathElement>, i: u64, value: std.json.Value, mut prefix: Vec<receptor.Step>, mut out: Vec<Vec<receptor.Step>>, mut meter: receptor.Meter) fails { receptor.Fault } {
+    meter.spend(1)?
+    if value.is_null() { return }
+    if i >= path.len() {
+        meter.path(prefix)?
+        out.push(prefix.clone())
+        return
+    }
+    match path[i] {
+        .Key { name } => {
+            if !value.is_object() { return }
+            let .Some(child) = meter.member(value, name)? else { return }
+            prefix.push(.Key { name: name.clone() })
+            claim_paths(path, i + 1, child, mut prefix, mut out, mut meter)?
+            let _ = prefix.pop() ?? .Index { at: 0 }
+        }
+        .Index { at } => {
+            if !value.is_array() { return }
+            let .Some(child) = value.at_view(at) else { return }
+            prefix.push(.Index { at })
+            claim_paths(path, i + 1, child, mut prefix, mut out, mut meter)?
+            let _ = prefix.pop() ?? .Index { at: 0 }
+        }
+        .All => {
+            if !value.is_array() { return }
+            for j in 0..value.len() {
+                let .Some(child) = value.at_view(j) else { break }
+                prefix.push(.Index { at: j })
+                claim_paths(path, i + 1, child, mut prefix, mut out, mut meter)?
+                let _ = prefix.pop() ?? .Index { at: 0 }
+            }
+        }
+    }
+}
+
+/// What to present for one credential query.
+pub struct Selected {
+    pub query_id: str,
+    /// The format of the credential.
+    pub format: receptor.ClaimFormat,
+    pub record: str,
+    pub input_credential_index: u64,
+    /// mdoc: the namespaces and elements to disclose. SD-JWT: the claims as the verifier receives them.
+    /// W3C: the whole credential.
+    pub disclosed_payload: std.json.Value,
+    /// SD-JWT only: the paths to disclose.
+    pub disclosed_paths: Option<Vec<Vec<receptor.Step>>>,
+}
+
+/// Credo's default selection: for each required credential set its first option that can be presented,
+/// else every credential query, each with its first valid credential. `credentials` are the ones that
+/// were matched. An id in `unusable` is passed over, such as a credential with no unused instance.
+pub fn select_credentials(result: QueryResult, credentials: [receptor.Credential], unusable: [str]) -> Vec<Selected> fails { receptor.Fault } {
+    if !result.can_be_satisfied { fail .Unsatisfied { why: "the request cannot be satisfied" } }
+    let out: Vec<Selected> = []
+    let taken_ids: Set<str> = Set.new()
+    let skipped: Set<str> = Set.new()
+    for id in unusable { skipped.insert(id.clone()) }
+    // The first usable credential of each query, found once: credential sets can name an id thousands of times.
+    let places: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let firsts: Vec<Option<u64>> = []
+    for m in 0..result.credential_matches.len() {
+        places.insert(result.credential_matches[m].credential_query_id.clone(), m)
+        let first: Option<u64> = .None
+        for v in 0..result.credential_matches[m].valid_credentials.len() {
+            if !skipped.contains(result.credential_matches[m].valid_credentials[v].record) { first = .Some(v); break }
+        }
+        firsts.push(first)
+    }
+    if result.credential_sets is .Some(sets) {
+        for set in sets {
+            if !set.required { continue }
+            let is_done = false
+            for option in set.matching_options {
+                let is_usable = true
+                for id in option { if first_usable(places, firsts, id.clone()) is .None { is_usable = false; break } }
+                if !is_usable { continue }
+                for id in option {
+                    if taken_ids.insert(id.clone()) { out.push(selected(result, id.clone(), first_usable(places, firsts, id.clone()), credentials)?) }
+                }
+                is_done = true
+                break
+            }
+            if !is_done { fail .Unsatisfied { why: "no option of a credential set has usable credentials" } }
+        }
+    } else {
+        for found in result.credential_matches {
+            let id = found.credential_query_id.clone()
+            let place = first_usable(places, firsts, id.clone())
+            out.push(selected(result, id, place, credentials)?)
+        }
+    }
+    out
+}
+
+/// Where the first valid credential of a query that may be used is.
+priv fn first_usable(places: std.BTreeMap<str, u64>, firsts: Vec<Option<u64>>, id: str) -> Option<(u64, u64)> {
+    let .Some(m) = std.BTreeMap.get_cloned(places, id) else { return .None }
+    let .Some(v) = firsts[m] else { return .None }
+    .Some((m, v))
+}
+
+priv fn selected(result: QueryResult, id: str, place: Option<(u64, u64)>, credentials: [receptor.Credential]) -> Selected fails { receptor.Fault } {
+    let .Some((m, v)) = place else {
+        fail .Unsatisfied { why: "no usable credential for the credential query '$id'" }
+    }
+    let found: view CredentialResult = result.credential_matches[m].valid_credentials[v]
+    let at = found.input_credential_index
+    if at >= credentials.len() || credentials[at].id != found.record || found.claims.valid_claim_sets.len() == 0 {
+        fail receptor.invalid("these are not the credentials that were matched", id)
+    }
+    let format = credentials[at].format
+    let paths: Option<Vec<Vec<receptor.Step>>> = .None
+    let payload: std.json.Value = if format == .MsoMdoc || is_selective(format) {
+        if found.claims.valid_claim_sets[0].disclosed_paths is .Some(disclosed) { paths = .Some(disclosed.clone()) }
+        found.claims.valid_claim_sets[0].output.clone()
+    } else {
+        credentials[at].claims.clone()
+    }
+    Selected {
+        query_id: id.clone(),
+        format,
+        record: found.record.clone(),
+        input_credential_index: at,
+        disclosed_payload: move payload,
+        disclosed_paths: move paths,
+    }
+}
+
+/// The credentials that a presentation holds for one credential query, each as the verifier reads it.
+pub struct PresentedCredentials {
+    pub query_id: str,
+    pub credentials: Vec<receptor.Credential>,
+}
+
+/// Credo's `assertValidDcqlPresentation`: whether what was presented satisfies the query. It reads claims
+/// that the caller took from presentations whose signatures and holder binding it has verified.
+/// `input_credential_index` of the result is the place in the list of its query id.
+pub fn check_presentation(q: Query, presented: [PresentedCredentials], limits: receptor.Limits) -> QueryResult fails { receptor.Fault } {
+    let meter = receptor.Meter.new(limits.clone())
+    let given: Set<str> = Set.new()
+    let matches: Vec<CredentialMatch> = []
+    let total: u64 = 0
+    for entry in presented {
+        total += entry.credentials.len()
+        if total > limits.credentials { fail receptor.too_much("credentials") }
+        let at: Option<u64> = .None
+        for i in 0..q.credentials.len() { if q.credentials[i].id == entry.query_id { at = .Some(i); break } }
+        let .Some(at) = at else { fail receptor.invalid("presentation for an id that the query does not have", entry.query_id) }
+        if !given.insert(entry.query_id.clone()) { fail receptor.invalid("presentations for an id are listed twice", entry.query_id) }
+        if entry.credentials.len() == 0 { fail receptor.invalid("no presentation for a query id", entry.query_id) }
+        if !q.credentials[at].multiple && entry.credentials.len() > 1 {
+            fail receptor.invalid("several presentations for a query without multiple", entry.query_id)
+        }
+        let found = new_match(entry.query_id)
+        for i in 0..entry.credentials.len() {
+            add(mut found, evaluate(q.credentials[at], entry.credentials[i], i, true, mut meter)?)
+        }
+        matches.push(move found)
+    }
+    let sets = set_results(q, matches, mut meter)?
+    let can_be_satisfied = true
+    for found in matches {
+        if !found.success || found.failed_credentials.len() > 0 { can_be_satisfied = false }
+    }
+    if sets is .Some(results) {
+        if !are_sets_satisfied(results) { can_be_satisfied = false }
+    } else {
+        for cq in q.credentials { if !given.contains(cq.id) { can_be_satisfied = false } }
+    }
+    let result = QueryResult { can_be_satisfied, credential_matches: move matches, credential_sets: move sets }
+    if !result.can_be_satisfied { fail .Unsatisfied { why: why_not(q, result, given) } }
+    result
+}
+
+priv fn why_not(q: Query, result: QueryResult, given: Set<str>) -> str {
+    let why = "presentations do not satisfy the DCQL query"
+    for found in result.credential_matches {
+        let id: view str = found.credential_query_id
+        for failed in found.failed_credentials {
+            let at = failed.input_credential_index
+            why.push("; presentation $at does not match query credential '$id'")
+            for issue in failed.meta.issues { why.push(": $issue") }
+            for claim in failed.claims.failed_claims {
+                let issue: view str = claim.issue
+                why.push(": $issue")
+            }
+            for issue in failed.trusted_authorities.issues { if !failed.trusted_authorities.success { why.push(": $issue") } }
+        }
+    }
+    for cq in q.credentials {
+        let id: view str = cq.id
+        if !given.contains(cq.id) { why.push("; no presentation for query credential '$id'") }
+    }
+    receptor.excerpt_long(why)
+}

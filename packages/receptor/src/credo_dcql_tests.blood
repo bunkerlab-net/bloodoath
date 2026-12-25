@@ -1,0 +1,384 @@
+/// The cases of Credo 0.7.5, `modules/dcql/__tests__`. Credo signs a credential from a template and reads
+/// back what a verifier receives. Here the template gives the description of the credential: `{'~': x}`
+/// is a selectively disclosable `x`, and a decoy, which never shows in the claims, is left out. The
+/// JSON is written with single quotes. The README lists the cases that don't apply.
+namespace receptor.dcql
+
+priv fn read(text: view str) -> std.json.Value fails { receptor.Fault } {
+    receptor.parse_json(text.to_owned().replace("'", "\""), receptor.Limits {})?
+}
+
+/// The claims of a template, and the paths that can be left out.
+priv fn issued(template: std.json.Value, mut at: Vec<receptor.Step>, mut selective: Vec<Vec<receptor.Step>>) -> std.json.Value {
+    match template {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                at.push(.Index { at: i })
+                out.push(issued(items[i], mut at, mut selective))
+                let _ = at.pop() ?? .Index { at: 0 }
+            }
+            receptor.list_value(move out)
+        }
+        .Object { keys, values } => {
+            if keys.len() == 1 && keys[0] == "~" {
+                selective.push(at.clone())
+                return issued(values[0], mut at, mut selective)
+            }
+            let names: Vec<str> = []
+            let out: Vec<std.json.Value> = []
+            for i in 0..std.num.min(keys.len(), values.len()) {
+                at.push(.Key { name: keys[i].clone() })
+                names.push(keys[i].clone())
+                out.push(issued(values[i], mut at, mut selective))
+                let _ = at.pop() ?? .Index { at: 0 }
+            }
+            receptor.object_value(move names, move out)
+        }
+        _ => template.clone(),
+    }
+}
+
+priv fn holding(members: str, format: receptor.ClaimFormat, types: Vec<str>) -> receptor.Credential fails { receptor.Fault } {
+    let at: Vec<receptor.Step> = []
+    let selective: Vec<Vec<receptor.Step>> = []
+    let claims = issued(read("{$members}")?, mut at, mut selective)
+    receptor.Credential { id: "c", format, claims: move claims, types: types.clone(), holder_bound: true, selective: move selective }
+}
+
+priv fn listed(c: receptor.Credential) -> Vec<receptor.Credential> {
+    let out: Vec<receptor.Credential> = []
+    out.push(c.clone())
+    out
+}
+
+/// What a wallet presents: the claims that the verifier receives, and the paths that it discloses.
+priv struct Shown { claims: std.json.Value, paths: Vec<str>, satisfied: bool }
+
+priv fn rendered(path: Vec<receptor.Step>) -> str {
+    let parts: Vec<str> = []
+    for step in path {
+        parts.push(match step {
+            .Key { name } => name.clone(),
+            .Index { at } => "$at",
+        })
+    }
+    std.text.join(parts, ".")
+}
+
+/// Selects for a query with these `claims` and `claim_sets`, and checks as a verifier what was selected.
+priv fn present(c: receptor.Credential, format: str, meta: str, rest: str) -> Shown fails { receptor.Fault } {
+    let q = parse(read("{'credentials':[{'id':'credential','format':'$format','meta':$meta$rest}]}")?, receptor.Limits {})?
+    let credentials = listed(c)
+    let result = match_credentials(q, credentials.view_of(), receptor.Limits {})?
+    if !result.can_be_satisfied {
+        return Shown { claims: .Null, paths: [], satisfied: false }
+    }
+    let selected = select_credentials(result, credentials.view_of(), [])?
+    let paths: Vec<str> = []
+    if selected[0].disclosed_paths is .Some(found) { for path in found { paths.push(rendered(path)) } }
+    let claims = selected[0].disclosed_payload.clone()
+    let received = receptor.Credential { id: "c", format: c.format, claims: claims.clone(), types: c.types.clone(), holder_bound: true }
+    let presented: Vec<PresentedCredentials> = []
+    presented.push(PresentedCredentials { query_id: "credential", credentials: listed(received) })
+    // The verifier finds that the presentation satisfies the query.
+    let _ = check_presentation(q, presented.view_of(), receptor.Limits {})?
+    Shown { claims: move claims, paths: move paths, satisfied: true }
+}
+
+/// An SD-JWT VC of the type `urn:t` with these claims, presented for these claims queries.
+priv fn sd_jwt(template: view str, claims: view str) -> Shown fails { receptor.Fault } {
+    let members = if template.len() == 0 { "'vct':'urn:t'" } else { "'vct':'urn:t',$template" }
+    let rest = if claims.len() == 0 { "" } else { ",'claims':[$claims]" }
+    present(holding(members, .SdJwtDc, ["urn:t"])?, "dc+sd-jwt", "{'vct_values':['urn:t']}", rest)?
+}
+
+priv fn same(a: std.json.Value, b: std.json.Value) -> bool fails { receptor.Fault } {
+    let meter = receptor.Meter.new(receptor.Limits {})
+    meter.equal(a, b, 0)?
+}
+
+/// Whether the verifier receives these claims, besides `vct`.
+priv fn shows(shown: Shown, expected: str) -> bool fails { receptor.Fault } {
+    let members = if expected.len() == 0 { "'vct':'urn:t'" } else { "'vct':'urn:t',$expected" }
+    let wanted = read("{$members}")?
+    let is_same = shown.satisfied && same(shown.claims, wanted)?
+    if !is_same { dbg("received ${shown.claims.encode()}") }
+    is_same
+}
+
+/// Whether the disclosed paths below a claim are these, in any order.
+priv fn below(shown: Shown, claim: str, expected: Vec<str>) -> bool {
+    let found: Vec<str> = []
+    for path in shown.paths { if path == claim || path.starts_with("$claim.") { found.push(path.clone()) } }
+    let is_same = found.len() == expected.len()
+    for path in expected { if !found.contains(path) { is_same = false } }
+    if !is_same { dbg("paths ${std.text.join(found, " ")}") }
+    is_same
+}
+
+// ---- DcqlSelectiveDisclosure.test.ts ---------------------------------------------------------------
+
+priv const PERSON: str = "'given_name':{'~':'Erika'},'family_name':{'~':'Mustermann'},'birthdate':'1963-08-12'"
+
+test "objects: a requested claim and the claims that can't be left out" {
+    let shown = sd_jwt(PERSON.clone(), "{'path':['given_name']}")?
+    assert shows(shown, "'given_name':'Erika','birthdate':'1963-08-12'")?
+    assert shown.paths.len() == 3
+    for path in ["vct", "birthdate", "given_name"] { assert shown.paths.contains(path.clone()) }
+    assert shows(sd_jwt(PERSON.clone(), "{'path':['birthdate']}")?, "'birthdate':'1963-08-12'")?
+    assert shows(sd_jwt(PERSON.clone(), "")?, "'birthdate':'1963-08-12'")?
+}
+
+test "objects: the way to a requested claim, and only that" {
+    let address = "'address':{'~':{'street':{'~':'Main St'},'city':{'~':'Anytown'},'country':'DE'}}"
+    let shown = sd_jwt(address, "{'path':['address','city']}")?
+    assert shows(shown, "'address':{'city':'Anytown','country':'DE'}")?
+    assert below(shown, "address", ["address.city", "address.country"])
+
+    let open = "'address':{'street':{'~':'Main St'},'city':{'~':'Anytown'},'country':'DE'}"
+    assert shows(sd_jwt(open, "{'path':['address','street']}")?, "'address':{'street':'Main St','country':'DE'}")?
+
+    let deep = sd_jwt(
+        "'a':{'~':{'b':{'~':{'c':{'~':'c'},'d':{'~':'d'},'e':'e'}},'f':{'~':'f'}}},'g':{'~':'g'}",
+        "{'path':['a','b','c']}",
+    )?
+    assert shows(deep, "'a':{'b':{'c':'c','e':'e'}}")?
+    assert below(deep, "a", ["a.b.c", "a.b.e"])
+}
+
+test "objects: everything below a requested object" {
+    let shown = sd_jwt(
+        "'address':{'~':{'street':{'~':'Main St'},'country':{'~':{'code':{'~':'DE'},'name':{'~':'Germany'},'region':'EU'}}}},'other':{'~':'other'}",
+        "{'path':['address']}",
+    )?
+    assert shows(shown, "'address':{'street':'Main St','country':{'code':'DE','name':'Germany','region':'EU'}}")?
+    assert below(shown, "address", ["address"])
+
+    let open = "'address':{'street':{'~':'Main St'},'country':{'~':{'code':{'~':'DE'}}}},'other':{'~':'other'}"
+    assert shows(sd_jwt(open, "{'path':['address']}")?, "'address':{'street':'Main St','country':{'code':'DE'}}")?
+
+    let fixed = "'address':{'~':{'street':'Main St','city':'Anytown'}}"
+    for claims in ["{'path':['address']}", "{'path':['address','street']}"] {
+        assert shows(sd_jwt(fixed, claims)?, "'address':{'street':'Main St','city':'Anytown'}")?
+    }
+}
+
+test "objects: several claims, a claim and its parent, and an empty object" {
+    let three = "'address':{'~':{'street':{'~':'Main St'},'city':{'~':'Anytown'},'zip':{'~':'12345'}}}"
+    let two = sd_jwt(three, "{'path':['address','street']},{'path':['address','city']}")?
+    assert shows(two, "'address':{'street':'Main St','city':'Anytown'}")?
+
+    let both = "'address':{'~':{'street':{'~':'Main St'},'city':{'~':'Anytown'}}}"
+    let all = sd_jwt(both, "{'path':['address','street']},{'path':['address']}")?
+    assert shows(all, "'address':{'street':'Main St','city':'Anytown'}")?
+
+    assert shows(sd_jwt("'empty':{'~':{}},'other':{'~':'other'}", "{'path':['empty']}")?, "'empty':{}")?
+}
+
+test "values, names that are numbers, and claim sets" {
+    let valued = sd_jwt(
+        "'age':{'~':42},'over_18':{'~':true},'nationality':{'~':'DE'},'other':{'~':'other'}",
+        "{'path':['age'],'values':[42]},{'path':['over_18'],'values':[true]},{'path':['nationality'],'values':['NL','DE']}",
+    )?
+    assert shows(valued, "'age':42,'over_18':true,'nationality':'DE'")?
+    assert shows(sd_jwt("'0':{'~':'zero'},'1':{'~':'one'}", "{'path':['1']}")?, "'1':'one'")?
+
+    let sets = present(
+        holding("'vct':'urn:t','a':{'~':'a'},'b':{'~':'b'},'c':{'~':'c'}", .SdJwtDc, ["urn:t"])?,
+        "dc+sd-jwt",
+        "{'vct_values':['urn:t']}",
+        ",'claims':[{'id':'missing','path':['missing']},{'id':'a','path':['a']},{'id':'b','path':['b']},{'id':'c','path':['c']}],'claim_sets':[['missing'],['a','b'],['c']]",
+    )?
+    assert shows(sets, "'a':'a','b':'b'")?
+}
+
+test "array positions" {
+    let fixed = sd_jwt("'nationalities':['DE','NL','FR']", "{'path':['nationalities',1]}")?
+    assert shows(fixed, "'nationalities':['DE','NL','FR']")?
+
+    let each = "'nationalities':[{'~':'DE'},{'~':'NL'},{'~':'FR'}]"
+    let second = sd_jwt(each, "{'path':['nationalities',1]}")?
+    assert shows(second, "'nationalities':['NL']")?
+    assert below(second, "nationalities", ["nationalities.1"])
+
+    let third = sd_jwt("'nationalities':{'~':[{'~':'DE'},{'~':'NL'},{'~':'FR'}]}", "{'path':['nationalities',2]}")?
+    assert shows(third, "'nationalities':['FR']")?
+
+    let mixed = "'list':[{'~':'a'},'b',{'~':'c'},'d']"
+    assert shows(sd_jwt(mixed.clone(), "{'path':['list',2]}")?, "'list':['b','c','d']")?
+    assert shows(sd_jwt(mixed.clone(), "{'path':['list',1]}")?, "'list':['b','d']")?
+
+    let addresses = sd_jwt(
+        "'addresses':[{'~':{'street':{'~':'Main St'},'city':{'~':'Anytown'}}},{'~':{'street':{'~':'Second St'},'city':{'~':'Othertown'}}}]",
+        "{'path':['addresses',1,'city']}",
+    )?
+    assert shows(addresses, "'addresses':[{'city':'Othertown'}]")?
+    assert below(addresses, "addresses", ["addresses.1.city"])
+
+    let matrix = "'matrix':{'~':[{'~':[{'~':1},{'~':2}]},{'~':[{'~':3},{'~':4}]}]}"
+    assert shows(sd_jwt(matrix, "{'path':['matrix',1,1]}")?, "'matrix':[[4]]")?
+}
+
+test "arrays: everything below, several elements, and an empty array" {
+    let whole = sd_jwt(
+        "'addresses':{'~':[{'~':{'street':{'~':'Main St'},'tags':{'~':[{'~':'home'},{'~':'primary'}]}}},{'~':{'street':{'~':'Second St'}}}]},'other':{'~':'other'}",
+        "{'path':['addresses']}",
+    )?
+    assert shows(whole, "'addresses':[{'street':'Main St','tags':['home','primary']},{'street':'Second St'}]")?
+    assert below(whole, "addresses", ["addresses"])
+
+    let apart = sd_jwt("'list':[{'~':'a'},{'~':'b'},{'~':'c'}]", "{'path':['list',0]},{'path':['list',2]}")?
+    assert shows(apart, "'list':['a','c']")?
+
+    let parent = sd_jwt(
+        "'addresses':[{'~':{'street':{'~':'Main St'},'city':{'~':'Anytown'}}},{'~':{'street':{'~':'Second St'}}}]",
+        "{'path':['addresses',0,'street']},{'path':['addresses',0]}",
+    )?
+    assert shows(parent, "'addresses':[{'street':'Main St','city':'Anytown'}]")?
+
+    assert shows(sd_jwt("'list':{'~':[]},'other':{'~':'other'}", "{'path':['list']}")?, "'list':[]")?
+}
+
+test "null selects every element" {
+    let every = sd_jwt("'nationalities':[{'~':'DE'},{'~':'NL'},'FR']", "{'path':['nationalities',null]}")?
+    assert shows(every, "'nationalities':['DE','NL','FR']")?
+    assert below(every, "nationalities", ["nationalities"])
+
+    let valued = sd_jwt("'nationalities':[{'~':'DE'},{'~':'NL'},{'~':'FR'},'NL']", "{'path':['nationalities',null],'values':['NL']}")?
+    assert shows(valued, "'nationalities':['NL','NL']")?
+    assert below(valued, "nationalities", ["nationalities.1", "nationalities.3"])
+
+    // An element without a name is not disclosed, but one that can't be left out is.
+    let people = "'people':[{'~':{'name':{'~':'A'},'age':{'~':1}}},{'name':{'~':'B'},'age':{'~':2}},{'~':{'name':'C','age':{'~':3}}},{'name':'D','age':{'~':4}},{'~':{'age':{'~':5}}},{'age':{'~':6}},{'~':{'name':{'~':{'first':{'~':'F'},'last':'L'}},'age':{'~':7}}},{'~':'selectively disclosable text'},'text']"
+    let names = sd_jwt(people, "{'path':['people',null,'name']}")?
+    assert shows(names, "'people':[{'name':'A'},{'name':'B'},{'name':'C'},{'name':'D'},{},{'name':{'first':'F','last':'L'}},'text']")?
+}
+
+test "null with values, nested arrays, and two claims queries on one array" {
+    let roles = "'people':[{'~':{'name':{'~':'A'},'role':{'~':'admin'}}},{'~':{'name':{'~':'B'},'role':{'~':'user'}}},{'name':{'~':'C'},'role':{'~':'admin'}},{'~':{'name':'D','role':'admin'}},{'name':{'~':'E'},'role':{'~':'user'}}]"
+    let admins = sd_jwt(roles, "{'path':['people',null,'role'],'values':['admin']}")?
+    assert shows(admins, "'people':[{'role':'admin'},{'role':'admin'},{'name':'D','role':'admin'},{}]")?
+
+    let codes = "'privileges':{'~':[{'~':{'category':{'~':'A'},'codes':{'~':[{'~':{'code':{'~':'D'},'value':{'~':'1'}}},{'~':{'code':{'~':'E'},'value':{'~':'2'}}}]}}},{'~':{'category':{'~':'B'},'codes':{'~':[{'~':{'code':{'~':'D'},'value':{'~':'3'}}}]}}},{'~':{'category':{'~':'C'},'codes':[]}}]}"
+    let matching = sd_jwt(codes, "{'path':['privileges',null,'codes',null,'code'],'values':['D']}")?
+    assert shows(matching, "'privileges':[{'codes':[{'code':'D'}]},{'codes':[{'code':'D'}]}]")?
+
+    let people = "'people':{'~':[{'~':{'name':{'~':'A'},'address':{'~':{'city':{'~':'X'}}}}},{'~':{'name':{'~':'B'}}}]},'other':{'~':'other'}"
+    let whole = sd_jwt(people, "{'path':['people',null]}")?
+    assert shows(whole, "'people':[{'name':'A','address':{'city':'X'}},{'name':'B'}]")?
+
+    let two = "'people':[{'~':{'name':{'~':'A'},'role':{'~':'admin'},'age':{'~':1}}},{'~':{'name':{'~':'B'},'role':{'~':'user'},'age':{'~':2}}}]"
+    let apart = sd_jwt(two, "{'path':['people',null,'role'],'values':['admin']},{'path':['people',1,'name']}")?
+    assert shows(apart, "'people':[{'role':'admin'},{'name':'B'}]")?
+}
+
+test "the same claims with every instance, and limitations" {
+    let instance = "'nationalities':[{'~':'DE'},{'~':'NL'},{'~':'FR'}],'people':[{'~':{'name':{'~':'A'},'role':{'~':'admin'}}},{'~':{'name':{'~':'B'},'role':{'~':'user'}}},{'~':{'name':{'~':'C'},'role':{'~':'admin'}}}],'address':{'~':{'street':{'~':'Main St'},'city':{'~':'Anytown'}}}"
+    let shown = sd_jwt(instance, "{'path':['nationalities',1]},{'path':['people',null,'role'],'values':['admin']},{'path':['address','city']}")?
+    assert shows(shown, "'nationalities':['NL'],'people':[{'role':'admin'},{'role':'admin'}],'address':{'city':'Anytown'}")?
+    for (claim, paths) in [("nationalities", ["nationalities.1"]), ("address", ["address.city"])] {
+        assert below(shown, claim.clone(), [paths[0].clone()])
+    }
+    assert below(shown, "people", ["people.0.role", "people.2.role"])
+
+    let nested = "'address':{'~':{'geo':{'lat':{'~':1}},'tags':[{'~':'home'}]}}"
+    assert shows(sd_jwt(nested, "{'path':['address']}")?, "'address':{'geo':{'lat':1},'tags':['home']}")?
+}
+
+test "queries that can't be satisfied" {
+    assert !sd_jwt("'age':{'~':42}", "{'path':['age'],'values':[18]}")?.satisfied
+    assert !sd_jwt("'list':[{'~':'a'}]", "{'path':['list',1]}")?.satisfied
+    assert !sd_jwt("'list':[{'~':'a'},'b']", "{'path':['list',null],'values':['c']}")?.satisfied
+}
+
+test "the claims of a W3C credential that is an SD-JWT" {
+    let c = holding(
+        "'@context':['https://www.w3.org/ns/credentials/v2'],'type':['VerifiableCredential','urn:w'],'issuer':'did:example:i','credentialSubject':{'given_name':{'~':'Erika'},'family_name':{'~':'Mustermann'},'nationalities':[{'~':'DE'},{'~':'NL'}],'degrees':[{'~':{'name':{'~':'BSc'},'year':{'~':2000}}},{'~':{'name':{'~':'MSc'},'year':{'~':2002}}}]}",
+        .SdJwtW3cVc,
+        ["VerifiableCredential", "urn:w"],
+    )?
+    let shown = present(
+        c, "vc+sd-jwt", "{'type_values':[['urn:w']]}",
+        ",'claims':[{'path':['credentialSubject','nationalities',1]},{'path':['credentialSubject','degrees',null,'name'],'values':['MSc']}]",
+    )?
+    assert shown.satisfied
+    let subject = if shown.claims.get_view("credentialSubject") is .Some(found) { found.to_owned() } else { std.json.Value.Null }
+    assert same(subject, read("{'nationalities':['NL'],'degrees':[{'name':'MSc'}]}")?)?
+}
+
+/// The paths that `claim_paths` gives for a claims path on the output of a claim set.
+priv fn claim_set_paths(path: str, output: str) -> Vec<str> fails { receptor.Fault } {
+    let q = parse(read("{'credentials':[{'id':'q','format':'dc+sd-jwt','meta':{},'claims':[{'path':$path}]}]}")?, receptor.Limits {})?
+    let .Some(claims) = q.credentials[0].claims else { fail .Unsupported { what: "no claims" } }
+    let prefix: Vec<receptor.Step> = []
+    let found: Vec<Vec<receptor.Step>> = []
+    let meter = receptor.Meter.new(receptor.Limits {})
+    claim_paths(claims[0].path, 0, read(output)?, mut prefix, mut found, mut meter)?
+    let out: Vec<str> = []
+    for steps in found { out.push(rendered(steps)) }
+    out
+}
+
+test "getClaimPathsForDcqlClaimSet" {
+    for (path, output, expected) in [
+        ("['address']", "{'address':{'street':'Main St','country':{'code':'DE'}}}", "address"),
+        ("['list',2]", "{'list':[null,null,'c']}", "list.2"),
+        ("['list',null]", "{'list':[null,'b',null,'d']}", "list.1 list.3"),
+        ("['list',null,'name']", "{'list':[{'name':'a'},null,{'name':'c'}]}", "list.0.name list.2.name"),
+        ("['list',null,'name']", "{'list':[{'other':'a'}]}", ""),
+        ("['a','b']", "{'a':['b']}", ""),
+        ("['a',0]", "{'a':{'0':'b'}}", ""),
+    ] {
+        assert std.text.join(claim_set_paths(path.clone(), output.clone())?, " ") == expected
+    }
+}
+
+// ---- DcqlService.test.ts ---------------------------------------------------------------------------
+
+test "LDP credentials, with JWT queries present or not" {
+    let expanded = "['https://www.w3.org/2018/credentials#VerifiableCredential','https://example.org/UniversityDegreeCredential']"
+    let ldp = "{'id':'ldp','format':'ldp_vc','multiple':false,'require_cryptographic_holder_binding':false,'meta':{'type_values':[$expanded,['https://example.org/OtherCredential']]}}"
+    let jwt = "{'id':'jwt','format':'jwt_vc_json','multiple':false,'require_cryptographic_holder_binding':true,'meta':{'type_values':[['OpenBadgeCredential']]}}"
+    let credentials: Vec<receptor.Credential> = []
+    credentials.push(receptor.Credential {
+        id: "ldp-record", format: .LdpVc, claims: read("{}")?,
+        types: ["https://www.w3.org/2018/credentials#VerifiableCredential", "https://example.org/UniversityDegreeCredential"],
+    })
+    credentials.push(receptor.Credential {
+        id: "jwt-record", format: .JwtVc, claims: read("{}")?, types: ["VerifiableCredential", "OpenBadgeCredential"], holder_bound: true,
+    })
+    for queries in [ldp.clone(), "$ldp,$jwt"] {
+        let q = parse(read("{'credentials':[$queries]}")?, receptor.Limits {})?
+        let result = match_credentials(q, credentials.view_of(), receptor.Limits {})?
+        assert result.can_be_satisfied
+        for i in 0..result.credential_matches.len() {
+            let id = result.credential_matches[i].credential_query_id.clone()
+            assert result.credential_matches[i].valid_credentials.len() == 1
+            assert result.credential_matches[i].valid_credentials[0].record == "$id-record"
+        }
+    }
+}
+
+priv fn verdict(c: receptor.Credential, is_binding_required: bool, claim: str) -> str fails { receptor.Fault } {
+    let q = parse(read("{'credentials':[{'format':'dc+sd-jwt','multiple':false,'require_cryptographic_holder_binding':$is_binding_required,'id':'something','claims':[{'path':['$claim']}],'meta':{'vct_values':['something']}}]}")?, receptor.Limits {})?
+    let presented: Vec<PresentedCredentials> = []
+    presented.push(PresentedCredentials { query_id: "something", credentials: listed(c) })
+    match (try check_presentation(q, presented.view_of(), receptor.Limits {})) {
+        .Ok(_) => "accepted",
+        .Err(fault) => "$fault",
+    }
+}
+
+test "assertValidPresentation" {
+    let c = receptor.Credential {
+        id: "c", format: .SdJwtDc, claims: read("{'vct':'something','age_over_21':true}")?, types: ["something"], holder_bound: true,
+    }
+    assert verdict(c, true, "age_over_18")?.contains("Expected claim 'age_over_18' to be defined")
+}
+
+test "assertValidPresentation rejects a presentation without holder binding when the query requires it" {
+    let c = receptor.Credential { id: "c", format: .SdJwtDc, claims: read("{'vct':'something','age_over_18':true}")?, types: ["something"] }
+    assert verdict(c.clone(), true, "age_over_18")? != "accepted"
+    assert verdict(c, false, "age_over_18")? == "accepted"
+}

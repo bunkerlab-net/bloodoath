@@ -1,0 +1,342 @@
+/// The JSONPath of `@astronautlabs/jsonpath` 1.1.2, which `@animo-id/pex` uses, without the parts that
+/// run code. A path is followed on claims and gives the paths of the claims that it selects.
+namespace receptor.jsonpath
+
+enum Selector {
+    /// `.name` or `['name']`.
+    Name { name: str },
+    /// `.3` selects in objects and arrays, `[3]` only in arrays.
+    Number { n: i64, dotted: bool },
+    Every,
+    Slice { from: Option<i64>, to: Option<i64>, by: Option<i64> },
+    Union { items: Vec<Selector> },
+}
+
+struct Component {
+    /// Whether it started with `..`, and so looks at every depth.
+    below: bool,
+    selector: Selector,
+}
+
+/// A parsed path.
+pub struct Path { components: Vec<Component> }
+
+/// Refuses script expressions `(..)`, filter expressions `?(..)`, and `..` before a slice or a union.
+pub fn parse(text: str, limits: receptor.Limits) -> Path fails { receptor.Fault } {
+    if text.len() > limits.pattern { fail receptor.too_much("path") }
+    let at: u64 = 0
+    let components: Vec<Component> = []
+    if text.len() == 0 { fail receptor.invalid("empty JSONPath", text) }
+    if text.byte(0) == '$' {
+        at = 1
+    } else {
+        components.push(Component { below: false, selector: member(text, mut at)? })
+    }
+    while at < text.len() {
+        if components.len() >= limits.path { fail receptor.too_much("path") }
+        let below = text.byte(at) == '.' && at + 1 < text.len() && text.byte(at + 1) == '.'
+        if below { at += 2 }
+        if at < text.len() && text.byte(at) == '[' {
+            components.push(Component { below, selector: subscript(text, mut at, limits)? })
+            continue
+        }
+        if !below {
+            if text.byte(at) != '.' { fail receptor.invalid("unexpected text in JSONPath", text) }
+            at += 1
+        }
+        components.push(Component { below, selector: member(text, mut at)? })
+    }
+    for c in components {
+        if c.below && (c.selector is .Slice { .. } | .Union { .. }) {
+            fail receptor.unsupported("a slice or union after .. in JSONPath")
+        }
+    }
+    Path { components: move components }
+}
+
+priv fn refuse_code(text: view str, at: u64) fails { receptor.Fault } {
+    if at < text.len() && (text.byte(at) == '(' || text.byte(at) == '?') {
+        fail receptor.unsupported("script and filter expressions in JSONPath")
+    }
+}
+
+priv fn is_name_start(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' }
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// What may follow a `.`: `*`, a name or an integer.
+priv fn member(text: view str, mut at: u64) -> Selector fails { receptor.Fault } {
+    refuse_code(text, at)?
+    if at >= text.len() { fail receptor.invalid("JSONPath ends early", text) }
+    if text.byte(at) == '*' {
+        at += 1
+        return .Every
+    }
+    if is_name_start(text.byte(at)) {
+        let start = at
+        while at < text.len() && (is_name_start(text.byte(at)) || is_digit(text.byte(at))) { at += 1 }
+        return .Name { name: text[start..at].clone() }
+    }
+    let .Some(n) = integer(text, mut at)? else { fail receptor.invalid("unexpected text in JSONPath", text) }
+    .Number { n, dotted: true }
+}
+
+/// `-?(0|[1-9][0-9]*)`, or nothing.
+priv fn integer(text: view str, mut at: u64) -> Option<i64> fails { receptor.Fault } {
+    let start = at
+    let i = at
+    if i < text.len() && text.byte(i) == '-' { i += 1 }
+    if i >= text.len() || !is_digit(text.byte(i)) { return .None }
+    if text.byte(i) == '0' {
+        i += 1
+    } else {
+        while i < text.len() && is_digit(text.byte(i)) { i += 1 }
+    }
+    at = i
+    let n: i64 = std.num.parse_i64(text[start..i].clone()) catch { _ => fail receptor.invalid("number out of range in JSONPath", text) }
+    .Some(n)
+}
+
+priv fn subscript(text: view str, mut at: u64, limits: receptor.Limits) -> Selector fails { receptor.Fault } {
+    at += 1
+    refuse_code(text, at)?
+    if at < text.len() && text.byte(at) == '*' {
+        at += 1
+        close(text, mut at)?
+        return .Every
+    }
+    let items: Vec<Selector> = []
+    loop {
+        if items.len() >= limits.options { fail receptor.too_much("path") }
+        items.push(listable(text, mut at)?)
+        if at < text.len() && text.byte(at) == ',' {
+            at += 1
+            continue
+        }
+        break
+    }
+    close(text, mut at)?
+    if items.len() == 1 { return std.Vec.replace(mut items, 0, .Every) ?? .Every }
+    .Union { items: move items }
+}
+
+priv fn close(text: view str, mut at: u64) fails { receptor.Fault } {
+    if at >= text.len() || text.byte(at) != ']' { fail receptor.invalid("expected ] in JSONPath", text) }
+    at += 1
+}
+
+/// An integer, a string or a slice.
+priv fn listable(text: view str, mut at: u64) -> Selector fails { receptor.Fault } {
+    refuse_code(text, at)?
+    if at < text.len() && (text.byte(at) == '\'' || text.byte(at) == '"') {
+        return .Name { name: quoted(text, mut at)? }
+    }
+    let first = integer(text, mut at)?
+    if at < text.len() && text.byte(at) == ':' {
+        at += 1
+        let to = integer(text, mut at)?
+        let by: Option<i64> = .None
+        if at < text.len() && text.byte(at) == ':' {
+            at += 1
+            by = integer(text, mut at)?
+        }
+        return .Slice { from: first, to, by }
+    }
+    let .Some(n) = first else { fail receptor.invalid("unexpected text in JSONPath", text) }
+    .Number { n, dotted: false }
+}
+
+/// A quoted name. The library keeps escapes as they are written, so this does too.
+priv fn quoted(text: view str, mut at: u64) -> str fails { receptor.Fault } {
+    let quote = text.byte(at)
+    let start = at + 1
+    let i = start
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == quote {
+            at = i + 1
+            return text[start..i].clone()
+        }
+        if b == 0x5c {
+            if i + 1 >= text.len() { break }
+            let escape = text.byte(i + 1)
+            if escape == 'u' {
+                if i + 6 > text.len() || !are_hex(text, i + 2, i + 6) { break }
+                i += 6
+                continue
+            }
+            if !(escape == quote || escape == 'b' || escape == 'f' || escape == 'n' || escape == 'r' || escape == 't' || escape == '/' || escape == 0x5c) { break }
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    fail receptor.invalid("broken string in JSONPath", text)
+}
+
+priv fn are_hex(text: view str, from: u64, to: u64) -> bool {
+    for i in from..to {
+        let b = text.byte(i)
+        if !(is_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) { return false }
+    }
+    true
+}
+
+/// The paths of the claims of `root` that the path selects, in the order of the library.
+pub fn Path.query(p: Path, root: std.json.Value, limits: receptor.Limits) -> Vec<Vec<receptor.Step>> fails { receptor.Fault } {
+    let meter = receptor.Meter.new(limits.clone())
+    p.find(root, mut meter)?
+}
+
+fn Path.find(p: Path, root: std.json.Value, mut meter: receptor.Meter) -> Vec<Vec<receptor.Step>> fails { receptor.Fault } {
+    let partials: Vec<Vec<receptor.Step>> = []
+    partials.push([])
+    for component in p.components {
+        let next: Vec<Vec<receptor.Step>> = []
+        for at in partials {
+            meter.path(at)?
+            let .Some(value) = meter.value_at(root, at)? else { continue }
+            if component.below {
+                let here = at.clone()
+                descend(component.selector, value, mut here, mut next, mut meter, 0)?
+            } else {
+                child(component.selector, value, at, mut next, mut meter)?
+            }
+        }
+        partials = move next
+    }
+    partials
+}
+
+priv fn push(at: [receptor.Step], move step: receptor.Step, mut out: Vec<Vec<receptor.Step>>, mut meter: receptor.Meter) fails { receptor.Fault } {
+    meter.path(at)?
+    let path = at.to_vec()
+    path.push(move step)
+    out.push(move path)
+}
+
+/// The position that a name stands for in an array, so that `['0']` selects the first element.
+priv fn position_of(name: view str) -> Option<u64> {
+    if name.len() == 0 || name.len() > 18 || (name.len() > 1 && name.byte(0) == '0') { return .None }
+    let n: u64 = 0
+    for i in 0..name.len() {
+        if !is_digit(name.byte(i)) { return .None }
+        n = n * 10 + (name.byte(i) - '0').to_u64()
+    }
+    .Some(n)
+}
+
+priv fn child(selector: Selector, value: std.json.Value, at: [receptor.Step], mut out: Vec<Vec<receptor.Step>>, mut meter: receptor.Meter) fails { receptor.Fault } {
+    match selector {
+        .Name { name } => {
+            if value.is_array() {
+                if position_of(name) is .Some(i) && i < value.len() { push(at, .Index { at: i }, mut out, mut meter)? }
+            } else if meter.member(value, name)? is .Some(_) {
+                push(at, .Key { name: name.clone() }, mut out, mut meter)?
+            }
+        }
+        .Number { n, dotted } => {
+            if value.is_array() {
+                if n >= 0 && n.to_u64() < value.len() { push(at, .Index { at: n.to_u64() }, mut out, mut meter)? }
+            } else if dotted {
+                let name = "$n"
+                if meter.member(value, name)? is .Some(_) { push(at, .Key { name: move name }, mut out, mut meter)? }
+            }
+        }
+        .Every => match value {
+            .List { items } => for i in 0..items.len() { push(at, .Index { at: i }, mut out, mut meter)? },
+            .Object { keys, .. } => for i in 0..keys.len() { push(at, .Key { name: keys[i].clone() }, mut out, mut meter)? },
+            _ => {}
+        }
+        .Slice { from, to, by } => if value.is_array() {
+            slice(value.len(), from, to, by, at, mut out, mut meter)?
+        }
+        .Union { items } => {
+            let found: Vec<Vec<receptor.Step>> = []
+            for item in items { child(item, value, at, mut found, mut meter)? }
+            let seen: Set<str> = Set.new()
+            for path in move found {
+                if path.len() == 0 { continue }
+                let last = match path[path.len() - 1] {
+                    .Key { name } => "k$name",
+                    .Index { at: i } => "i$i",
+                }
+                if seen.insert(move last) { out.push(move path) }
+            }
+        }
+    }
+}
+
+/// The slice of the library: negative bounds count from the end, and a step of zero is refused.
+priv fn slice(len: u64, from: Option<i64>, to: Option<i64>, by: Option<i64>, at: [receptor.Step], mut out: Vec<Vec<receptor.Step>>, mut meter: receptor.Meter) fails { receptor.Fault } {
+    // Far beyond any array, so that sums of bounds can't overflow.
+    let far: i64 = 1000000000000
+    let size = std.num.min(len, far.to_u64()).to_i64()
+    let step = std.num.clamp(by ?? 1, -far, far)
+    if step == 0 { fail receptor.invalid("a step of zero in a JSONPath slice", "") }
+    let first = match from {
+        .Some(n) => {
+            let n = std.num.clamp(n, -far, far)
+            if n < 0 { size + n } else { n }
+        }
+        .None => if step > 0 { 0 } else { size - 1 },
+    }
+    let last = match to {
+        .Some(n) => {
+            let n = std.num.clamp(n, -far, far)
+            if n < 0 { size + n } else { n }
+        }
+        .None => if step > 0 { size } else { -1 },
+    }
+    let i = if step > 0 { std.num.max(first, 0) } else { std.num.min(first, size) }
+    let end = if step > 0 { std.num.min(last, size) } else { std.num.max(last, -1) }
+    while (step > 0 && i < end) || (step < 0 && i > end) {
+        meter.spend(1)?
+        // With a negative step, the library starts at the length, which is no element.
+        if i >= 0 && i < size { push(at, .Index { at: i.to_u64() }, mut out, mut meter)? }
+        i += step
+    }
+}
+
+/// The matching children of a value first, then the same below each child.
+priv fn descend(selector: Selector, value: std.json.Value, mut here: Vec<receptor.Step>, mut out: Vec<Vec<receptor.Step>>, mut meter: receptor.Meter, depth: u64) fails { receptor.Fault } {
+    if depth > meter.limits.depth { fail receptor.too_much("depth") }
+    match value {
+        .List { items } => {
+            for i in 0..items.len() {
+                meter.spend(1)?
+                let hit = match selector {
+                    .Every => true,
+                    .Name { name } => position_of(name) == .Some(i),
+                    .Number { n, .. } => n >= 0 && n.to_u64() == i,
+                    _ => false,
+                }
+                if hit { push(here, .Index { at: i }, mut out, mut meter)? }
+            }
+            for i in 0..items.len() {
+                here.push(.Index { at: i })
+                descend(selector, items[i], mut here, mut out, mut meter, depth + 1)?
+                let _ = here.pop() ?? .Index { at: 0 }
+            }
+        }
+        .Object { keys, values } => {
+            let count = std.num.min(keys.len(), values.len())
+            for i in 0..count {
+                meter.spend(1)?
+                let hit = match selector {
+                    .Every => true,
+                    .Name { name } => keys[i] == name,
+                    .Number { n, dotted } => dotted && keys[i] == "$n",
+                    _ => false,
+                }
+                if hit { push(here, .Key { name: keys[i].clone() }, mut out, mut meter)? }
+            }
+            for i in 0..count {
+                here.push(.Key { name: keys[i].clone() })
+                descend(selector, values[i], mut here, mut out, mut meter, depth + 1)?
+                let _ = here.pop() ?? .Index { at: 0 }
+            }
+        }
+        _ => {}
+    }
+}

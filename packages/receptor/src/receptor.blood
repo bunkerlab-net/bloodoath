@@ -1,0 +1,333 @@
+/// What the two query languages share: the description of a credential, which the caller makes, the
+/// limits, and the faults. The package never reads, signs or presents a credential, so it takes what a
+/// query can ask about as plain data.
+namespace receptor
+
+/// Credo's `ClaimFormat`.
+@derive(Copy, Eq, Show)
+pub enum ClaimFormat {
+    Jwt,
+    JwtVc,
+    JwtVp,
+    Ldp,
+    LdpVc,
+    LdpVp,
+    Di,
+    DiVc,
+    DiVp,
+    SdJwtDc,
+    JwtW3cVc,
+    JwtW3cVp,
+    SdJwtW3cVc,
+    SdJwtW3cVp,
+    MsoMdoc,
+}
+
+/// Credo's text of the format, such as `dc+sd-jwt`.
+pub fn ClaimFormat.name(f: ClaimFormat) -> str {
+    match f {
+        .Jwt => "jwt",
+        .JwtVc => "jwt_vc",
+        .JwtVp => "jwt_vp",
+        .Ldp => "ldp",
+        .LdpVc => "ldp_vc",
+        .LdpVp => "ldp_vp",
+        .Di => "di",
+        .DiVc => "di_vc",
+        .DiVp => "di_vp",
+        .SdJwtDc => "dc+sd-jwt",
+        .JwtW3cVc => "vc+jwt",
+        .JwtW3cVp => "vp+jwt",
+        .SdJwtW3cVc => "vc+sd-jwt",
+        .SdJwtW3cVp => "vp+sd-jwt",
+        .MsoMdoc => "mso_mdoc",
+    }
+}
+
+pub fn ClaimFormat.parse(name: str) -> Option<ClaimFormat> {
+    let all: [ClaimFormat; 15] = [
+        .Jwt, .JwtVc, .JwtVp, .Ldp, .LdpVc, .LdpVp, .Di, .DiVc, .DiVp, .SdJwtDc, .JwtW3cVc, .JwtW3cVp,
+        .SdJwtW3cVc, .SdJwtW3cVp, .MsoMdoc,
+    ]
+    for f in all { if f.name() == name { return .Some(f) } }
+    .None
+}
+
+/// The format of the presentation that holds a credential of this format. SD-JWT VC and mdoc present
+/// themselves.
+pub fn ClaimFormat.presented_as(f: ClaimFormat) -> ClaimFormat {
+    match f {
+        .JwtVc => .JwtVp,
+        .LdpVc => .LdpVp,
+        .DiVc => .DiVp,
+        .JwtW3cVc => .JwtW3cVp,
+        .SdJwtW3cVc => .SdJwtW3cVp,
+        other => other,
+    }
+}
+
+/// One step of a path into claims.
+@derive(Eq, Show)
+pub enum Step {
+    Key { name: str },
+    Index { at: u64 },
+}
+
+/// Who certifies the issuer of a credential, as a `trusted_authorities` query asks for it. For `aki`, the
+/// value is an authority key identifier of the certificate chain in base64url.
+@derive(Eq, Show)
+pub struct Authority { pub kind: str, pub value: str }
+
+/// A credential as far as a query can ask about it. The caller makes it.
+pub struct Credential {
+    /// The caller's name for it. Results give it back.
+    pub id: str,
+    pub format: ClaimFormat,
+    /// SD-JWT VC: the claims with all disclosures applied. mdoc: an object of namespaces, each an object
+    /// of elements. W3C: the credential as JSON.
+    pub claims: std.json.Value,
+    /// `jwt_vc` only: the payload of the JWT, which Presentation Exchange paths read. Without it they read
+    /// `claims`.
+    pub jwt_payload: Option<std.json.Value> = .None,
+    /// DCQL only. SD-JWT VC: its `vct`, then every `vct` that it extends. mdoc: the doctype. W3C: the
+    /// types, as expanded IRIs for `ldp_vc`.
+    pub types: Vec<str> = [],
+    /// W3C only: the type of each proof, a Data Integrity proof as `DataIntegrityProof.<cryptosuite>`.
+    pub proof_types: Vec<str> = [],
+    /// Whether it can prove who holds it. Credo counts an SD-JWT VC with a `cnf` key and a W3C credential
+    /// with a subject id. An mdoc always can.
+    pub holder_bound: bool = false,
+    pub authorities: Vec<Authority> = [],
+    /// SD-JWT VC and W3C SD-JWT only: the path of every claim that can be left out on its own. Array
+    /// positions are those in `claims`. A claim that is not listed goes with its parent.
+    pub selective: Vec<Vec<Step>> = [],
+}
+
+/// What a query and the credentials may cost. The defaults are far above what real requests need.
+pub struct Limits {
+    /// Credential queries of DCQL, input descriptors of Presentation Exchange.
+    pub queries: u64 = 64,
+    /// Credential sets, or submission requirements with the nested ones.
+    pub sets: u64 = 64,
+    /// Options of one credential set, claim sets of one query, paths of one field.
+    pub options: u64 = 64,
+    /// Claims of one query, fields of one input descriptor, values of one claim.
+    pub claims: u64 = 256,
+    pub credentials: u64 = 10000,
+    /// Components of one claims path or JSONPath.
+    pub path: u64 = 32,
+    /// Nesting of JSON and of `from_nested`.
+    pub depth: u64 = 64,
+    /// Bytes of one JSON text.
+    pub text: u64 = 1048576,
+    /// Bytes of a `pattern` in a filter, and of a string that it is tried on.
+    pub pattern: u64 = 1024,
+    pub subject: u64 = 65536,
+    /// Schemas of all filters of one definition, with what `$$ref` repeats.
+    pub filters: u64 = 4096,
+    /// Regular expressions of all filters of one definition.
+    pub patterns: u64 = 64,
+    /// Steps of one call: claims visited, paths followed, values compared and copied.
+    pub work: u64 = 2000000,
+}
+
+/// Why a call failed. No variant holds a claim of a credential.
+@derive(Eq, Show)
+pub enum Fault {
+    /// A query, definition or submission breaks a rule.
+    Invalid { what: str, at: str },
+    /// It is allowed by its specification, and not supported here.
+    Unsupported { what: str },
+    /// The credentials or the presentation don't fit the query.
+    Unsatisfied { why: str },
+    /// A limit of [[receptor.Limits]].
+    TooMuch { what: str },
+}
+
+fn invalid(what: view str, at: view str) -> Fault { .Invalid { what: what.to_owned(), at: excerpt(at) } }
+
+fn unsupported(what: view str) -> Fault { .Unsupported { what: what.to_owned() } }
+
+fn too_much(what: view str) -> Fault { .TooMuch { what: what.to_owned() } }
+
+/// The start of a text from outside, for an error.
+fn excerpt(text: view str) -> str {
+    if text.len() <= 128 { return text.to_owned() }
+    text[0..text.floor_char_boundary(128)].clone()
+}
+
+/// The same for a text that lists reasons.
+fn excerpt_long(text: view str) -> str {
+    if text.len() <= 2048 { return text.to_owned() }
+    text[0..text.floor_char_boundary(2048)].clone()
+}
+
+/// Counts the work of one call, so that no query can make it run on.
+struct Meter { limits: Limits, left: u64 }
+
+fn Meter.new(move limits: Limits) -> Meter { Meter { left: limits.work, limits: move limits } }
+
+fn Meter.spend(mut m: Meter, steps: u64) fails { Fault } {
+    if steps > m.left { fail too_much("work") }
+    m.left -= steps
+}
+
+/// Copies a value and counts it.
+fn Meter.duplicate(mut m: Meter, value: std.json.Value) -> std.json.Value fails { Fault } {
+    m.weigh(value, 0)?
+    value.clone()
+}
+
+/// Charges every node of a value, and refuses one that nests too deeply for the walks over it.
+fn Meter.weigh(mut m: Meter, value: std.json.Value, depth: u64) fails { Fault } {
+    if depth > m.limits.depth { fail too_much("depth") }
+    match value {
+        .List { items } => {
+            m.spend(1)?
+            for i in 0..items.len() { m.weigh(items[i], depth + 1)? }
+        }
+        .Object { keys, values } => {
+            m.spend(1)?
+            for i in 0..std.num.min(keys.len(), values.len()) {
+                m.spend(keys[i].len() / 64)?
+                m.weigh(values[i], depth + 1)?
+            }
+        }
+        .Str { value: text } => m.spend(1 + text.len() / 64)?,
+        _ => m.spend(1)?,
+    }
+}
+
+/// Reads JSON text within the limits.
+fn parse_json(text: view str, limits: Limits) -> std.json.Value fails { Fault } {
+    if text.len() > limits.text { fail too_much("text") }
+    if nesting_of(text) > std.num.min(limits.depth + 1, std.json.MAX_VALUE_DEPTH) { fail too_much("depth") }
+    std.json.decode_value_bytes(text, std.json.MAX_VALUE_DEPTH) catch { e => fail invalid("not JSON", "byte ${e.offset()}") }
+}
+
+/// How deep the brackets of a JSON text nest.
+priv fn nesting_of(text: view str) -> u64 {
+    let depth: u64 = 0
+    let deepest: u64 = 0
+    let in_text = false
+    let i: u64 = 0
+    while i < text.len() {
+        match text.byte(i) {
+            0x5c => i += 1,
+            '"' => in_text = !in_text,
+            '[' | '{' => if !in_text { depth += 1; deepest = std.num.max(deepest, depth) },
+            ']' | '}' => if !in_text && depth > 0 { depth -= 1 },
+            _ => {}
+        }
+        i += 1
+    }
+    deepest
+}
+
+/// The member of an object, charged by the keys that the lookup may read.
+fn Meter.member(mut m: Meter, value: std.json.Value, name: str) -> Option<view std.json.Value> fails { Fault } {
+    m.spend(1 + value.len() / 16)?
+    value.get_view(name)
+}
+
+/// [[receptor.value_at]] on claims of any size, charged for each lookup.
+fn Meter.value_at(mut m: Meter, root: std.json.Value, path: [Step]) -> Option<view std.json.Value> fails { Fault } {
+    let value: view std.json.Value = root
+    for step in path {
+        let next = match step {
+            .Key { name } => m.member(value, name)?,
+            .Index { at } => value.at_view(at),
+        }
+        let .Some(found) = next else { return .None }
+        value = found
+    }
+    .Some(value)
+}
+
+/// Charges a copy of a path. The names in it come from claims, and can be long.
+fn Meter.path(mut m: Meter, path: [Step]) fails { Fault } {
+    let bytes: u64 = 0
+    for step in path { if step is .Key { name } { bytes += name.len() } }
+    m.spend(1 + path.len() + bytes / 64)?
+}
+
+/// Follows a path into claims.
+pub fn value_at(root: std.json.Value, path: [Step]) -> Option<view std.json.Value> {
+    let value: view std.json.Value = root
+    for step in path {
+        let next = match step {
+            .Key { name } => value.get_view(name),
+            .Index { at } => value.at_view(at),
+        }
+        let .Some(found) = next else { return .None }
+        value = found
+    }
+    .Some(value)
+}
+
+fn numbers_equal(a: std.json.Value, b: std.json.Value) -> bool {
+    if a.as_i64() is .Some(x) && b.as_i64() is .Some(y) { return x == y }
+    if a.as_f64() is .Some(x) && b.as_f64() is .Some(y) { return x == y }
+    false
+}
+
+/// Equality as JSON Schema has it: numbers by value, objects without order.
+fn Meter.equal(mut m: Meter, a: std.json.Value, b: std.json.Value, depth: u64) -> bool fails { Fault } {
+    m.spend(1)?
+    if depth > m.limits.depth { fail too_much("depth") }
+    match a {
+        .Null => b.is_null(),
+        .Bool { value } => b.as_bool() == .Some(value),
+        .Number { .. } => numbers_equal(a, b),
+        .Str { value } => {
+            m.spend(value.len() / 64)?
+            if b is .Str { value: other } { value == other } else { false }
+        }
+        .List { items } => {
+            if !b.is_array() || b.len() != items.len() { return false }
+            for i in 0..items.len() {
+                let .Some(other) = b.at_view(i) else { return false }
+                if !m.equal(items[i], other, depth + 1)? { return false }
+            }
+            true
+        }
+        .Object { keys, values } => {
+            if !b.is_object() || b.len() != keys.len() { return false }
+            for i in 0..keys.len() {
+                let .Some(other) = m.member(b, keys[i])? else { return false }
+                if !m.equal(values[i], other, depth + 1)? { return false }
+            }
+            true
+        }
+    }
+}
+
+fn text_value(move text: str) -> std.json.Value { .Str { value: move text } }
+
+fn list_value(move items: Vec<std.json.Value>) -> std.json.Value {
+    let Vec { items: raw } = move items
+    .List { items: move raw }
+}
+
+fn object_value(move keys: Vec<str>, move values: Vec<std.json.Value>) -> std.json.Value {
+    let Vec { items: raw_keys } = move keys
+    let Vec { items: raw_values } = move values
+    .Object { keys: move raw_keys, values: move raw_values }
+}
+
+fn entry_of(name: view str, move value: std.json.Value) -> std.json.Value {
+    let values: Vec<std.json.Value> = []
+    values.push(move value)
+    object_value([name.to_owned()], move values)
+}
+
+/// The strings of a value that is a string or a list of them.
+fn strings_of(value: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    match value {
+        .Str { value: text } => out.push(text.clone()),
+        .List { items } => for i in 0..items.len() { if items[i] is .Str { value: text } { out.push(text.clone()) } },
+        _ => {}
+    }
+    out
+}
