@@ -1,0 +1,229 @@
+/// Type metadata of SD-JWT VCs: fetching it by `vct`, and resolving what it extends.
+namespace serum
+
+/// What a resolver found for a `vct`.
+pub enum Lookup {
+    /// The document. Its integrity was checked already, because only the resolver has its bytes.
+    Found(std.json.Value),
+    /// There can't be a document for such a `vct`.
+    Unsupported { why: str },
+    /// There was no answer, or not a good one.
+    Unavailable { why: str },
+}
+
+/// Finds type metadata. An application that knows types which are not at an https address puts a layer above
+/// [[TypeMetadata.Https]], as Credo's `customTypeMetadataResolver`.
+pub shareable service TypeMetadata {
+    /// `integrity` is what `vct#integrity` says. A document that does not fit it must be a failure.
+    /// `is_extended` says that another type extends this one.
+    fn look(vct: str, integrity: Option<str>, is_extended: bool) -> Lookup fails { Error }
+}
+
+pub layer TypeMetadata.Https(): TypeMetadata needs { cannula.Cannula } {
+    fn look(vct: str, integrity: Option<str>, _is_extended: bool) -> Lookup fails { Error } { look_up_https(vct, integrity)? }
+}
+
+/// The address of older drafts: `/.well-known/vct` before the path.
+priv fn legacy_url(vct: str) -> str {
+    let parts = vct.split("/")
+    let out: Vec<str> = []
+    for i in 0..parts.len() {
+        if i == 3 { out.push(".well-known/vct") }
+        out.push(parts[i].clone())
+    }
+    if parts.len() == 3 { out.push(".well-known/vct") }
+    std.text.join(out, "/")
+}
+
+/// Asks the address itself, and then the one of older drafts.
+fn look_up_https(vct: str, integrity: Option<str>) -> Lookup needs { cannula.Cannula } fails { Error } {
+    if !vct.starts_with("https://") { return .Unsupported { why: "Unable to resolve type metadata for vct '${excerpt(vct)}'. Only https supported" } }
+    let why = ""
+    for url in [vct.clone(), legacy_url(vct)] {
+        let answer = try cannula.Cannula.send(cannula.Request.get(url))
+        match move answer {
+            .Ok(response) => {
+                if response.is_ok() {
+                    if integrity is .Some(own) { check_integrity(response.body, own)? }
+                    return .Found(read_json(response.body, "the type metadata")?)
+                }
+                if why.is_empty() { why = "status ${response.status}" }
+            }
+            .Err(e) => { if why.is_empty() { why = e.name() } }
+        }
+    }
+    .Unavailable { why: "Unable to resolve type metadata vct '${excerpt(vct)}' ($why)" }
+}
+
+/// Checks bytes against the strongest hashes of Subresource Integrity metadata, such as `sha256-..`. One of them
+/// has to fit. Metadata without a known hash fits nothing.
+pub fn check_integrity(bytes: [u8], integrity: str) fails { Error } {
+    let strongest: u64 = 0
+    let values: Vec<str> = []
+    for item in integrity.replace("\t", " ").replace("\n", " ").replace("\r", " ").split(" ") {
+        let own = item.split("?")[0].clone()
+        let found: Option<u64> = try own.find("-")
+        let .Some(at) = found else { continue }
+        let name = std.text.ascii_lower_str(own[0..at].clone())
+        let rank: u64 = match name { "sha256" => 1, "sha384" => 2, "sha512" => 3, _ => continue }
+        if rank > strongest { strongest = rank; values.clear() }
+        if rank == strongest { values.push(own[at + 1..].clone()) }
+    }
+    let hash: plasma.HashName = match strongest { 1 => .Sha256, 2 => .Sha384, 3 => .Sha512, _ => fail refused("the integrity metadata has no known hash") }
+    if !values.contains(std.enc.base64_str(hash.digest(bytes), .Standard)) { fail refused("the integrity metadata does not fit the document") }
+}
+
+/// Type metadata with everything that it extends.
+@derive(std.Json)
+pub struct ResolvedType {
+    /// All documents in one, where the extending type wins.
+    pub merged: std.json.Value,
+    /// The documents as they are, the extending one first.
+    pub chain: Vec<std.json.Value>,
+}
+
+/// The `vct` of each document, for queries: a credential also is of every type that its type extends.
+pub fn ResolvedType.vct_values(r: ResolvedType) -> Vec<str> { [genome.member_text(one, "vct") ?? "" for one in r.chain] }
+
+/// What to do if there is no document for the `vct` itself. By default, both are failures.
+@derive(Copy)
+pub struct MetadataOptions { pub fails_if_unavailable: bool = true, pub fails_if_unsupported: bool = true }
+
+/// Types that one can extend in turn, as in Credo.
+priv const MAX_EXTENDS: u64 = 5
+
+/// Fetches the type metadata of a `vct`, with or without a credential. The result is `.None` only if `options` allow
+/// that there is no document. A document with a wrong integrity, or about another type, is always a failure.
+pub fn fetch_type_metadata(vct: str, integrity: Option<str>, options: MetadataOptions) -> Option<ResolvedType> needs { TypeMetadata } fails { Error } {
+    let found = match TypeMetadata.look(vct, integrity, false)? {
+        .Found(own) => own
+        .Unsupported { why } => if options.fails_if_unsupported { fail unsupported(why) } else { return .None }
+        .Unavailable { why } => if options.fails_if_unavailable { fail Error.Unavailable { why } } else { return .None }
+    }
+    let chain: Vec<std.json.Value> = [read_type(found, vct)?]
+    let seen: Vec<str> = [vct.clone()]
+    while genome.member_text(chain[chain.len() - 1], "extends") is .Some(next) {
+        if next.is_empty() { break }
+        if chain.len() > MAX_EXTENDS { fail refused("the type metadata extends more than $MAX_EXTENDS types in turn") }
+        if seen.contains(next) { fail refused("the type metadata extends itself") }
+        let below = match TypeMetadata.look(next, genome.member_text(chain[chain.len() - 1], "extends#integrity"), true)? {
+            .Found(own) => own
+            .Unsupported { why } | .Unavailable { why } => fail Error.Unavailable { why: "a type that the type metadata extends could not be resolved. $why" }
+        }
+        chain.push(read_type(below, next)?)
+        seen.push(next)
+    }
+    let merged = chain[chain.len() - 1].clone()
+    let at = chain.len() - 1
+    while at > 0 {
+        at -= 1
+        merged = merge_types(merged, chain[at])?
+    }
+    .Some(ResolvedType { merged, chain })
+}
+
+/// The type metadata of a credential, by its `vct` and `vct#integrity`.
+pub fn SdJwtVc.fetch_type_metadata(v: SdJwtVc, options: MetadataOptions) -> Option<ResolvedType> needs { TypeMetadata } fails { Error } {
+    let claims = v.sd_jwt.token.payload
+    fetch_type_metadata(v.vct()?, optional_text(claims, "vct#integrity")?, options)?
+}
+
+// Checking a document, as `TypeMetadataFormatSchema` does.
+
+priv fn needs_text(object: std.json.Value, name: str) fails { Error } {
+    if optional_text(object, name)?.is_none() { fail malformed("the type metadata lacks '$name'") }
+}
+
+priv fn list_member(object: std.json.Value, name: str) -> Vec<std.json.Value> fails { Error } {
+    let .Some(own) = object.get_view(name) else { return [] }
+    if !own.is_array() { fail malformed("'$name' in the type metadata must be an array") }
+    genome.elements(own)
+}
+
+/// Gives a member its new name, unless the new one is there already.
+priv fn rename(mut object: std.json.Value, old: str, new: str) {
+    let .Ok(value) = try object.get(old) else { return }
+    genome.remove_member(mut object, old)
+    if object.get_view(new).is_none() { genome.put_member(mut object, new, value) }
+}
+
+/// Checks a document, and gives members of older drafts their new names, as Credo does.
+fn read_type(given: std.json.Value, vct: str) -> std.json.Value fails { Error } {
+    if !given.is_object() { fail malformed("the type metadata must be an object") }
+    let out = given.clone()
+    let own = optional_text(out, "vct")? ?? fail malformed("the type metadata lacks 'vct'")
+    // Otherwise, whoever hosts the document could choose the types that a credential has.
+    if own != vct { fail refused("the type metadata for vct '${excerpt(vct)}' describes vct '${excerpt(own)}'") }
+    for name in ["name", "description", "extends", "extends#integrity"] { let _ = optional_text(out, name)? }
+    if out.get_view("display").is_some() { genome.put_member(mut out, "display", genome.list_value([read_display(one)? for one in list_member(out, "display")?])) }
+    if out.get_view("claims").is_some() { genome.put_member(mut out, "claims", genome.list_value([read_claim(one)? for one in list_member(out, "claims")?])) }
+    out
+}
+
+priv fn read_display(given: std.json.Value) -> std.json.Value fails { Error } {
+    let out = given.clone()
+    rename(mut out, "lang", "locale")
+    for name in ["locale", "name"] { needs_text(out, name)? }
+    let _ = optional_text(out, "description")?
+    if out.get_view("rendering") is .Some(found) {
+        let rendering = found.to_owned()
+        if !rendering.is_object() { fail malformed("'rendering' in the type metadata must be an object") }
+        rename(mut rendering, "svg_template", "svg_templates")
+        for one in list_member(rendering, "svg_templates")? { needs_text(one, "uri")? }
+        if rendering.get_view("simple") is .Some(simple) {
+            for name in ["background_color", "text_color"] { let _ = optional_text(simple, name)? }
+            for name in ["logo", "background_image"] { if simple.get_view(name) is .Some(image) { needs_text(image, "uri")? } }
+        }
+        genome.put_member(mut out, "rendering", rendering)
+    }
+    out
+}
+
+priv fn read_claim(given: std.json.Value) -> std.json.Value fails { Error } {
+    let out = given.clone()
+    let .Some(.List { items }) = (try out.get("path")).ok() else { fail malformed("a claim in the type metadata has no path") }
+    for i in 0..items.len() { if !items.get(i).is_str() && !items.get(i).is_null() { fail malformed("a path in the type metadata must have texts or null") } }
+    if optional_text(out, "sd")? is .Some(own) && own != "always" && own != "allowed" && own != "never" { fail malformed("'sd' in the type metadata") }
+    if out.get_view("mandatory") is .Some(own) && !own.is_bool() { fail malformed("'mandatory' in the type metadata must be a boolean") }
+    let _ = optional_text(out, "svg_id")?
+    if out.get_view("display").is_some() {
+        let made: Vec<std.json.Value> = []
+        for one in list_member(out, "display")? {
+            let display = one.clone()
+            rename(mut display, "lang", "locale")
+            rename(mut display, "name", "label")
+            for name in ["locale", "label"] { needs_text(display, name)? }
+            made.push(display)
+        }
+        genome.put_member(mut out, "display", genome.list_value(move made))
+    }
+    out
+}
+
+priv fn path_of(claim: std.json.Value) -> str { if claim.get_view("path") is .Some(own) { own.encode() } else { "" } }
+
+/// Puts an extending document over the one that it extends. Claims with the same path are replaced, and `display` as
+/// a whole. A rule that a claim is always or never disclosable can't be changed.
+fn merge_types(base: std.json.Value, extending: std.json.Value) -> std.json.Value fails { Error } {
+    let out = extending.clone()
+    if base.get_view("claims").is_some() || extending.get_view("claims").is_some() {
+        let own = list_member(extending, "claims")?
+        let at: std.BTreeMap<str, u64> = std.BTreeMap.new()
+        for i in 0..own.len() { if at.get_view(path_of(own[i])).is_none() { at.insert(path_of(own[i]), i) } }
+        let used = Vec.filled<bool>(own.len(), false)
+        let made: Vec<std.json.Value> = []
+        for old in list_member(base, "claims")? {
+            let i: u64 = if at.get_view(path_of(old)) is .Some(found) { found.to_owned() } else { made.push(old.clone()); continue }
+            let before = genome.member_text(old, "sd")
+            let after = genome.member_text(own[i], "sd")
+            if after.is_some() && (before == .Some("always") || before == .Some("never")) && before != after { fail refused("the type metadata changes 'sd' of a claim that may not be changed") }
+            if used[i] { made.push(old.clone()); continue }
+            used[i] = true
+            made.push(own[i].clone())
+        }
+        for i in 0..own.len() { if !used[i] { made.push(own[i].clone()) } }
+        genome.put_member(mut out, "claims", genome.list_value(move made))
+    }
+    if extending.get_view("display").is_none() { if base.get_view("display") is .Some(own) { genome.put_member(mut out, "display", own) } }
+    out
+}

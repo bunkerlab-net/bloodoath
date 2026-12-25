@@ -1,0 +1,217 @@
+/// Asking a status list whether a credential is still valid.
+namespace serum
+
+priv const LIST_SCOPE: str = "serum.status-list"
+
+/// The longest time that a list is kept, whatever its `ttl` says.
+priv const MAX_KEPT_S: f64 = 86_400.0
+
+/// Fetches a status list token. Nothing in it is checked. Without formats, both are asked for.
+pub fn fetch_status_list(uri: str, formats: [ListFormat]) -> ListText needs { cannula.Cannula } fails { Error } {
+    let wanted: Vec<ListFormat> = if formats.len == 0 { [.Cwt, .Jwt] } else { formats.to_vec() }
+    let response = fetch_list(uri, std.text.join([one.media_type() for one in wanted], ","))?
+    let kind = content_type(response)
+    if kind == ListFormat.media_type(.Cwt) && wanted.contains(.Cwt) { return .Cwt(response.body.clone()) }
+    // Credo's check of SD-JWT VCs takes a JWT of any content type, and many servers send `text/plain`.
+    if kind != ListFormat.media_type(.Cwt) && wanted.contains(.Jwt) {
+        return .Jwt(response.text() catch { std.Malformed { .. } => fail malformed("the status list is no text") })
+    }
+    fail Error.Unavailable { why: "the server has the status list in another format only" }
+}
+
+priv fn content_type(response: cannula.Response) -> str {
+    let whole = response.header("Content-Type") ?? ""
+    std.text.ascii_lower_str(whole.split(";")[0].trim())
+}
+
+priv fn fetch_list(uri: str, accept: str) -> cannula.Response needs { cannula.Cannula } fails { Error } {
+    // As in Credo 0.8. Over plain HTTP, others could keep the list from changing.
+    if !uri.starts_with("https://") { fail refused("a revocation list must be at an https address") }
+    let request = cannula.Request.get(uri).with_header("Accept", accept) catch { _ => fail malformed("the Accept header") }
+    let response = cannula.Cannula.send(request) catch { e => fail Error.Unavailable { why: "the revocation list could not be fetched (${e.name()})" } }
+    if !response.is_ok() { fail Error.Unavailable { why: "the revocation list could not be fetched (status ${response.status})" } }
+    response
+}
+
+/// Whose signature a list needs.
+enum ListTrust {
+    /// This key.
+    Key(clot.Platelet),
+    /// Any key for assertions of this DID.
+    Did { did: str },
+    /// Certificates that lead to one of `trusted`. `same_as` is the chain that it must then be exactly.
+    Chain { trusted: Vec<clot.Certificate>, same_as: Option<Vec<clot.Certificate>> },
+}
+
+priv fn cache_key(uri: str, format: ListFormat) -> str { "${format.media_type()} $uri" }
+
+priv fn kept_text(uri: str, format: ListFormat) -> Option<ListText> needs { sql.Db } fails { Error } {
+    let .Some(body) = marrow.cache.get(plasma.Tenant.root(), LIST_SCOPE, cache_key(uri, format)) catch { e => fail Error.Database(e) } else { return .None }
+    match format {
+        .Jwt => .Some(.Jwt(body))
+        .Cwt => {
+            let bytes: Option<Vec<u8>> = try std.enc.base64_decode_vec(body, .Standard)
+            .Some(.Cwt(bytes ?? return .None))
+        }
+    }
+}
+
+/// Keeps a verified list until its `ttl` or its end, whichever is first. Without a `ttl`, its issuer promised
+/// nothing about later changes, so it is not kept.
+priv fn keep_text(uri: str, text: ListText, ttl: Option<f64>, ends: Option<f64>, moment: capsid.Moment) needs { sql.Db } fails { Error } {
+    let .Some(own) = ttl else { return }
+    let left = std.num.min(std.num.min(own, MAX_KEPT_S), (ends ?? std.f64.MAX) - seconds_of(moment))
+    if !(left >= 1.0) { return }
+    let (format, body) = match text {
+        .Jwt(jwt) => (ListFormat.Jwt, jwt.clone())
+        .Cwt(cwt) => (ListFormat.Cwt, std.enc.base64_str(cwt, .Standard))
+    }
+    marrow.cache.set(plasma.Tenant.root(), LIST_SCOPE, cache_key(uri, format), body, (left * 1_000.0).to_i64()) catch { e => fail Error.Database(e) }
+}
+
+/// The state of a credential in the list at `uri`, which must be genuine. A list in the cache is checked like a new
+/// one, because another tenant may trust somebody else. If it fails, a new one is fetched.
+fn status_at(tenant: plasma.Tenant, uri: str, index: u64, format: ListFormat, trust: ListTrust, moment: capsid.Moment, check: RevocationCheck) -> u64
+    needs { cannula.Cannula, genome.Resolvers, sql.Db, std.sys.Clock } fails { Error }
+{
+    if kept_text(uri, format)? is .Some(text) {
+        let made = try state_in(tenant, text, uri, index, trust, moment, check)
+        match move made { .Ok(own) => return own.0, .Err(.Database(e)) => fail Error.Database(e), .Err(_) => {} }
+    }
+    let text = fetch_status_list(uri, [format])?
+    let (state, token) = state_in(tenant, text, uri, index, trust, moment, check)?
+    keep_text(uri, text, token.ttl_s, token.expires_at, moment)?
+    state
+}
+
+priv fn state_in(tenant: plasma.Tenant, text: ListText, uri: str, index: u64, trust: ListTrust, moment: capsid.Moment, check: RevocationCheck) -> (u64, StatusToken)
+    needs { cannula.Cannula, genome.Resolvers, sql.Db, std.sys.Clock } fails { Error }
+{
+    let token = StatusToken.parse(text)?
+    let key = signer_key(tenant, token, trust, moment, check)?
+    token.check_signature(key)?
+    token.check_claims(uri, moment, false)?
+    (token.status_list()?.get(index)?, token)
+}
+
+/// The key that must have signed the list.
+priv fn signer_key(tenant: plasma.Tenant, token: StatusToken, trust: ListTrust, moment: capsid.Moment, check: RevocationCheck) -> clot.Platelet
+    needs { cannula.Cannula, genome.Resolvers, sql.Db, std.sys.Clock } fails { Error }
+{
+    match trust {
+        .Key(own) => own.clone()
+        .Did { did } => {
+            let issuer = token.issuer ?? fail refused("the status list does not name its issuer (iss)")
+            if parse_did_url(issuer)?.did != did { fail refused("the status list is from another DID than the trusted issuer") }
+            did_key(tenant, issuer_did_url(did, token.kid)?, [.AssertionMethod])?
+        }
+        .Chain { trusted, same_as } => {
+            let chain = token.certificates()?
+            if chain.is_empty() { fail refused("the status list has no certificates (x5c)") }
+            if trusted.is_empty() { fail refused("no certificates are trusted for the status lists of this issuer") }
+            if same_as is .Some(own) && !is_same_chain(chain, own) { fail refused("the status list has other certificates than the credential, and no certificates are trusted for status lists") }
+            let _ = validate_chain(chain, trusted, seconds_of(moment).to_i64(), check)?
+            chain[0].key.clone()
+        }
+    }
+}
+
+priv fn is_same_chain(a: [clot.Certificate], b: [clot.Certificate]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len { if !a[i].equals(b[i]) { return false } }
+    true
+}
+
+/// The DID URL of the key that a header names, which must be a key of the DID in `iss`.
+fn issuer_did_url(iss: str, kid: Option<str>) -> str fails { Error } {
+    let own = kid.clone() ?? fail refused("the header names no key (kid)")
+    if own.starts_with("#") { return "$iss$own" }
+    if !own.starts_with("did:") { fail refused("the kid must be a DID URL, or start with '#'") }
+    if parse_did_url(own)?.did != iss { fail refused("the kid is of another DID than the issuer") }
+    own
+}
+
+/// The key that a DID URL names, if one of the relationships has it.
+fn did_key(tenant: plasma.Tenant, did_url: str, allowed: [genome.Relationship]) -> clot.Platelet
+    needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { Error }
+{
+    if parse_did_url(did_url)?.fragment.is_none() { fail refused("the DID URL names no key") }
+    try {
+        let document = genome.resolve_did_document(tenant, did_url)?
+        genome.public_key_of(document.dereference_key(did_url, allowed)?)?
+    } catch {
+        genome.Fault.Invalid { why } => fail Error.Did(.Invalid { why })
+        genome.Fault.NotFound { why } => fail Error.Did(.NotFound { why })
+        genome.Fault.Unsupported { why } => fail Error.Did(.Unsupported { why })
+        e => fail Error.Database(e)
+    }
+}
+
+/// Answers `capsid` whether an mdoc was revoked. Pass it to `capsid.Mdoc.verify` or `DeviceResponse.verify`:
+///
+///     let report = response.verify(transcript, trust, moment, { query => serum.mdoc_status(query, serum.RevocationCheck {})? })?
+///
+/// ISO 18013-5 wants a CWT with an end, whose certificates lead to one of `query.trusted`. `Good` returns them,
+/// and `capsid` decides whether they may sign the list of this issuer. It fails only if the database does.
+pub fn mdoc_status(query: capsid.StatusQuery, check: RevocationCheck) -> capsid.StatusAnswer
+    needs { cannula.Cannula, sql.Db } fails { sql.Error }
+{
+    let made = try answer_mdoc(query, check)
+    match move made {
+        .Ok(chain) => .Good { chain }
+        .Err(.Database(e)) => fail e
+        .Err(.Refused { why }) => .Bad { why }
+        .Err(e) => .Bad { why: "$e" }
+    }
+}
+
+priv fn answer_mdoc(query: capsid.StatusQuery, check: RevocationCheck) -> Vec<clot.Certificate> needs { cannula.Cannula, sql.Db } fails { Error } {
+    if query.trusted.is_empty() { fail refused("no certificates are trusted for revocation lists") }
+    if query.list is .Some(own) { return mdoc_chain(query, own.uri, check)? }
+    if query.identifiers is .Some(own) { return mdoc_chain(query, own.uri, check)? }
+    fail refused("the document names no revocation list")
+}
+
+priv const IDENTIFIER_TYPE: str = "application/identifierlist+cwt"
+
+priv fn mdoc_chain(query: capsid.StatusQuery, uri: str, check: RevocationCheck) -> Vec<clot.Certificate> needs { cannula.Cannula, sql.Db } fails { Error } {
+    if kept_text(uri, .Cwt)? is .Some(.Cwt(bytes)) {
+        let made = try mdoc_verdict(query, uri, bytes, check)
+        match move made { .Ok(own) => return own.0.clone(), .Err(.Database(e)) => fail Error.Database(e), .Err(_) => {} }
+    }
+    let kind = if query.list.is_some() { ListFormat.media_type(.Cwt) } else { IDENTIFIER_TYPE }
+    let bytes = fetch_list(uri, kind)?.body.clone()
+    let (chain, ttl, ends) = mdoc_verdict(query, uri, bytes, check)?
+    keep_text(uri, .Cwt(bytes), ttl, ends, capsid.Moment { now_ms: query.now_ms, skew_s: query.skew_s })?
+    chain
+}
+
+/// Checks a list and that it does not revoke the document. Gives the chain, the `ttl` and the end of the list.
+priv fn mdoc_verdict(query: capsid.StatusQuery, uri: str, bytes: [u8], check: RevocationCheck) -> (Vec<clot.Certificate>, Option<f64>, Option<f64>)
+    needs { cannula.Cannula, sql.Db } fails { Error }
+{
+    let moment = capsid.Moment { now_ms: query.now_ms, skew_s: query.skew_s }
+    let cwt = Cwt.parse(bytes)?
+    let is_list = query.list.is_some()
+    if !is_media_type(cwt.typ, if is_list { ListFormat.media_type(.Cwt) } else { IDENTIFIER_TYPE }) { fail refused("the revocation list has another type") }
+    let own = read_certificates(cwt.chain)?
+    if own.is_empty() { fail refused("the revocation list has no certificates (x5chain)") }
+    let chain = validate_chain(own, query.trusted, seconds_of(moment).to_i64(), check)?
+    cwt.check_signature(own[0].key)?
+    let ends = cwt.number(CLAIM_ENDS)?
+    check_list_claims(cwt.text(CLAIM_SUBJECT)?, cwt.number(CLAIM_ISSUED)?, cwt.number(CLAIM_BEGINS)?, ends, uri, moment, true)?
+    if query.list is .Some(entry) {
+        let state = StatusToken.from_cwt(bytes)?.status_list()?.get(entry.index)?
+        // Clause 12.3.6.1 knows no other state than revoked.
+        if state != STATUS_VALID { fail refused("the document was revoked (status $state)") }
+    } else if query.identifiers is .Some(entry) {
+        if entry_at(cwt.claims, CLAIM_STATUS_LIST)?.is_some() { fail refused("an identifier list may not have a status list") }
+        let list = entry_at(cwt.claims, CLAIM_IDENTIFIERS)? ?? fail malformed("the token has no identifier list")
+        let .Some(.Map { entries }) = entry_named(list, "identifiers")? else { fail malformed("the identifier list has no identifiers") }
+        for one in entries {
+            let .Bytes { v } = one.key else { fail malformed("an identifier must be a byte string") }
+            if v == entry.id { fail refused("the document was revoked") }
+        }
+    }
+    (chain, cwt.number(CLAIM_TTL)?, ends)
+}

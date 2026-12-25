@@ -1,0 +1,199 @@
+/// Whether certificates were revoked: Credo's `X509RevocationService`. It fetches the lists that a certificate
+/// names, and `clot` judges them.
+namespace serum
+
+@derive(Copy, Eq, Show)
+pub enum RevocationMode {
+    Disabled,
+    /// A list that can't be fetched is no reason to refuse. A list that is wrong, or that revokes, is.
+    SoftFail,
+    /// Every list has to be there.
+    Require,
+}
+
+/// Credo's `X509RevocationCheckOptions`, with its documented defaults. Credo 0.7.5 does not apply them, and checks
+/// nothing unless told.
+pub struct RevocationCheck {
+    pub mode: RevocationMode = .SoftFail,
+    /// Also the authorities below the root, and not only the certificate at the start.
+    pub checks_full_chain: bool = true,
+    pub timeout_ms: u64 = 5_000,
+    /// `cannula.Config.max_response_bytes` can be a lower limit.
+    pub max_bytes: u64 = clot.MAX_CRL,
+    /// How long a list is used before it is fetched again. It is never used after its own end.
+    pub cache_s: i64 = 3_600,
+    /// For certificates that have a list for each group of reasons: those that must be covered. `.None` means all
+    /// that the certificate names.
+    pub required_reasons: Option<Vec<clot.RevocationReason>> = .None,
+}
+
+/// What the lists say about a certificate.
+@derive(Eq, Show)
+pub enum Standing {
+    /// The certificate names no list.
+    Unlisted,
+    Good,
+    /// `at` is in seconds since 1970.
+    Revoked { at: i64, reason: Option<clot.RevocationReason> },
+    /// Nobody can tell. `is_unreachable` if the only reason is that a list could not be fetched.
+    Unknown { why: str, is_unreachable: bool },
+}
+
+/// The reasons that a list can be restricted to (RFC 5280, 4.2.1.13).
+priv const REASONS: [clot.RevocationReason; 8] = [.KeyCompromise, .CaCompromise, .AffiliationChanged, .Superseded, .CessationOfOperation, .CertificateHold, .PrivilegeWithdrawn, .AaCompromise]
+
+/// Addresses that are tried for one certificate.
+priv const MAX_URLS: u64 = 16
+
+/// Validates a chain, the signer's certificate first, and checks that nothing in it was revoked. The result ends
+/// with the certificate from `trusted`.
+pub fn validate_chain(chain: [clot.Certificate], trusted: [clot.Certificate], now_s: i64, check: RevocationCheck) -> Vec<clot.Certificate>
+    needs { cannula.Cannula, sql.Db } fails { Error }
+{
+    if trusted.len == 0 { fail refused("no trusted certificates are known for the signer") }
+    let line = clot.check_chain(chain, .Some(trusted.to_vec()), now_s) catch { e => fail Error.Crypto(e) }
+    check_line(line, now_s, check)?
+    line
+}
+
+/// Fails if a certificate of a validated chain was revoked. The chain starts with the signer, and its last
+/// certificate is trusted as it is.
+pub fn check_line(line: [clot.Certificate], now_s: i64, check: RevocationCheck) needs { cannula.Cannula, sql.Db } fails { Error } {
+    if check.mode is .Disabled || line.len < 2 { return }
+    let count = if check.checks_full_chain { line.len - 1 } else { 1 }
+    for i in 0..count {
+        match standing(line[i], line[i + 1], now_s, check)? {
+            .Unlisted | .Good => {}
+            .Revoked { at, .. } => fail refused("a certificate of the signer was revoked at ${plasma.iso_time(std.num.clamp(at, 0, 253_402_300_799) * 1_000)}")
+            .Unknown { why, is_unreachable } => {
+                if !(check.mode is .SoftFail) || !is_unreachable { fail refused("the revocation of a certificate of the signer could not be checked: $why") }
+            }
+        }
+    }
+}
+
+/// What the lists that a certificate names say about it. The mode does not matter here.
+pub fn standing(certificate: clot.Certificate, issuer: clot.Certificate, now_s: i64, check: RevocationCheck) -> Standing
+    needs { cannula.Cannula, sql.Db } fails { Error }
+{
+    let made = try { certificate.pedigree()?.crl_points()? }
+    let .Ok(points) = made else { return .Unknown { why: "the certificate has malformed distribution points", is_unreachable: false } }
+    if points.is_empty() { return .Unlisted }
+
+    // One list for all reasons is enough. A list that another authority signs can't be checked.
+    if points.find_index({ one => one.reasons.is_none() && one.crl_issuer.is_none() }) is .Some(at) {
+        return match consult(points[at].urls, certificate, issuer, now_s, check)? {
+            .Entry(own) => own
+            .Failed { why, is_unreachable } => .Unknown { why, is_unreachable }
+        }
+    }
+
+    let named: Vec<clot.RevocationReason> = []
+    for one in points { for reason in reasons_of(one) { if !named.contains(reason) { named.push(reason) } } }
+    let missing: Vec<clot.RevocationReason> = check.required_reasons.clone() ?? named.clone()
+    // A reason that no list is about can't be covered by trying again.
+    let is_unreachable = !missing.any({ reason => !named.contains(reason) })
+    let why = ""
+    for one in points {
+        let own = reasons_of(one)
+        if !missing.any({ reason => own.contains(reason) }) { continue }
+        if one.crl_issuer.is_some() {
+            is_unreachable = false
+            why = "another authority signs the list"
+            continue
+        }
+        match consult(one.urls, certificate, issuer, now_s, check)? {
+            .Entry(answer) => {
+                // An entry counts, also if other lists are missing.
+                if answer is .Revoked { .. } { return answer }
+                missing.retain({ reason => !own.contains(reason) })
+            }
+            .Failed { why: reason, is_unreachable: is_away } => {
+                why = reason
+                if !is_away { is_unreachable = false }
+            }
+        }
+        if missing.is_empty() { break }
+    }
+    if missing.is_empty() { .Good } else { .Unknown { why: "no list covers all reasons. $why", is_unreachable } }
+}
+
+priv fn reasons_of(point: clot.CrlPoint) -> Vec<clot.RevocationReason> {
+    if point.reasons is .Some(own) && !own.is_empty() { own.clone() } else { REASONS.to_vec() }
+}
+
+priv enum Asked { Entry(Standing), Failed { why: str, is_unreachable: bool } }
+
+/// Looks for the certificate in the first usable list of several addresses, which should all have the same one.
+priv fn consult(urls: [str], certificate: clot.Certificate, issuer: clot.Certificate, now_s: i64, check: RevocationCheck) -> Asked
+    needs { cannula.Cannula, sql.Db } fails { Error }
+{
+    let why = "it has no address"
+    let is_unreachable = true
+    for i in 0..std.num.min(urls.len, MAX_URLS) {
+        match current_list(urls[i], issuer, now_s, check)? {
+            .List(list) => {
+                let found = try list.examine(certificate, issuer, now_s)
+                match found {
+                    .Ok(.Some(entry)) => return .Entry(.Revoked { at: entry.revoked_at, reason: entry.reason })
+                    .Ok(.None) => return .Entry(.Good)
+                    .Err(e) => { why = "$e"; is_unreachable = false }
+                }
+            }
+            .Wrong { why: own } => { why = own; is_unreachable = false }
+            .Away { why: own } => { why = own }
+        }
+    }
+    .Failed { why, is_unreachable }
+}
+
+priv enum Fetched {
+    List(clot.Crl),
+    /// There was an answer, but no list that this issuer signed and that is current.
+    Wrong { why: str },
+    Away { why: str },
+}
+
+priv const CRL_SCOPE: str = "serum.crl"
+
+/// The list from the cache or from its address. Only a list that was verified goes into the cache, which all
+/// tenants share because lists are public. It is verified again when it is read, because another issuer could
+/// name the same address.
+priv fn current_list(url: str, issuer: clot.Certificate, now_s: i64, check: RevocationCheck) -> Fetched needs { cannula.Cannula, sql.Db } fails { Error } {
+    let root = plasma.Tenant.root()
+    let kept = marrow.cache.get(root, CRL_SCOPE, url) catch { e => fail Error.Database(e) }
+    if kept is .Some(text) {
+        let made = try {
+            let list = clot.Crl.from_pem(text)?
+            list.check(issuer, now_s)?
+            list
+        }
+        if move made is .Ok(list) { return .List(list) }
+    }
+    let answer = try cannula.Cannula.send(cannula.Request.get(url).within(check.timeout_ms).at_most(check.max_bytes))
+    let response = match move answer { .Ok(own) => own, .Err(e) => return .Away { why: "the revocation list could not be fetched (${e.name()})" } }
+    if !response.is_ok() { return .Away { why: "the revocation list could not be fetched (status ${response.status})" } }
+    let made = try {
+        let list = clot.Crl.from_der(response.body)?
+        list.check(issuer, now_s)?
+        list
+    }
+    match move made {
+        .Err(e) => .Wrong { why: "$e" }
+        .Ok(list) => {
+            let left = std.num.min(check.cache_s, if list.next_update is .Some(end) { end - now_s } else { check.cache_s })
+            if left > 0 { marrow.cache.set(root, CRL_SCOPE, url, std.enc.base64_str(list.to_der(), .Standard), std.num.min(left, 31_536_000) * 1_000) catch { e => fail Error.Database(e) } }
+            .List(list)
+        }
+    }
+}
+
+/// Fetches one list, without the cache. With an issuer, the list must be signed by it and current. Otherwise it is
+/// only read, and nothing in it can be trusted.
+pub fn fetch_revocation_list(url: str, issuer: Option<clot.Certificate>, now_s: i64, check: RevocationCheck) -> clot.Crl needs { cannula.Cannula } fails { Error } {
+    let response = cannula.Cannula.send(cannula.Request.get(url).within(check.timeout_ms).at_most(check.max_bytes)) catch { e => fail Error.Unavailable { why: "the revocation list could not be fetched (${e.name()})" } }
+    if !response.is_ok() { fail Error.Unavailable { why: "the revocation list could not be fetched (status ${response.status})" } }
+    let list = clot.Crl.from_der(response.body) catch { e => fail Error.Crypto(e) }
+    if issuer is .Some(own) { list.check(own, now_s) catch { e => fail Error.Crypto(e) } }
+    list
+}

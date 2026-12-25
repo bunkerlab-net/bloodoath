@@ -1,0 +1,215 @@
+/// Records, queries, holders, and the whole way of a credential. The names of the security fixes are Credo's.
+namespace serum
+
+priv fn credential(c: Cast, holder: Option<Holder>, more: str) -> SdJwtVc needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { Error, std.json.Bad } {
+    let payload = json("{\"vct\":\"https://example.com/vct-type\",\"given_name\":\"John\",\"address\":{\"country\":\"US\",\"region\":\"Anystate\"},\"nationalities\":[\"DE\",\"US\"]$more}")?
+    let frame = json("{\"_sd\":[\"given_name\"],\"_sd_decoy\":2,\"address\":{\"_sd\":[\"country\",\"region\"],\"_sd_decoy\":2},\"nationalities\":{\"_sd\":[0,1]}}")?
+    sign(c.tenant, SignOptions { payload, issuer: .Did { did_url: c.issuer_did.clone() }, holder: holder.clone(), frame: .Some(frame), now_ms: CREDO_NOW })?
+}
+
+/// `sdJwtVc.test.ts`: sign, store, choose by a query, present, verify, with status and type metadata.
+priv fn flow(c: Cast) needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { Error, sql.Error, std.json.Bad, std.os.Errno, receptor.Fault, http.InvalidHeader }
+{
+    let made = credential(c, .Some(Holder.jwk(c.holder.public)?), "")?
+    assert made.sd_jwt.disclosures.len() == 5 && genome.elements(member(made.sd_jwt.token.payload, "_sd")).len() == 3
+    let types = ResolvedType { merged: json("{\"vct\":\"https://example.com/vct-type\",\"extends\":\"urn:person\"}")?, chain: [json("{\"vct\":\"https://example.com/vct-type\"}")?, json("{\"vct\":\"urn:person\"}")?] }
+    let stored = marrow.record.create(c.tenant, plasma.new_id()?, SdJwtVcRecord.new([(made, .Some(c.holder.key.clone()))], .Some(types))?)?
+    for (name, value) in [("vct", "https://example.com/vct-type"), ("extendedVctValues", "urn:person"), ("sdAlg", "sha-256"), ("alg", "EdDSA"), ("multiInstanceState", "SingleInstanceUnused")] {
+        if marrow.record.search<SdJwtVcRecord>(c.tenant, marrow.record.Query.tag(name, value), marrow.record.Page {})?.len() != 1 { std.test.fail_msg("no tag $name") }
+    }
+
+    // The query is about the extended type, and wants two claims.
+    let query = receptor.dcql.parse_text("{\"credentials\":[{\"id\":\"q\",\"format\":\"dc+sd-jwt\",\"meta\":{\"vct_values\":[\"urn:person\"]},\"claims\":[{\"path\":[\"address\",\"country\"]},{\"path\":[\"nationalities\",null],\"values\":[\"US\"]}]}]}", receptor.Limits {})?
+    let described = stored.body.describe(stored.id)?
+    assert described.holder_bound && described.selective.len() == 5
+    assert receptor.dcql.match_credentials(query, [described], receptor.Limits {})?.can_be_satisfied
+
+    let taken = use_instance(c.tenant, stored.id, .New)?
+    assert !taken.is_reused && taken.is_last_new
+    let verifier = Audience { audience: "https://verifier.example", nonce: "n-1", issued_at_ms: CREDO_NOW }
+    let shown = taken.credential.present(c.tenant, PresentOptions { disclose: .Paths([path(["address", "country"]), path(["nationalities", "1"])]), verifier: .Some(verifier), additional: .Some(json("{\"transaction_data_hashes\":[\"x\"]}")?), key: taken.key })?
+    provide { cannula.Cannula.Canned([reply(200, "application/json", "{\"vct\":\"https://example.com/vct-type\"}")?]) } { provide { TypeMetadata.Https() } {
+        let result = verify(c.tenant, shown, VerifyOptions {
+            moment: at(CREDO_NOW), key_binding: .Some(Expected { audience: "https://verifier.example", nonce: "n-1" }), required_claims: ["address.country", "nationalities.0"], fetches_type_metadata: true,
+        })?
+        assert_valid(result)
+        assert result.type_metadata.is_some()
+        let .Some(own) = result.credential else { return }
+        assert is_same(member(own.claims(), "address"), json("{\"country\":\"US\"}")?) && is_same(member(own.claims(), "nationalities"), json("[\"US\"]")?)
+        assert own.claims().get_view("given_name").is_none() && own.describe("x", [], true)?.holder_bound
+        // Another verifier, or the same one with another question.
+        for (audience, nonce) in [("https://other.example", "n-1"), ("https://verifier.example", "n-2")] {
+            let other = verify(c.tenant, shown, VerifyOptions { moment: at(CREDO_NOW), key_binding: .Some(Expected { audience: audience.clone(), nonce: nonce.clone() }) })?
+            assert !other.is_valid() && other.result.isKeyBindingValid == .Some(false) && other.result.isSignatureValid == .Some(true)
+        }
+    } }
+    assert (try use_instance(c.tenant, stored.id, .New)).is_err()
+    assert use_instance(c.tenant, stored.id, .NewOrFirst)?.is_reused
+}
+
+/// Several copies, each of which is shown once.
+priv fn copies(c: Cast) needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, sql.Error, std.json.Bad, std.os.Errno } {
+    let all: Vec<(SdJwtVc, Option<plasma.KeyRef>)> = []
+    for _ in 0..3 { all.push((credential(c, .Some(Holder.jwk(c.holder.public)?), "")?, .Some(c.holder.key.clone()))) }
+    let id = plasma.new_id()?
+    let _ = marrow.record.create(c.tenant, id, SdJwtVcRecord.new(all, .None)?)?
+    let seen: Vec<str> = []
+    for i in 0..3 {
+        let own = use_instance(c.tenant, id, .New)?
+        let text = own.credential.sd_jwt.without_key_binding()
+        assert !seen.contains(text) && own.is_last_new == (i == 2)
+        seen.push(text)
+    }
+    assert (try use_instance(c.tenant, id, .New)).is_err()
+    let left = marrow.record.find<SdJwtVcRecord>(c.tenant, id)? ?? fail refused("the record is gone")
+    assert left.body.credentialInstances.len() == 1 && left.body.multiInstanceState == .MultiInstanceFirstUsed
+    // Somebody who read the record before can't put a copy back.
+    let stale = left.clone()
+    let _ = marrow.record.change<SdJwtVcRecord>(c.tenant, id) { mut own => own.tags.insert("a", "b") }?
+    let saved: Option<()> = try marrow.record.save(c.tenant, mut stale)
+    assert saved.is_none()
+}
+
+test "a credential from its issuer to a verifier, on both databases" {
+    provide { std.sys.Host } {
+        let file = vial.sqlite(schema())?
+        provide { sql.sqlite.Open(file, trusted: true), vial.Keys.Memory(), cannula.Cannula.Canned([]) } { provide { genome.Resolvers.Builtin(genome.Config {}) } {
+            let c = cast()?
+            flow(c)?
+            copies(c)?
+        } }
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool), vial.Keys.Memory(), cannula.Cannula.Canned([]) } {
+                let _ = marrow.migrate()?
+                provide { genome.Resolvers.Builtin(genome.Config {}) } {
+                    let c = cast()?
+                    flow(c)?
+                    copies(c)?
+                }
+            }
+        }
+    }
+}
+
+/// What a verifier says to an SD-JWT VC that was made without the rules of [[sign]].
+priv fn raw(c: Cast, payload: str, frame: str) -> str needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error, sql.Error, std.json.Bad } {
+    let header = object_of([("typ", text_value("dc+sd-jwt")), ("kid", text_value("#${c.issuer_did.split("#")[1]}"))])
+    let full = json(payload)?
+    genome.put_member(mut full, "iss", text_value(c.issuer_did.split("#")[0]))
+    let compact = issue(c.tenant, c.issuer, Draft { header, payload: full, frame: .Some(json(frame)?) })?
+    provide { cannula.Cannula.Canned([]) } { provide { TypeMetadata.Https() } { why_not(verify(c.tenant, compact, VerifyOptions { moment: at(CREDO_NOW), checks_status: false })?) } }
+}
+
+priv fn protected_cases() needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, sql.Error, std.json.Bad } {
+    let c = cast()?
+    let base = "{\"vct\":\"X\",\"nbf\":1,\"exp\":4000000000,\"vct#integrity\":\"sha256-x\",\"status\":{\"status_list\":{\"idx\":1,\"uri\":\"https://a.example\"}},\"cnf\":{\"jwk\":${clot.Jwk { key: c.holder.public.clone() }.to_json()}},\"name\":\"n\"}"
+    assert raw(c, base, "{\"_sd\":[\"name\"]}")? == ""
+    // sd-jwt-vc-non-disclosable-claims: 0.7.5 accepts these, so a holder could hide that a credential has ended, or
+    // where its status is.
+    for name in ["nbf", "exp", "vct#integrity", "status"] {
+        if !raw(c, base, "{\"_sd\":[\"$name\"]}")?.contains("must not be selectively disclosed: $name") { std.test.fail_msg("accepted: $name") }
+    }
+    for name in ["vct", "cnf", "iss"] { assert raw(c, base, "{\"_sd\":[\"$name\"]}")? != "" }
+    assert raw(c, base, "{\"status\":{\"_sd\":[\"status_list\"]}}")?.contains("selectively")
+    assert raw(c, base, "{\"status\":{\"status_list\":{\"_sd\":[\"idx\"]}}}")?.contains("selectively")
+    assert raw(c, base, "{\"cnf\":{\"_sd_decoy\":1}}")?.contains("selectively disclosable parts: cnf")
+    // Nobody can sign such a credential here.
+    for frame in ["{\"_sd\":[\"exp\"]}", "{\"_sd\":[\"iss\"]}", "{\"_sd\":[\"vct#integrity\"]}", "{\"status\":{\"_sd\":[\"status_list\"]}}", "{\"cnf\":{}}"] {
+        assert (try sign(c.tenant, SignOptions { payload: json(base)?, issuer: .Did { did_url: c.issuer_did.clone() }, frame: .Some(json(frame)?), now_ms: CREDO_NOW })).is_err()
+    }
+    // Other things that a verifier refuses, whoever signed them.
+    assert raw(c, "{\"name\":1}", "{}")? != "" && raw(c, "{\"vct\":1}", "{}")? != "" && raw(c, "{\"vct\":\"X\",\"exp\":\"never\"}", "{}")? != ""
+    assert raw(c, "{\"vct\":\"X\",\"iat\":1698151600}", "{}")?.contains("future")
+}
+
+priv fn holder_cases() needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, sql.Error, std.json.Bad } {
+    let c = cast()?
+    let bound = credential(c, .Some(Holder.jwk(c.holder.public)?), "")?
+    let verifier = Audience { audience: "v", nonce: "n", issued_at_ms: CREDO_NOW }
+    // sd-jwt-vc-holder-key-id: 0.7.5 looks for a key by the one in the credential, so an issuer could choose any key
+    // of the holder.
+    assert (try bound.present(c.tenant, PresentOptions { verifier: .Some(Audience { audience: "v", nonce: "n", issued_at_ms: CREDO_NOW }) })).is_err()
+    assert (try SdJwtVcRecord.new([(bound.clone(), .None)], .None)).is_err()
+    // A key that is not the one in the credential signs nothing.
+    assert (try bound.present(c.tenant, PresentOptions { verifier: .Some(Audience { audience: "v", nonce: "n", issued_at_ms: CREDO_NOW }), key: .Some(c.issuer.key.clone()) })).is_err()
+    assert (try bound.present(c.tenant, PresentOptions { verifier: .Some(Audience { audience: "v", nonce: "n", issued_at_ms: CREDO_NOW }), key: .Some(c.holder.key.clone()), additional: .Some(json("{\"aud\":\"w\"}")?) })).is_err()
+
+    // `cnf.kid`: the key comes from the record of the DID.
+    let by_did = credential(c, .Some(.Did { did_url: c.holder_did.clone() }), "")?
+    assert text_at(by_did.claims(), ["cnf", "kid"]) == c.holder_did
+    let shown = by_did.present(c.tenant, PresentOptions { verifier: .Some(verifier) })?
+    let without = by_did.present(c.tenant, PresentOptions {})?
+    provide { cannula.Cannula.Canned([]) } { provide { TypeMetadata.Https() } {
+        let expecting = VerifyOptions { moment: at(CREDO_NOW), key_binding: .Some(Expected { audience: "v", nonce: "n" }) }
+        assert_valid(verify(c.tenant, shown, expecting)?)
+        let missing = verify(c.tenant, without, expecting)?
+        assert missing.result.containsExpectedKeyBinding == .Some(false) && !missing.is_valid()
+        let free = credential(c, .None, "")?.sd_jwt.without_key_binding()
+        assert why_not(verify(c.tenant, free, expecting)?).contains("nobody can prove to hold it")
+    } }
+    for kid in ["did:example:1", "#key-1", "x"] { assert (try read_holder(json("{\"cnf\":{\"kid\":\"$kid\"}}")?)).is_err() }
+    for cnf in ["{}", "1", "{\"jwk\":1}", "{\"jwk\":{\"kty\":\"oct\",\"k\":\"AA\"}}", "{\"jku\":\"x\"}"] { assert (try read_holder(json("{\"cnf\":$cnf}")?)).is_err() }
+
+    // Only keys for authentication or assertions count. 0.7.5 refuses the first.
+    for (relationship, is_good) in [("authentication", true), ("assertionMethod", true), ("keyAgreement", false)] {
+        let did = "did:web:$relationship.example"
+        let text = did_text(did, c.holder.public, relationship)
+        provide { cannula.Cannula.Canned([reply_did(text)]) } { provide { genome.Resolvers.Builtin(genome.Config {}) } {
+            let found = try holder_key(c.tenant, .Did { did_url: "$did#k" })
+            if found.is_ok() != is_good { std.test.fail_msg("a key for $relationship") }
+        } }
+    }
+}
+
+priv fn did_text(did: str, key: clot.Platelet, relationship: str) -> str {
+    "{\"id\":\"$did\",\"verificationMethod\":[{\"id\":\"$did#k\",\"type\":\"JsonWebKey2020\",\"controller\":\"$did\",\"publicKeyJwk\":${clot.Jwk { key: key.clone() }.to_json()}}],\"$relationship\":[\"$did#k\"]}"
+}
+
+priv fn reply_did(text: str) -> cannula.Reply { .Answer(cannula.Response { status: 200, headers: http.ClientHeaders.new(), body: std.bytes.of_str(text) }) }
+
+priv fn issuer_cases() needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, sql.Error, std.json.Bad, clot.Error, spleen.Fault } {
+    let c = cast()?
+    let key = signatory(c.tenant, .P256)?
+    let names = clot.Extension.subject_alt_names([.Dns("issuer.example"), .Url("https://names.example/issuer")], false)?
+    let leaf = certify(c.tenant, "CN=Issuer", key.public, "CN=Issuer", key, (-1, 1), false, [names])?
+    for iss in ["https://issuer.example", "https://issuer.example/a/b?c", "https://ISSUER.example:8443/x", "https://names.example/issuer"] { check_issuer_name(.Some(iss.clone()), leaf)? }
+    for iss in ["http://issuer.example", "https://evil.example", "https://issuer.example.evil.example", "https://names.example/other", "https://issuer.example@evil.example/", "https://evil.example@issuer.example/", "https://sub.issuer.example", "issuer.example", "did:web:issuer.example", ""] {
+        if (try check_issuer_name(.Some(iss.clone()), leaf)).is_ok() { std.test.fail_msg("accepted: $iss") }
+    }
+    // A verifier says the same as the issuer's own check.
+    let header = object_of([("typ", text_value("dc+sd-jwt")), ("x5c", genome.texts_value([leaf.to_base64()]))])
+    let trusted: Option<Vec<TrustedIssuer>> = .Some([.X509(capsid.Trust { issuance: [leaf.clone()] })])
+    for (iss, is_good) in [("https://issuer.example", true), ("https://evil.example", false)] {
+        let compact = issue(c.tenant, key, Draft { header: header.clone(), payload: json("{\"vct\":\"X\",\"iss\":\"$iss\"}")? })?
+        provide { cannula.Cannula.Canned([]) } { provide { TypeMetadata.Https() } {
+            assert verify(c.tenant, compact, VerifyOptions { moment: at(CREDO_NOW), trusted: trusted.clone() })?.is_valid() == is_good
+        } }
+    }
+    // A kid of another DID than the issuer, and an issuer without a kid.
+    for kid in ["\"kid\":\"${c.holder_did}\",", "", "\"kid\":\"key-1\","] {
+        let payload = json("{\"vct\":\"X\",\"iss\":\"${c.issuer_did.split("#")[0]}\"}")?
+        let compact = issue(c.tenant, c.holder, Draft { header: json("{$kid\"typ\":\"dc+sd-jwt\"}")?, payload })?
+        assert (try SdJwtVc.parse(compact)).is_err()
+    }
+}
+
+priv fn run_case(part: u64) needs { spleen.Keys, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, sql.Error, std.json.Bad, clot.Error, spleen.Fault } {
+    provide { cannula.Cannula.Canned([]) } { provide { genome.Resolvers.Builtin(genome.Config {}) } {
+        match part { 0 => protected_cases()?, 1 => holder_cases()?, _ => issuer_cases()? }
+    } }
+}
+
+test "sd-jwt-vc-non-disclosable-claims" {
+    provide { std.sys.Host } { let file = vial.sqlite(schema())?; provide { sql.sqlite.Open(file, trusted: true), vial.Keys.Memory() } { run_case(0)? } }
+}
+
+test "sd-jwt-vc-holder-key-id, and holders by DID" {
+    provide { std.sys.Host } { let file = vial.sqlite(schema())?; provide { sql.sqlite.Open(file, trusted: true), vial.Keys.Memory() } { run_case(1)? } }
+}
+
+test "the issuer must be the one of the certificate or the DID" {
+    provide { std.sys.Host } { let file = vial.sqlite(schema())?; provide { sql.sqlite.Open(file, trusted: true), vial.Keys.Memory() } { run_case(2)? } }
+}

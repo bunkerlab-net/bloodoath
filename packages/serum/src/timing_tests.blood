@@ -1,0 +1,37 @@
+/// How long a verifier takes. Run it with:
+///
+///     blood test packages/serum/src/timing_tests.blood --release --show-output
+namespace serum
+
+priv const ROUNDS: u64 = 20
+
+/// Verifies a presentation with 100 disclosures and a key binding, without a network. Gives microseconds.
+priv fn measure() -> u64 needs { cannula.Cannula, spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random, TypeMetadata, std.test.Asserts } fails { Error, sql.Error, std.json.Bad } {
+    let c = cast()?
+    let (issuer, holder) = (signatory(c.tenant, .P256)?, signatory(c.tenant, .P256)?)
+    let did = own_did(c.tenant, issuer)?
+    let names: Vec<str> = ["\"claim$i\"" for i in 0..100]
+    let claims: Vec<str> = ["\"claim$i\":\"value $i\"" for i in 0..100]
+    let made = sign(c.tenant, SignOptions {
+        payload: json("{\"vct\":\"X\",${std.text.join(claims, ",")}}")?, issuer: .Did { did_url: did }, holder: .Some(Holder.jwk(holder.public)?),
+        frame: .Some(json("{\"_sd\":[${std.text.join(names, ",")}]}")?), now_ms: CREDO_NOW,
+    })?
+    let shown = made.present(c.tenant, PresentOptions { verifier: .Some(Audience { audience: "v", nonce: "n", issued_at_ms: CREDO_NOW }), key: .Some(holder.key.clone()) })?
+    assert made.sd_jwt.disclosures.len() == 100
+    let started = std.sys.Clock.now()
+    for _ in 0..ROUNDS {
+        assert_valid(verify(c.tenant, shown, VerifyOptions { moment: at(CREDO_NOW), key_binding: .Some(Expected { audience: "v", nonce: "n" }) })?)
+    }
+    (std.sys.Clock.now() - started) / 1_000 / ROUNDS
+}
+
+@tag("slow")
+test "a presentation with 100 disclosures" {
+    provide { std.sys.Host } {
+        let file = vial.sqlite(schema())?
+        provide { sql.sqlite.Open(file, trusted: true), vial.Keys.Memory(), cannula.Cannula.Canned([]) } { provide { genome.Resolvers.Builtin(genome.Config {}), TypeMetadata.Https() } {
+            let us = measure()?
+            std.sys.Stdio.eprintln("one verification takes $us us")
+        } }
+    }
+}

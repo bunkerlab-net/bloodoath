@@ -1,0 +1,75 @@
+/// What the tests of this package share.
+namespace serum
+
+/// 2023-10-24T12:45:32Z, the time in Credo's tests.
+const CREDO_NOW: i64 = 1_698_151_532_000
+
+fn at(now_ms: i64) -> capsid.Moment { capsid.Moment { now_ms } }
+
+fn json(text: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(text)? }
+
+/// An Ed25519 key from its private bytes in hex.
+fn seeded(tenant: plasma.Tenant, seed: str) -> Signatory needs { spleen.Keys } fails { Error } {
+    let bytes = std.enc.hex_decode_vec(seed) catch { _ => fail malformed("the seed") }
+    let key = clot.Thrombin.from_ed25519(bytes) catch { e => fail Error.Crypto(e) }
+    defer key.wipe()
+    let public = key.public().to_owned()
+    let made = spleen.Keys.import(tenant, .None, key, .Sign) catch { e => fail Error.Key(e) }
+    Signatory.new(made, public)?
+}
+
+/// Makes the key a `did:key` of ours, and gives the DID URL of the key.
+fn own_did(tenant: plasma.Tenant, by: Signatory) -> str needs { genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { Error } {
+    let did = genome.did_key_of(by.public)
+    let name = did["did:key:".len()..].clone()
+    let keys: Vec<genome.DidDocumentKey> = [genome.DidDocumentKey { kms_key_id: by.key.text(), relative_id: "#$name" }]
+    let done = try {
+        genome.import_did(tenant, did, .None, keys, false)?
+        true
+    } catch { _ => false }
+    if !done { fail refused("the DID could not be stored") }
+    "$did#$name"
+}
+
+/// The issuer and the holder of Credo's tests. Askar makes their keys of the texts `000..0` and `000..1`, with
+/// libsodium's `randombytes_buf_deterministic`.
+struct Cast { tenant: plasma.Tenant, issuer: Signatory, issuer_did: str, holder: Signatory, holder_did: str }
+
+fn cast() -> Cast needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { Error } {
+    let tenant = plasma.Tenant.root()
+    let issuer = seeded(tenant, "1c71c5b5554339bccfd90e3f952427a305ca494a4c0b7e7a35cd5192ffa04880")?
+    let holder = seeded(tenant, "fc5e22e55197cca8d10bb64995a02db7a1b493033ad78ea5cdc537c4606c955a")?
+    Cast { tenant, issuer_did: own_did(tenant, issuer)?, holder_did: own_did(tenant, holder)?, issuer, holder }
+}
+
+fn reply(status: u16, kind: str, body: [u8]) -> cannula.Reply fails { http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    headers.set("Content-Type", kind)?
+    .Answer(cannula.Response { status, headers, body: body.to_vec() })
+}
+
+fn list_reply(text: ListText) -> cannula.Reply fails { http.InvalidHeader } {
+    match text { .Jwt(own) => reply(200, "application/statuslist+jwt", own)?, .Cwt(own) => reply(200, "application/statuslist+cwt", own)? }
+}
+
+/// Why a credential is not valid, or nothing.
+fn why_not(made: Verification) -> str { if made.error is .Some(e) { "$e" } else if made.result.isValid { "" } else { "no reason" } }
+
+fn assert_valid(made: Verification) needs { std.test.Asserts } { std.test.assert_eq("why it is not valid", why_not(made), "") }
+
+/// A certificate for `key`, signed by `by`. An authority may also sign revocation lists.
+fn certify(tenant: plasma.Tenant, subject: str, key: clot.Platelet, issuer: str, by: Signatory, days: (i64, i64), is_authority: bool, more: [clot.Extension]) -> clot.Certificate
+    needs { spleen.Keys, std.sys.Random } fails { clot.Error, spleen.Fault }
+{
+    let extensions: Vec<clot.Extension> = if is_authority { [clot.Extension.authority(.None, true), clot.Extension.key_usage([.KeyCertSign, .CrlSign], true)] } else { [clot.Extension.key_usage([.DigitalSignature], true)] }
+    extensions.push(clot.Extension.authority_key_id(by.public))
+    for one in more { extensions.push(one.clone()) }
+    let draft = clot.CertificateDraft {
+        subject: clot.name_from_text(subject)?, issuer: clot.name_from_text(issuer)?, key: key.clone(), serial: clot.random_serial()?,
+        not_before: CREDO_NOW / 1_000 + days.0 * 86_400, not_after: CREDO_NOW / 1_000 + days.1 * 86_400, extensions,
+    }
+    clot.Certificate.build(draft, by.public, by.seal) { message => spleen.Keys.sign(tenant, by.key, by.seal, message)? }?
+}
+
+/// The migrations, for `vial.sqlite`.
+fn schema() -> Vec<str> { [m.up.clone() for m in marrow.migrations()] }

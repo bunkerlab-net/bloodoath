@@ -1,0 +1,361 @@
+/// Token status lists: the vectors of the draft, Credo's `TokenStatusListService.test.ts`, and lists of attackers.
+namespace serum
+
+priv const URI: str = "https://example.com/status-list"
+
+test "the examples of the draft decode to the printed values" {
+    provide { std.sys.Host } {
+        let file = vectors("status_list")?
+        let small = genome.elements(member(file, "small"))
+        let one = StatusList.decompress(read_base64url(text_at(small[0], ["lst"]), "")?, 1)?
+        let ones: [u64; 16] = [1, 0, 0, 1, 1, 1, 0, 1, 1, 1, 0, 0, 0, 1, 0, 1]
+        for i in 0..16 { assert one.get(i)? == ones[i] }
+        assert one.len() == 16 && (try one.get(16)).is_err()
+        let two = StatusList.decompress(read_base64url(text_at(small[1], ["lst"]), "")?, 2)?
+        let twos: [u64; 12] = [1, 2, 0, 3, 0, 1, 0, 1, 1, 2, 3, 3]
+        for i in 0..12 { assert two.get(i)? == twos[i] }
+
+        for vector in genome.elements(member(file, "vectors")) {
+            let bits = member(vector, "bits").as_u64() ?? 0
+            let list = StatusList.decompress(read_base64url(text_at(vector, ["lst"]), "")?, bits)?
+            assert list.len() == 1_048_576
+            // Building the list from the printed values gives the same bytes.
+            let made = StatusList.new(1_048_576, bits)?
+            for pair in genome.elements(member(vector, "statuses")) {
+                let (index, status) = ((pair.at_view(0) ?? pair).as_u64() ?? 0, (pair.at_view(1) ?? pair).as_u64() ?? 0)
+                assert list.get(index)? == status
+                made.set(index, status)?
+            }
+            assert made == list
+            let .Some(.Bytes { v: lst }) = entry_named(cbor.decode(std.enc.hex_decode_vec(text_at(vector, ["cbor"]))?)?, "lst")? else { std.test.fail_msg("no lst"); return }
+            assert StatusList.decompress(lst, bits)? == list
+        }
+
+        let token = StatusToken.from_cwt(std.enc.hex_decode_vec(text_at(file, ["cwt"]))?)?
+        assert token.subject == .Some("https://example.com/statuslists/1") && token.ttl_s == .Some(43_200.0)
+        assert token.issued_at == .Some(1_686_920_170.0) && token.expires_at == .Some(2_291_720_170.0)
+        assert token.status_list()? == one
+    }
+}
+
+test "a list keeps its neighbors, and refuses what does not fit" {
+    for bits in [1u64, 2, 4, 8] {
+        let list = StatusList.new(20, bits)?
+        let most = (1u64 << bits.to_u8()) - 1
+        for i in 0..list.len() { list.set(i, i % (most + 1))? }
+        list.set(3, most)?
+        list.set(3, 0)?
+        for i in 0..list.len() { if i != 3 { assert list.get(i)? == i % (most + 1) } }
+        assert list.get(3)? == 0
+        assert (try list.set(0, most + 1)).is_err() && (try list.set(list.len(), 0)).is_err() && (try list.get(std.u64.MAX)).is_err()
+        assert StatusList.decompress(list.compress(), bits)? == list
+    }
+    for bits in [0u64, 3, 16] { assert (try StatusList.new(8, bits)).is_err() && (try StatusList.decompress("", bits)).is_err() }
+    assert (try StatusList.new(std.u64.MAX, 1)).is_err()
+    for data in ["", "x", "\u{78}\u{01}"] { assert (try StatusList.decompress(data, 1)).is_err() }
+}
+
+test "a list that expands to gigabytes is refused before it takes the memory" {
+    provide { std.sys.Host } {
+        // Each part is a megabyte of zeros in 1,037 bytes. 4,096 of them are 4 GiB in 4 MB.
+        let part = std.enc.hex_decode_vec(text_at(vectors("status_list")?, ["zeros_1mib"]))?
+        let bomb: Vec<u8> = [0x78, 0xda]
+        for _ in 0..4_096 { bomb.push_bytes(part) }
+        assert (try StatusList.decompress(bomb, 1)).is_err()
+        // The same parts are fine up to the limit, so it was the size that was refused.
+        let small: Vec<u8> = [0x78, 0xda]
+        small.push_bytes(part)
+        small.push_bytes([0x03, 0x00])
+        let zeros = Vec.filled<u8>(1_048_576, 0)
+        let sum = std.compress.deflate.adler32(zeros)
+        for shift in [24u8, 16, 8, 0] { small.push((sum >> shift).to_u8()) }
+        assert StatusList.decompress(small, 1)?.len() == 8_388_608
+    }
+}
+
+priv fn draft(signer: ListSigner, format: ListFormat, list: StatusList) -> ListDraft { ListDraft { uri: URI, list: list.clone(), signer: signer.clone(), format, issued_at_ms: CREDO_NOW } }
+
+priv fn revoking(index: u64, status: u64, bits: u64) -> StatusList fails { Error } {
+    let list = StatusList.new(24, bits)?
+    list.set(index, status)?
+    list
+}
+
+priv fn create_cases() needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, clot.Error, spleen.Fault, std.json.Bad } {
+    let c = cast()?
+    let by = signatory(c.tenant, .P256)?
+    let certificate = certify(c.tenant, "C=DE", by.public, "C=DE", by, (-1, 1), false, [])?
+    let x5c = ListSigner.X5c { chain: [certificate.clone()], key: by.key.clone() }
+    let did = ListSigner.Did { did_url: c.issuer_did.clone() }
+
+    // A CWT, and changing one and several entries of it.
+    let made = create_status_list(c.tenant, draft(x5c, .Cwt, StatusList.new(24, 1)?))?
+    let token = StatusToken.parse(made)?
+    assert token.format() is .Cwt && token.status_list()?.len() == 24 && token.certificates()?[0].equals(certificate)
+    token.check_signature(by.public)?
+    let changed = update_status_list(c.tenant, made, ListUpdate { changes: [(1, 1), (7, 1), (12, 1)], signer: x5c.clone(), issued_at_ms: CREDO_NOW + 5_000, ttl_s: .Some(60) })?
+    let after = StatusToken.parse(changed)?
+    after.check_signature(by.public)?
+    for i in 0..24 { assert after.status_list()?.get(i)? == (if i == 1 || i == 7 || i == 12 { 1u64 } else { 0 }) }
+    assert after.subject == .Some(URI) && after.issued_at == .Some(1_698_151_537.0) && after.ttl_s == .Some(60.0)
+
+    // A JWT of a DID. Its `kid` is relative, and `iss` is the DID.
+    let jwt = create_status_list(c.tenant, ListDraft { uri: URI, list: StatusList.new(16, 1)?, signer: did.clone(), issued_at_ms: CREDO_NOW, additional: .Some(json("{\"extra\":1}")?) })?
+    let read = StatusToken.parse(jwt)?
+    read.check_signature(c.issuer.public)?
+    assert read.kid == .Some("#${c.issuer_did.split("#")[1]}") && read.issuer == .Some(c.issuer_did.split("#")[0].clone())
+    let .Jwt(text) = jwt else { std.test.fail_msg("no JWT"); return }
+    assert text_at(Token.parse(text)?.header, ["typ"]) == "statuslist+jwt" && member(Token.parse(text)?.payload, "extra").as_u64() == .Some(1)
+
+    // After an update by somebody else, the token names the new signer and not the old one.
+    let moved = StatusToken.parse(update_status_list(c.tenant, jwt, ListUpdate { changes: [(3, 1)], signer: x5c.clone(), issued_at_ms: CREDO_NOW })?)?
+    moved.check_signature(by.public)?
+    assert moved.kid.is_none() && moved.issuer.is_none() && moved.chain.len() == 1 && moved.status_list()?.get(3)? == 1
+    let holder = StatusToken.parse(update_status_list(c.tenant, jwt, ListUpdate { changes: [], signer: .Did { did_url: c.holder_did.clone() }, issued_at_ms: CREDO_NOW })?)?
+    assert holder.issuer == .Some(c.holder_did.split("#")[0].clone())
+
+    // What Credo refuses: a DID that is none, and a CWT of a DID. Also an index beyond the end.
+    assert (try create_status_list(c.tenant, draft(.Did { did_url: "did:invalid" }, .Jwt, StatusList.new(8, 1)?))).is_err()
+    assert (try create_status_list(c.tenant, draft(did, .Cwt, StatusList.new(8, 1)?))).is_err()
+    assert (try update_status_list(c.tenant, made, ListUpdate { changes: [(24, 1)], signer: x5c.clone(), issued_at_ms: CREDO_NOW })).is_err()
+    assert (try update_status_list(c.tenant, .Cwt([1, 2, 3]), ListUpdate { changes: [], signer: x5c, issued_at_ms: CREDO_NOW })).is_err()
+}
+
+/// A credential with entry 12 of the list, and how it is verified.
+priv fn with_status(c: Cast, issuer: IssuerKey) -> str needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { Error, std.json.Bad } {
+    let payload = json("{\"vct\":\"X\",\"status\":{\"status_list\":{\"idx\":12,\"uri\":\"$URI\"}}}")?
+    sign(c.tenant, SignOptions { payload, issuer: issuer.clone(), now_ms: CREDO_NOW })?.sd_jwt.without_key_binding()
+}
+
+/// Verifies with these answers of the network. Gives the reason if it is refused.
+priv fn judge(tenant: plasma.Tenant, compact: str, trusted: Option<Vec<TrustedIssuer>>, replies: Vec<cannula.Reply>) -> str
+    needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { sql.Error }
+{ judge_at(tenant, compact, trusted, replies, CREDO_NOW)? }
+
+priv fn judge_at(tenant: plasma.Tenant, compact: str, trusted: Option<Vec<TrustedIssuer>>, replies: Vec<cannula.Reply>, now_ms: i64) -> str
+    needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { sql.Error }
+{
+    provide { cannula.Cannula.Canned(replies.clone()) } {
+        provide { genome.Resolvers.Builtin(genome.Config {}), TypeMetadata.Https() } {
+            let made = verify(tenant, compact, VerifyOptions { moment: at(now_ms), trusted: trusted.clone() })?
+            if made.is_valid() { "valid" } else { why_not(made) }
+        }
+    }
+}
+
+priv fn did_cases() needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.test.Asserts, std.sys.Fs }
+    fails { Error, sql.Error, std.json.Bad, http.InvalidHeader, std.sys.IoError, std.Malformed }
+{
+    let c = cast()?
+    let compact = text_at(vectors("credo")?, ["simpleSdJwtVcWithStatus"])
+    let own = with_status(c, .Did { did_url: c.issuer_did.clone() })?
+    let issuer = ListSigner.Did { did_url: c.issuer_did.clone() }
+    let trusted: Option<Vec<TrustedIssuer>> = .Some([.Did { did: c.issuer_did.split("#")[0].clone() }])
+    let clean = create_status_list(c.tenant, draft(issuer, .Jwt, StatusList.new(24, 1)?))?
+    for one in [compact.clone(), own.clone()] {
+        assert judge(c.tenant, one, .None, [list_reply(clean)?])? == "valid"
+        assert judge(c.tenant, one, trusted, [list_reply(clean)?])? == "valid"
+    }
+
+    // Revoked, suspended, and an index that the list does not have.
+    let revoked = create_status_list(c.tenant, draft(issuer, .Jwt, revoking(12, STATUS_INVALID, 1)?))?
+    assert judge(c.tenant, compact, .None, [list_reply(revoked)?])?.contains("Status is not valid (1)")
+    let suspended = create_status_list(c.tenant, draft(issuer, .Jwt, revoking(12, STATUS_SUSPENDED, 2)?))?
+    assert judge(c.tenant, compact, .None, [list_reply(suspended)?])?.contains("Status is not valid (2)")
+    let short = create_status_list(c.tenant, draft(issuer, .Jwt, StatusList.new(8, 1)?))?
+    assert judge(c.tenant, compact, .None, [list_reply(short)?])?.contains("no entry with this index")
+
+    // Lists of somebody else, for another address, and expired ones.
+    let foreign = create_status_list(c.tenant, draft(.Did { did_url: c.holder_did.clone() }, .Jwt, StatusList.new(24, 1)?))?
+    assert judge(c.tenant, compact, .None, [list_reply(foreign)?])? != "valid"
+    assert judge(c.tenant, compact, trusted, [list_reply(foreign)?])?.contains("another DID")
+    let elsewhere = ListDraft { uri: "https://example.com/other", list: StatusList.new(24, 1)?, signer: issuer.clone(), issued_at_ms: CREDO_NOW }
+    assert judge(c.tenant, compact, .None, [list_reply(create_status_list(c.tenant, elsewhere)?)?])?.contains("another address")
+    let ended = ListDraft { uri: URI, list: StatusList.new(24, 1)?, signer: issuer.clone(), issued_at_ms: CREDO_NOW - 100_000, expires_at_ms: .Some(CREDO_NOW - 31_000) }
+    assert judge(c.tenant, compact, .None, [list_reply(create_status_list(c.tenant, ended)?)?])?.contains("expired")
+    let early = ListDraft { uri: URI, list: StatusList.new(24, 1)?, signer: issuer.clone(), issued_at_ms: CREDO_NOW + 60_000 }
+    assert judge(c.tenant, compact, .None, [list_reply(create_status_list(c.tenant, early)?)?])?.contains("future")
+
+    // sd-jwt-vc-status-list-absolute-kid: `iss` is the trusted issuer, and `kid` is a key of another DID. 0.7.5
+    // takes the key from the `kid`, so anybody with a DID could bring a revoked credential back.
+    let .Jwt(text) = clean else { std.test.fail_msg("no JWT"); return }
+    let claims = Token.parse(text)?.payload
+    let forged = sign_token(c.tenant, c.holder, object_of([("typ", text_value("statuslist+jwt")), ("kid", text_value(c.holder_did))]), claims)?
+    assert judge(c.tenant, compact, trusted, [list_reply(.Jwt(forged))?])?.contains("kid is of another DID")
+    let whole = sign_token(c.tenant, c.issuer, object_of([("typ", text_value("statuslist+jwt")), ("kid", text_value(c.issuer_did))]), claims)?
+    assert judge(c.tenant, compact, trusted, [list_reply(.Jwt(whole))?])? == "valid"
+    // The same claims in a token of another type, such as a credential of the same issuer.
+    let typed = sign_token(c.tenant, c.issuer, object_of([("typ", text_value("dc+sd-jwt")), ("kid", text_value(c.issuer_did))]), claims)?
+    assert judge(c.tenant, compact, .None, [list_reply(.Jwt(typed))?])?.contains("statuslist+jwt")
+
+    // A server that does not answer, or not with a list. Nobody knows then, so the credential is not valid.
+    for one in [cannula.Reply.Fail(.Dropped), reply(500, "text/plain", "")?, reply(200, "text/plain", "x")?, list_reply(.Cwt([1]))?] { assert judge(c.tenant, compact, .None, [one.clone()])? != "valid" }
+
+    // The check can be turned off, and then nothing is fetched.
+    provide { cannula.Cannula.Canned([]) } { provide { genome.Resolvers.Builtin(genome.Config {}), TypeMetadata.Https() } {
+        let made = verify(c.tenant, compact, VerifyOptions { moment: at(CREDO_NOW), checks_status: false })?
+        assert made.is_valid() && made.result.isStatusValid.is_none() && cannula.Recorded.calls().is_empty()
+    } }
+}
+
+/// Lists that say how long they may be kept.
+priv fn cache_cases() needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { Error, sql.Error, std.json.Bad, http.InvalidHeader }
+{
+    let c = cast()?
+    let own = with_status(c, .Did { did_url: c.issuer_did.clone() })?
+    let signer = ListSigner.Did { did_url: c.issuer_did.clone() }
+    let kept = ListDraft { uri: URI, list: StatusList.new(24, 1)?, signer: signer.clone(), issued_at_ms: CREDO_NOW, ttl_s: .Some(600), expires_at_ms: .Some(CREDO_NOW + 900_000) }
+    // A list that nobody may trust does not go into the cache.
+    let foreign = ListDraft { uri: URI, list: StatusList.new(24, 1)?, signer: .Did { did_url: c.holder_did.clone() }, issued_at_ms: CREDO_NOW, ttl_s: .Some(600) }
+    assert judge(c.tenant, own, .None, [list_reply(create_status_list(c.tenant, foreign)?)?])? != "valid"
+    assert judge(c.tenant, own, .None, [.Fail(.Dropped)])?.contains("could not be fetched")
+    // Without a `ttl`, each check asks again.
+    assert judge(c.tenant, own, .None, [list_reply(create_status_list(c.tenant, draft(signer, .Jwt, StatusList.new(24, 1)?))?)?])? == "valid"
+    assert judge(c.tenant, own, .None, [.Fail(.Dropped)])? != "valid"
+    // With one, the second check needs no network, also for another tenant.
+    assert judge(c.tenant, own, .None, [list_reply(create_status_list(c.tenant, kept)?)?])? == "valid"
+    assert judge(c.tenant, own, .None, [])? == "valid"
+    // After its end, the kept list does not count.
+    assert judge_at(c.tenant, own, .None, [.Fail(.Dropped)], CREDO_NOW + 931_000)? != "valid"
+    // A verifier that trusts nobody is not satisfied by what somebody else has verified.
+    assert judge(c.tenant, own, .Some([.Did { did: "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK" }]), [])? != "valid"
+}
+
+priv fn x509_cases() needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { Error, sql.Error, std.json.Bad, http.InvalidHeader, clot.Error, spleen.Fault }
+{
+    let c = cast()?
+    let (root_key, leaf_key, list_key) = (signatory(c.tenant, .P256)?, signatory(c.tenant, .P256)?, signatory(c.tenant, .P256)?)
+    let root = certify(c.tenant, "CN=Root", root_key.public, "CN=Root", root_key, (-10, 10), true, [])?
+    let leaf = certify(c.tenant, "CN=Issuer", leaf_key.public, "CN=Root", root_key, (-5, 5), false, [])?
+    let sibling = certify(c.tenant, "CN=Other", list_key.public, "CN=Root", root_key, (-5, 5), false, [])?
+    let lister = certify(c.tenant, "CN=Lists", list_key.public, "CN=Lists", list_key, (-5, 5), false, [])?
+    let own = with_status(c, .X5c { chain: [leaf.clone()], key: leaf_key.key.clone(), iss: .None })?
+    let by_issuer = list_reply(create_status_list(c.tenant, draft(.X5c { chain: [leaf], key: leaf_key.key.clone() }, .Jwt, StatusList.new(24, 1)?))?)?
+    let by_sibling = list_reply(create_status_list(c.tenant, draft(.X5c { chain: [sibling], key: list_key.key.clone() }, .Jwt, StatusList.new(24, 1)?))?)?
+    let by_lister = list_reply(create_status_list(c.tenant, draft(.X5c { chain: [lister.clone()], key: list_key.key.clone() }, .Jwt, StatusList.new(24, 1)?))?)?
+
+    // Without certificates for lists, only the very certificates of the credential may sign one.
+    assert judge(c.tenant, own, trust(root, .None), [by_issuer.clone()])? == "valid"
+    assert judge(c.tenant, own, trust(root, .None), [by_sibling.clone()])?.contains("other certificates than the credential")
+    assert judge(c.tenant, own, trust(root, .None), [by_lister.clone()])? != "valid"
+    // With them, only what leads to them.
+    assert judge(c.tenant, own, trust(root, .Some([lister.clone()])), [by_lister.clone()])? == "valid"
+    assert judge(c.tenant, own, trust(root, .Some([lister.clone()])), [by_issuer.clone()])? != "valid"
+    assert judge(c.tenant, own, trust(root, .Some([])), [by_issuer.clone()])?.contains("no certificates are trusted for the status lists")
+    // A list of a DID does not do for a credential with certificates.
+    let by_did = list_reply(create_status_list(c.tenant, draft(.Did { did_url: c.issuer_did.clone() }, .Jwt, StatusList.new(24, 1)?))?)?
+    assert judge(c.tenant, own, trust(root, .None), [by_did])?.contains("no certificates (x5c)")
+}
+
+priv fn trust(root: clot.Certificate, status: Option<Vec<clot.Certificate>>) -> Option<Vec<TrustedIssuer>> { .Some([.X509(capsid.Trust { issuance: [root.clone()], status: status.clone() })]) }
+
+/// A list for mdocs.
+priv fn ending(signer: ListSigner, list: StatusList, format: ListFormat, ends: Option<i64>) -> ListDraft {
+    ListDraft { uri: URI, list: list.clone(), signer: signer.clone(), format, issued_at_ms: CREDO_NOW, expires_at_ms: ends }
+}
+
+priv fn about_entry(root: clot.Certificate) -> capsid.StatusQuery {
+    capsid.StatusQuery { list: .Some(capsid.StatusListEntry { uri: URI, index: 12 }), trusted: [root.clone()], now_ms: CREDO_NOW, skew_s: 30 }
+}
+
+priv fn about_id(root: clot.Certificate, id: [u8]) -> capsid.StatusQuery {
+    capsid.StatusQuery { identifiers: .Some(capsid.IdentifierListEntry { uri: URI, id: id.to_vec() }), trusted: [root.clone()], now_ms: CREDO_NOW, skew_s: 30 }
+}
+
+/// The claims of a list that revokes the document with this id.
+priv fn identifiers(id: [u8]) -> cbor.Value {
+    let ids = cbor.Value.Map { entries: [cbor.MapEntry { key: .Bytes { v: id.to_vec() }, value: .Map { entries: [] } }] }
+    .Map { entries: [
+        cbor.MapEntry { key: cbor.Value.from_i64(CLAIM_SUBJECT), value: .Text { v: URI } }, cbor.MapEntry { key: cbor.Value.from_i64(CLAIM_ISSUED), value: cbor.Value.from_i64(CREDO_NOW / 1_000) },
+        cbor.MapEntry { key: cbor.Value.from_i64(CLAIM_ENDS), value: cbor.Value.from_i64(CREDO_NOW / 1_000 + 60) },
+        cbor.MapEntry { key: cbor.Value.from_i64(CLAIM_IDENTIFIERS), value: .Map { entries: [cbor.MapEntry { key: .Text { v: "identifiers" }, value: ids }] } },
+    ] }
+}
+
+priv fn ask_mdoc(query: capsid.StatusQuery, replies: Vec<cannula.Reply>) -> str needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    provide { cannula.Cannula.Canned(replies.clone()) } {
+        match mdoc_status(query, RevocationCheck {})? { .Good { chain } => "good ${chain.len()}", .Bad { why } => why }
+    }
+}
+
+priv fn mdoc_cases() needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { Error, capsid.Error, sql.Error, http.InvalidHeader, clot.Error, spleen.Fault }
+{
+    let tenant = plasma.Tenant.root()
+    let (root_key, leaf_key, device) = (signatory(tenant, .P256)?, signatory(tenant, .P256)?, signatory(tenant, .P256)?)
+    let root = certify(tenant, "C=DE,CN=Root", root_key.public, "C=DE,CN=Root", root_key, (-10, 10), true, [])?
+    let leaf = certify(tenant, "C=DE,CN=Issuer", leaf_key.public, "C=DE,CN=Root", root_key, (-5, 5), false, [])?
+    let signer = ListSigner.X5c { chain: [leaf.clone()], key: leaf_key.key.clone() }
+    let end = Option.Some(CREDO_NOW + 60_000)
+    let good = list_reply(create_status_list(tenant, ending(signer, StatusList.new(24, 1)?, .Cwt, end))?)?
+    let bad = list_reply(create_status_list(tenant, ending(signer, revoking(12, 1, 1)?, .Cwt, end))?)?
+    let endless = list_reply(create_status_list(tenant, ending(signer, StatusList.new(24, 1)?, .Cwt, .None))?)?
+    let jwt = list_reply(create_status_list(tenant, ending(signer, StatusList.new(24, 1)?, .Jwt, end))?)?
+    assert ask_mdoc(about_entry(root), [good.clone()])? == "good 2"
+    assert ask_mdoc(about_entry(root), [bad])?.contains("revoked")
+    // ISO 18013-5 wants an end and a CWT, and the signer must lead to the trusted certificate.
+    assert ask_mdoc(about_entry(root), [endless])?.contains("does not say when it expires")
+    assert ask_mdoc(about_entry(root), [jwt])? != "good 2"
+    let stranger = signatory(tenant, .P256)?
+    assert ask_mdoc(about_entry(certify(tenant, "CN=Root", stranger.public, "CN=Root", stranger, (-10, 10), true, [])?), [good.clone()])? != "good 2"
+    assert ask_mdoc(about_entry(root), [.Fail(.Dropped)])?.contains("could not be fetched")
+
+    // An identifier list has the ids of revoked documents.
+    let list = sign_cwt(tenant, leaf_key, [leaf.clone()], "application/identifierlist+cwt", identifiers([1, 2]))?
+    assert ask_mdoc(about_id(root, [3]), [reply(200, "application/identifierlist+cwt", list)?])? == "good 2"
+    assert ask_mdoc(about_id(root, [1, 2]), [reply(200, "application/identifierlist+cwt", list)?])?.contains("revoked")
+    // A list of the other kind does not answer.
+    assert ask_mdoc(about_id(root, [3]), [good.clone()])?.contains("another type")
+
+    // The whole way through `capsid`.
+    let document = capsid.Draft {
+        doc_type: "org.iso.18013.5.1.mDL", spaces: [], device_key: device.public.clone(), signed: .Some(CREDO_NOW), valid_from: .Some(CREDO_NOW), valid_until: CREDO_NOW + 86_400_000,
+        status: .Some(capsid.Status { list: .Some(capsid.StatusListEntry { uri: URI, index: 12 }), identifiers: .None }),
+    }
+    let mdoc = capsid.Mdoc.issue(tenant, document, leaf_key.key, [leaf], CREDO_NOW)?
+    provide { cannula.Cannula.Canned([good]) } {
+        let report = mdoc.verify([capsid.Trust { issuance: [root] }], at(CREDO_NOW), { asked => mdoc_status(asked, RevocationCheck {})? })?
+        assert report.is_valid()
+    }
+}
+
+priv fn run_part(part: u64) needs { spleen.Keys, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.test.Asserts }
+    fails { Error, capsid.Error, sql.Error, std.json.Bad, http.InvalidHeader, clot.Error, spleen.Fault, std.sys.IoError, std.Malformed }
+{
+    provide { cannula.Cannula.Canned([]) } { provide { genome.Resolvers.Builtin(genome.Config {}) } {
+        match part { 0 => create_cases()?, 1 => did_cases()?, 2 => x509_cases()?, 3 => mdoc_cases()?, _ => cache_cases()? }
+    } }
+}
+
+test "status list tokens are made and changed as in Credo" {
+    provide { std.sys.Host } { let file = vial.sqlite(schema())?; provide { sql.sqlite.Open(file, trusted: true), vial.Keys.Memory() } { run_part(0)? } }
+}
+
+test "the status of a credential of a DID" {
+    provide { std.sys.Host } { let file = vial.sqlite(schema())?; provide { sql.sqlite.Open(file, trusted: true), vial.Keys.Memory() } { run_part(1)? } }
+}
+
+test "the status of a credential with certificates" {
+    provide { std.sys.Host } { let file = vial.sqlite(schema())?; provide { sql.sqlite.Open(file, trusted: true), vial.Keys.Memory() } { run_part(2)? } }
+}
+
+test "the status of an mdoc" {
+    provide { std.sys.Host } { let file = vial.sqlite(schema())?; provide { sql.sqlite.Open(file, trusted: true), vial.Keys.Memory() } { run_part(3)? } }
+}
+
+test "a list is kept for as long as it allows, on both databases" {
+    provide { std.sys.Host } {
+        let file = vial.sqlite(schema())?
+        provide { sql.sqlite.Open(file, trusted: true), vial.Keys.Memory() } { run_part(4)? }
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool), vial.Keys.Memory() } {
+                let _ = marrow.migrate()?
+                run_part(4)?
+            }
+        }
+    }
+}

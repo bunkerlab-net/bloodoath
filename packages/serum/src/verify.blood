@@ -1,0 +1,205 @@
+/// Whether an SD-JWT VC is genuine, current, not revoked, and shown by its holder.
+namespace serum
+
+/// An issuer that the caller trusts.
+pub enum TrustedIssuer {
+    /// Certificates for credentials, and those for status lists if they are others.
+    X509(capsid.Trust),
+    Did { did: str },
+}
+
+/// How to verify (`SdJwtVcVerifyOptions`).
+pub struct VerifyOptions {
+    pub moment: capsid.Moment,
+    /// `.None` accepts every DID and no certificate, as in Credo. An empty list accepts nobody. An application that
+    /// decides by the credential, as with `getTrustedIssuersForVerification`, reads it with [[SdJwtVc.parse]] first.
+    pub trusted: Option<Vec<TrustedIssuer>> = .None,
+    /// Requires a key binding. Without it, a key binding is not looked at.
+    pub key_binding: Option<Expected> = .None,
+    /// Claims that must be there, such as `address.country`. A `.` in a name is `~1`, and a `~` is `~0`.
+    pub required_claims: Vec<str> = [],
+    pub checks_status: bool = true,
+    /// Also fetches the type metadata. It is no failure if there is none, but a wrong one is.
+    pub fetches_type_metadata: bool = false,
+    /// For the certificates of the issuer and of whoever signed the status list.
+    pub revocation: RevocationCheck = RevocationCheck {},
+}
+
+/// Each check with its result, under Credo's names. A check that was not reached or not needed is `.None`.
+@derive(std.Json, Copy, Eq, Show)
+pub struct VerificationResult {
+    pub isValid: bool = false,
+    @std.Json(omit_empty: true) pub isValidJwtPayload: Option<bool> = .None,
+    @std.Json(omit_empty: true) pub isSignatureValid: Option<bool> = .None,
+    @std.Json(omit_empty: true) pub isStatusValid: Option<bool> = .None,
+    @std.Json(omit_empty: true) pub isNotBeforeValid: Option<bool> = .None,
+    @std.Json(omit_empty: true) pub isExpiryTimeValid: Option<bool> = .None,
+    @std.Json(omit_empty: true) pub areRequiredClaimsIncluded: Option<bool> = .None,
+    @std.Json(omit_empty: true) pub isKeyBindingValid: Option<bool> = .None,
+    @std.Json(omit_empty: true) pub containsExpectedKeyBinding: Option<bool> = .None,
+    @std.Json(omit_empty: true) pub containsRequiredVcProperties: Option<bool> = .None,
+}
+
+pub struct Verification {
+    pub result: VerificationResult,
+    /// `.None` if it could not be read.
+    pub credential: Option<SdJwtVc>,
+    /// Why it is not valid.
+    pub error: Option<Error>,
+    pub type_metadata: Option<ResolvedType>,
+}
+
+pub fn Verification.is_valid(v: Verification) -> bool { v.result.isValid }
+
+/// Verifies a credential or a presentation. Everything that is wrong with it is in the result, also a server that
+/// does not answer. It fails only if the database does.
+pub fn verify(tenant: plasma.Tenant, compact: str, options: VerifyOptions) -> Verification
+    needs { cannula.Cannula, genome.Resolvers, sql.Db, std.sys.Clock, TypeMetadata } fails { sql.Error }
+{
+    let read = try SdJwtVc.parse(compact)
+    let credential = match move read {
+        .Ok(own) => own
+        .Err(e) => return Verification { result: VerificationResult {}, credential: .None, error: .Some(e), type_metadata: .None }
+    }
+    let result = VerificationResult {}
+    let made = try examine(tenant, credential, options, mut result)
+    let error: Option<Error> = .None
+    let type_metadata: Option<ResolvedType> = .None
+    match move made {
+        .Ok(own) => { type_metadata = own.clone(); result.isValid = true }
+        .Err(.Database(e)) => fail e
+        .Err(e) => { error = .Some(e.clone()) }
+    }
+    Verification { result, credential: .Some(credential), error, type_metadata }
+}
+
+priv fn examine(tenant: plasma.Tenant, credential: SdJwtVc, options: VerifyOptions, mut result: VerificationResult) -> Option<ResolvedType>
+    needs { cannula.Cannula, genome.Resolvers, sql.Db, std.sys.Clock, TypeMetadata } fails { Error }
+{
+    let own = credential.sd_jwt
+    let claims = own.claims
+
+    // What the credential says about itself costs nothing, so it is first.
+    result.containsRequiredVcProperties = .Some(false)
+    let _ = credential.vct()?
+    let typ = own.token.typ() ?? ""
+    if typ != "dc+sd-jwt" && typ != "vc+sd-jwt" { fail refused("SD-JWT VC header 'typ' must be 'dc+sd-jwt' or 'vc+sd-jwt'") }
+    result.containsRequiredVcProperties = .Some(true)
+    result.isValidJwtPayload = .Some(false)
+    check_protected(own)?
+    let fault = time_fault(claims, options.moment)?
+    result.isNotBeforeValid = .Some(fault != .Some(.NotYet))
+    result.isExpiryTimeValid = .Some(fault != .Some(.Expired))
+    if fault is .Some(broken) { fail broken.error() }
+    result.isValidJwtPayload = .Some(true)
+
+    // Nothing is fetched for a credential of somebody who is not trusted, except the document of a DID.
+    result.isSignatureValid = .Some(false)
+    let (key, list_trust) = issuer_key(tenant, credential, options)?
+    own.token.check_signature(key)?
+    result.isSignatureValid = .Some(true)
+
+    result.areRequiredClaimsIncluded = .Some(false)
+    for path in options.required_claims { if !has_claim(claims, path) { fail refused("Missing required claim: ${excerpt(path)}") } }
+    result.areRequiredClaimsIncluded = .Some(true)
+
+    if options.key_binding is .Some(expected) {
+        result.containsExpectedKeyBinding = .Some(own.key_binding.is_some() && credential.holder.is_some())
+        result.isKeyBindingValid = .Some(false)
+        let .Some(holder) = credential.holder else { fail refused("the credential has no 'cnf', so nobody can prove to hold it") }
+        if own.key_binding.is_none() { fail refused("Keybinding is required for verification of the sd-jwt-vc") }
+        own.check_key_binding(holder_key(tenant, holder)?, expected, options.moment)?
+        result.isKeyBindingValid = .Some(true)
+    }
+
+    if options.checks_status { if status_of(claims)? is .Some(entry) {
+        result.isStatusValid = .Some(false)
+        let state = status_at(tenant, entry.0, entry.1, .Jwt, list_trust, options.moment, options.revocation)?
+        if state != STATUS_VALID { fail refused("Status is not valid ($state)") }
+        result.isStatusValid = .Some(true)
+    } }
+
+    if !options.fetches_type_metadata { return .None }
+    credential.fetch_type_metadata(MetadataOptions { fails_if_unavailable: false, fails_if_unsupported: false })?
+}
+
+/// The key of the issuer, and who may sign its status list. Fails if the issuer is not trusted.
+priv fn issuer_key(tenant: plasma.Tenant, credential: SdJwtVc, options: VerifyOptions) -> (clot.Platelet, ListTrust)
+    needs { cannula.Cannula, genome.Resolvers, sql.Db, std.sys.Clock } fails { Error }
+{
+    match credential.issuer {
+        .Did { did_url } => {
+            let did = parse_did_url(did_url)?.did
+            if options.trusted is .Some(list) {
+                if !list.any({ one => one is .Did { did: own } && did_part(own) == did }) { fail refused("Signer did $did is not trusted. Unable to verify signature.") }
+            }
+            let key = did_key(tenant, did_url, [.AssertionMethod])?
+            // Without a list of trusted issuers, Credo accepts a status list only from the key of the credential.
+            let trust: ListTrust = if options.trusted.is_some() { .Did { did } } else { .Key(key.clone()) }
+            (key, trust)
+        }
+        .X5c { chain, iss } => {
+            check_issuer_name(iss, chain[0])?
+            let all: Vec<capsid.Trust> = []
+            for one in options.trusted ?? [] { if one is .X509(own) { all.push(own.clone()) } }
+            let roots: Vec<clot.Certificate> = []
+            for one in all { for root in one.issuance { roots.push(root.clone()) } }
+            if roots.is_empty() { fail refused("No trusted certificates configured for X509 certificate chain validation. Issuer cannot be verified.") }
+            let line = validate_chain(chain, roots, seconds_of(options.moment).to_i64(), options.revocation)?
+            let anchor = line[line.len() - 1]
+            let at = all.find_index({ one => one.issuance.any({ root => root.equals(anchor) }) }) ?? fail refused("the chain does not lead to a trusted certificate")
+            let trust: ListTrust = if all[at].status is .Some(own) { .Chain { trusted: own.clone(), same_as: .None } } else { .Chain { trusted: all[at].issuance.clone(), same_as: .Some(chain.clone()) } }
+            (chain[0].key.clone(), trust)
+        }
+    }
+}
+
+priv fn did_part(did_url: str) -> str { if genome.parse_did(did_url) is .Some(own) { own.did.clone() } else { "" } }
+
+/// Whether a signed value has digests anywhere inside, also those without a disclosure.
+priv fn has_digests(value: std.json.Value) -> bool {
+    match value {
+        .Object { keys, values } => {
+            for i in 0..keys.len() { if keys.get(i) == "_sd" || keys.get(i) == "..." || has_digests(values.get(i)) { return true } }
+            false
+        }
+        .List { items } => {
+            for i in 0..items.len() { if has_digests(items.get(i)) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Refuses a credential whose holder could hold back when it ends, or whether it was revoked.
+priv fn check_protected(own: SdJwt) fails { Error } {
+    for place in own.places { if place.path[0] is .Key { name } && is_protected(name) { fail refused("Protected claims must not be selectively disclosed: $name") } }
+    for name in PROTECTED {
+        if own.token.payload.get_view(name) is .Some(value) && has_digests(value) { fail refused("Protected claims must not have selectively disclosable parts: $name") }
+    }
+}
+
+/// Whether the claims have this path. Positions count in arrays.
+fn has_claim(claims: std.json.Value, path: str) -> bool {
+    let at: view std.json.Value = claims
+    for part in path.split(".") {
+        let name = part.replace("~1", ".").replace("~0", "~")
+        let next = if at.is_array() {
+            let index: Option<u64> = try std.num.parse_u64(name)
+            at.at_view(index ?? return false)
+        } else { at.get_view(name) }
+        let .Some(found) = next else { return false }
+        at = found
+    }
+    true
+}
+
+/// The address and the index of `status.status_list`. As in Credo, other kinds of status are not looked at.
+priv fn status_of(claims: std.json.Value) -> Option<(str, u64)> fails { Error } {
+    let .Some(status) = claims.get_view("status") else { return .None }
+    if !status.is_object() { fail malformed("'status' must be an object") }
+    let .Some(list) = status.get_view("status_list") else { return .None }
+    let uri = optional_text(list, "uri")? ?? fail malformed("the status list has no 'uri'")
+    let .Some(index) = list.get_view("idx") else { fail malformed("the status list has no 'idx'") }
+    .Some((uri, index.as_u64() ?? fail malformed("'idx' of the status list must be a positive number")))
+}

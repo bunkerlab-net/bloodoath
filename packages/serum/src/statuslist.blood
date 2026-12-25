@@ -1,0 +1,182 @@
+/// Token status lists (draft-ietf-oauth-status-list): the list itself, and the tokens that carry it.
+namespace serum
+
+/// The states that the draft registers.
+pub const STATUS_VALID: u64 = 0
+pub const STATUS_INVALID: u64 = 1
+pub const STATUS_SUSPENDED: u64 = 2
+
+/// The most bytes of a list before compression: 134 million credentials with one bit each. A longer list is
+/// refused while it is read, before it takes more memory.
+pub const MAX_LIST: u64 = 16_777_216
+
+priv const MAX_BLOCKS: u64 = 1_000_000
+
+/// The states of many credentials, with 1, 2, 4 or 8 bits for each.
+@derive(Eq)
+pub struct StatusList {
+    priv bits: u64,
+    priv bytes: Vec<u8>,
+    /// Where to find all lists of this issuer.
+    pub aggregation_uri: Option<str> = .None,
+}
+
+priv fn check_bits(bits: u64) fails { Error } {
+    if bits != 1 && bits != 2 && bits != 4 && bits != 8 { fail malformed("a status has 1, 2, 4 or 8 bits") }
+}
+
+/// A list in which everything is valid. Its length is rounded up to whole bytes.
+pub fn StatusList.new(count: u64, bits: u64) -> StatusList fails { Error } {
+    check_bits(bits)?
+    if count > MAX_LIST * 8 / bits { fail refused("the status list is too long") }
+    StatusList { bits, bytes: Vec.filled<u8>((count * bits + 7) / 8, 0) }
+}
+
+pub fn StatusList.bits(l: StatusList) -> u64 { l.bits }
+
+pub fn StatusList.len(l: StatusList) -> u64 { l.bytes.len() * 8 / l.bits }
+
+/// The byte and the shift of an entry. The first entry is in the lowest bits.
+priv fn StatusList.spot(l: StatusList, index: u64) -> (u64, u8) fails { Error } {
+    if index >= l.len() { fail refused("the status list has no entry with this index") }
+    let each = 8 / l.bits
+    (index / each, ((index % each) * l.bits).to_u8())
+}
+
+pub fn StatusList.get(l: StatusList, index: u64) -> u64 fails { Error } {
+    let (at, shift) = l.spot(index)?
+    ((l.bytes[at] >> shift).to_u64()) & ((1u64 << l.bits.to_u8()) - 1)
+}
+
+pub fn StatusList.set(mut l: StatusList, index: u64, status: u64) fails { Error } {
+    let (at, shift) = l.spot(index)?
+    let mask = (1u64 << l.bits.to_u8()) - 1
+    if status > mask { fail refused("a status does not fit into ${l.bits} bits") }
+    let old = l.bytes[at].to_u64()
+    let cleared = old & ~(mask << shift)
+    l.bytes[at] = ((cleared | (status << shift)) & 0xff).to_u8()
+}
+
+/// The list in the ZLIB format, as tokens carry it.
+pub fn StatusList.compress(l: StatusList) -> Vec<u8> { std.compress.deflate.deflate_zlib(l.bytes) }
+
+/// Reads a compressed list, of which at most [[MAX_LIST]] bytes are unpacked.
+pub fn StatusList.decompress(data: [u8], bits: u64) -> StatusList fails { Error } {
+    check_bits(bits)?
+    let options = std.compress.deflate.Options { max_out: MAX_LIST, max_blocks: MAX_BLOCKS }
+    let bytes = std.compress.deflate.inflate_zlib(data, options) catch { _ => fail malformed("the status list can't be decompressed, or is too long") }
+    StatusList { bits, bytes }
+}
+
+/// The two forms of a status list token.
+@derive(Copy, Eq, Show)
+pub enum ListFormat { Jwt, Cwt }
+
+fn ListFormat.media_type(f: ListFormat) -> str { match f { .Jwt => "application/statuslist+jwt", .Cwt => "application/statuslist+cwt" } }
+
+/// A status list token as it is published.
+@derive(Eq)
+pub enum ListText { Jwt(str), Cwt(Vec<u8>) }
+
+/// A status list token that was read. Nothing in it can be trusted before [[StatusToken.check_signature]] and
+/// [[StatusToken.check_claims]].
+pub struct StatusToken {
+    pub subject: Option<str>,
+    pub issuer: Option<str>,
+    /// Seconds since 1970.
+    pub issued_at: Option<f64>,
+    pub not_before: Option<f64>,
+    pub expires_at: Option<f64>,
+    /// For how many seconds the list may be kept.
+    pub ttl_s: Option<f64>,
+    /// The signer's certificates in DER, its own first.
+    pub chain: Vec<Vec<u8>>,
+    pub kid: Option<str>,
+    pub bits: u64,
+    pub aggregation_uri: Option<str>,
+    /// The compressed list.
+    pub list: Vec<u8>,
+    priv body: ListBody,
+}
+
+priv enum ListBody { Jwt(Token), Cwt(Cwt) }
+
+pub fn StatusToken.parse(text: ListText) -> StatusToken fails { Error } {
+    match text { .Jwt(own) => StatusToken.from_jwt(own)?, .Cwt(own) => StatusToken.from_cwt(own)? }
+}
+
+/// The type of a JWT can have the prefix `application/` or not (RFC 7515, 4.1.9), in any case.
+fn is_media_type(given: Option<str>, wanted: str) -> bool {
+    let .Some(own) = given else { return false }
+    let lower = std.text.ascii_lower_str(own)
+    lower == wanted || (!lower.contains("/") && "application/$lower" == wanted)
+}
+
+/// Reads a list as JWT. A token with another `typ` is refused, because the same key may sign other things.
+pub fn StatusToken.from_jwt(text: str) -> StatusToken fails { Error } {
+    let token = Token.parse(text.trim())?
+    if !is_media_type(token.typ(), ListFormat.media_type(.Jwt)) { fail refused("the type of the token must be 'statuslist+jwt'") }
+    let claims = token.payload
+    let list = claims.get_view("status_list") ?? fail malformed("the token has no status_list")
+    let bits = (list.get_view("bits") ?? fail malformed("the status list has no number of bits")).as_u64() ?? fail malformed("the number of bits must be a number")
+    let chain: Vec<Vec<u8>> = []
+    for one in token.jws.header.x5c { chain.push(std.enc.base64_decode_vec(one, .Standard) catch { _ => fail malformed("x5c is not in base64") }) }
+    StatusToken {
+        subject: optional_text(claims, "sub")?, issuer: optional_text(claims, "iss")?, issued_at: optional_number(claims, "iat")?,
+        not_before: optional_number(claims, "nbf")?, expires_at: optional_number(claims, "exp")?, ttl_s: optional_number(claims, "ttl")?,
+        chain, kid: token.jws.header.kid.clone(), bits, aggregation_uri: optional_text(list, "aggregation_uri")?,
+        list: read_base64url(optional_text(list, "lst")? ?? fail malformed("the status list has no 'lst'"), "lst")?,
+        body: .Jwt(token),
+    }
+}
+
+/// Reads a list as CWT in a `COSE_Sign1`. A `COSE_Mac0` is not supported.
+pub fn StatusToken.from_cwt(data: [u8]) -> StatusToken fails { Error } {
+    let cwt = Cwt.parse(data)?
+    if !is_media_type(cwt.typ, ListFormat.media_type(.Cwt)) { fail refused("the type of the token must be 'application/statuslist+cwt'") }
+    let list = entry_at(cwt.claims, CLAIM_STATUS_LIST)? ?? fail malformed("the token has no status list")
+    let .Some(.Unsigned { v: bits }) = entry_named(list, "bits")? else { fail malformed("the status list has no number of bits") }
+    let .Some(.Bytes { v: bytes }) = entry_named(list, "lst")? else { fail malformed("the status list has no 'lst'") }
+    let aggregation_uri: Option<str> = match entry_named(list, "aggregation_uri")? { .None => .None, .Some(.Text { v }) => .Some(v), _ => fail malformed("'aggregation_uri' must be a text") }
+    StatusToken {
+        subject: cwt.text(CLAIM_SUBJECT)?, issuer: cwt.text(CLAIM_ISSUER)?, issued_at: cwt.number(CLAIM_ISSUED)?,
+        not_before: cwt.number(CLAIM_BEGINS)?, expires_at: cwt.number(CLAIM_ENDS)?, ttl_s: cwt.number(CLAIM_TTL)?,
+        chain: cwt.chain.clone(), kid: .None, bits, aggregation_uri, list: bytes, body: .Cwt(cwt),
+    }
+}
+
+pub fn StatusToken.format(t: StatusToken) -> ListFormat { match t.body { .Jwt(_) => .Jwt, .Cwt(_) => .Cwt } }
+
+/// The signer's certificates.
+pub fn StatusToken.certificates(t: StatusToken) -> Vec<clot.Certificate> fails { Error } { read_certificates(t.chain)? }
+
+fn read_certificates(chain: [Vec<u8>]) -> Vec<clot.Certificate> fails { Error } {
+    if chain.len > 16 { fail malformed("the token has too many certificates") }
+    [clot.Certificate.from_der(der) catch { e => fail Error.Crypto(e) } for der in chain]
+}
+
+pub fn StatusToken.check_signature(t: StatusToken, key: clot.Platelet) fails { Error } {
+    match t.body { .Jwt(own) => own.check_signature(key)?, .Cwt(own) => own.check_signature(key)? }
+}
+
+/// Fails unless the token is about the list at `uri` and is valid now. ISO 18013-5 also requires an end.
+pub fn StatusToken.check_claims(t: StatusToken, uri: str, moment: capsid.Moment, needs_end: bool) fails { Error } {
+    check_list_claims(t.subject, t.issued_at, t.not_before, t.expires_at, uri, moment, needs_end)?
+}
+
+fn check_list_claims(subject: Option<str>, issued: Option<f64>, begins: Option<f64>, ends: Option<f64>, uri: str, moment: capsid.Moment, needs_end: bool) fails { Error } {
+    let (now, skew) = (seconds_of(moment), skew_of(moment))
+    if subject != .Some(uri.clone()) { fail refused("the list is about another address (sub)") }
+    let at = issued ?? fail refused("the list does not say when it was issued (iat)")
+    if at - skew > now { fail refused("the list was issued in the future (iat)") }
+    if begins is .Some(own) && own - skew > now { fail refused("the list is not valid yet (nbf)") }
+    if ends is .Some(own) { if own + skew <= now { fail refused("the list has expired (exp)") } }
+    else if needs_end { fail refused("the list does not say when it expires (exp)") }
+}
+
+/// Unpacks the list.
+pub fn StatusToken.status_list(t: StatusToken) -> StatusList fails { Error } {
+    let out = StatusList.decompress(t.list, t.bits)?
+    out.aggregation_uri = t.aggregation_uri.clone()
+    out
+}

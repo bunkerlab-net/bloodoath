@@ -1,0 +1,255 @@
+/// SD-JWT VC (draft-ietf-oauth-sd-jwt-vc): reading, signing and presenting, as Credo's `SdJwtVcApi`.
+namespace serum
+
+/// Who issued a credential, as the credential says it.
+pub enum Issuer {
+    Did { did_url: str },
+    /// The issuer's own certificate first. `iss` is optional here.
+    X5c { chain: Vec<clot.Certificate>, iss: Option<str> },
+}
+
+/// Whom a credential is bound to.
+pub enum Holder {
+    /// `cnf.kid`, a key of a DID.
+    Did { did_url: str },
+    /// `cnf.jwk`, with all members that it has.
+    Jwk { jwk: std.json.Value, key: clot.Platelet },
+}
+
+/// Binds to a key by itself.
+pub fn Holder.jwk(key: clot.Platelet) -> Holder fails { Error } {
+    Holder.Jwk { jwk: read_json(clot.Jwk { key: key.clone() }.to_json(), "the key")?, key: key.clone() }
+}
+
+/// A credential that was read. Only [[verify]] says whether it is genuine.
+pub struct SdJwtVc {
+    pub sd_jwt: SdJwt,
+    pub issuer: Issuer,
+    /// `.None` for a credential that anybody can present.
+    pub holder: Option<Holder>,
+}
+
+/// Reads a credential or a presentation in the compact form (`fromCompact`).
+pub fn SdJwtVc.parse(compact: str) -> SdJwtVc fails { Error } {
+    let sd_jwt = SdJwt.parse(compact)?
+    let issuer = read_issuer(sd_jwt.token)?
+    let holder = read_holder(sd_jwt.token.payload)?
+    SdJwtVc { sd_jwt, issuer, holder }
+}
+
+/// The type. Every SD-JWT VC has one.
+pub fn SdJwtVc.vct(v: SdJwtVc) -> str fails { Error } {
+    let own = optional_text(v.sd_jwt.token.payload, "vct")? ?? ""
+    if own.is_empty() { fail malformed("the credential has no vct") }
+    own
+}
+
+/// The processed payload (`prettyClaims`).
+pub fn SdJwtVc.claims(v: SdJwtVc) -> std.json.Value { v.sd_jwt.claims.clone() }
+
+priv fn read_issuer(token: Token) -> Issuer fails { Error } {
+    let iss = optional_text(token.payload, "iss")?
+    let header = token.jws.header
+    if token.header.get_view("x5c").is_some() {
+        if header.x5c.is_empty() { fail malformed("the x5c header is empty") }
+        let chain: Vec<Vec<u8>> = []
+        for one in header.x5c { chain.push(std.enc.base64_decode_vec(one, .Standard) catch { _ => fail malformed("x5c is not in base64") }) }
+        return .X5c { chain: read_certificates(chain)?, iss }
+    }
+    if iss is .Some(own) && own.starts_with("did:") { return .Did { did_url: issuer_did_url(own, header.kid)? } }
+    fail unsupported("an issuer that names neither a DID nor certificates (x5c)")
+}
+
+/// The binding of a payload. `.None` if it has none.
+pub fn read_holder(payload: std.json.Value) -> Option<Holder> fails { Error } {
+    let .Some(cnf) = payload.get_view("cnf") else { return .None }
+    if !cnf.is_object() { fail malformed("'cnf' must be an object") }
+    if cnf.get_view("jwk") is .Some(jwk) {
+        let own = clot.Jwk.from_json(jwk.encode()) catch { e => fail Error.Crypto(e) }
+        return .Some(.Jwk { jwk: jwk.to_owned(), key: own.key })
+    }
+    if optional_text(cnf, "kid")? is .Some(kid) {
+        if !kid.starts_with("did:") || !kid.contains("#") { fail refused("a 'cnf.kid' must be a whole DID URL with the name of a key") }
+        return .Some(.Did { did_url: kid })
+    }
+    fail unsupported("a 'cnf' with neither 'jwk' nor 'kid'")
+}
+
+/// The key of a holder. For a DID it must be one for authentication, or for assertions, which 0.7.5 wanted.
+pub fn holder_key(tenant: plasma.Tenant, holder: Holder) -> clot.Platelet needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { Error } {
+    match holder {
+        .Jwk { key, .. } => key.clone()
+        .Did { did_url } => did_key(tenant, did_url, [.Authentication, .AssertionMethod])?
+    }
+}
+
+/// The claims that SD-JWT VC forbids to hold back.
+priv const PROTECTED: [str; 7] = ["iss", "nbf", "exp", "cnf", "vct", "vct#integrity", "status"]
+
+fn is_protected(name: str) -> bool { PROTECTED.any({ own => own == name }) }
+
+/// Who signs a new credential.
+pub enum IssuerKey {
+    /// A key of a DID of ours.
+    Did { did_url: str },
+    /// The first certificate is the one of `key`. `iss` must be one of its names, or absent.
+    X5c { chain: Vec<clot.Certificate>, key: plasma.KeyRef, iss: Option<str> },
+}
+
+@derive(Copy, Eq, Show)
+pub enum HeaderType {
+    /// `dc+sd-jwt`
+    Dc,
+    /// `vc+sd-jwt`, for older verifiers.
+    Vc,
+}
+
+/// A credential to be made (`SdJwtVcSignOptions`).
+pub struct SignOptions {
+    /// It needs a `vct`. `iat` is added if it is absent, and left out if it is `null`. `iss` and `cnf` come from
+    /// `issuer` and `holder`.
+    pub payload: std.json.Value,
+    pub issuer: IssuerKey,
+    pub holder: Option<Holder> = .None,
+    /// See [[Draft.frame]].
+    pub frame: Option<std.json.Value> = .None,
+    pub hash: plasma.HashName = .Sha256,
+    pub typ: HeaderType = .Dc,
+    pub now_ms: i64,
+}
+
+/// Makes and signs a credential.
+pub fn sign(tenant: plasma.Tenant, options: SignOptions) -> SdJwtVc
+    needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { Error }
+{ sign_salted(tenant, options, Salts { given: [] })? }
+
+fn sign_salted(tenant: plasma.Tenant, options: SignOptions, move salts: Salts) -> SdJwtVc
+    needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { Error }
+{
+    if !options.payload.is_object() { fail malformed("the payload must be an object") }
+    if (optional_text(options.payload, "vct")? ?? "").is_empty() { fail refused("Missing required parameter 'vct'") }
+    if options.frame is .Some(frame) { check_frame(frame)? }
+    let header: Vec<(str, std.json.Value)> = [("typ", text_value(if options.typ is .Dc { "dc+sd-jwt" } else { "vc+sd-jwt" }))]
+    let iss: Option<str> = .None
+    let by = match options.issuer {
+        .Did { did_url } => {
+            let did = parse_did_url(did_url)?
+            if did.fragment.is_none() { fail refused("the DID URL of the issuer names no key") }
+            let own = did_signatory(tenant, did_url, [])?
+            header.push(("alg", text_value(own.seal.name())))
+            header.push(("kid", text_value(kid_of(did))))
+            iss = .Some(did.did)
+            own
+        }
+        .X5c { chain, key, iss: name } => {
+            if chain.is_empty() { fail refused("the issuer has no certificate") }
+            check_issuer_name(name, chain[0])?
+            let own = Signatory.new(key, chain[0].key)?
+            header.push(("alg", text_value(own.seal.name())))
+            header.push(("x5c", genome.texts_value([one.to_base64() for one in chain])))
+            iss = name.clone()
+            own
+        }
+    }
+    let payload = options.payload.clone()
+    let iat = (try payload.get("iat")).ok()
+    genome.remove_member(mut payload, "iat")
+    if options.holder is .Some(holder) {
+        // A binding that nobody could use is found here, and not by the first verifier.
+        let _ = Signatory.new(plasma.KeyRef.new(.Kv, "unused") ?? fail unsupported("a key reference"), holder_key(tenant, holder)?)?
+        genome.put_member(mut payload, "cnf", match holder {
+            .Did { did_url } => object_of([("kid", text_value(did_url))])
+            .Jwk { jwk, .. } => object_of([("jwk", jwk.clone())])
+        })
+    } else { genome.remove_member(mut payload, "cnf") }
+    if iss is .Some(own) { genome.put_member(mut payload, "iss", text_value(own)) } else { genome.remove_member(mut payload, "iss") }
+    match iat {
+        .None => genome.put_member(mut payload, "iat", number_value(std.i64.div_floor(options.now_ms, 1_000)))
+        .Some(.Null) => {}
+        .Some(own) => genome.put_member(mut payload, "iat", own)
+    }
+    SdJwtVc.parse(issue_salted(tenant, by, Draft { header: object_of(move header), payload, frame: options.frame.clone(), hash: options.hash }, move salts)?)?
+}
+
+priv fn check_frame(frame: std.json.Value) fails { Error } {
+    for name in genome.member_names(frame) { if is_protected(name) { fail refused("Cannot disclose protected field '$name'") } }
+    if frame.get_view("_sd") is .Some(list) {
+        for one in genome.elements(list) { if one.as_str() is .Some(name) && is_protected(name) { fail refused("Cannot disclose protected field '$name'") } }
+    }
+}
+
+/// Whether the certificate is for the issuer that `iss` names: it has this URL, or its host.
+fn check_issuer_name(iss: Option<str>, leaf: clot.Certificate) fails { Error } {
+    let .Some(own) = iss else { return }
+    if !own.starts_with("https://") { fail refused("The X509 certificate issuer must be a HTTPS URI.") }
+    // A URL with a user name shows one host to people and means another one.
+    let parsed = std.url.parse(own) catch { _ => fail refused("the 'iss' is no URL") }
+    let after = own[8..].clone()
+    if after.split("/")[0].contains("@") { fail refused("the 'iss' may not have a user name") }
+    let host = std.text.ascii_lower_str(parsed.host)
+    let pedigree = leaf.pedigree() catch { e => fail Error.Crypto(e) }
+    let urls = pedigree.urls() catch { e => fail Error.Crypto(e) }
+    let names = pedigree.dns_names() catch { e => fail Error.Crypto(e) }
+    if urls.contains(own) || names.any({ name => std.text.ascii_lower_str(name) == host }) { return }
+    fail refused("the 'iss' is not a name of the issuer's certificate (SAN)")
+}
+
+/// For whom a presentation is.
+pub struct Audience { pub audience: str, pub nonce: str, pub issued_at_ms: i64 }
+
+/// How to present a credential (`SdJwtVcPresentOptions`).
+pub struct PresentOptions {
+    pub disclose: Choice = .All,
+    /// Without it, the presentation has no key binding.
+    pub verifier: Option<Audience> = .None,
+    /// Further claims of the key binding, such as hashes of transaction data.
+    pub additional: Option<std.json.Value> = .None,
+    /// The holder's key, for a credential with `cnf.jwk`. Only whoever made the key knows it: the issuer could have
+    /// written any key into the credential. The key of a DID is in its record.
+    pub key: Option<plasma.KeyRef> = .None,
+}
+
+/// Makes a presentation in the compact form.
+pub fn SdJwtVc.present(v: SdJwtVc, tenant: plasma.Tenant, options: PresentOptions) -> str
+    needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock } fails { Error }
+{
+    let shown = v.sd_jwt.disclose(options.disclose)?
+    let .Some(verifier) = options.verifier else { return shown }
+    let .Some(holder) = v.holder else { fail refused("the credential has no 'cnf', so nobody can make a key binding for it") }
+    let by = match holder {
+        .Did { did_url } => did_signatory(tenant, did_url, [.Authentication, .AssertionMethod])?
+        .Jwk { key, .. } => Signatory.new(options.key ?? fail refused("the credential does not say where the holder's key is"), key)?
+    }
+    let payload = object_of([
+        ("iat", number_value(std.i64.div_floor(verifier.issued_at_ms, 1_000))), ("nonce", text_value(verifier.nonce)), ("aud", text_value(verifier.audience)),
+    ])
+    if options.additional is .Some(more) {
+        for name in genome.member_names(more) {
+            if payload.get_view(name).is_some() { fail refused("the claim '$name' of a key binding can't be chosen") }
+            if more.get_view(name) is .Some(value) { genome.put_member(mut payload, name, value) }
+        }
+    }
+    bind_key(tenant, shown, v.sd_jwt.hash, by, payload)?
+}
+
+/// Describes the credential for a query. `types` are the values of [[ResolvedType.vct_values]] if they are known.
+///
+/// A stored credential is bound to its holder if it has a `cnf`. A presentation is only if its holder signed it, so
+/// check the key binding first.
+pub fn SdJwtVc.describe(v: SdJwtVc, id: str, types: [str], is_presented: bool) -> receptor.Credential fails { Error } {
+    let vct = v.vct()?
+    let all: Vec<str> = [vct.clone()]
+    for one in types { if !all.contains(one) { all.push(one.clone()) } }
+    let authorities: Vec<receptor.Authority> = []
+    if v.issuer is .X5c { chain, .. } {
+        for one in chain {
+            let made = try { one.pedigree()?.authority_key_id()? }
+            if made is .Ok(.Some(own)) { authorities.push(receptor.Authority { kind: "aki", value: base64url(own) }) }
+        }
+    }
+    receptor.Credential {
+        id: id.clone(), format: .SdJwtDc, claims: v.claims(), types: all, authorities,
+        holder_bound: v.holder.is_some() && (!is_presented || v.sd_jwt.key_binding.is_some()),
+        selective: [one.path.clone() for one in v.sd_jwt.places],
+    }
+}

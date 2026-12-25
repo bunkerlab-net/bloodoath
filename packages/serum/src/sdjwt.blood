@@ -1,0 +1,360 @@
+/// SD-JWT (RFC 9901): reading a token, its processed payload, and choosing what to disclose. It knows nothing
+/// about the kind of credential, so W3C credentials use it too.
+namespace serum
+
+/// The longest SD-JWT with its disclosures.
+pub const MAX_TOKEN: u64 = 1_048_576
+/// A credential of Credo's tests has 3,000.
+pub const MAX_DISCLOSURES: u64 = 5_000
+
+/// Nesting of the processed payload. Disclosures inside of others add up.
+priv const MAX_DEPTH: u64 = 64
+
+/// Bytes of the paths of all claims together. Every claim repeats the names above it, so one long name above
+/// thousands of claims would take gigabytes.
+priv const MAX_PATHS: u64 = 8_388_608
+
+/// A JWT that was read. Nobody has checked its signature yet.
+pub struct Token {
+    pub jws: clot.Jws,
+    pub header: std.json.Value,
+    pub payload: std.json.Value,
+    /// As it came.
+    pub text: str,
+}
+
+/// Reads a JWT. Unknown algorithms, `none` and `crit` are refused.
+pub fn Token.parse(text: str) -> Token fails { Error } {
+    if text.len() > MAX_TOKEN { fail malformed("the token is too long") }
+    let jws = clot.Jws.parse(text) catch { e => fail Error.Crypto(e) }
+    let header = read_json(jws.header_json(), "the header")?
+    let payload = read_json(jws.unverified_payload(), "the payload")?
+    if !payload.is_object() { fail malformed("the payload must be an object") }
+    Token { header, payload, jws, text: text.clone() }
+}
+
+pub fn Token.seal(t: Token) -> clot.Seal { t.jws.header.seal }
+
+pub fn Token.typ(t: Token) -> Option<str> { t.jws.header.typ.clone() }
+
+/// Fails unless `key` signed the token, with an algorithm that belongs to this kind of key.
+pub fn Token.check_signature(t: Token, key: clot.Platelet) fails { Error } {
+    let _ = t.jws.verify(key, key.seals()) catch { e => fail Error.Crypto(e) }
+}
+
+/// A claim or an array element that its holder can hold back.
+pub struct Disclosure {
+    /// As it came. The digest is made of this text.
+    pub encoded: str,
+    pub digest: str,
+    /// `.None` for an element of an array.
+    pub name: Option<str>,
+    /// It can have digests of further disclosures inside.
+    pub value: std.json.Value,
+}
+
+priv fn is_reserved(name: str) -> bool { name == "_sd" || name == "..." || name == "_sd_alg" }
+
+fn digest_of(hash: plasma.HashName, text: str) -> str { base64url(hash.digest(text)) }
+
+fn Disclosure.parse(encoded: str, hash: plasma.HashName) -> Disclosure fails { Error } {
+    let value = read_json(read_base64url(encoded, "a disclosure")?, "a disclosure")?
+    let .List { items } = value else { fail malformed("a disclosure must be an array") }
+    if items.len() != 2 && items.len() != 3 { fail malformed("a disclosure must have two or three elements") }
+    if !items.get(0).is_str() { fail malformed("the salt of a disclosure must be a string") }
+    let name: Option<str> = .None
+    if items.len() == 3 {
+        let own = items.get(1).as_str() ?? fail malformed("the claim name of a disclosure must be a string")
+        if is_reserved(own) { fail refused("a disclosure has the reserved claim name '$own'") }
+        name = .Some(own)
+    }
+    Disclosure { encoded: encoded.clone(), digest: digest_of(hash, encoded), name, value: items.get(items.len() - 1).clone() }
+}
+
+/// Where the claim of a disclosure is in the processed payload. Array positions don't count decoys.
+@derive(Eq)
+pub struct Place { pub path: Vec<receptor.Step>, pub disclosure: u64 }
+
+/// An SD-JWT that follows section 7.1 of RFC 9901, except that nobody has checked signatures and times.
+pub struct SdJwt {
+    pub token: Token,
+    pub disclosures: Vec<Disclosure>,
+    /// The key binding JWT of a presentation.
+    pub key_binding: Option<Token>,
+    pub hash: plasma.HashName,
+    /// The processed payload: disclosed claims are in their place, and all digests are gone.
+    pub claims: std.json.Value,
+    /// One for each disclosure. A disclosure that contains another one comes first.
+    pub places: Vec<Place>,
+}
+
+/// Reads an SD-JWT or an SD-JWT+KB in the compact form.
+///
+/// It refuses a digest that is there twice, a disclosure that nothing refers to, a claim that would replace
+/// another one, a disclosure of the wrong kind for its place, and reserved names.
+pub fn SdJwt.parse(text: str) -> SdJwt fails { Error } {
+    if text.len() > MAX_TOKEN { fail malformed("the SD-JWT is too long") }
+    let tildes: u64 = 0
+    for b in std.bytes.of_str(text) { if b == '~' { tildes += 1 } }
+    if tildes == 0 { fail malformed("an SD-JWT has a '~' after its JWT") }
+    if tildes - 1 > MAX_DISCLOSURES { fail malformed("the SD-JWT has too many disclosures") }
+    let parts = text.split("~")
+    let token = Token.parse(parts[0])?
+    let last = parts.len() - 1
+    let key_binding: Option<Token> = if parts[last].is_empty() { .None } else { .Some(Token.parse(parts[last])?) }
+    let hash = hash_from_name(optional_text(token.payload, "_sd_alg")? ?? "sha-256")?
+    let disclosures: Vec<Disclosure> = Vec.with_capacity<Disclosure>(last - 1)
+    let index: std.Map<str, u64> = std.Map.new()
+    for i in 1..last {
+        let one = Disclosure.parse(parts[i], hash)?
+        if index.contains(one.digest) { fail refused("a disclosure is there twice") }
+        index.insert(one.digest.clone(), i - 1)
+        disclosures.push(one)
+    }
+    let walk = Unpacking { index, seen: std.BTreeSet.new(), places: [], path: [], length: 0, spent: 0 }
+    let claims = unpack(token.payload, disclosures, mut walk, 0)?
+    if walk.places.len() != disclosures.len() { fail refused("the signed payload has no digest for one of the disclosures") }
+    SdJwt { token, disclosures, key_binding, hash, claims, places: walk.places.clone() }
+}
+
+priv struct Unpacking {
+    /// Disclosures by their digest.
+    index: std.Map<str, u64>,
+    /// All digests so far, decoys too. They come from the token, so the set must not slow down with chosen texts.
+    seen: std.BTreeSet<str>,
+    places: Vec<Place>,
+    path: Vec<receptor.Step>,
+    /// Bytes of `path`, and of all paths so far.
+    length: u64,
+    spent: u64,
+}
+
+priv fn step_size(step: receptor.Step) -> u64 { match step { .Key { name } => name.len() + 8, .Index { .. } => 8 } }
+
+priv fn Unpacking.enter(mut w: Unpacking, move step: receptor.Step) fails { Error } {
+    // Neither can overflow: the path is part of a token, and the sum stops at its limit.
+    w.length += step_size(step)
+    w.spent += w.length
+    if w.spent > MAX_PATHS { fail malformed("the names of nested claims are too long") }
+    w.path.push(step)
+}
+
+priv fn Unpacking.leave(mut w: Unpacking) {
+    let last: Option<receptor.Step> = try w.path.pop()
+    if last is .Some(step) { w.length -= step_size(step) }
+}
+
+/// The disclosure with this digest, or `.None` for a decoy.
+priv fn Unpacking.meet(mut w: Unpacking, digest: str) -> Option<u64> fails { Error } {
+    if w.seen.contains(digest) { fail refused("a digest is there twice") }
+    let _ = w.seen.insert(digest.clone())
+    let .Some(at) = w.index.lookup(digest) else { return .None }
+    w.places.push(Place { path: w.path.clone(), disclosure: at })
+    .Some(at)
+}
+
+priv fn unpack(value: std.json.Value, all: [Disclosure], mut w: Unpacking, depth: u64) -> std.json.Value fails { Error } {
+    if depth > MAX_DEPTH { fail malformed("the claims are nested too deeply") }
+    match value {
+        .Object { keys, values } => {
+            let names: buf<str> = std.buf.new<str>()
+            let members: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let digests: Option<Vec<str>> = .None
+            for i in 0..keys.len() {
+                let name = keys.get(i)
+                if name == "..." { fail refused("the reserved name '...' is used outside of an array") }
+                if name == "_sd_alg" {
+                    if depth > 0 { fail refused("'_sd_alg' may only be at the top level") }
+                    continue
+                }
+                if name == "_sd" { digests = .Some(digest_list(values.get(i))?); continue }
+                w.enter(.Key { name: name.clone() })?
+                let member = unpack(values.get(i), all, mut w, depth + 1)?
+                w.leave()
+                names.push(name.clone())
+                members.push(member)
+            }
+            if digests is .Some(list) {
+                let taken: std.BTreeSet<str> = std.BTreeSet.new()
+                for i in 0..names.len() { let _ = taken.insert(names.get(i).clone()) }
+                for digest in list {
+                    // The place needs the name, which only the disclosure knows.
+                    let known: Option<str> = if w.index.lookup(digest) is .Some(at) { .Some(all[at].name.clone() ?? fail refused("a disclosure of an array element is used for a claim")) } else { .None }
+                    let name = known ?? ""
+                    w.enter(.Key { name: name.clone() })?
+                    if w.meet(digest)? is .Some(at) {
+                        if !taken.insert(name.clone()) { fail refused("a disclosed claim is there already") }
+                        let member = unpack(all[at].value, all, mut w, depth + 1)?
+                        names.push(name.clone())
+                        members.push(member)
+                    }
+                    w.leave()
+                }
+            }
+            .Object { keys: names, values: members }
+        }
+        .List { items } => {
+            let made: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..items.len() {
+                let item = items.get(i)
+                w.enter(.Index { at: made.len() })?
+                if item.get_view("...") is .Some(found) {
+                    if item.len() != 1 { fail refused("a digest in an array has other members") }
+                    let digest = found.as_str() ?? fail refused("a digest must be a string")
+                    if w.meet(digest)? is .Some(at) {
+                        if all[at].name.is_some() { fail refused("a disclosure of a claim is used for an array element") }
+                        made.push(unpack(all[at].value, all, mut w, depth + 1)?)
+                    }
+                } else { made.push(unpack(item, all, mut w, depth + 1)?) }
+                w.leave()
+            }
+            .List { items: made }
+        }
+        _ => value.clone()
+    }
+}
+
+priv fn digest_list(value: std.json.Value) -> Vec<str> fails { Error } {
+    let .List { items } = value else { fail refused("'_sd' must be an array of strings") }
+    let out: Vec<str> = Vec.with_capacity<str>(items.len())
+    for i in 0..items.len() { out.push(items.get(i).as_str() ?? fail refused("'_sd' must be an array of strings")) }
+    out
+}
+
+/// What to disclose of an SD-JWT.
+pub enum Choice {
+    All,
+    /// Claims with everything below them, as DCQL asks for them. What is above a claim is disclosed too, but only
+    /// if the claim exists. An empty path chooses nothing.
+    Paths(Vec<Vec<receptor.Step>>),
+    /// Credo's `IPresentationFrame`: an object with `true` for a claim, or an object for a claim and some of the
+    /// claims inside of it. Array elements have their position in [[SdJwt.claims]] as name.
+    Frame(std.json.Value),
+}
+
+priv fn starts_with(path: [receptor.Step], start: [receptor.Step]) -> bool {
+    if start.len > path.len { return false }
+    for i in 0..start.len { if path[i] != start[i] { return false } }
+    true
+}
+
+/// Whether a frame names exactly this claim.
+priv fn is_framed(frame: std.json.Value, path: [receptor.Step]) -> bool {
+    let at: view std.json.Value = frame
+    for step in path {
+        let name = match step { .Key { name: own } => own.clone(), .Index { at: own } => "$own" }
+        let .Some(next) = at.get_view(name) else { return false }
+        at = next
+    }
+    at.is_object() || at.as_bool() == .Some(true)
+}
+
+/// Whether to disclose each of [[SdJwt.disclosures]].
+pub fn SdJwt.choose(s: SdJwt, choice: Choice) -> Vec<bool> {
+    let out = Vec.filled<bool>(s.disclosures.len(), choice is .All)
+    match choice {
+        .All => {}
+        .Paths(paths) => {
+            let real: Vec<Vec<receptor.Step>> = []
+            for path in paths { if !path.is_empty() && receptor.value_at(s.claims, path).is_some() { real.push(path.clone()) } }
+            for place in s.places {
+                if real.any({ path => starts_with(place.path, path) || starts_with(path, place.path) }) { out[place.disclosure] = true }
+            }
+        }
+        .Frame(frame) => {
+            for place in s.places {
+                if !is_framed(frame, place.path) { continue }
+                out[place.disclosure] = true
+            }
+        }
+    }
+    out
+}
+
+/// The SD-JWT with a part of its disclosures, in their order. A presentation can't be reduced any more, because
+/// its key binding covers what it discloses.
+pub fn SdJwt.disclose(s: SdJwt, choice: Choice) -> str fails { Error } {
+    if s.key_binding.is_some() { fail refused("the disclosures of an SD-JWT with a key binding can't be changed") }
+    s.join(s.choose(choice))
+}
+
+priv fn SdJwt.join(s: SdJwt, chosen: [bool]) -> str {
+    let out = s.token.text.clone()
+    out.push("~")
+    for i in 0..s.disclosures.len() {
+        if !chosen[i] { continue }
+        out.push(s.disclosures[i].encoded)
+        out.push("~")
+    }
+    out
+}
+
+/// What a key binding signs: everything before it, with the last `~`.
+pub fn SdJwt.without_key_binding(s: SdJwt) -> str { s.join(Vec.filled<bool>(s.disclosures.len(), true)) }
+
+/// The shortest paths to all claims that a choice discloses. Claims that can't be held back are always among
+/// them. Positions in arrays are those of [[SdJwt.claims]], and not those that a verifier sees.
+pub fn SdJwt.disclosed_paths(s: SdJwt, choice: Choice) -> Vec<Vec<receptor.Step>> {
+    let chosen = s.choose(choice)
+    let hidden: std.BTreeSet<str> = std.BTreeSet.new()
+    for place in s.places { if !chosen[place.disclosure] { let _ = hidden.insert(path_text(place.path)) } }
+    let out: Vec<Vec<receptor.Step>> = []
+    let path: Vec<receptor.Step> = []
+    let _ = visible(s.claims, hidden, mut path, mut out)
+    out
+}
+
+/// A path as one text, in which no two paths look the same.
+priv fn path_text(path: [receptor.Step]) -> str {
+    let out = std.bytes.Bytes.new()
+    for step in path {
+        match step {
+            .Key { name } => std.json.push_str(mut out, name)
+            .Index { at } => out.push_u64(at)
+        }
+        out.push_byte('/')
+    }
+    out.into_str_lossy()
+}
+
+/// Adds the paths below a value, and says whether everything there is disclosed. Then its own path is enough.
+priv fn visible(value: std.json.Value, hidden: std.BTreeSet<str>, mut path: Vec<receptor.Step>, mut out: Vec<Vec<receptor.Step>>) -> bool {
+    let before = out.len()
+    let is_whole = true
+    let count = if value.is_object() || value.is_array() { value.len() } else { 0 }
+    for i in 0..count {
+        let step: receptor.Step = if value is .Object { keys, .. } { .Key { name: keys.get(i).clone() } } else { .Index { at: i } }
+        path.push(step)
+        if hidden.contains(path_text(path)) { is_whole = false } else {
+            let below: view std.json.Value = if value is .Object { values, .. } { values.get(i) } else { value.at_view(i) ?? value }
+            if !visible(below, hidden, mut path, mut out) { is_whole = false }
+        }
+        let _ = path.pop() ?? .Index { at: 0 }
+    }
+    if is_whole && !path.is_empty() {
+        out.truncate(before)
+        out.push(path.clone())
+    }
+    is_whole
+}
+
+/// What a verifier wants to see in a key binding.
+pub struct Expected {
+    pub audience: str,
+    pub nonce: str,
+    /// The most seconds since the holder made it. `.None` is no limit, as in Credo.
+    pub max_age_s: Option<i64> = .None,
+}
+
+/// Fails unless the holder of `key` made this presentation for this verifier (RFC 9901, section 7.3).
+pub fn SdJwt.check_key_binding(s: SdJwt, key: clot.Platelet, expected: Expected, moment: capsid.Moment) fails { Error } {
+    let .Some(own) = s.key_binding else { fail refused("the presentation has no key binding, which is required") }
+    if own.typ() != .Some("kb+jwt") { fail refused("the type of the key binding must be 'kb+jwt'") }
+    let issued = optional_number(own.payload, "iat")? ?? fail refused("the key binding has no iat")
+    if optional_text(own.payload, "aud")? != .Some(expected.audience.clone()) { fail refused("the key binding is not for the expected audience") }
+    if optional_text(own.payload, "nonce")? != .Some(expected.nonce.clone()) { fail refused("the key binding does not have the expected nonce") }
+    check_times(own.payload, moment)?
+    if expected.max_age_s is .Some(most) && issued + most.to_f64() + skew_of(moment) < seconds_of(moment) { fail refused("the key binding is too old") }
+    if optional_text(own.payload, "sd_hash")? != .Some(digest_of(s.hash, s.without_key_binding())) { fail refused("the key binding is for other disclosures (sd_hash)") }
+    own.check_signature(key)?
+}

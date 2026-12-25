@@ -1,0 +1,153 @@
+/// `SdJwtVcRecord`: the credentials that a holder keeps. Names in JSON are Credo's, and the rules for several copies
+/// are those of `capsid`.
+namespace serum
+
+@derive(std.Json, Eq)
+pub struct SdJwtVcInstance {
+    pub compactSdJwtVc: str,
+    /// The text form of the reference to the holder's key. A credential that is bound to a DID has none, because the
+    /// record of the DID knows it.
+    @std.Json(omit_empty: true) pub kmsKeyId: Option<str> = .None,
+}
+
+/// A stored credential with all of its copies. Use `marrow.record` to store, find and delete it.
+@derive(std.Json)
+pub struct SdJwtVcRecord {
+    pub credentialInstances: Vec<SdJwtVcInstance>,
+    pub multiInstanceState: capsid.InstanceState = .SingleInstanceUsed,
+    /// The merged type metadata.
+    @std.Json(omit_empty: true) pub typeMetadata: Option<std.json.Value> = .None,
+    /// The documents behind it, the extending type first.
+    @std.Json(omit_empty: true) pub typeMetadataChain: Option<Vec<std.json.Value>> = .None,
+    /// Tags of the application, besides Credo's own.
+    pub tags: std.Map<str, str> = std.Map.new(),
+}
+
+impl marrow.record.Kept for SdJwtVcRecord {
+    fn kind() -> str { "SdJwtVcRecord" }
+    /// `vct`, `extendedVctValues`, `sdAlg`, `alg` and `multiInstanceState`, as in Credo.
+    fn tags(x: Self) -> Vec<(str, str)> {
+        let out = x.tags.entries()
+        out.push(("multiInstanceState", x.multiInstanceState.name()))
+        for one in x.extended_vct_values() { out.push(("extendedVctValues", one.clone())) }
+        let first = try x.first()
+        if first is .Ok(own) {
+            let vct = try own.vct()
+            if vct is .Ok(text) { out.push(("vct", text.clone())) }
+            out.push(("sdAlg", own.sd_jwt.hash.text()))
+            out.push(("alg", own.sd_jwt.token.seal().name()))
+        }
+        out
+    }
+    fn uniques(_x: Self) -> Vec<(str, str)> { [] }
+}
+
+/// A new record. A copy that is bound to a key by itself must come with the reference to it, because the issuer
+/// could have bound it to any key of the holder.
+pub fn SdJwtVcRecord.new(copies: [(SdJwtVc, Option<plasma.KeyRef>)], metadata: Option<ResolvedType>) -> SdJwtVcRecord fails { Error } {
+    if copies.len == 0 { fail refused("a record needs a credential") }
+    let vct = copies[0].0.vct()?
+    let made: Vec<SdJwtVcInstance> = []
+    for one in copies {
+        if one.0.vct()? != vct { fail refused("the copies in a record must have the same type") }
+        if one.0.sd_jwt.key_binding.is_some() { fail refused("a presentation can't be stored as a credential") }
+        if one.0.holder is .Some(.Jwk { .. }) && one.1.is_none() { fail refused("the reference to the holder's key is missing") }
+        made.push(SdJwtVcInstance { compactSdJwtVc: one.0.sd_jwt.without_key_binding(), kmsKeyId: if one.1 is .Some(key) { .Some(key.text()) } else { .None } })
+    }
+    SdJwtVcRecord {
+        credentialInstances: made,
+        multiInstanceState: if copies.len == 1 { .SingleInstanceUnused } else { .MultiInstanceFirstUnused },
+        typeMetadata: if metadata is .Some(own) { .Some(own.merged.clone()) } else { .None },
+        typeMetadataChain: if metadata is .Some(own) { .Some(own.chain.clone()) } else { .None },
+    }
+}
+
+/// The copy to match queries with. It never leaves the record.
+pub fn SdJwtVcRecord.first(r: SdJwtVcRecord) -> SdJwtVc fails { Error } {
+    if r.credentialInstances.is_empty() { fail malformed("SdJwtVcRecord") }
+    SdJwtVc.parse(r.credentialInstances[0].compactSdJwtVc)?
+}
+
+/// The types that the credential's type extends.
+pub fn SdJwtVcRecord.extended_vct_values(r: SdJwtVcRecord) -> Vec<str> {
+    let out: Vec<str> = []
+    if r.typeMetadataChain is .Some(chain) {
+        for i in 1..std.num.max(chain.len(), 1) { if genome.member_text(chain[i], "vct") is .Some(own) { out.push(own) } }
+    } else if r.typeMetadata is .Some(merged) {
+        if genome.member_text(merged, "extends") is .Some(own) { out.push(own) }
+    }
+    out
+}
+
+/// Describes the credential for a query. See [[SdJwtVc.describe]].
+pub fn SdJwtVcRecord.describe(r: SdJwtVcRecord, id: str) -> receptor.Credential fails { Error } {
+    r.first()?.describe(id, r.extended_vct_values(), false)?
+}
+
+priv fn is_unused(s: capsid.InstanceState) -> bool { s is .SingleInstanceUnused | .MultiInstanceFirstUnused }
+
+priv fn is_single(s: capsid.InstanceState) -> bool { s is .SingleInstanceUnused | .SingleInstanceUsed }
+
+/// Whether [[use_instance]] finds a copy.
+pub fn SdJwtVcRecord.can_use(r: SdJwtVcRecord, mode: capsid.UseMode) -> bool {
+    let count = r.credentialInstances.len()
+    match mode {
+        .First | .NewOrFirst => count > 0
+        .New => count > 1 || is_unused(r.multiInstanceState)
+        .NewIfReceivedInBatch => count > 1 || is_single(r.multiInstanceState) || is_unused(r.multiInstanceState)
+    }
+}
+
+/// A copy to show.
+pub struct Instance {
+    pub credential: SdJwtVc,
+    /// For [[PresentOptions.key]].
+    pub key: Option<plasma.KeyRef>,
+    /// Whether somebody has seen it before.
+    pub is_reused: bool,
+    /// Whether no other unused copy is left.
+    pub is_last_new: bool,
+}
+
+priv struct Taken { copy: SdJwtVcInstance, is_reused: bool, is_last_new: bool }
+
+/// Takes a copy out of the record. The first one always stays, for queries and as the last resort.
+priv fn SdJwtVcRecord.take(mut r: SdJwtVcRecord, mode: capsid.UseMode) -> Option<Taken> {
+    if r.credentialInstances.is_empty() || !r.can_use(mode) { return .None }
+    if r.credentialInstances.len() > 1 && !(mode is .First) {
+        let .Some(copy) = (try r.credentialInstances.pop()).ok() else { return .None }
+        return .Some(Taken { copy, is_reused: false, is_last_new: false })
+    }
+    let is_new = is_unused(r.multiInstanceState)
+    if is_new { r.multiInstanceState = if is_single(r.multiInstanceState) { .SingleInstanceUsed } else { .MultiInstanceFirstUsed } }
+    .Some(Taken { copy: r.credentialInstances[0].clone(), is_reused: !is_new, is_last_new: is_new })
+}
+
+/// How often to start again if somebody else takes a copy at the same time.
+priv const ATTEMPTS: u64 = 50
+
+/// Whether the record was still the same.
+priv fn is_saved(tenant: plasma.Tenant, record: marrow.record.Record<SdJwtVcRecord>) -> bool needs { sql.Db } fails { Error } {
+    let own = record.clone()
+    try {
+        marrow.record.save(tenant, mut own)?
+        true
+    } catch {
+        marrow.Conflict { .. } => false
+        e => fail Error.Database(e)
+    }
+}
+
+/// Takes a copy of a stored credential to show it (`useInstanceFromCredentialRecord`). A new copy is removed from the
+/// record before it is returned, so no two requests get the same one.
+pub fn use_instance(tenant: plasma.Tenant, id: str, mode: capsid.UseMode) -> Instance needs { sql.Db } fails { Error } {
+    for _ in 0..ATTEMPTS {
+        let found = marrow.record.find<SdJwtVcRecord>(tenant, id) catch { e => fail Error.Database(e) }
+        let .Some(record) = found else { fail Error.NotFound { what: "SdJwtVcRecord" } }
+        let .Some(taken) = record.body.take(mode) else { fail refused("the record has no copy that is still unused") }
+        if !taken.is_reused && !is_saved(tenant, record)? { continue }
+        let key: Option<plasma.KeyRef> = if taken.copy.kmsKeyId is .Some(text) { plasma.KeyRef.parse(text) } else { .None }
+        return Instance { credential: SdJwtVc.parse(taken.copy.compactSdJwtVc)?, key, is_reused: taken.is_reused, is_last_new: taken.is_last_new }
+    }
+    fail Error.Database(.Busy)
+}

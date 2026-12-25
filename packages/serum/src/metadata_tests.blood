@@ -1,0 +1,117 @@
+/// Type metadata: the cases of `SdJwtVcService.fetchTypeMetadata` in Credo, and documents that lie.
+namespace serum
+
+priv const VCT: str = "https://example.com/vct/some/type"
+
+/// What the calls gave, and which addresses were asked.
+priv fn ask(vct: str, integrity: Option<str>, options: MetadataOptions, replies: Vec<cannula.Reply>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    provide { cannula.Cannula.Canned(replies.clone()) } { provide { TypeMetadata.Https() } {
+        let made = try fetch_type_metadata(vct, integrity, options)
+        let urls = std.text.join([one.url.clone() for one in cannula.Recorded.calls()], " ")
+        match made {
+            .Ok(.Some(own)) => "${std.text.join(own.vct_values(), ",")} | ${own.merged.encode()} | $urls"
+            .Ok(.None) => "nothing | $urls"
+            .Err(e) => "failed: $e | $urls"
+        }
+    } }
+}
+
+priv fn document(text: str) -> cannula.Reply fails { http.InvalidHeader } { reply(200, "application/json", text)? }
+
+test "the document is at the address itself, or at the one of older drafts" {
+    provide { std.sys.Host } {
+        let text = "{\"vct\":\"$VCT\",\"name\":\"Some type\"}"
+        let legacy = "https://example.com/.well-known/vct/vct/some/type"
+        let strict = MetadataOptions {}
+        let lenient = MetadataOptions { fails_if_unavailable: false, fails_if_unsupported: false }
+        assert ask(VCT, .None, strict, [document(text)?]) == "$VCT | $text | $VCT"
+        assert ask(VCT, .None, strict, [reply(404, "text/plain", "")?, document(text)?]) == "$VCT | $text | $VCT $legacy"
+        assert ask(VCT, .None, strict, [.Fail(.Dropped), document(text)?]) == "$VCT | $text | $VCT $legacy"
+        assert ask(VCT, .None, strict, [reply(404, "text/plain", "")?, reply(500, "text/plain", "")?]).contains("status 404")
+        assert ask(VCT, .None, strict, [.Fail(.Dropped), .Fail(.Dropped)]).starts_with("failed")
+        assert ask(VCT, .None, lenient, [.Fail(.Dropped), .Fail(.Dropped)]) == "nothing | $VCT $legacy"
+        // Names that are no https address are never asked for.
+        for vct in ["http://example.com/type", "urn:eu:pid", "file:///etc/passwd", ""] {
+            assert ask(vct, .None, strict, []).starts_with("failed") && ask(vct, .None, strict, []).ends_with("| ")
+            assert ask(vct, .None, lenient, []) == "nothing | "
+        }
+        // Not JSON, no object, too deep, and without what a document needs.
+        for bad in ["", "[]", "{}", "{\"vct\":1}", "{\"vct\":\"$VCT\",\"claims\":{}}", "{\"vct\":\"$VCT\",\"claims\":[{}]}", "{\"vct\":\"$VCT\",\"claims\":[{\"path\":[1]}]}", "{\"vct\":\"$VCT\",\"display\":[{\"name\":\"x\"}]}"] {
+            assert ask(VCT, .None, lenient, [document(bad)?]).starts_with("failed")
+        }
+    }
+}
+
+test "the integrity is that of the strongest hash, and a wrong one is always a failure" {
+    provide { std.sys.Host } {
+        let text = "{\"vct\":\"$VCT\"}"
+        let (weak, middle, strong) = (std.enc.base64_str(plasma.HashName.Sha256.digest(text), .Standard), std.enc.base64_str(plasma.HashName.Sha384.digest(text), .Standard), std.enc.base64_str(plasma.HashName.Sha512.digest(text), .Standard))
+        let wrong = std.enc.base64_str(plasma.HashName.Sha256.digest("x"), .Standard)
+        for good in ["sha256-$weak", "sha384-$middle", "sha512-$strong", "sha256-$weak sha512-$strong", "sha256-$wrong sha512-$strong", "sha256-$wrong sha256-$weak", "sha256-$weak?option", "md5-x sha256-$weak"] {
+            if ask(VCT, .Some(good.clone()), MetadataOptions {}, [document(text)?]).starts_with("failed") { std.test.fail_msg("refused: $good") }
+        }
+        for bad in ["sha256-$wrong", "sha256-$weak sha512-$weak", "md5-x", "", "sha256", "sha256-"] {
+            assert ask(VCT, .Some(bad.clone()), MetadataOptions { fails_if_unavailable: false, fails_if_unsupported: false }, [document(text)?]).starts_with("failed")
+        }
+    }
+}
+
+test "types extend others" {
+    provide { std.sys.Host } {
+        let (a, b, c) = ("https://a.example/t", "https://b.example/t", "https://c.example/t")
+        let first = "{\"vct\":\"$a\",\"extends\":\"$b\",\"name\":\"A\",\"claims\":[{\"path\":[\"x\"],\"sd\":\"always\"},{\"path\":[\"new\"]}]}"
+        let second = "{\"vct\":\"$b\",\"extends\":\"$c\",\"name\":\"B\",\"claims\":[{\"path\":[\"x\"],\"sd\":\"allowed\"},{\"path\":[\"y\"]}]}"
+        let third = "{\"vct\":\"$c\",\"display\":[{\"lang\":\"en\",\"name\":\"C\",\"rendering\":{\"svg_template\":[{\"uri\":\"https://c.example/s\"}]}}],\"claims\":[{\"path\":[\"z\",null],\"display\":[{\"lang\":\"en\",\"name\":\"Z\"}]}]}"
+        let made = ask(a, .None, MetadataOptions {}, [document(first)?, document(second)?, document(third)?])
+        let merged = "{\"vct\":\"$a\",\"extends\":\"$b\",\"name\":\"A\",\"claims\":[{\"path\":[\"z\",null],\"display\":[{\"locale\":\"en\",\"label\":\"Z\"}]},{\"path\":[\"x\"],\"sd\":\"always\"},{\"path\":[\"y\"]},{\"path\":[\"new\"]}],\"display\":[{\"name\":\"C\",\"locale\":\"en\",\"rendering\":{\"svg_templates\":[{\"uri\":\"https://c.example/s\"}]}}]}"
+        let parts = made.split(" | ")
+        assert parts[0] == "$a,$b,$c" && parts[2] == "$a $b $c"
+        std.test.assert_eq("merged", genome.canonical(json(parts[1])?)?, genome.canonical(json(merged)?)?)
+
+        // A document that is missing further down is a failure, whatever the options say.
+        let lenient = MetadataOptions { fails_if_unavailable: false, fails_if_unsupported: false }
+        assert ask(a, .None, lenient, [document(first)?, .Fail(.Dropped), .Fail(.Dropped)]).starts_with("failed")
+        assert ask(a, .None, lenient, [document("{\"vct\":\"$a\",\"extends\":\"urn:x\"}")?]).starts_with("failed")
+        // The integrity of what is extended.
+        assert ask(a, .None, lenient, [document("{\"vct\":\"$a\",\"extends\":\"$b\",\"extends#integrity\":\"sha256-x\"}")?, document("{\"vct\":\"$b\"}")?]).starts_with("failed")
+        // Circles, also of one type, and chains without an end.
+        assert ask(a, .None, lenient, [document("{\"vct\":\"$a\",\"extends\":\"$b\"}")?, document("{\"vct\":\"$b\",\"extends\":\"$a\"}")?]).contains("extends itself")
+        assert ask(a, .None, lenient, [document("{\"vct\":\"$a\",\"extends\":\"$a\"}")?]).contains("extends itself")
+        let endless: Vec<cannula.Reply> = []
+        for i in 0..10 { endless.push(document("{\"vct\":\"https://e.example/$i\",\"extends\":\"https://e.example/${i + 1}\"}")?) }
+        assert ask("https://e.example/0", .None, lenient, endless).contains("more than 5")
+        // A claim that must be hidden can't be made one that must be shown.
+        assert ask(a, .None, lenient, [document("{\"vct\":\"$a\",\"extends\":\"$b\",\"claims\":[{\"path\":[\"x\"],\"sd\":\"never\"}]}")?, document("{\"vct\":\"$b\",\"claims\":[{\"path\":[\"x\"],\"sd\":\"always\"}]}")?]).contains("changes 'sd'")
+    }
+}
+
+test "core-sd-jwt-0-23-1: a document about another type is refused" {
+    provide { std.sys.Host } {
+        // 0.7.5 takes the type from the document, so its host could give a credential any type.
+        let lenient = MetadataOptions { fails_if_unavailable: false, fails_if_unsupported: false }
+        assert ask(VCT, .None, lenient, [document("{\"vct\":\"https://bank.example/account\"}")?]).contains("describes vct 'https://bank.example/account'")
+        assert ask(VCT, .None, lenient, [document("{\"vct\":\"$VCT\",\"extends\":\"https://b.example/t\"}")?, document("{\"vct\":\"https://bank.example/account\"}")?]).contains("describes vct")
+    }
+}
+
+/// A resolver of an application, which knows one name that is no address.
+priv layer TypeMetadata.Named: TypeMetadata needs { TypeMetadata } {
+    fn look(vct: str, integrity: Option<str>, is_extended: bool) -> Lookup fails { Error } {
+        if vct == "urn:known" { return .Found(object_of([("vct", text_value(vct)), ("name", text_value(if is_extended { "extended" } else { "itself" }))])) }
+        TypeMetadata.look(vct, integrity, is_extended)?
+    }
+}
+
+priv fn named() needs { TypeMetadata, std.test.Asserts } fails { Error } {
+    let known = fetch_type_metadata("urn:known", .None, MetadataOptions {})? ?? fail refused("nothing")
+    assert text_at(known.merged, ["name"]) == "itself"
+    let above = fetch_type_metadata("https://a.example/t", .None, MetadataOptions {})? ?? fail refused("nothing")
+    assert above.vct_values() == ["https://a.example/t", "urn:known"] && text_at(above.chain[1], ["name"]) == "extended"
+    assert (try fetch_type_metadata("urn:unknown", .None, MetadataOptions {})).is_err()
+}
+
+test "an application adds a resolver with a layer" {
+    provide { std.sys.Host } {
+        provide { cannula.Cannula.Canned([document("{\"vct\":\"https://a.example/t\",\"extends\":\"urn:known\"}")?]) } { provide { TypeMetadata.Https() } { provide { TypeMetadata.Named } { named()? } } }
+    }
+}

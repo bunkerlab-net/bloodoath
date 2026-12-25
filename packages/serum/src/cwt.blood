@@ -1,0 +1,147 @@
+/// CBOR Web Tokens (RFC 8392) in a `COSE_Sign1`, as far as revocation lists use them. `capsid.Sign1` can't read or
+/// write the type of a token, so it does not fit here.
+namespace serum
+
+const CLAIM_ISSUER: i64 = 1
+const CLAIM_SUBJECT: i64 = 2
+const CLAIM_ENDS: i64 = 4
+const CLAIM_BEGINS: i64 = 5
+const CLAIM_ISSUED: i64 = 6
+const CLAIM_IDENTIFIERS: i64 = 65_530
+const CLAIM_STATUS_LIST: i64 = 65_533
+const CLAIM_TTL: i64 = 65_534
+
+priv const HEADER_ALGORITHM: i64 = 1
+priv const HEADER_CRITICAL: i64 = 2
+priv const HEADER_TYPE: i64 = 16
+priv const HEADER_CHAIN: i64 = 33
+
+priv const TAG_SIGN1: u64 = 18
+priv const TAG_CWT: u64 = 61
+
+/// The longest token. `cannula` allows no longer answers by default.
+priv const MAX_CWT: u64 = 2_097_152
+
+struct Cwt {
+    /// The content of the byte string with the protected headers, as it was received.
+    protected: Vec<u8>,
+    seal: clot.Seal,
+    typ: Option<str>,
+    /// Certificates of the protected header, in DER. ISO 18013-5 allows them nowhere else.
+    chain: Vec<Vec<u8>>,
+    claims: cbor.Value,
+    payload: Vec<u8>,
+    signature: Vec<u8>,
+}
+
+priv fn read_cbor(data: [u8], what: str) -> cbor.Value fails { Error } {
+    if data.len > MAX_CWT { fail malformed("$what is too long") }
+    cbor.decode_with(data, cbor.Options { max_depth: 16, max_items: 65_536 }) catch { _ => fail malformed("$what is no acceptable CBOR") }
+}
+
+/// The value of a map for a key. A key that is there twice is a failure, because two readers could disagree.
+priv fn entry_where(map: cbor.Value, wanted: cbor.Value) -> Option<cbor.Value> fails { Error } {
+    let .Map { entries } = map else { fail malformed("a CBOR map is missing") }
+    let out: Option<cbor.Value> = .None
+    for one in entries {
+        if one.key != wanted { continue }
+        if out.is_some() { fail malformed("a CBOR map has a key twice") }
+        out = .Some(one.value.clone())
+    }
+    out
+}
+
+fn entry_at(map: cbor.Value, key: i64) -> Option<cbor.Value> fails { Error } { entry_where(map, cbor.Value.from_i64(key))? }
+
+fn entry_named(map: cbor.Value, key: str) -> Option<cbor.Value> fails { Error } { entry_where(map, .Text { v: key.clone() })? }
+
+fn Cwt.text(c: Cwt, claim: i64) -> Option<str> fails { Error } {
+    match entry_at(c.claims, claim)? { .None => .None, .Some(.Text { v }) => .Some(v), _ => fail malformed("a claim of the CWT must be a text") }
+}
+
+/// A `NumericDate`, or a number of seconds.
+fn Cwt.number(c: Cwt, claim: i64) -> Option<f64> fails { Error } {
+    match entry_at(c.claims, claim)? {
+        .None => .None
+        .Some(.Unsigned { v }) => .Some(v.to_f64())
+        .Some(.Float { v }) if v.is_finite() => .Some(v)
+        _ => fail malformed("a claim of the CWT must be a number")
+    }
+}
+
+fn Cwt.parse(data: [u8]) -> Cwt fails { Error } {
+    let what = "the CWT"
+    let whole = read_cbor(data, what)?
+    // The tag of a CWT may be around that of the signature.
+    if whole is .Tag { tag, value } && tag == TAG_CWT { whole = value.view().to_owned() }
+    let .Tag { tag, value } = whole else { fail malformed("the CWT has no COSE tag") }
+    if tag != TAG_SIGN1 { fail unsupported("a CWT that is not in a COSE_Sign1") }
+    let .Array { items } = value.view() else { fail malformed(what) }
+    if items.len() != 4 { fail malformed(what) }
+    let .Bytes { v: protected } = items[0] else { fail malformed(what) }
+    if !(items[1] is .Map { .. }) { fail malformed(what) }
+    let .Bytes { v: payload } = items[2] else { fail malformed("the CWT has no payload") }
+    let .Bytes { v: signature } = items[3] else { fail malformed(what) }
+    let headers = read_cbor(protected, "the header of the CWT")?
+    if entry_at(headers, HEADER_CRITICAL)?.is_some() { fail unsupported("a critical COSE header") }
+    let .Some(algorithm) = entry_at(headers, HEADER_ALGORITHM)? else { fail malformed("the CWT names no algorithm") }
+    let seal = capsid.algorithm_from_id(algorithm.as_i64() ?? 0) ?? fail unsupported("the algorithm of the CWT")
+    let chain: Vec<Vec<u8>> = match entry_at(headers, HEADER_CHAIN)? {
+        .None => []
+        .Some(.Bytes { v }) => [v]
+        .Some(.Array { items: all }) => {
+            let out: Vec<Vec<u8>> = []
+            for one in all { if one is .Bytes { v } { out.push(v.clone()) } else { fail malformed("x5chain") } }
+            out
+        }
+        _ => fail malformed("x5chain")
+    }
+    let typ: Option<str> = match entry_at(headers, HEADER_TYPE)? { .Some(.Text { v }) => .Some(v), _ => .None }
+    let claims = read_cbor(payload, "the payload of the CWT")?
+    if !(claims is .Map { .. }) { fail malformed("the payload of the CWT") }
+    Cwt { protected: protected.clone(), seal, typ, chain, claims, payload: payload.clone(), signature: signature.clone() }
+}
+
+/// What the signature covers (RFC 9052, 4.4).
+priv fn signed_structure(protected: [u8], payload: [u8]) -> Vec<u8> {
+    let out = cbor.Encoder.with_capacity(protected.len + payload.len + 32)
+    out.array(4)
+    out.text("Signature1")
+    out.bytes(protected)
+    out.bytes("")
+    out.bytes(payload)
+    out.finish()
+}
+
+fn Cwt.check_signature(c: Cwt, key: clot.Platelet) fails { Error } {
+    if !key.seals().contains(c.seal) { fail refused("the algorithm of the CWT is not one of the signer's key") }
+    key.verify(c.seal, signed_structure(c.protected, c.payload), c.signature) catch { e => fail Error.Crypto(e) }
+}
+
+/// Signs claims, with the type and the certificates in the protected header.
+fn sign_cwt(tenant: plasma.Tenant, by: Signatory, chain: [clot.Certificate], typ: str, claims: cbor.Value) -> Vec<u8> needs { spleen.Keys } fails { Error } {
+    let id = capsid.algorithm_id(by.seal) ?? fail unsupported("the algorithm of this key in COSE")
+    let headers = cbor.Encoder.new()
+    headers.map(3)
+    headers.i64(HEADER_ALGORITHM)
+    headers.i64(id)
+    headers.i64(HEADER_TYPE)
+    headers.text(typ)
+    headers.i64(HEADER_CHAIN)
+    // One certificate stands alone, and several are an array (RFC 9360).
+    if chain.len != 1 { headers.array(chain.len) }
+    for one in chain { headers.bytes(one.to_der()) }
+    let protected = headers.finish()
+    let payload = cbor.encode(claims) catch { _ => fail malformed("the claims can't be encoded") }
+    let message = signed_structure(protected, payload)
+    let signature = spleen.Keys.sign(tenant, by.key, by.seal, message) catch { e => fail Error.Key(e) }
+    if (try by.public.verify(by.seal, message, signature)).is_err() { fail refused("the key in the key service is not the one of the certificate") }
+    let out = cbor.Encoder.with_capacity(message.len() + signature.len() + 16)
+    out.tag(TAG_SIGN1)
+    out.array(4)
+    out.bytes(protected)
+    out.map(0)
+    out.bytes(payload)
+    out.bytes(signature)
+    out.finish()
+}

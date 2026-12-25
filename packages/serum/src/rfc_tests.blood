@@ -1,0 +1,88 @@
+/// The complete examples of RFC 9901, and the cases of `@sd-jwt/core` 0.21.1.
+namespace serum
+
+priv const DATA: str = "packages/serum/testdata"
+
+/// A file of vectors.
+fn vectors(name: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.json.Value.parse(std.sys.Fs.read_text("$DATA/$name.json")?)?
+}
+
+fn member(root: std.json.Value, name: str) -> std.json.Value { if root.get_view(name) is .Some(own) { own.to_owned() } else { .Null } }
+
+/// A text by the names on the way to it. A missing one is empty, which no test accepts.
+fn text_at(root: std.json.Value, path: [str]) -> str {
+    let at = root.clone()
+    for name in path { at = member(at, name) }
+    at.as_str() ?? ""
+}
+
+/// Whether two values are the same, whatever the order of their members.
+fn is_same(a: std.json.Value, b: std.json.Value) -> bool { (try plasma.jcs_text(a.encode())).ok() == (try plasma.jcs_text(b.encode())).ok() }
+
+fn key_of(jwk: std.json.Value) -> clot.Platelet fails { clot.Error } { clot.Jwk.from_json(jwk.encode())?.key.clone() }
+
+test "all examples of RFC 9901 have the signature and the processed payload that it prints" {
+    provide { std.sys.Host } {
+        let file = vectors("rfc9901")?
+        let issuer = key_of(member(file, "issuer"))?
+        let checked: u64 = 0
+        for one in genome.elements(member(file, "examples")) {
+            let own = SdJwt.parse(text_at(one, ["sd_jwt"]))?
+            own.token.check_signature(issuer)?
+            if one.get_view("payload") is .Some(payload) {
+                assert is_same(own.claims, payload)
+                checked += 1
+            }
+            // Everything that was put in comes out again, and only the issuer's own claims are new.
+            if one.get_view("input") is .Some(input) {
+                for name in genome.member_names(input) { assert is_same(member(own.claims, name), member(input, name)) }
+                checked += 1
+            }
+        }
+        assert checked == 8
+    }
+}
+
+test "the key bindings of RFC 9901 are made by the key in cnf" {
+    provide { std.sys.Host } {
+        let bound: u64 = 0
+        for one in genome.elements(member(vectors("rfc9901")?, "examples")) {
+            let own = SdJwt.parse(text_at(one, ["sd_jwt"]))?
+            let .Some(kb) = own.key_binding else { continue }
+            let holder = key_of(member(member(own.claims, "cnf"), "jwk"))?
+            let expected = Expected { audience: text_at(kb.payload, ["aud"]), nonce: text_at(kb.payload, ["nonce"]) }
+            let at = member(kb.payload, "iat").as_i64() ?? 0
+            own.check_key_binding(holder, expected, capsid.Moment { now_ms: at * 1_000 })?
+            bound += 1
+        }
+        assert bound == 3
+    }
+}
+
+/// A key that signs, in the key service of the test.
+fn signatory(tenant: plasma.Tenant, shape: spleen.KeyShape) -> Signatory needs { spleen.Keys } fails { Error } {
+    let (key, public) = spleen.Keys.create(tenant, .None, shape, .Sign) catch { e => fail Error.Key(e) }
+    Signatory.new(key, public ?? fail refused("no public key"))?
+}
+
+test "the cases of the library give the same claims" {
+    provide { std.sys.Host, vial.Keys.Memory() } {
+        let tenant = plasma.Tenant.root()
+        let by = signatory(tenant, .Ed25519)?
+        let cases = vectors("library_cases")?
+        let count: u64 = 0
+        for name in genome.member_names(cases) {
+            let one = member(cases, name)
+            let draft = Draft { header: object_of([("typ", text_value("example+sd-jwt"))]), payload: member(one, "claims"), frame: .Some(member(one, "disclosureFrame")) }
+            let whole = SdJwt.parse(issue(tenant, by, draft)?)?
+            whole.token.check_signature(by.public)?
+            assert is_same(whole.claims, member(one, "claims"))
+            assert whole.places.len() == whole.disclosures.len()
+            let shown = SdJwt.parse(whole.disclose(.Frame(member(one, "presentationFrames")))?)?
+            if !is_same(shown.claims, member(one, "presentedClaims")) { std.test.fail_msg("$name: ${shown.claims.encode()}") }
+            count += 1
+        }
+        assert count == 16
+    }
+}

@@ -1,0 +1,190 @@
+/// Making SD-JWTs and key bindings. Every signature comes from `spleen.Keys`.
+namespace serum
+
+/// A private key in the key service, with what a token needs to know about it.
+pub struct Signatory { pub key: plasma.KeyRef, pub public: clot.Platelet, pub seal: clot.Seal }
+
+/// Uses the first algorithm of the key, as Credo does.
+pub fn Signatory.new(key: plasma.KeyRef, public: clot.Platelet) -> Signatory fails { Error } {
+    let seals = public.seals()
+    if seals.is_empty() { fail unsupported("signing with a key for key agreement") }
+    Signatory { key: key.clone(), public: public.clone(), seal: seals[0] }
+}
+
+/// Signs any JWT. `header` can have an `alg`, which must be the one of `by`. Otherwise it is added.
+///
+/// The signature is checked with the public key, so that a wrong key can't go unnoticed.
+pub fn sign_token(tenant: plasma.Tenant, by: Signatory, header: std.json.Value, payload: std.json.Value) -> str
+    needs { spleen.Keys } fails { Error }
+{
+    if !header.is_object() || !payload.is_object() { fail malformed("the header and the payload must be objects") }
+    let own = header.clone()
+    if own.get_view("alg") is .Some(given) {
+        if given.as_str() != .Some(by.seal.name()) { fail refused("the 'alg' in the header is not the algorithm of the key") }
+    } else { genome.put_member(mut own, "alg", text_value(by.seal.name())) }
+    let out = base64url(own.encode())
+    out.push(".")
+    out.push(base64url(payload.encode()))
+    let signature = spleen.Keys.sign(tenant, by.key, by.seal, out) catch { e => fail Error.Key(e) }
+    if (try by.public.verify(by.seal, out, signature)).is_err() { fail refused("the key in the key service is not the one that the token names") }
+    out.push(".")
+    out.push(base64url(signature))
+    out
+}
+
+/// An SD-JWT to be made.
+pub struct Draft {
+    /// The JOSE header, such as `typ` and `kid`. `alg` is optional.
+    pub header: std.json.Value,
+    pub payload: std.json.Value,
+    /// Credo's `IDisclosureFrame`: `_sd` lists the names or positions of what can be held back, `_sd_decoy` is a
+    /// number of decoys, and other members are frames for the claims inside. Without a frame, nothing can be held
+    /// back, and the payload gets no `_sd_alg`. What a frame names and the payload lacks is ignored, as in Credo.
+    pub frame: Option<std.json.Value> = .None,
+    pub hash: plasma.HashName = .Sha256,
+}
+
+/// Makes and signs an SD-JWT, which ends in `~`.
+pub fn issue(tenant: plasma.Tenant, by: Signatory, draft: Draft) -> str needs { spleen.Keys, std.sys.Random } fails { Error } {
+    issue_salted(tenant, by, draft, Salts { given: [] })?
+}
+
+/// Salts of a test, the next one last. Otherwise they are random.
+struct Salts { given: Vec<str> }
+
+/// 128 random bits, as RFC 9901 (9.3) recommends. Credo's salts are shorter.
+priv fn Salts.next(mut s: Salts) -> str needs { std.sys.Random } fails { Error } {
+    if (try s.given.pop()) is .Ok(own) { return own.clone() }
+    base64url(std.sys.Random.bytes(16) catch { std.os.Errno { .. } => fail Error.Crypto(.NoEntropy) })
+}
+
+/// The most decoys at one place.
+priv const MAX_DECOYS: i64 = 1_000
+
+fn issue_salted(tenant: plasma.Tenant, by: Signatory, draft: Draft, move salts: Salts) -> str needs { spleen.Keys, std.sys.Random } fails { Error } {
+    if draft.hash is .Sha1 { fail refused("SHA-1 is not secure enough for disclosures") }
+    check_names(draft.payload, 0)?
+    let payload = draft.payload.clone()
+    let made: Vec<str> = []
+    if draft.frame is .Some(frame) {
+        payload = pack(draft.payload, frame, draft.hash, mut salts, mut made, 0)?
+        genome.put_member(mut payload, "_sd_alg", text_value(draft.hash.text()))
+    }
+    if made.len() > MAX_DISCLOSURES { fail refused("the SD-JWT would have too many disclosures") }
+    let out = sign_token(tenant, by, draft.header, payload)?
+    out.push("~")
+    for one in made {
+        out.push(one)
+        out.push("~")
+    }
+    if out.len() > MAX_TOKEN { fail refused("the SD-JWT would be too long") }
+    out
+}
+
+priv fn check_names(value: std.json.Value, depth: u64) fails { Error } {
+    if depth > JSON_LIMITS.depth { fail malformed("the claims are nested too deeply") }
+    if value is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let name = keys.get(i)
+            if name == "_sd" || name == "..." || name == "_sd_alg" || name == "_sd_decoy" { fail refused("the claim name '$name' is reserved") }
+        }
+    }
+    match value {
+        .Object { values, .. } => { for i in 0..values.len() { check_names(values.get(i), depth + 1)? } }
+        .List { items } => { for i in 0..items.len() { check_names(items.get(i), depth + 1)? } }
+        _ => {}
+    }
+}
+
+/// Whether the `_sd` of a frame names this claim. A position can be a number or a text.
+priv fn is_listed(list: Option<std.json.Value>, name: str) -> bool {
+    let .Some(own) = list else { return false }
+    let .List { items } = own else { return false }
+    for i in 0..items.len() {
+        let one = items.get(i)
+        if one.as_str() == .Some(name.clone()) { return true }
+        if one.as_u64() is .Some(n) && "$n" == name { return true }
+    }
+    false
+}
+
+/// Hides what the frame names, and adds the encoded disclosures to `made`, the inner ones first.
+priv fn pack(value: std.json.Value, frame: std.json.Value, hash: plasma.HashName, mut salts: Salts, mut made: Vec<str>, depth: u64) -> std.json.Value
+    needs { std.sys.Random } fails { Error }
+{
+    if depth > JSON_LIMITS.depth { fail malformed("the disclosure frame is nested too deeply") }
+    let .Object { keys: parts, values: inner } = frame else { fail malformed("a disclosure frame must be an object") }
+    if !value.is_object() && !value.is_array() { fail refused("a disclosure frame is for a claim that is neither an object nor an array") }
+    let hidden = (try frame.get("_sd")).ok()
+    if hidden is .Some(list) && !list.is_array() { fail malformed("'_sd' in a disclosure frame must be an array") }
+    let decoys: i64 = if frame.get_view("_sd_decoy") is .Some(own) { own.as_i64() ?? -1 } else { 0 }
+    if decoys < 0 || decoys > MAX_DECOYS { fail malformed("'_sd_decoy' in a disclosure frame must be a number from 0 to $MAX_DECOYS") }
+
+    // The claims with a frame of their own come first, in the order of the frame, because Credo does it so.
+    let packed: Vec<(str, std.json.Value)> = []
+    for i in 0..parts.len() {
+        let name = parts.get(i)
+        if name == "_sd" || name == "_sd_decoy" { continue }
+        if member_of(value, name) is .Some(own) { packed.push((name.clone(), pack(own, inner.get(i), hash, mut salts, mut made, depth + 1)?)) }
+    }
+
+    let count = value.len()
+    let digests: Vec<str> = []
+    let names: buf<str> = std.buf.new<str>()
+    let kept: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..count {
+        let name = if value is .Object { keys, .. } { keys.get(i).clone() } else { "$i" }
+        let own: std.json.Value = if packed.find_index({ one => one.0 == name }) is .Some(at) { packed[at].1.clone() } else { member_of(value, name) ?? .Null }
+        if !is_listed(hidden, name) {
+            names.push(name)
+            kept.push(own)
+            continue
+        }
+        let encoded = encode_disclosure(salts.next()?, if value.is_object() { .Some(name) } else { .None }, own)
+        let digest = digest_of(hash, encoded)
+        made.push(encoded)
+        if value.is_object() { digests.push(digest) } else { kept.push(object_of([("...", text_value(digest))])) }
+    }
+    for _ in 0..decoys.to_u64() {
+        let digest = digest_of(hash, salts.next()?)
+        if value.is_object() { digests.push(digest) } else { kept.push(object_of([("...", text_value(digest))])) }
+    }
+    if !value.is_object() { return .List { items: kept } }
+    if !digests.is_empty() {
+        // Sorted, so that their order does not tell which claims they are.
+        digests.sort()
+        names.push("_sd")
+        kept.push(genome.texts_value(digests))
+    }
+    .Object { keys: names, values: kept }
+}
+
+/// A member by name, or an element by its position as text.
+priv fn member_of(value: std.json.Value, name: str) -> Option<std.json.Value> {
+    if value.is_object() { return if value.get_view(name) is .Some(own) { .Some(own.to_owned()) } else { .None } }
+    let read: Option<u64> = try std.num.parse_u64(name)
+    let .Some(at) = read else { return .None }
+    if "$at" != name { return .None }
+    if value.at_view(at) is .Some(own) { .Some(own.to_owned()) } else { .None }
+}
+
+priv fn encode_disclosure(salt: str, name: Option<str>, value: std.json.Value) -> str {
+    let parts: Vec<std.json.Value> = [text_value(salt)]
+    if name is .Some(own) { parts.push(text_value(own)) }
+    parts.push(value.clone())
+    base64url(genome.list_value(move parts).encode())
+}
+
+/// Adds a key binding to an SD-JWT, which must end in `~`. `payload` has `iat`, `aud`, `nonce` and what a protocol
+/// adds. `hash` is [[SdJwt.hash]].
+pub fn bind_key(tenant: plasma.Tenant, sd_jwt: str, hash: plasma.HashName, holder: Signatory, payload: std.json.Value) -> str
+    needs { spleen.Keys } fails { Error }
+{
+    if !sd_jwt.ends_with("~") { fail refused("the SD-JWT has a key binding already") }
+    if payload.get_view("sd_hash").is_some() { fail refused("'sd_hash' can't be chosen") }
+    let own = payload.clone()
+    genome.put_member(mut own, "sd_hash", text_value(digest_of(hash, sd_jwt)))
+    let out = sd_jwt.clone()
+    out.push(sign_token(tenant, holder, object_of([("typ", text_value("kb+jwt")), ("alg", text_value(holder.seal.name()))]), own)?)
+    out
+}

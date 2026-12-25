@@ -1,0 +1,114 @@
+/// Failures, and small helpers for JSON and time.
+namespace serum
+
+/// Why something was not done, or why a credential was refused. The text never holds a claim or a key.
+@derive(Eq, Show)
+pub enum Error {
+    /// Input that is not what it should be. `what` names the structure and the rule.
+    Malformed { what: str },
+    /// Well-formed input that is not acceptable.
+    Refused { why: str },
+    /// Correct input that this package does not support.
+    Unsupported { what: str },
+    NotFound { what: str },
+    /// Another server did not answer, or not with what was asked. Trying again later can help.
+    Unavailable { why: str },
+    Crypto(clot.Error),
+    Did(genome.Fault),
+    Key(spleen.Fault),
+    Database(sql.Error),
+}
+
+fn malformed(what: str) -> Error { .Malformed { what: what.clone() } }
+
+fn refused(why: str) -> Error { .Refused { why: why.clone() } }
+
+fn unsupported(what: str) -> Error { .Unsupported { what: what.clone() } }
+
+/// The start of a text from outside, for an error.
+fn excerpt(text: str) -> str {
+    if text.len() <= 200 { return text.clone() }
+    text[0..text.floor_char_boundary(200)].clone()
+}
+
+/// Bounds on one JSON text inside of a token.
+const JSON_LIMITS: genome.Limits = genome.Limits { bytes: 1_048_576, values: 20_000, depth: 32 }
+
+/// JSON from outside. An object with a name twice is refused.
+fn read_json(bytes: [u8], what: str) -> std.json.Value fails { Error } {
+    genome.read_json(bytes, JSON_LIMITS) catch { _ => fail malformed("$what is no acceptable JSON") }
+}
+
+fn read_base64url(text: str, what: str) -> Vec<u8> fails { Error } {
+    std.enc.base64_decode_vec(text, .UrlNoPad) catch { _ => fail malformed("$what is not in base64url") }
+}
+
+fn base64url(bytes: [u8]) -> str { std.enc.base64_str(bytes, .UrlNoPad) }
+
+fn text_value(text: str) -> std.json.Value { .Str { value: text.clone() } }
+
+/// An object from its members.
+fn object_of(move members: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for one in move members {
+        let (name, value) = one
+        keys.push(name)
+        values.push(value)
+    }
+    .Object { keys: keys, values: values }
+}
+
+/// The text of a member. A member of another type is a failure, and an absent one is not.
+fn optional_text(object: std.json.Value, name: str) -> Option<str> fails { Error } {
+    let .Some(found) = object.get_view(name) else { return .None }
+    .Some(found.as_str() ?? fail malformed("'$name' must be a string"))
+}
+
+/// A number of seconds since 1970, which can have a fraction.
+fn optional_number(object: std.json.Value, name: str) -> Option<f64> fails { Error } {
+    let .Some(found) = object.get_view(name) else { return .None }
+    let number = found.as_f64() ?? fail malformed("'$name' must be a number")
+    if !number.is_finite() { fail malformed("'$name' must be a number") }
+    .Some(number)
+}
+
+/// The most that clocks may differ.
+fn skew_of(moment: capsid.Moment) -> f64 { std.num.clamp(moment.skew_s, 0, 86_400).to_f64() }
+
+fn seconds_of(moment: capsid.Moment) -> f64 { moment.now_ms.to_f64() / 1_000.0 }
+
+/// The claim about time that a token breaks.
+@derive(Copy, Eq, Show)
+pub enum TimeFault { IssuedLater, NotYet, Expired }
+
+fn TimeFault.error(f: TimeFault) -> Error {
+    match f {
+        .IssuedLater => refused("the token was issued in the future (iat)")
+        .NotYet => refused("the token is not valid yet (nbf)")
+        .Expired => refused("the token has expired (exp)")
+    }
+}
+
+/// Checks `iat`, `nbf` and `exp`, each if it is there. Like Credo, it allows clocks to differ by `skew_s`.
+pub fn time_fault(claims: std.json.Value, moment: capsid.Moment) -> Option<TimeFault> fails { Error } {
+    let (now, skew) = (seconds_of(moment), skew_of(moment))
+    let issued = optional_number(claims, "iat")?
+    let begins = optional_number(claims, "nbf")?
+    let ends = optional_number(claims, "exp")?
+    if issued is .Some(at) && at - skew > now { return .Some(.IssuedLater) }
+    if begins is .Some(at) && at - skew > now { return .Some(.NotYet) }
+    if ends is .Some(at) && at + skew <= now { return .Some(.Expired) }
+    .None
+}
+
+fn check_times(claims: std.json.Value, moment: capsid.Moment) fails { Error } {
+    if time_fault(claims, moment)? is .Some(fault) { fail fault.error() }
+}
+
+/// The hash of `_sd_alg`. SHA-1 and the shortened hashes of the IANA registry are refused.
+pub fn hash_from_name(name: str) -> plasma.HashName fails { Error } {
+    let .Some(hash) = plasma.HashName.parse(name) else { fail unsupported("the hash algorithm '${excerpt(name)}' for disclosures") }
+    if hash is .Sha1 { fail refused("SHA-1 is not secure enough for disclosures") }
+    hash
+}

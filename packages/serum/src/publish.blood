@@ -1,0 +1,171 @@
+/// Making and changing status list tokens: Credo's `TokenStatusListApi`.
+namespace serum
+
+/// Who signs a list.
+pub enum ListSigner {
+    /// A key of a DID of ours. Only for JWTs.
+    Did { did_url: str },
+    /// The first certificate is the one of `key`.
+    X5c { chain: Vec<clot.Certificate>, key: plasma.KeyRef },
+}
+
+/// A status list token to be made.
+pub struct ListDraft {
+    /// Where the token will be published. It becomes `sub`.
+    pub uri: str,
+    pub list: StatusList,
+    pub signer: ListSigner,
+    pub format: ListFormat = .Jwt,
+    /// Milliseconds since 1970, as all times here.
+    pub issued_at_ms: i64,
+    pub expires_at_ms: Option<i64> = .None,
+    /// For how many seconds others may keep the list. Without it, a revocation is seen at once, and every check
+    /// fetches the list.
+    pub ttl_s: Option<i64> = .None,
+    /// Further claims of a JWT, as an object.
+    pub additional: Option<std.json.Value> = .None,
+    /// Further claims of a CWT.
+    pub additional_cwt: Vec<cbor.MapEntry> = [],
+}
+
+/// A DID URL with its DID, or a failure.
+fn parse_did_url(did_url: str) -> genome.Did fails { Error } {
+    let .Some(own) = genome.parse_did(did_url) else { fail refused("Error parsing did '${excerpt(did_url)}'") }
+    own
+}
+
+/// How a header names a key of the DID in `iss`: only the fragment if that is enough, or else the whole DID URL.
+fn kid_of(did: genome.Did) -> str {
+    let fragment = did.fragment ?? ""
+    if "${did.did}#$fragment" == did.did_url { "#$fragment" } else { did.did_url.clone() }
+}
+
+/// The key of one of our DIDs, for signing.
+fn did_signatory(tenant: plasma.Tenant, did_url: str, allowed: [genome.Relationship]) -> Signatory
+    needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { Error }
+{
+    let own = genome.resolve_verification_method_from_created_did(tenant, did_url, allowed) catch {
+        genome.Fault.Invalid { why } => fail Error.Did(.Invalid { why })
+        genome.Fault.NotFound { why } => fail Error.Did(.NotFound { why })
+        genome.Fault.Unsupported { why } => fail Error.Did(.Unsupported { why })
+        e => fail Error.Database(e)
+    }
+    let key = own.key_ref ?? fail refused("the record of the DID does not say where the key is")
+    Signatory.new(key, own.key)?
+}
+
+priv fn seconds(ms: i64) -> i64 { std.i64.div_floor(ms, 1_000) }
+
+fn number_value(n: i64) -> std.json.Value { std.json.Value.from_i64(n) }
+
+/// Makes and signs a status list token.
+///
+/// Whoever publishes the list keeps the token. Two changes at the same time must not both start from the same one,
+/// so store it with `marrow.record` and use `save`.
+pub fn create_status_list(tenant: plasma.Tenant, draft: ListDraft) -> ListText
+    needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock } fails { Error }
+{
+    match draft.format {
+        .Jwt => {
+            let claims = draft.additional.clone() ?? genome.empty_object()
+            if !claims.is_object() { fail malformed("further claims must be an object") }
+            genome.put_member(mut claims, "sub", text_value(draft.uri))
+            .Jwt(sign_list_jwt(tenant, draft.signer, claims, draft.list, draft.issued_at_ms, draft.expires_at_ms, draft.ttl_s)?)
+        }
+        .Cwt => {
+            let claims = draft.additional_cwt.clone()
+            put_claim(mut claims, CLAIM_SUBJECT, .Text { v: draft.uri.clone() })
+            .Cwt(sign_list_cwt(tenant, draft.signer, claims, draft.list, draft.issued_at_ms, draft.expires_at_ms, draft.ttl_s)?)
+        }
+    }
+}
+
+priv fn sign_list_jwt(tenant: plasma.Tenant, signer: ListSigner, move claims: std.json.Value, list: StatusList, issued: i64, ends: Option<i64>, ttl: Option<i64>) -> str
+    needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock } fails { Error }
+{
+    genome.put_member(mut claims, "iat", number_value(seconds(issued)))
+    let header: Vec<(str, std.json.Value)> = [("typ", text_value("statuslist+jwt"))]
+    // The names of the key come from who signs now, also for a list that somebody else signed before.
+    let by = match signer {
+        .Did { did_url } => {
+            let did = parse_did_url(did_url)?
+            let own = did_signatory(tenant, did_url, [])?
+            genome.put_member(mut claims, "iss", text_value(did.did))
+            header.push(("kid", text_value(kid_of(did))))
+            own
+        }
+        .X5c { chain, key } => {
+            if chain.is_empty() { fail refused("the signer has no certificate") }
+            // The DID of an earlier signer. Another `iss` is a claim of the caller.
+            if genome.member_text(claims, "iss") is .Some(old) && old.starts_with("did:") { genome.remove_member(mut claims, "iss") }
+            header.push(("x5c", genome.texts_value([one.to_base64() for one in chain])))
+            Signatory.new(key, chain[0].key)?
+        }
+    }
+    if ends is .Some(at) { genome.put_member(mut claims, "exp", number_value(seconds(at))) }
+    if ttl is .Some(own) { genome.put_member(mut claims, "ttl", number_value(own)) }
+    let members: Vec<(str, std.json.Value)> = [("bits", number_value(list.bits.to_i64())), ("lst", text_value(base64url(list.compress())))]
+    if list.aggregation_uri is .Some(own) { members.push(("aggregation_uri", text_value(own))) }
+    genome.put_member(mut claims, "status_list", object_of(move members))
+    sign_token(tenant, by, object_of(move header), claims)?
+}
+
+/// Replaces or adds a claim.
+priv fn put_claim(mut claims: Vec<cbor.MapEntry>, claim: i64, value: cbor.Value) {
+    let key = cbor.Value.from_i64(claim)
+    claims.retain({ one => one.key != key })
+    claims.push(cbor.MapEntry { key, value: value.clone() })
+}
+
+priv fn sign_list_cwt(tenant: plasma.Tenant, signer: ListSigner, move claims: Vec<cbor.MapEntry>, list: StatusList, issued: i64, ends: Option<i64>, ttl: Option<i64>) -> Vec<u8>
+    needs { spleen.Keys } fails { Error }
+{
+    let .X5c { chain, key } = signer else { fail unsupported("a CWT status list that a DID signs") }
+    if chain.is_empty() { fail refused("the signer has no certificate") }
+    put_claim(mut claims, CLAIM_ISSUED, cbor.Value.from_i64(seconds(issued)))
+    if ends is .Some(at) { put_claim(mut claims, CLAIM_ENDS, cbor.Value.from_i64(seconds(at))) }
+    if ttl is .Some(own) { put_claim(mut claims, CLAIM_TTL, cbor.Value.from_i64(own)) }
+    let members: Vec<cbor.MapEntry> = [
+        cbor.MapEntry { key: .Text { v: "bits" }, value: .Unsigned { v: list.bits } },
+        cbor.MapEntry { key: .Text { v: "lst" }, value: .Bytes { v: list.compress() } },
+    ]
+    if list.aggregation_uri is .Some(own) { members.push(cbor.MapEntry { key: .Text { v: "aggregation_uri" }, value: .Text { v: own.clone() } }) }
+    put_claim(mut claims, CLAIM_STATUS_LIST, .Map { entries: members })
+    sign_cwt(tenant, Signatory.new(key, chain[0].key)?, chain, ListFormat.media_type(.Cwt), .Map { entries: claims })?
+}
+
+/// What to change in a status list token.
+pub struct ListUpdate {
+    /// Pairs of an index and its new state.
+    pub changes: Vec<(u64, u64)>,
+    pub signer: ListSigner,
+    pub issued_at_ms: i64,
+    /// `.None` keeps the old value, here and in `ttl_s`.
+    pub expires_at_ms: Option<i64> = .None,
+    pub ttl_s: Option<i64> = .None,
+    /// Claims of a JWT to add or replace.
+    pub additional: Option<std.json.Value> = .None,
+}
+
+/// Changes states and signs again. All other claims stay. The old signature is not checked, so only pass a token
+/// that comes from your own storage.
+pub fn update_status_list(tenant: plasma.Tenant, token: ListText, update: ListUpdate) -> ListText
+    needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock } fails { Error }
+{
+    let old = StatusToken.parse(token)?
+    let list = old.status_list()?
+    for one in update.changes { list.set(one.0, one.1)? }
+    match old.body {
+        .Jwt(own) => {
+            let claims = own.payload.clone()
+            if update.additional is .Some(more) {
+                for name in genome.member_names(more) { if more.get_view(name) is .Some(value) { genome.put_member(mut claims, name, value) } }
+            }
+            .Jwt(sign_list_jwt(tenant, update.signer, claims, list, update.issued_at_ms, update.expires_at_ms, update.ttl_s)?)
+        }
+        .Cwt(own) => {
+            let .Map { entries } = own.claims else { fail malformed("the payload of the CWT") }
+            .Cwt(sign_list_cwt(tenant, update.signer, entries.clone(), list, update.issued_at_ms, update.expires_at_ms, update.ttl_s)?)
+        }
+    }
+}

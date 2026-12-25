@@ -1,0 +1,301 @@
+/// The cases of Credo's `SdJwtVcService.test.ts` and `sdJwtVc.test.ts`, with its fixtures.
+namespace serum
+
+priv struct Fixtures { all: std.json.Value }
+
+priv fn Fixtures.text(f: Fixtures, path: [str]) -> str { text_at(f.all, path) }
+
+priv fn fixtures() -> Fixtures needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } { Fixtures { all: vectors("credo")? } }
+
+/// The holder's key as the fixtures write it, with Credo's name for it.
+priv fn fixture_holder(f: Fixtures) -> Holder fails { Error } {
+    read_holder(SdJwt.parse(f.text(["simpleJwtVc"]))?.token.payload)? ?? fail refused("the fixture has no holder")
+}
+
+priv fn basic(c: Cast, payload: std.json.Value, holder: Option<Holder>) -> SignOptions {
+    SignOptions { payload: payload.clone(), issuer: .Did { did_url: c.issuer_did.clone() }, holder: holder.clone(), typ: .Vc, now_ms: CREDO_NOW }
+}
+
+/// The salts of Credo's tests, `salt0` first.
+priv fn numbered_salts() -> Salts {
+    let out: Vec<str> = []
+    let i: u64 = 12
+    while i > 0 {
+        i -= 1
+        out.push(base64url("salt$i"))
+    }
+    Salts { given: out }
+}
+
+priv fn sign_cases(f: Fixtures) needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, std.json.Bad, clot.Error } {
+    let c = cast()?
+    let holder = fixture_holder(f)?
+    let claim = json("{\"claim\":\"some-claim\",\"vct\":\"IdentityCredential\",\"iat\":1698151532}")?
+
+    // The same bytes as Credo: every member is in the same place, and the signature is the same.
+    assert sign(c.tenant, basic(c, claim, .Some(holder.clone())))?.sd_jwt.token.text == f.text(["simpleJwtVc"]).split("~")[0]
+    assert sign(c.tenant, basic(c, claim, .None))?.sd_jwt.token.text == f.text(["simpleJwtVcWithoutHolderBinding"]).split("~")[0]
+    let one = basic(c, claim, .Some(holder.clone()))
+    one.frame = .Some(json("{\"_sd\":[\"claim\"]}")?)
+    let single = sign_salted(c.tenant, one, Salts { given: [base64url("salt")] })?
+    assert single.sd_jwt.without_key_binding() == f.text(["sdJwtVcWithSingleDisclosure"])
+
+    // With certificates.
+    let certificate = clot.Certificate.from_pem(f.text(["simpleX509", "trustedCertificate"]))?
+    let x509 = basic(c, claim, .Some(holder.clone()))
+    x509.issuer = .X5c { chain: [certificate.clone()], key: c.issuer.key.clone(), iss: .Some("https://issuer.com") }
+    assert sign(c.tenant, x509)?.sd_jwt.without_key_binding() == f.text(["simpleX509", "sdJwtVc"])
+    x509.issuer = .X5c { chain: [certificate.clone()], key: c.issuer.key.clone(), iss: .None }
+    x509.typ = .Dc
+    assert sign(c.tenant, x509)?.sd_jwt.without_key_binding() == f.text(["simpleX509WithoutIss", "sdJwtVc"])
+    x509.issuer = .X5c { chain: [certificate], key: c.issuer.key.clone(), iss: .Some("some-issuer") }
+    assert (try sign(c.tenant, x509)).is_err()
+
+    // `iat`: null leaves it out, a number stays, and otherwise it is now.
+    let without = sign(c.tenant, basic(c, json("{\"vct\":\"IdentityCredential\",\"iat\":null}")?, .None))?
+    assert without.claims().get_view("iat").is_none()
+    let given = sign(c.tenant, basic(c, json("{\"vct\":\"IdentityCredential\",\"iat\":1700000000}")?, .None))?
+    assert member(given.claims(), "iat").as_i64() == .Some(1_700_000_000)
+    let now = sign(c.tenant, basic(c, json("{\"vct\":\"IdentityCredential\"}")?, .None))?
+    assert member(now.claims(), "iat").as_i64() == .Some(1_698_151_532)
+
+    // False and null stay what they are.
+    let falsy = sign(c.tenant, basic(c, json("{\"vct\":\"X\",\"value\":false,\"discloseableValue\":false,\"nothing\":null}")?, .None))?
+    assert member(falsy.claims(), "value").as_bool() == .Some(false) && member(falsy.claims(), "nothing").is_null()
+
+    // Other hashes. SHA-1 is refused, and so is a credential without a type.
+    let long = basic(c, claim, .None)
+    long.frame = .Some(json("{\"_sd\":[\"claim\"]}")?)
+    long.hash = .Sha512
+    let hashed = sign(c.tenant, long)?
+    assert text_at(hashed.sd_jwt.token.payload, ["_sd_alg"]) == "sha-512"
+    assert hashed.sd_jwt.disclosures[0].digest.len() == 86
+    long.hash = .Sha1
+    assert (try sign(c.tenant, long)).is_err()
+    assert (try sign(c.tenant, basic(c, json("{\"claim\":1}")?, .None))).is_err()
+}
+
+const PERSON: str = "{\"vct\":\"IdentityCredential\",\"given_name\":\"John\",\"family_name\":\"Doe\",\"email\":\"johndoe@example.com\",\"phone_number\":\"+1-202-555-0101\",\"address\":{\"street_address\":\"123 Main St\",\"locality\":\"Anytown\",\"region\":\"Anystate\",\"country\":\"US\"},\"birthdate\":\"1940-01-01\",\"is_over_18\":true,\"is_over_21\":true,\"is_over_65\":true,\"iat\":1698151532}"
+
+priv fn nested_cases(f: Fixtures) needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, std.json.Bad } {
+    let c = cast()?
+    let options = basic(c, json(PERSON)?, .Some(fixture_holder(f)?))
+    options.frame = .Some(json("{\"_sd\":[\"is_over_65\",\"is_over_21\",\"is_over_18\",\"birthdate\",\"email\",\"given_name\"],\"address\":{\"_sd\":[\"region\",\"country\"]}}")?)
+    let flat = sign_salted(c.tenant, options, numbered_salts())?
+    // The digests are in Credo's test.
+    assert is_same(member(flat.sd_jwt.token.payload, "_sd"), json("[\"GRuP81jhLKxUXmVTvd_wNCdbIoc_mxx75PNavKn_XKI\",\"OXrkrM39EeoiWKZMLCOJxzImLUseRo9kdUgQfeOSnEQ\",\"YrwUmkjIZz4ZRW1vfPvMunqKaEn-bCpSFEJO-RFwVTs\",\"gjCZSKGwu9bO3mqnBVfhakDSzFrKhfeWWrhZpcnZLzo\",\"o1MzUdDNDx5gOAW2FaaVhGald8-3Jb4A6S_FBhzn5zk\",\"ws7qipcgSSOKTtgPFd7u0fwpOLoK4rIKgGqQoM1ORi0\"]")?)
+    assert is_same(member(member(flat.sd_jwt.token.payload, "address"), "_sd"), json("[\"-5id9AETSlfSgueABbi7AxNO_jMnixiMAK0Y-RFSg1M\",\"k1UUbHcbyjSI3lqKAIUXdqgVrVA8W_SlgPmL0DGSvcA\"]")?)
+
+    options.frame = .Some(json("{\"_sd\":[\"is_over_65\",\"is_over_21\",\"is_over_18\",\"birthdate\",\"email\",\"given_name\",\"address\"],\"address\":{\"_sd\":[\"region\",\"country\"]}}")?)
+    let deep = sign_salted(c.tenant, options, numbered_salts())?
+    assert is_same(member(deep.sd_jwt.token.payload, "_sd"), json("[\"LYk_sFxcqWbJvdoB_qrXkMRJwu3FafsVe_1RJwz3L-8\",\"SUShCtoCQQ_YUfyfmhSKwqyQHjqH1X9ZiurnWNvfHI4\",\"YrwUmkjIZz4ZRW1vfPvMunqKaEn-bCpSFEJO-RFwVTs\",\"gjCZSKGwu9bO3mqnBVfhakDSzFrKhfeWWrhZpcnZLzo\",\"hu-enwvnFozp9eH1NTcQnl_g3-gqlmHRBFD8lreDM4s\",\"keoVRCHpUVfOQEma48MMA0sYCjox8yS2IPEc9MQgzGM\",\"mvwvkBPwUX28Bm8dwhDHyXT9_SeLsPHPPUFMSTAyRK4\"]")?)
+    for own in [flat, deep] {
+        for name in genome.member_names(json(PERSON)?) { assert is_same(member(own.claims(), name), member(json(PERSON)?, name)) }
+        assert own.sd_jwt.disclosures.len() >= 8
+    }
+
+    // Reading Credo's own credentials gives all claims.
+    let complex = SdJwtVc.parse(f.text(["complexSdJwtVc"]))?
+    for name in genome.member_names(json(PERSON)?) { assert is_same(member(complex.claims(), name), member(json(PERSON)?, name)) }
+    assert text_at(SdJwtVc.parse(f.text(["sdJwtVcWithSingleDisclosure"]))?.claims(), ["claim"]) == "some-claim"
+    assert SdJwtVc.parse(f.text(["simpleJwtVcWithoutHolderBinding"]))?.holder.is_none()
+}
+
+priv fn present_cases(f: Fixtures) needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, std.json.Bad } {
+    let c = cast()?
+    let verifier = Audience { audience: "did:key:zUC74VEqqhEHQcgv4zagSPkqFJxuNWuoBPKjJuHETEUeHLoSqWt92viSsmaWjy82y", nonce: "salt", issued_at_ms: CREDO_NOW }
+    let nothing = PresentOptions { disclose: .Frame(json("{}")?), verifier: .Some(Audience { audience: verifier.audience.clone(), nonce: "salt", issued_at_ms: CREDO_NOW }), key: .Some(c.holder.key.clone()) }
+    assert SdJwtVc.parse(f.text(["simpleJwtVc"]))?.present(c.tenant, nothing)? == f.text(["simpleJwtVcPresentation"])
+    let single = PresentOptions { disclose: .Frame(json("{\"claim\":true}")?), verifier: .Some(Audience { audience: verifier.audience.clone(), nonce: "salt", issued_at_ms: CREDO_NOW }), key: .Some(c.holder.key.clone()) }
+    assert SdJwtVc.parse(f.text(["sdJwtVcWithSingleDisclosure"]))?.present(c.tenant, single)? == f.text(["sdJwtVcWithSingleDisclosurePresentation"])
+
+    let bearer = SdJwtVc.parse(f.text(["simpleJwtVcWithoutHolderBinding"]))?
+    assert bearer.present(c.tenant, PresentOptions { disclose: .Frame(json("{}")?) })? == f.text(["simpleJwtVcWithoutHolderBinding"])
+    assert (try bearer.present(c.tenant, PresentOptions { verifier: .Some(verifier) })).is_err()
+
+    // Credo orders the disclosures like the frame, and this keeps their order. The claims are the same.
+    let frame = json("{\"is_over_65\":true,\"is_over_21\":true,\"email\":true,\"address\":{\"country\":true},\"given_name\":true}")?
+    let shown = SdJwt.parse(SdJwtVc.parse(f.text(["complexSdJwtVc"]))?.sd_jwt.disclose(.Frame(frame))?)?
+    assert is_same(shown.claims, SdJwt.parse(f.text(["complexSdJwtVcPresentation"]))?.claims)
+    assert shown.disclosures.len() == 5
+}
+
+/// A step for each part: a number is a position.
+fn path(parts: [str]) -> Vec<receptor.Step> {
+    let out: Vec<receptor.Step> = []
+    for one in parts {
+        let at: Option<u64> = try std.num.parse_u64(one)
+        out.push(if at is .Some(n) { .Index { at: n } } else { .Key { name: one.clone() } })
+    }
+    out
+}
+
+priv fn texts_of(paths: Vec<Vec<receptor.Step>>, first: str) -> str {
+    let out: Vec<str> = []
+    for one in paths { if one[0] == (receptor.Step.Key { name: first.clone() }) { out.push(std.text.join([match step { .Key { name } => name.clone(), .Index { at } => "$at" } for step in one], ".")) } }
+    std.text.join(out, " ")
+}
+
+/// What is disclosed of a payload for some paths: the claim `first`, and the paths to what is disclosed there.
+priv fn disclosed(by: Signatory, payload: str, frame: str, paths: Vec<Vec<receptor.Step>>, first: str) -> (std.json.Value, str)
+    needs { spleen.Keys, std.sys.Random } fails { Error, std.json.Bad }
+{
+    let whole = SdJwt.parse(issue(plasma.Tenant.root(), by, Draft { header: json("{}")?, payload: json(payload)?, frame: .Some(json(frame)?) })?)?
+    let shown = SdJwt.parse(whole.disclose(.Paths(paths.clone()))?)?
+    (member(shown.claims, first), texts_of(whole.disclosed_paths(.Paths(paths.clone())), first))
+}
+
+test "disclosing by paths, as applyDisclosuresForPaths" {
+    provide { std.sys.Host, vial.Keys.Memory() } {
+        let by = signatory(plasma.Tenant.root(), .P256)?
+        let address = "{\"address\":{\"street\":\"Main St\",\"country\":{\"code\":\"DE\",\"name\":\"Germany\"}}}"
+        let all_hidden = "{\"_sd\":[\"address\"],\"address\":{\"_sd\":[\"street\",\"country\"],\"country\":{\"_sd\":[\"code\",\"name\"]}}}"
+        let two = "{\"address\":{\"street\":\"Main St\",\"city\":\"Anytown\"}}"
+        let two_hidden = "{\"_sd\":[\"address\"],\"address\":{\"_sd\":[\"street\",\"city\"]}}"
+        let cases: Vec<(str, str, Vec<Vec<receptor.Step>>, str, str, str)> = [
+            ("{\"given_name\":\"Erika\",\"family_name\":\"Mustermann\"}", "{\"_sd\":[\"given_name\",\"family_name\"]}", [path(["given_name"])], "given_name", "\"Erika\"", "given_name"),
+            ("{\"given_name\":\"Erika\",\"family_name\":\"Mustermann\"}", "{\"_sd\":[\"given_name\",\"family_name\"]}", [path(["given_name"])], "family_name", "null", ""),
+            ("{\"n\":[\"DE\",\"NL\",\"FR\"]}", "{\"n\":{\"_sd\":[0,1,2]}}", [path(["n", "1"])], "n", "[\"NL\"]", "n.1"),
+            ("{\"n\":[\"DE\",\"NL\",\"FR\"]}", "{\"_sd\":[\"n\"]}", [path(["n", "1"])], "n", "[\"DE\",\"NL\",\"FR\"]", "n"),
+            ("{\"a\":[{\"street\":\"Main St\",\"city\":\"Anytown\"},{\"street\":\"Second St\",\"city\":\"Othertown\"}]}", "{\"a\":{\"_sd\":[0,1],\"0\":{\"_sd\":[\"street\",\"city\"]},\"1\":{\"_sd\":[\"street\",\"city\"]}}}", [path(["a", "1", "city"])], "a", "[{\"city\":\"Othertown\"}]", "a.1.city"),
+            (address.clone(), all_hidden.clone(), [path(["address"])], "address", "{\"street\":\"Main St\",\"country\":{\"code\":\"DE\",\"name\":\"Germany\"}}", "address"),
+            (address.clone(), all_hidden, [path(["address", "country", "code"])], "address", "{\"country\":{\"code\":\"DE\"}}", "address.country.code"),
+            (two.clone(), two_hidden.clone(), [path(["address", "city"])], "address", "{\"city\":\"Anytown\"}", "address.city"),
+            ("{\"middle_name\":null,\"given_name\":\"Erika\"}", "{\"_sd\":[\"given_name\"]}", [], "middle_name", "null", "middle_name"),
+            // The claims on the way to a claim that does not exist stay hidden.
+            (two, two_hidden, [path(["address", "country"])], "address", "null", ""),
+            (address, "{\"_sd\":[\"address\"],\"address\":{\"_sd\":[\"street\"],\"country\":{\"_sd\":[\"name\"]}}}", [path(["address", "street"])], "address", "{\"street\":\"Main St\",\"country\":{\"code\":\"DE\"}}", "address.country.code address.street"),
+            // A position is a number, and a name is a text.
+            ("{\"list\":[\"a\",\"b\"]}", "{\"list\":{\"_sd\":[0,1]}}", [path(["list", "0"])], "list", "[\"a\"]", "list.0"),
+            ("{\"list\":[\"a\",\"b\"]}", "{\"list\":{\"_sd\":[0,1]}}", [[.Key { name: "list" }, .Key { name: "0" }]], "list", "[]", ""),
+            ("{\"object\":{\"0\":\"zero\",\"1\":\"one\"}}", "{\"object\":{\"_sd\":[\"0\",\"1\"]}}", [[.Key { name: "object" }, .Key { name: "0" }]], "object", "{\"0\":\"zero\"}", "object.0"),
+            ("{\"object\":{\"0\":\"zero\",\"1\":\"one\"}}", "{\"object\":{\"_sd\":[\"0\",\"1\"]}}", [path(["object", "0"])], "object", "{}", ""),
+        ]
+        for i in 0..cases.len() {
+            let (payload, frame, paths, first, wanted, found) = cases[i].clone()
+            let (value, shown) = disclosed(by, payload, frame, paths, first)?
+            std.test.assert_eq("case $i", genome.canonical(value)?, genome.canonical(json(wanted)?)?)
+            std.test.assert_eq("paths of case $i", shown, found)
+        }
+    }
+}
+
+/// An SD-JWT whose signature nobody checks.
+fn unsigned(payload: str, disclosures: [str]) -> str {
+    let out = "${base64url("{\"alg\":\"ES256\"}")}.${base64url(payload)}.AAAA~"
+    for one in disclosures { out.push(base64url(one)); out.push("~") }
+    out
+}
+
+fn digest(disclosure: str) -> str { digest_of(.Sha256, base64url(disclosure)) }
+
+test "elements after a decoy have their position in the claims, and _sd_alg chooses the hash" {
+    let (first, last) = ("[\"salt1\",\"DE\"]", "[\"salt2\",\"FR\"]")
+    let text = unsigned("{\"n\":[{\"...\":\"${digest(first)}\"},{\"...\":\"${digest("decoy")}\"},{\"...\":\"${digest(last)}\"}]}", [first, last])
+    let own = SdJwt.parse(text)?
+    assert is_same(own.claims, json("{\"n\":[\"DE\",\"FR\"]}")?)
+    assert is_same(SdJwt.parse(own.disclose(.Paths([path(["n", "1"])]))?)?.claims, json("{\"n\":[\"FR\"]}")?)
+    assert texts_of(own.disclosed_paths(.Paths([path(["n", "1"])])), "n") == "n.1"
+
+    let (given, family) = ("[\"salt1\",\"given_name\",\"Erika\"]", "[\"salt2\",\"family_name\",\"Mustermann\"]")
+    let long = unsigned("{\"vct\":\"X\",\"_sd_alg\":\"sha-384\",\"_sd\":[\"${digest_of(.Sha384, base64url(given))}\",\"${digest_of(.Sha384, base64url(family))}\"]}", [given, family])
+    assert is_same(SdJwt.parse(SdJwt.parse(long)?.disclose(.Paths([path(["given_name"])]))?)?.claims, json("{\"vct\":\"X\",\"given_name\":\"Erika\"}")?)
+}
+
+test "a thousand elements with claims of their own have one path" {
+    provide { std.sys.Host, vial.Keys.Memory() } {
+        let by = signatory(plasma.Tenant.root(), .Ed25519)?
+        let items: Vec<str> = []
+        let frames: Vec<str> = []
+        let numbers: Vec<str> = []
+        for i in 0..1_000 {
+            items.push("{\"code\":\"C$i\",\"codes\":[{\"value\":\"$i\"}]}")
+            frames.push("\"$i\":{\"_sd\":[\"code\",\"codes\"]}")
+            numbers.push("$i")
+        }
+        let payload = "{\"p\":[${std.text.join(items, ",")}]}"
+        let frame = "{\"_sd\":[\"p\"],\"p\":{\"_sd\":[${std.text.join(numbers, ",")}],${std.text.join(frames, ",")}}}"
+        let (value, shown) = disclosed(by, payload, frame, [path(["p"])], "p")?
+        assert value.len() == 1_000 && shown == "p"
+        assert is_same(value, member(json(payload)?, "p"))
+    }
+}
+
+priv fn verify_cases(f: Fixtures) needs { cannula.Cannula, spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random, TypeMetadata, std.test.Asserts } fails { Error, sql.Error, clot.Error } {
+    let c = cast()?
+    let audience = "did:key:zUC74VEqqhEHQcgv4zagSPkqFJxuNWuoBPKjJuHETEUeHLoSqWt92viSsmaWjy82y"
+    let plain = VerifyOptions { moment: at(CREDO_NOW) }
+    for name in ["simpleJwtVc", "simpleJwtVcWithoutHolderBinding", "sdJwtVcWithSingleDisclosure", "complexSdJwtVc"] { assert_valid(verify(c.tenant, f.text([name.clone()]), plain)?) }
+    for name in ["simpleJwtVcPresentation", "sdJwtVcWithSingleDisclosurePresentation", "complexSdJwtVcPresentation", "didBoundPresentation"] {
+        let bound = VerifyOptions { moment: at(CREDO_NOW), key_binding: .Some(Expected { audience: audience.clone(), nonce: "salt" }) }
+        let made = verify(c.tenant, f.text([name.clone()]), bound)?
+        assert_valid(made)
+        assert made.result.isKeyBindingValid == .Some(true) && made.result.containsExpectedKeyBinding == .Some(true) && made.result.isSignatureValid == .Some(true)
+    }
+    let needs = VerifyOptions { moment: at(CREDO_NOW), required_claims: ["vct", "address.country", "is_over_65"] }
+    assert_valid(verify(c.tenant, f.text(["complexSdJwtVcPresentation"]), needs)?)
+    let more = VerifyOptions { moment: at(CREDO_NOW), required_claims: ["address.region"] }
+    let missing = verify(c.tenant, f.text(["complexSdJwtVcPresentation"]), more)?
+    assert missing.result.areRequiredClaimsIncluded == .Some(false) && !missing.is_valid()
+
+    // Certificates. Credo's own is valid from July to October 2024.
+    let august = at(1_722_500_000_000)
+    let root = clot.Certificate.from_pem(f.text(["simpleX509", "trustedCertificate"]))?
+    let trusting = VerifyOptions { moment: august, trusted: .Some([.X509(capsid.Trust { issuance: [root] })]) }
+    assert_valid(verify(c.tenant, f.text(["simpleX509", "sdJwtVc"]), trusting)?)
+    assert_valid(verify(c.tenant, f.text(["simpleX509WithoutIss", "sdJwtVc"]), trusting)?)
+    let funke = clot.Certificate.from_pem(f.text(["funkeX509", "trustedCertificate"]))?
+    let june = VerifyOptions { moment: at(1_717_498_204_000), trusted: .Some([.X509(capsid.Trust { issuance: [funke.clone()] })]), required_claims: ["issuing_country"] }
+    let pid = verify(c.tenant, f.text(["funkeX509", "sdJwtVc"]), june)?
+    assert_valid(pid)
+    // Another certificate, an empty list, and none at all.
+    let lists: Vec<Option<Vec<TrustedIssuer>>> = [.Some([.X509(capsid.Trust { issuance: [funke.clone()] })]), .Some([]), .None]
+    for list in lists {
+        assert !verify(c.tenant, f.text(["simpleX509", "sdJwtVc"]), VerifyOptions { moment: august, trusted: list.clone() })?.is_valid()
+    }
+
+    // Trusted DIDs.
+    let issuer = c.issuer_did.split("#")[0].clone()
+    let holder = c.holder_did.split("#")[0].clone()
+    assert_valid(verify(c.tenant, f.text(["simpleJwtVc"]), VerifyOptions { moment: at(CREDO_NOW), trusted: .Some([.Did { did: issuer }]) })?)
+    for list in [Vec.new<TrustedIssuer>(), [.Did { did: holder }], [.X509(capsid.Trust { issuance: [funke] })]] {
+        let made = verify(c.tenant, f.text(["simpleJwtVc"]), VerifyOptions { moment: at(CREDO_NOW), trusted: .Some(list.clone()) })?
+        assert why_not(made).contains("is not trusted")
+    }
+
+    // Times, with 30 seconds for clocks that differ.
+    let ended = verify(c.tenant, f.text(["expiredSdJwtVc"]), VerifyOptions { moment: at(1_716_111_919_000 + 31_000) })?
+    assert ended.result.isExpiryTimeValid == .Some(false) && ended.result.isNotBeforeValid == .Some(true) && !ended.is_valid()
+    assert_valid(verify(c.tenant, f.text(["expiredSdJwtVc"]), VerifyOptions { moment: at(1_716_111_919_000 + 29_000) })?)
+    let early = verify(c.tenant, f.text(["notBeforeInFutureSdJwtVc"]), plain)?
+    assert early.result.isNotBeforeValid == .Some(false) && !early.is_valid()
+
+    for name in ["contentChangedSdJwtVc", "signatureInvalidSdJwtVc"] {
+        let made = verify(c.tenant, f.text([name.clone()]), plain)?
+        assert made.result.isSignatureValid == .Some(false) && !made.is_valid() && made.credential.is_some()
+    }
+}
+
+priv fn run_with(f: Fixtures, part: u64) needs { spleen.Keys, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, sql.Error, clot.Error, std.json.Bad } {
+    provide { cannula.Cannula.Canned([]) } {
+        provide { genome.Resolvers.Builtin(genome.Config {}), TypeMetadata.Https() } {
+            match part { 0 => sign_cases(f)?, 1 => nested_cases(f)?, 2 => present_cases(f)?, _ => verify_cases(f)? }
+        }
+    }
+}
+
+test "SdJwtVcService.sign makes the bytes of Credo's fixtures" {
+    provide { std.sys.Host } { let file = vial.sqlite(schema())?; provide { sql.sqlite.Open(file, trusted: true), vial.Keys.Memory() } { run_with(fixtures()?, 0)? } }
+}
+
+test "SdJwtVcService.sign with nested disclosures, and receiving" {
+    provide { std.sys.Host } { let file = vial.sqlite(schema())?; provide { sql.sqlite.Open(file, trusted: true), vial.Keys.Memory() } { run_with(fixtures()?, 1)? } }
+}
+
+test "SdJwtVcService.present makes the bytes of Credo's fixtures" {
+    provide { std.sys.Host } { let file = vial.sqlite(schema())?; provide { sql.sqlite.Open(file, trusted: true), vial.Keys.Memory() } { run_with(fixtures()?, 2)? } }
+}
+
+test "SdJwtVcService.verify, also with trusted issuers" {
+    provide { std.sys.Host } { let file = vial.sqlite(schema())?; provide { sql.sqlite.Open(file, trusted: true), vial.Keys.Memory() } { run_with(fixtures()?, 3)? } }
+}

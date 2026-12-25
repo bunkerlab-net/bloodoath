@@ -1,0 +1,204 @@
+/// SD-JWTs that must be refused: every rule of RFC 9901, section 7, damaged input, and presentations of others.
+namespace serum
+
+priv fn is_refused(text: str) -> bool { (try SdJwt.parse(text)).is_err() }
+
+test "tokens that break a rule of RFC 9901 are refused" {
+    let claim = "[\"s1\",\"a\",1]"
+    let element = "[\"s2\",1]"
+    let inner = "[\"s3\",\"b\",{\"_sd\":[\"${digest(claim)}\"]}]"
+    assert !is_refused(unsigned("{\"_sd\":[\"${digest(claim)}\"]}", [claim.clone()]))
+    assert !is_refused(unsigned("{\"_sd\":[\"${digest(inner)}\"]}", [claim.clone(), inner.clone()]))
+    assert !is_refused(unsigned("{\"x\":[{\"...\":\"${digest(element)}\"}]}", [element.clone()]))
+    let cases: Vec<(str, Vec<str>)> = [
+        // A digest that is there twice, also as a decoy, at different places, or in a disclosure.
+        ("{\"_sd\":[\"${digest(claim)}\",\"${digest(claim)}\"]}", [claim.clone()]),
+        ("{\"_sd\":[\"abc\"],\"x\":{\"_sd\":[\"abc\"]}}", []),
+        ("{\"_sd\":[\"abc\"],\"x\":[{\"...\":\"abc\"}]}", []),
+        ("{\"_sd\":[\"${digest(inner)}\",\"${digest(claim)}\"]}", [claim.clone(), inner.clone()]),
+        // A disclosure without a digest, one that hangs on such a one, and one that is there twice.
+        ("{\"_sd\":[]}", [claim.clone()]),
+        ("{\"_sd\":[\"${digest(element)}\"]}", [claim.clone(), inner.clone()]),
+        ("{\"_sd\":[\"${digest(claim)}\"]}", [claim.clone(), claim.clone()]),
+        // A claim that is there already, in the payload or from another disclosure.
+        ("{\"a\":2,\"_sd\":[\"${digest(claim)}\"]}", [claim.clone()]),
+        ("{\"_sd\":[\"${digest(claim)}\",\"${digest("[\"s9\",\"a\",2]")}\"]}", [claim.clone(), "[\"s9\",\"a\",2]"]),
+        // The wrong kind of disclosure for its place.
+        ("{\"_sd\":[\"${digest(element)}\"]}", [element.clone()]),
+        ("{\"x\":[{\"...\":\"${digest(claim)}\"}]}", [claim.clone()]),
+        // Reserved names.
+        ("{\"_sd\":[\"${digest("[\"s\",\"_sd\",[]]")}\"]}", ["[\"s\",\"_sd\",[]]"]),
+        ("{\"_sd\":[\"${digest("[\"s\",\"...\",\"x\"]")}\"]}", ["[\"s\",\"...\",\"x\"]"]),
+        ("{\"_sd\":[\"${digest("[\"s\",\"_sd_alg\",\"sha-256\"]")}\"]}", ["[\"s\",\"_sd_alg\",\"sha-256\"]"]),
+        ("{\"x\":{\"_sd_alg\":\"sha-256\"}}", []),
+        ("{\"...\":\"abc\"}", []),
+        ("{\"x\":{\"...\":\"abc\"}}", []),
+        // Digests of a wrong type.
+        ("{\"_sd\":\"abc\"}", []),
+        ("{\"_sd\":[1]}", []),
+        ("{\"x\":[{\"...\":1}]}", []),
+        ("{\"x\":[{\"...\":\"abc\",\"y\":1}]}", []),
+        // Hashes that are weak, unknown, or no name.
+        ("{\"_sd_alg\":\"sha-1\"}", []),
+        ("{\"_sd_alg\":\"sha-256-32\"}", []),
+        ("{\"_sd_alg\":\"md5\"}", []),
+        ("{\"_sd_alg\":256}", []),
+        // Disclosures that are none.
+        ("{\"_sd\":[\"${digest("[\"s\"]")}\"]}", ["[\"s\"]"]),
+        ("{\"_sd\":[\"${digest("[\"s\",\"a\",1,2]")}\"]}", ["[\"s\",\"a\",1,2]"]),
+        ("{\"_sd\":[\"${digest("[1,\"a\",1]")}\"]}", ["[1,\"a\",1]"]),
+        ("{\"_sd\":[\"${digest("[\"s\",1,1]")}\"]}", ["[\"s\",1,1]"]),
+        ("{\"_sd\":[\"${digest("{\"s\":1}")}\"]}", ["{\"s\":1}"]),
+        ("{\"_sd\":[\"${digest("[\"s\",\"a\",{\"b\":1,\"b\":2}]")}\"]}", ["[\"s\",\"a\",{\"b\":1,\"b\":2}]"]),
+        // A payload that is no object, or has a name twice.
+        ("[]", []),
+        ("{\"a\":1,\"a\":2}", []),
+    ]
+    for i in 0..cases.len() { if !is_refused(unsigned(cases[i].0, cases[i].1)) { std.test.fail_msg("case $i was accepted") } }
+
+    let good = unsigned("{\"_sd\":[\"${digest(claim)}\"]}", [claim.clone()])
+    let jwt = good.split("~")[0].clone()
+    for text in ["", "~", "~~", "a.b.c~", jwt.clone(), "$jwt~~", "$jwt~x~", "$good~", "${good}x", "${base64url("{\"alg\":\"none\"}")}.e30.~", "${base64url("{\"alg\":\"ES256\",\"crit\":[\"x\"]}")}.e30.AAAA~", "$jwt~${base64url(claim)}=~"] {
+        if !is_refused(text) { std.test.fail_msg("accepted: $text") }
+    }
+}
+
+priv fn repeated(text: str, count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() * count)
+    for _ in 0..count { out.push_str(text) }
+    out.into_str_lossy()
+}
+
+test "tokens that are too large or too deep are refused" {
+    assert is_refused("${unsigned("{}", [])}${repeated("WyJzIiwxXQ~", MAX_DISCLOSURES + 1)}")
+    assert is_refused(repeated("~", 100_000))
+    assert is_refused(repeated("a", MAX_TOKEN + 1))
+    assert is_refused(unsigned("{\"a\":${repeated("[", 40)}${repeated("]", 40)}}", []))
+    assert is_refused(unsigned("{\"a\":[${repeated("1,", 21_000)}1]}", []))
+    // Each disclosure is flat enough, but they are inside of each other.
+    let disclosures: Vec<str> = []
+    let below = "1"
+    for i in 0..40 {
+        let one = "[\"s$i\",\"a\",$below]"
+        below = "{\"b\":{\"_sd\":[\"${digest(one)}\"]}}"
+        disclosures.push(one)
+    }
+    assert is_refused(unsigned(below, disclosures))
+    // Every place of a claim repeats the names above it. 0.3 MB of token would become 30 MB, and 1 MB gigabytes.
+    let sizes: Vec<(u64, bool)> = [(10, false), (100, true)]
+    for (count, is_too_much) in sizes {
+        let elements: Vec<str> = ["[\"s$i\",$i]" for i in 0..count]
+        let digests: Vec<str> = ["{\"...\":\"${digest(one)}\"}" for one in elements]
+        assert is_refused(unsigned("{\"${repeated("n", 300_000)}\":[${std.text.join(digests, ",")}]}", elements)) == is_too_much
+    }
+}
+
+priv fn shown_by_holder(text: str, issuer: clot.Platelet, expected: Expected, moment: capsid.Moment) -> bool fails { Error } {
+    let own = SdJwt.parse(text)?
+    own.token.check_signature(issuer)?
+    let .Some(.Jwk { key, .. }) = read_holder(own.token.payload)? else { return false }
+    own.check_key_binding(key, expected, moment)?
+    true
+}
+
+test "an altered presentation is never accepted, and never a trap" {
+    provide { std.sys.Host } {
+        let file = vectors("rfc9901")?
+        let issuer = key_of(member(file, "issuer"))?
+        let text = text_at(genome.elements(member(file, "examples"))[1], ["sd_jwt"])
+        let expected = Expected { audience: "https://verifier.example.org", nonce: "1234567890" }
+        let moment = capsid.Moment { now_ms: 1_748_537_244_000 }
+        assert shown_by_holder(text, issuer, expected, moment)?
+        let bytes = std.bytes.of_str(text)
+        let i: u64 = 0
+        while i < bytes.len() {
+            let changed = bytes.clone()
+            changed[i] = if bytes[i] == 'A' { 'B' } else { 'A' }
+            if shown_by_holder(std.text.from_utf8(changed)?, issuer, expected, moment) ?? false { std.test.fail_msg("accepted with another character at $i") }
+            if shown_by_holder(text[0..i].clone(), issuer, expected, moment) ?? false { std.test.fail_msg("accepted when cut at $i") }
+            i += 41
+        }
+    }
+}
+
+priv struct Shown { sd_jwt: SdJwt, issuer: Signatory, holder: Signatory }
+
+/// A credential with two claims that can be held back, bound to a key.
+priv fn bound(tenant: plasma.Tenant) -> Shown needs { spleen.Keys, std.sys.Random } fails { Error, std.json.Bad } {
+    let issuer = signatory(tenant, .P256)?
+    let holder = signatory(tenant, .P256)?
+    let payload = json("{\"a\":1,\"b\":2,\"cnf\":{\"jwk\":${clot.Jwk { key: holder.public.clone() }.to_json()}}}")?
+    let text = issue(tenant, issuer, Draft { header: json("{}")?, payload, frame: .Some(json("{\"_sd\":[\"a\",\"b\"]}")?) })?
+    Shown { sd_jwt: SdJwt.parse(text)?, issuer, holder }
+}
+
+/// Whether the verifier `me` accepts this 5 minutes after `n` at most.
+priv fn check(own: Shown, text: str) -> bool {
+    let expected = Expected { audience: "me", nonce: "n", max_age_s: .Some(300) }
+    let made = try { SdJwt.parse(text)?.check_key_binding(own.holder.public, expected, at(CREDO_NOW))? }
+    made.is_ok()
+}
+
+test "key bindings that prove nothing are refused" {
+    provide { std.sys.Host, vial.Keys.Memory() } {
+        let tenant = plasma.Tenant.root()
+        let own = bound(tenant)?
+        let text = own.sd_jwt.without_key_binding()
+        let good = json("{\"iat\":1698151532,\"aud\":\"me\",\"nonce\":\"n\"}")?
+        assert check(own, bind_key(tenant, text, .Sha256, own.holder, good)?)
+        assert !check(own, text)
+        for payload in [
+            "{\"iat\":1698151532,\"aud\":\"you\",\"nonce\":\"n\"}", "{\"iat\":1698151532,\"aud\":\"me\",\"nonce\":\"m\"}",
+            "{\"iat\":1698151532,\"aud\":[\"me\"],\"nonce\":\"n\"}", "{\"iat\":1698151532,\"nonce\":\"n\"}", "{\"iat\":1698151532,\"aud\":\"me\"}",
+            "{\"aud\":\"me\",\"nonce\":\"n\"}", "{\"iat\":\"1698151532\",\"aud\":\"me\",\"nonce\":\"n\"}",
+            // Too old, from the future, and expired.
+            "{\"iat\":1698151132,\"aud\":\"me\",\"nonce\":\"n\"}", "{\"iat\":1698151632,\"aud\":\"me\",\"nonce\":\"n\"}",
+            "{\"iat\":1698151532,\"exp\":1698151500,\"aud\":\"me\",\"nonce\":\"n\"}",
+        ] { if check(own, bind_key(tenant, text, .Sha256, own.holder, json(payload)?)?) { std.test.fail_msg("accepted: $payload") } }
+        // Somebody else's key, the hash of another algorithm, and another type of token.
+        assert !check(own, bind_key(tenant, text, .Sha256, own.issuer, good)?)
+        assert !check(own, bind_key(tenant, text, .Sha384, own.holder, good)?)
+        let hashed = json("{\"iat\":1698151532,\"aud\":\"me\",\"nonce\":\"n\",\"sd_hash\":\"${digest_of(.Sha256, text)}\"}")?
+        assert check(own, "$text${sign_token(tenant, own.holder, json("{\"typ\":\"kb+jwt\"}")?, hashed)?}")
+        assert !check(own, "$text${sign_token(tenant, own.holder, json("{\"typ\":\"JWT\"}")?, hashed)?}")
+        // Holding back a claim that the holder has disclosed.
+        let whole = bind_key(tenant, text, .Sha256, own.holder, good)?
+        let less = whole.replace("${own.sd_jwt.disclosures[0].encoded}~", "")
+        assert less.len() < whole.len() && !check(own, less)
+        // A presentation can't be reduced or bound again, and nobody chooses the hash.
+        assert (try SdJwt.parse(whole)?.disclose(.All)).is_err()
+        assert (try bind_key(tenant, whole, .Sha256, own.holder, good)).is_err()
+        assert (try bind_key(tenant, text, .Sha256, own.holder, hashed)).is_err()
+    }
+}
+
+test "the algorithm in a header can't change what the key is for" {
+    provide { std.sys.Host, vial.Keys.Memory() } {
+        let tenant = plasma.Tenant.root()
+        let by = signatory(tenant, .P256)?
+        // The public key as the secret of an HMAC, in the forms that an attacker has.
+        for secret in [by.public.to_spki(), std.bytes.of_str(by.public.to_pem())] {
+            let factor = clot.Factor.new(secret)?
+            defer factor.wipe()
+            let forged = clot.JwsHeader { seal: .HS256 }.sign_shared("{\"a\":1}", factor)?
+            assert (try SdJwt.parse("$forged~")?.token.check_signature(by.public)).is_err()
+        }
+        let good = issue(tenant, by, Draft { header: json("{}")?, payload: json("{\"a\":1}")? })?
+        SdJwt.parse(good)?.token.check_signature(by.public)?
+        for name in ["ES384", "EdDSA", "RS256", "ES256K", "RS1"] {
+            let parts = good.split(".")
+            let other = "${base64url("{\"alg\":\"$name\"}")}.${parts[1]}.${parts[2]}"
+            let made = try { SdJwt.parse(other)?.token.check_signature(by.public)? }
+            if made.is_ok() { std.test.fail_msg("accepted: $name") }
+        }
+        // The caller can't name an algorithm that the key does not have, nor use a reserved name.
+        assert (try issue(tenant, by, Draft { header: json("{\"alg\":\"none\"}")?, payload: json("{}")? })).is_err()
+        for payload in ["{\"_sd\":[]}", "{\"a\":{\"...\":1}}", "{\"a\":[{\"_sd_alg\":1}]}", "[]"] { assert (try issue(tenant, by, Draft { header: json("{}")?, payload: json(payload)? })).is_err() }
+        for frame in ["[]", "{\"_sd\":1}", "{\"_sd_decoy\":-1}", "{\"_sd_decoy\":1000000}", "{\"a\":{\"_sd\":[\"b\"]}}"] {
+            assert (try issue(tenant, by, Draft { header: json("{}")?, payload: json("{\"a\":1}")?, frame: .Some(json(frame)?) })).is_err()
+        }
+        // A key that is not the one that the token would name.
+        let other = signatory(tenant, .P256)?
+        assert (try issue(tenant, Signatory { key: other.key, public: by.public, seal: .ES256 }, Draft { header: json("{}")?, payload: json("{}")? })).is_err()
+    }
+}

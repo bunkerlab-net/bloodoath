@@ -1,0 +1,155 @@
+/// The revocation of certificates, and that it is on without being asked for.
+namespace serum
+
+priv struct Family { root_key: Signatory, middle_key: Signatory, leaf_key: Signatory, root: clot.Certificate, middle: clot.Certificate, leaf: clot.Certificate }
+
+priv fn points(url: str) -> clot.Extension fails { clot.Error } { clot.Extension.crl_points([clot.CrlPoint { urls: [url.clone()] }], false)? }
+
+/// A chain of three, where each certificate below the root names a list.
+priv fn family(tenant: plasma.Tenant) -> Family needs { spleen.Keys, std.sys.Random } fails { Error, clot.Error, spleen.Fault } {
+    let (root_key, middle_key, leaf_key) = (signatory(tenant, .P256)?, signatory(tenant, .P256)?, signatory(tenant, .P256)?)
+    Family {
+        root: certify(tenant, "CN=Root", root_key.public, "CN=Root", root_key, (-10, 10), true, [])?,
+        middle: certify(tenant, "CN=Middle", middle_key.public, "CN=Root", root_key, (-9, 9), true, [points("http://crl.example/root")?])?,
+        leaf: certify(tenant, "CN=Leaf", leaf_key.public, "CN=Middle", middle_key, (-8, 8), false, [points("http://crl.example/middle")?])?,
+        root_key, middle_key, leaf_key,
+    }
+}
+
+priv fn list_of(tenant: plasma.Tenant, issuer: clot.Certificate, by: Signatory, revoked: Vec<clot.Certificate>, hours: i64) -> cannula.Reply
+    needs { spleen.Keys } fails { clot.Error, spleen.Fault, http.InvalidHeader }
+{
+    let now = CREDO_NOW / 1_000
+    let draft = clot.CrlDraft {
+        issuer: issuer.subject_der().to_vec(), this_update: now - 86_400, next_update: .Some(now + hours * 3_600),
+        entries: [clot.CrlEntry { serial: one.serial.clone(), revoked_at: now - 3_600, reason: .Some(.KeyCompromise) } for one in revoked], extensions: [clot.Extension.crl_number(1)],
+    }
+    let list = clot.Crl.build(draft, by.public, by.seal) { message => spleen.Keys.sign(tenant, by.key, by.seal, message)? }?
+    reply(200, "application/pkix-crl", list.to_der())?
+}
+
+/// Validates the chain with these answers. The number at the end says how many addresses were asked.
+priv fn outcome(f: Family, check: RevocationCheck, replies: Vec<cannula.Reply>) -> str needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    provide { cannula.Cannula.Canned(replies.clone()) } {
+        let made = try validate_chain([f.leaf.clone(), f.middle.clone()], [f.root.clone()], CREDO_NOW / 1_000, check)
+        let count = cannula.Recorded.calls().len()
+        match made { .Ok(line) => "valid ${line.len()} $count", .Err(e) => "$e $count" }
+    }
+}
+
+priv fn forget() needs { sql.Db } fails { sql.Error } {
+    for name in ["root", "middle"] { marrow.cache.remove(plasma.Tenant.root(), "serum.crl", "http://crl.example/$name")? }
+}
+
+priv fn chain_cases() needs { spleen.Keys, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, clot.Error, spleen.Fault, sql.Error, http.InvalidHeader } {
+    let tenant = plasma.Tenant.root()
+    let f = family(tenant)?
+    let clean = list_of(tenant, f.middle, f.middle_key, [], 24)?
+    let clean_root = list_of(tenant, f.root, f.root_key, [], 24)?
+    let by_default = RevocationCheck {}
+    let strict = RevocationCheck { mode: .Require }
+
+    // x509-revocation-default: 0.7.5 checks nothing here, although its documentation says SoftFail.
+    let revoked = list_of(tenant, f.middle, f.middle_key, [f.leaf.clone()], 24)?
+    assert outcome(f, by_default, [revoked.clone()]).contains("revoked at 2023-10-24T11:45:32.000Z")
+    forget()?
+    // The authority in the middle was revoked by the root.
+    let middle_revoked = list_of(tenant, f.root, f.root_key, [f.middle.clone()], 24)?
+    assert outcome(f, by_default, [clean.clone(), middle_revoked.clone()]).contains("revoked")
+    forget()?
+    assert outcome(f, RevocationCheck { checks_full_chain: false }, [clean.clone(), middle_revoked]) == "valid 3 1"
+    forget()?
+    assert outcome(f, RevocationCheck { mode: .Disabled }, []) == "valid 3 0"
+
+    // Unreachable lists are tolerated by default, and not with `Require`.
+    assert outcome(f, by_default, [.Fail(.Dropped), reply(503, "text/plain", "")?]) == "valid 3 2"
+    assert outcome(f, strict, [.Fail(.Dropped)]).contains("could not be checked")
+    // A wrong list is never tolerated: of another signer, expired, or none at all.
+    for bad in [list_of(tenant, f.middle, f.root_key, [], 24)?, list_of(tenant, f.root, f.middle_key, [], 24)?, list_of(tenant, f.middle, f.middle_key, [], -1)?, reply(200, "text/html", "<html>")?] {
+        assert outcome(f, by_default, [bad.clone()]).contains("could not be checked")
+    }
+
+    // Verified lists are kept. The second time nobody is asked.
+    assert outcome(f, strict, [clean.clone(), clean_root.clone()]) == "valid 3 2"
+    assert outcome(f, strict, []) == "valid 3 0"
+    // Another authority with the same address does not profit from it.
+    let g = family(tenant)?
+    assert outcome(g, strict, [.Fail(.Dropped)]).contains("could not be checked")
+    forget()?
+}
+
+priv fn reason_cases() needs { spleen.Keys, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, clot.Error, spleen.Fault, http.InvalidHeader } {
+    let tenant = plasma.Tenant.root()
+    let (root_key, leaf_key) = (signatory(tenant, .P256)?, signatory(tenant, .P256)?)
+    let root = certify(tenant, "CN=Root", root_key.public, "CN=Root", root_key, (-10, 10), true, [])?
+    let parted = clot.Extension.crl_points([
+        clot.CrlPoint { urls: ["http://crl.example/key", "http://mirror.example/key"], reasons: .Some([.KeyCompromise]) },
+        clot.CrlPoint { urls: ["http://crl.example/rest"], reasons: .Some([.Superseded, .CessationOfOperation]) },
+    ], false)?
+    let leaf = certify(tenant, "CN=Leaf", leaf_key.public, "CN=Root", root_key, (-8, 8), false, [parted])?
+    let clean = list_of(tenant, root, root_key, [], 24)?
+    let bad = list_of(tenant, root, root_key, [leaf.clone()], 24)?
+    let ask = RevocationCheck { cache_s: 0 }
+    assert standing_with(leaf, root, ask, [clean.clone(), clean.clone()])? is .Good
+    // The first address does not answer, and its mirror does.
+    assert standing_with(leaf, root, ask, [.Fail(.Dropped), clean.clone(), clean.clone()])? is .Good
+    assert standing_with(leaf, root, ask, [clean.clone(), bad.clone()])? is .Revoked { reason: .Some(.KeyCompromise), .. }
+    // One group is missing, and the other one revokes.
+    assert standing_with(leaf, root, ask, [.Fail(.Dropped), .Fail(.Dropped), bad])? is .Revoked { .. }
+    assert standing_with(leaf, root, ask, [.Fail(.Dropped), .Fail(.Dropped), clean.clone()])? is .Unknown { is_unreachable: true, .. }
+    assert standing_with(leaf, root, ask, [reply(200, "text/html", "x")?, .Fail(.Dropped), clean.clone()])? is .Unknown { is_unreachable: false, .. }
+    // Reasons that the application needs, and those that no list is about.
+    assert standing_with(leaf, root, RevocationCheck { cache_s: 0, required_reasons: .Some([.Superseded]) }, [clean.clone()])? is .Good
+    assert standing_with(leaf, root, RevocationCheck { cache_s: 0, required_reasons: .Some([.CaCompromise]) }, [])? is .Unknown { is_unreachable: false, .. }
+    // A list of another authority can't be checked. A certificate without lists says nothing.
+    let indirect = clot.Extension.crl_points([clot.CrlPoint { urls: ["http://crl.example/x"], crl_issuer: .Some("http://other.example") }], false)?
+    assert standing_with(certify(tenant, "CN=Leaf", leaf_key.public, "CN=Root", root_key, (-8, 8), false, [indirect])?, root, ask, [clean.clone()])? is .Unknown { is_unreachable: false, .. }
+    assert standing_with(certify(tenant, "CN=Leaf", leaf_key.public, "CN=Root", root_key, (-8, 8), false, [])?, root, ask, [])? is .Unlisted
+
+    provide { cannula.Cannula.Canned([clean.clone(), clean.clone(), clean]) } {
+        assert fetch_revocation_list("http://crl.example/x", .Some(root), CREDO_NOW / 1_000, ask)?.len() == 0
+        assert (try fetch_revocation_list("http://crl.example/x", .Some(leaf), CREDO_NOW / 1_000, ask)).is_err()
+        assert fetch_revocation_list("http://crl.example/x", .None, CREDO_NOW / 1_000, ask)?.len() == 0
+    }
+}
+
+priv fn standing_with(certificate: clot.Certificate, issuer: clot.Certificate, check: RevocationCheck, replies: Vec<cannula.Reply>) -> Standing
+    needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error }
+{ provide { cannula.Cannula.Canned(replies.clone()) } { standing(certificate, issuer, CREDO_NOW / 1_000, check)? } }
+
+test "a chain with a revoked certificate is refused by default, on both databases" {
+    provide { std.sys.Host } {
+        let file = vial.sqlite(schema())?
+        provide { sql.sqlite.Open(file, trusted: true), vial.Keys.Memory() } { chain_cases()? }
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool), vial.Keys.Memory() } {
+                let _ = marrow.migrate()?
+                chain_cases()?
+            }
+        }
+    }
+}
+
+test "lists for groups of reasons" {
+    provide { std.sys.Host } { let file = vial.sqlite(schema())?; provide { sql.sqlite.Open(file, trusted: true), vial.Keys.Memory() } { reason_cases()? } }
+}
+
+/// A credential whose issuer's certificate was revoked.
+priv fn credential_cases() needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { Error, clot.Error, spleen.Fault, sql.Error, http.InvalidHeader, std.json.Bad }
+{
+    let tenant = plasma.Tenant.root()
+    let f = family(tenant)?
+    let compact = sign(tenant, SignOptions { payload: json("{\"vct\":\"X\"}")?, issuer: .X5c { chain: [f.leaf.clone(), f.middle.clone()], key: f.leaf_key.key.clone(), iss: .None }, now_ms: CREDO_NOW })?.sd_jwt.without_key_binding()
+    let trusted: Option<Vec<TrustedIssuer>> = .Some([.X509(capsid.Trust { issuance: [f.root.clone()] })])
+    provide { cannula.Cannula.Canned([list_of(tenant, f.middle, f.middle_key, [f.leaf.clone()], 24)?]) } { provide { TypeMetadata.Https() } {
+        assert why_not(verify(tenant, compact, VerifyOptions { moment: at(CREDO_NOW), trusted: trusted.clone() })?).contains("revoked")
+        assert_valid(verify(tenant, compact, VerifyOptions { moment: at(CREDO_NOW), trusted, revocation: RevocationCheck { mode: .Disabled } })?)
+    } }
+}
+
+test "a credential of an issuer with a revoked certificate is refused" {
+    provide { std.sys.Host } { let file = vial.sqlite(schema())?; provide { sql.sqlite.Open(file, trusted: true), vial.Keys.Memory(), cannula.Cannula.Canned([]) } { provide { genome.Resolvers.Builtin(genome.Config {}) } { credential_cases()? } } }
+}
