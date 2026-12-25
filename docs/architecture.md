@@ -2,7 +2,10 @@
 
 Oath is a reimplementation of Credo 0.7.5 in Blood, as a library for other applications. This repository also has a demo, which is one of them. Names on the wire are Credo's. The blood names are for our own code.
 
-DIDComm v2 is the one part that 0.7.5 does not have. It follows Credo `v0.8.0-alpha-20261224071842` and [DIDComm Messaging v2.1](https://identity.foundation/didcomm-messaging/spec/v2.1/), next to v1. As in Credo, an application has to turn it on, and each connection keeps the version that it started with.
+Two things come from a later release, Credo `v0.8.0-alpha-20261224071842`:
+
+- DIDComm v2, next to v1. It also follows [DIDComm Messaging v2.1](https://identity.foundation/didcomm-messaging/spec/v2.1/). As in Credo, an application has to turn it on, and each connection keeps the version that it started with.
+- SD-JWT credentials and DCQL queries over DIDComm, on both versions. Credo calls these formats experimental.
 
 This page describes the target design. It does not report what works today.
 
