@@ -101,4 +101,5 @@ Blood's `std.crypto` and `tls` are pre-alpha and unaudited, and Oath adds more o
 
 ## Known problems of Blood 0.0.23
 
-None that needed a workaround so far.
+- Its TLS speaks version 1.3 only, so Oath can't reach a server that offers nothing newer than 1.2.
+- The system's resolver can't be interrupted, so a slow name server can hold a call beyond its time limit. Limit it in the system's settings, for example with `options timeout:2 attempts:1` in `resolv.conf`.
