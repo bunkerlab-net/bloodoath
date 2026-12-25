@@ -1,0 +1,24 @@
+namespace hemoglobin
+
+test "AMCL 0.2.0 generator pairing is byte identical" {
+    let g = pair(GENERATOR, TWIST)
+    let b = std.bytes.Bytes.new()
+    g.bytes(mut b)
+    assert b.len() == 512
+    let hash = std.crypto.sha256(b.view_of()[0..384])
+    let expected: [u8; 32] = [176, 38, 155, 240, 181, 156, 180, 142, 94, 178, 2, 232, 212, 170, 74, 126, 179, 55, 140, 120, 58, 164, 68, 138, 52, 14, 225, 23, 48, 62, 36, 12]
+    assert std.crypto.ct_eq(hash, expected)
+    assert pair2(GENERATOR.mul(scalar(7)), TWIST, GENERATOR.neg(), TWIST.mul(scalar(7))).eq(ID)
+}
+
+test "hash maps and scalar inverses stay in the AMCL groups" {
+    let e = scalar(19)
+    assert e.inv().mul(e).integer().eq(small(1))
+    let g = hash_g1(std.crypto.sha256("abc"))?
+    let h = hash_g2(std.crypto.sha256("xyz"))?
+    assert g.valid() && h.valid()
+    assert g.mul(Scalar { w: ORDER }).infinity()
+    assert h.mul(Scalar { w: ORDER }).infinity()
+    assert g.add(g).sub(g).eq(g)
+    assert h.add(h).sub(h).eq(h)
+}

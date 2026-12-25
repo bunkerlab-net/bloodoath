@@ -1,0 +1,139 @@
+namespace hemoglobin
+
+// Complete homogeneous addition for a = 0, with b = 2 on the base
+// curve and b = 1-u on the twist. Infinity is (0:1:0).
+priv const GENERATOR: G1 = G1 { x: F { w: [0x9100000000000085, 0xa7e7000000000089, 0x176e1e800000003a, 0x3f7bf8fc000000c] }, y: ONE, z: ONE }
+priv const TWIST: G2 = G2 {
+    x: F2 { a: F { w: [0xaf45aaaf63659e66, 0xbb92f0233d01bc7c, 0xef7ab941dcd46337, 0x173f71de61df5b55] }, b: F { w: [0x389bbb43d0d2f4e7, 0x413d1e26bc087b6a, 0x1fce93827a42e357, 0x10c76bd06630c4e9] } },
+    y: F2 { a: F { w: [0x25d0b13674482015, 0x5a0fcf130c7d1012, 0x9215e25e884b2cc7, 0x182c7a581c2d120d] }, b: F { w: [0xfbb0d5e1fcb5d7aa, 0x6ce6262aa3a25124, 0x1e0d27e0927f8598, 0x1598cffe781d1a20] } },
+    z: UNIT,
+}
+
+@derive(Copy)
+struct G1 { x: F = F {}, y: F = ONE, z: F = F {} }
+fn G1.infinity(a: G1) -> bool { a.z.eq(F {}) }
+fn G1.affine(a: G1) -> G1 {
+    if a.infinity() { return G1 {} }
+    let t = a.z.inv()
+    G1 { x: a.x.mul(t), y: a.y.mul(t), z: ONE }
+}
+fn G1.valid(a: G1) -> bool {
+    let b = fp(2)
+    !a.infinity() && a.y.sq().mul(a.z).eq(a.x.sq().mul(a.x).add(a.z.sq().mul(a.z).mul(b)))
+}
+fn G1.neg(a: G1) -> G1 { G1 { x: a.x, y: a.y.neg(), z: a.z } }
+fn G1.sub(a: G1, b: G1) -> G1 { a.add(b.neg()) }
+fn G1.eq(a: G1, b: G1) -> bool {
+    a.x.mul(b.z).eq(b.x.mul(a.z)) && a.y.mul(b.z).eq(b.y.mul(a.z))
+}
+fn G1.add(a: G1, b: G1) -> G1 {
+    let xx = a.x.mul(b.x)
+    let yy = a.y.mul(b.y)
+    let zz = a.z.mul(b.z)
+    let xy = a.x.add(a.y).mul(b.x.add(b.y)).sub(xx).sub(yy)
+    let yz = a.y.add(a.z).mul(b.y.add(b.z)).sub(yy).sub(zz)
+    let xz = a.x.add(a.z).mul(b.x.add(b.z)).sub(xx).sub(zz)
+    let curve = fp(2)
+    let triple = curve.double().add(curve)
+    let l = xx.double().add(xx)
+    let m = zz.mul(triple)
+    let n = xz.mul(triple)
+    G1 {
+        x: xy.mul(yy.sub(m)).sub(n.mul(yz)),
+        y: l.mul(n).add(yy.sub(m).mul(yy.add(m))),
+        z: yz.mul(yy.add(m)).add(l.mul(xy)),
+    }
+}
+fn G1.mul(a: G1, e: Scalar) -> G1 {
+    let r = G1 {}
+    for j: u64 in 0..256 {
+        let i = 255 - j
+        let bit = (e.w[i / 64] >> (i % 64)) & 1
+        r = r.add(r)
+        let s = r.add(a)
+        r = G1 { x: r.x.pick(s.x, bit), y: r.y.pick(s.y, bit), z: r.z.pick(s.z, bit) }
+    }
+    r
+}
+
+@derive(Copy)
+struct G2 { x: F2 = F2 {}, y: F2 = UNIT, z: F2 = F2 {} }
+fn G2.infinity(a: G2) -> bool { a.z.eq(F2 {}) }
+fn G2.affine(a: G2) -> G2 {
+    if a.infinity() { return G2 {} }
+    let t = a.z.inv()
+    G2 { x: a.x.mul(t), y: a.y.mul(t), z: UNIT }
+}
+fn G2.valid(a: G2) -> bool {
+    let b = F2 { a: ONE, b: ONE.neg() }
+    !a.infinity() && a.y.sq().mul(a.z).eq(a.x.sq().mul(a.x).add(a.z.sq().mul(a.z).mul(b)))
+}
+fn G2.neg(a: G2) -> G2 { G2 { x: a.x, y: a.y.neg(), z: a.z } }
+fn G2.sub(a: G2, b: G2) -> G2 { a.add(b.neg()) }
+fn G2.eq(a: G2, b: G2) -> bool {
+    a.x.mul(b.z).eq(b.x.mul(a.z)) && a.y.mul(b.z).eq(b.y.mul(a.z))
+}
+fn G2.add(a: G2, b: G2) -> G2 {
+    let xx = a.x.mul(b.x)
+    let yy = a.y.mul(b.y)
+    let zz = a.z.mul(b.z)
+    let xy = a.x.add(a.y).mul(b.x.add(b.y)).sub(xx).sub(yy)
+    let yz = a.y.add(a.z).mul(b.y.add(b.z)).sub(yy).sub(zz)
+    let xz = a.x.add(a.z).mul(b.x.add(b.z)).sub(xx).sub(zz)
+    let curve = F2 { a: ONE, b: ONE.neg() }
+    let triple = curve.double().add(curve)
+    let l = xx.double().add(xx)
+    let m = zz.mul(triple)
+    let n = xz.mul(triple)
+    G2 {
+        x: xy.mul(yy.sub(m)).sub(n.mul(yz)),
+        y: l.mul(n).add(yy.sub(m).mul(yy.add(m))),
+        z: yz.mul(yy.add(m)).add(l.mul(xy)),
+    }
+}
+fn G2.mul(a: G2, e: Scalar) -> G2 {
+    let r = G2 {}
+    for j: u64 in 0..256 {
+        let i = 255 - j
+        let bit = (e.w[i / 64] >> (i % 64)) & 1
+        r = r.add(r)
+        let s = r.add(a)
+        r = G2 { x: r.x.pick(s.x, bit), y: r.y.pick(s.y, bit), z: r.z.pick(s.z, bit) }
+    }
+    r
+}
+
+fn G2.frob(a: G2) -> G2 {
+    let f2 = FROB.sq()
+    G2 { x: a.x.conj().mul(f2), y: a.y.conj().mul(f2.mul(FROB)), z: a.z.conj() }
+}
+
+// AMCL PointG1::from_hash starts with a group-order reduction.
+priv fn hash_g1(digest: [u8]) -> G1 fails { Error } {
+    if digest.len > 32 { fail .Invalid }
+    let x = F { w: reduce_scalar(from_bytes(digest)).w }.mul(RR)
+    for _: u64 in 0..256 {
+        let rhs = x.sq().mul(x).add(fp(2))
+        let y = rhs.pow(SQRT_POWER)
+        if y.sq().eq(rhs) { return G1 { x, y, z: ONE } }
+        x = x.add(ONE)
+    }
+    fail .Invalid
+}
+
+priv fn hash_g2(digest: [u8]) -> G2 fails { Error } {
+    if digest.len != 32 { fail .Invalid }
+    let n = from_bytes(digest)
+    let v = F { w: [n.w[0], n.w[1], n.w[2], n.w[3]] }.mul(RR)
+    for _: u64 in 0..256 {
+        let x = F2 { a: ONE, b: v }
+        let rhs = x.sq().mul(x).add(F2 { a: ONE, b: ONE.neg() })
+        if rhs.sqrt() is .Some(y) {
+            let p = G2 { x, y, z: UNIT }
+            let t = p.mul(scalar(BN_X)).neg()
+            return p.frob().frob().frob().add(t).add(t.add(t).add(t).frob()).add(t.frob().frob())
+        }
+        v = v.add(ONE)
+    }
+    fail .Invalid
+}

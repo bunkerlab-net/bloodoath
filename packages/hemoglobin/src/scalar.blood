@@ -1,0 +1,63 @@
+namespace hemoglobin
+
+@derive(Copy)
+struct Scalar { w: [u64; 4] = [0; 4] }
+priv const Q_INV: u64 = 0xea3b13b13b13b13b
+priv const Q_RR: Scalar = Scalar { w: [0xdf8596b6f40aa7a1, 0xe0885092e2231ec3, 0xc300765b575d5a78, 0x24e8b3bc325f9035] }
+priv const Q_MINUS_TWO: Scalar = Scalar { w: [0xa10000000000000b, 0xff9f800000000010, 0xba344d8000000007, 0x2523648240000001] }
+
+priv fn scalar(x: u64) -> Scalar { Scalar { w: [x, 0, 0, 0] } }
+fn Scalar.wipe(mut x: Scalar) { std.mem.volatile_zero_slice(mut x.w) }
+fn Scalar.integer(x: Scalar) -> Int {
+    let v = Int {}
+    for i: u64 in 0..4 { v.w[i] = x.w[i] }
+    v
+}
+fn Scalar.add(x: Scalar, y: Scalar) -> Scalar {
+    let z = Scalar {}
+    let c = sum_words(mut z.w, x.w, y.w)
+    trim(mut z.w, ORDER, c)
+    z
+}
+fn Scalar.sub(x: Scalar, y: Scalar) -> Scalar {
+    let z = Scalar {}
+    let b = difference(mut z.w, x.w, y.w)
+    restore(mut z.w, ORDER, b, false)
+    z
+}
+fn Scalar.neg(x: Scalar) -> Scalar { scalar(0).sub(x) }
+fn Scalar.mul(x: Scalar, y: Scalar) -> Scalar {
+    let z = Scalar {}
+    let v = Scalar {}
+    let t: [u64; 5] = [0; 5]
+    mont(mut v.w, x.w, Q_RR.w, ORDER, Q_INV, mut t)
+    mont(mut z.w, v.w, y.w, ORDER, Q_INV, mut t)
+    v.wipe()
+    std.mem.volatile_zero_slice(mut t)
+    z
+}
+fn Scalar.pow(x: Scalar, e: Scalar) -> Scalar {
+    let r = scalar(1)
+    for j: u64 in 0..256 {
+        let i = 255 - j
+        let bit = (e.w[i / 64] >> (i % 64)) & 1
+        r = r.mul(r)
+        let s = r.mul(x)
+        for k: u64 in 0..4 { r.w[k] = std.crypto.ct_select_u64(bit, s.w[k], r.w[k]) }
+    }
+    r
+}
+fn Scalar.inv(x: Scalar) -> Scalar { x.pow(Q_MINUS_TWO) }
+priv fn reduce_scalar(x: Int) -> Scalar {
+    let r = scalar(0)
+    for j: u64 in 0..3200 {
+        let i = 3199 - j
+        r = r.add(r).add(scalar((x.w[i / 64] >> (i % 64)) & 1))
+    }
+    if x.neg { r.neg() } else { r }
+}
+priv fn random_scalar() -> Scalar needs { std.sys.Random } fails { Error } {
+    let x = below(Scalar { w: ORDER }.integer())?
+    defer x.wipe()
+    Scalar { w: [x.w[0], x.w[1], x.w[2], x.w[3]] }
+}

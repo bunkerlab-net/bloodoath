@@ -1,0 +1,88 @@
+namespace hemoglobin
+
+// u^2 = -1, v^2 = 1+u, w^3 = v. The order of these components is
+// also the order in AMCL's uncompressed pairing representation.
+priv const FROB: F2 = F2 { a: F { w: [0x2728380075e94f74, 0x144f87f9c79b1f6b, 0xd5910ffed2c92f70, 0x1830373ee92acf9f] }, b: F { w: [0x7fd7c7ff8a16b09f, 0x4cd178063864e0a8, 0xe4a33d812d36d098, 0xcf32d4356d53061] } }
+priv const HALF: F = F { w: [0xaffffffffffffc7, 0xdc9cffffffffffc5, 0xd163177fffffffe6, 0x1095d2793ffffffa] }
+
+@derive(Copy)
+struct F2 { a: F = F {}, b: F = F {} }
+priv const UNIT: F2 = F2 { a: ONE }
+
+fn F2.add(x: F2, y: F2) -> F2 { F2 { a: x.a.add(y.a), b: x.b.add(y.b) } }
+fn F2.sub(x: F2, y: F2) -> F2 { F2 { a: x.a.sub(y.a), b: x.b.sub(y.b) } }
+fn F2.neg(x: F2) -> F2 { F2 { a: x.a.neg(), b: x.b.neg() } }
+fn F2.conj(x: F2) -> F2 { F2 { a: x.a, b: x.b.neg() } }
+fn F2.xi(x: F2) -> F2 { F2 { a: x.a.sub(x.b), b: x.a.add(x.b) } }
+fn F2.double(x: F2) -> F2 { x.add(x) }
+fn F2.eq(x: F2, y: F2) -> bool { x.a.eq(y.a) && x.b.eq(y.b) }
+fn F2.pick(x: F2, y: F2, bit: u64) -> F2 { F2 { a: x.a.pick(y.a, bit), b: x.b.pick(y.b, bit) } }
+fn F2.scale(x: F2, y: F) -> F2 { F2 { a: x.a.mul(y), b: x.b.mul(y) } }
+fn F2.sq(x: F2) -> F2 { F2 { a: x.a.add(x.b).mul(x.a.sub(x.b)), b: x.a.mul(x.b).double() } }
+fn F2.mul(x: F2, y: F2) -> F2 {
+    let ac = x.a.mul(y.a)
+    let bd = x.b.mul(y.b)
+    F2 { a: ac.sub(bd), b: x.a.add(x.b).mul(y.a.add(y.b)).sub(ac).sub(bd) }
+}
+fn F2.inv(x: F2) -> F2 { x.conj().scale(x.a.sq().add(x.b.sq()).inv()) }
+fn F2.sqrt(x: F2) -> Option<F2> {
+    let s = x.a.sq().add(x.b.sq()).pow(SQRT_POWER)
+    for d in [s, s.neg()] {
+        let a = x.a.add(d).mul(HALF).pow(SQRT_POWER)
+        let z = F2 { a, b: x.b.mul(a.double().inv()) }
+        if z.sq().eq(x) { return .Some(z) }
+    }
+    .None
+}
+
+@derive(Copy)
+struct F4 { a: F2 = F2 {}, b: F2 = F2 {} }
+fn F4.add(x: F4, y: F4) -> F4 { F4 { a: x.a.add(y.a), b: x.b.add(y.b) } }
+fn F4.sub(x: F4, y: F4) -> F4 { F4 { a: x.a.sub(y.a), b: x.b.sub(y.b) } }
+fn F4.v(x: F4) -> F4 { F4 { a: x.b.xi(), b: x.a } }
+fn F4.conj(x: F4) -> F4 { F4 { a: x.a, b: x.b.neg() } }
+fn F4.eq(x: F4, y: F4) -> bool { x.a.eq(y.a) && x.b.eq(y.b) }
+fn F4.pick(x: F4, y: F4, bit: u64) -> F4 { F4 { a: x.a.pick(y.a, bit), b: x.b.pick(y.b, bit) } }
+fn F4.scale(x: F4, y: F2) -> F4 { F4 { a: x.a.mul(y), b: x.b.mul(y) } }
+fn F4.mul(x: F4, y: F4) -> F4 {
+    let ac = x.a.mul(y.a)
+    let bd = x.b.mul(y.b)
+    F4 { a: ac.add(bd.xi()), b: x.a.add(x.b).mul(y.a.add(y.b)).sub(ac).sub(bd) }
+}
+fn F4.inv(x: F4) -> F4 { x.conj().scale(x.a.sq().sub(x.b.sq().xi()).inv()) }
+fn F4.frob(x: F4) -> F4 { F4 { a: x.a.conj(), b: x.b.conj().mul(FROB.sq().mul(FROB)) } }
+
+@derive(Copy)
+struct GT { a: F4 = F4 {}, b: F4 = F4 {}, c: F4 = F4 {} }
+priv const ID: GT = GT { a: F4 { a: UNIT } }
+fn GT.eq(x: GT, y: GT) -> bool { x.a.eq(y.a) && x.b.eq(y.b) && x.c.eq(y.c) }
+fn GT.conj(x: GT) -> GT { GT { a: x.a.conj(), b: F4 { a: x.b.a.neg(), b: x.b.b }, c: x.c.conj() } }
+fn GT.frob(x: GT) -> GT { GT { a: x.a.frob(), b: x.b.frob().scale(FROB), c: x.c.frob().scale(FROB.sq()) } }
+fn GT.mul(x: GT, y: GT) -> GT {
+    let aa = x.a.mul(y.a)
+    let bb = x.b.mul(y.b)
+    let cc = x.c.mul(y.c)
+    let bc = x.b.add(x.c).mul(y.b.add(y.c)).sub(bb).sub(cc)
+    let ab = x.a.add(x.b).mul(y.a.add(y.b)).sub(aa).sub(bb)
+    let ac = x.a.add(x.c).mul(y.a.add(y.c)).sub(aa).sub(cc)
+    GT { a: aa.add(bc.v()), b: ab.add(cc.v()), c: ac.add(bb) }
+}
+fn GT.sq(x: GT) -> GT { x.mul(x) }
+fn GT.inv(x: GT) -> GT {
+    let a = x.a.mul(x.a).sub(x.b.mul(x.c).v())
+    let b = x.c.mul(x.c).v().sub(x.a.mul(x.b))
+    let c = x.b.mul(x.b).sub(x.a.mul(x.c))
+    let d = x.a.mul(a).add(x.b.mul(c).add(x.c.mul(b)).v()).inv()
+    GT { a: a.mul(d), b: b.mul(d), c: c.mul(d) }
+}
+fn GT.pow(x: GT, e: Scalar) -> GT {
+    let r = ID
+    for j: u64 in 0..256 {
+        let i = 255 - j
+        let bit = (e.w[i / 64] >> (i % 64)) & 1
+        r = r.sq()
+        let s = r.mul(x)
+        r = GT { a: r.a.pick(s.a, bit), b: r.b.pick(s.b, bit), c: r.c.pick(s.c, bit) }
+    }
+    r
+}

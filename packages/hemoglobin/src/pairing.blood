@@ -1,0 +1,73 @@
+namespace hemoglobin
+
+priv const BN_X: u64 = 0x4080000000000001
+
+// D-type twist. Evaluate the line at an affine base-curve point.
+priv fn tangent(t: G2, p: G1) -> GT {
+    let yz = t.y.mul(t.z).scale(p.y).double().neg()
+    let xx = t.x.sq().scale(p.x)
+    let bz = t.z.sq().mul(F2 { a: ONE, b: ONE.neg() })
+    let zz = bz.double().add(bz).sub(t.y.sq())
+    GT { a: F4 { a: yz, b: zz }, b: F4 { a: xx.double().add(xx) } }
+}
+
+priv fn chord(t: G2, q: G2, p: G1) -> GT {
+    let dx = t.x.sub(t.z.mul(q.x))
+    let dy = t.y.sub(t.z.mul(q.y))
+    GT { a: F4 { a: dx.scale(p.y), b: dy.mul(q.x).sub(dx.mul(q.y)) }, b: F4 { a: dy.scale(p.x).neg() } }
+}
+
+priv fn miller(base: G1, twist: G2) -> GT {
+    if base.infinity() || twist.infinity() { return ID }
+    let p = base.affine()
+    let q = twist.affine()
+    let t = q
+    let f = ID
+    // |6x+2| has leading bit 64. The negative x requires conjugation.
+    for j: u64 in 0..64 {
+        f = f.sq().mul(tangent(t, p))
+        t = t.add(t)
+        if (0x8300000000000004u64 >> (63 - j)) & 1 == 1 {
+            f = f.mul(chord(t, q, p))
+            t = t.add(q)
+        }
+    }
+    t = t.neg()
+    let k = q.frob()
+    f = f.conj().mul(chord(t, k, p))
+    t = t.add(k)
+    f.mul(chord(t, k.frob().neg(), p))
+}
+
+fn GT.by_x(g: GT) -> GT {
+    let r = g
+    for j: u64 in 0..62 {
+        r = r.sq()
+        if (BN_X >> (61 - j)) & 1 == 1 { r = r.mul(g) }
+    }
+    r
+}
+
+// AMCL's BN final-exponent chain. After the easy part, conjugation
+// in the cyclotomic subgroup is inversion.
+priv fn finish(f: GT) -> GT {
+    let a = f.conj().mul(f.inv())
+    let r = a.frob().frob().mul(a)
+    let p = r.frob()
+    let x0 = p.frob().mul(p).mul(r).frob()
+    let x1 = r.conj()
+    let x4 = r.by_x()
+    let x3 = x4.frob()
+    let x2 = x4.by_x()
+    let x5 = x2.conj()
+    let v = x2.by_x()
+    x2 = x2.frob()
+    x4 = x4.mul(x2.conj())
+    x2 = x2.frob()
+    v = v.mul(v.frob()).sq().mul(x4).mul(x5)
+    r = x3.mul(x5).mul(v).sq().mul(v.mul(x2)).sq()
+    r.mul(x0).mul(r.mul(x1).sq())
+}
+
+priv fn pair(a: G1, b: G2) -> GT { finish(miller(a, b)) }
+priv fn pair2(a: G1, b: G2, c: G1, d: G2) -> GT { finish(miller(a, b).mul(miller(c, d))) }
