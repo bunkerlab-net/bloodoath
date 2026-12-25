@@ -1,0 +1,368 @@
+/// `DeviceResponse` (ISO 18013-5, 8.3.2.1.2.2): what a holder shows, bound to one session by the device key.
+namespace capsid
+
+/// Elements that the device signed itself, still encoded.
+struct DeviceSpace { name: str, items: Vec<(str, Vec<u8>)> }
+
+/// How the device proves that it has the key.
+pub enum DeviceAuth { Signature(Sign1), Mac(Mac0) }
+
+pub struct Document {
+    /// Not signed by the issuer. [[DeviceResponse.verify]] compares it with [[Mdoc.doc_type]].
+    pub doc_type: str,
+    /// The elements that the holder shows, and the issuer's signature.
+    pub mdoc: Mdoc,
+    pub auth: DeviceAuth,
+    /// Codes for elements that the holder does not show: namespace, element and code.
+    pub errors: Vec<(str, str, i64)>,
+    device: Vec<DeviceSpace>,
+    /// `DeviceNameSpacesBytes` as they were received, because the device signs them.
+    priv device_bytes: Vec<u8>,
+    priv bytes: Vec<u8>,
+}
+
+/// What the device says by itself: namespace, element and value.
+pub fn Document.device_elements(d: Document) -> Vec<(str, str, std.json.Value)> {
+    let out: Vec<(str, str, std.json.Value)> = []
+    for space in d.device { for one in space.items { out.push((space.name.clone(), one.0.clone(), json_of(one.1))) } }
+    out
+}
+
+pub struct DeviceResponse {
+    pub version: str,
+    pub documents: Vec<Document>,
+    /// Types of documents that the holder does not show, each with a code.
+    pub document_errors: Vec<(str, i64)>,
+    /// 0 if all went well.
+    pub status: i64,
+    priv has_documents: bool,
+    priv bytes: Vec<u8>,
+}
+
+priv const RESPONSE: str = "DeviceResponse"
+
+priv fn read_device_spaces(data: [u8]) -> Vec<DeviceSpace> fails { Error } {
+    let out: Vec<DeviceSpace> = []
+    let count: u64 = 0
+    for space in read_map(data, RESPONSE)? {
+        let body = cut(data, space.value)
+        let items: Vec<(str, Vec<u8>)> = []
+        for one in read_map(body, RESPONSE)? { items.push((name_of(one, RESPONSE)?, std.slice.to_vec(cut(body, one.value)))) }
+        count += items.len()
+        if count > MAX_ELEMENTS { fail malformed(RESPONSE) }
+        out.push(DeviceSpace { name: name_of(space, RESPONSE)?, items })
+    }
+    out
+}
+
+/// The same from the values of a caller, in the order of the caller and without empty namespaces.
+fn device_spaces(given: [Elements]) -> Vec<DeviceSpace> fails { Error } {
+    let out: Vec<DeviceSpace> = []
+    for space in given {
+        let items: Vec<(str, Vec<u8>)> = []
+        for one in space.items { items.push((one.0.clone(), cbor.encode(one.1) catch { _ => fail refused("the value of an element can't be encoded") })) }
+        if !items.is_empty() { out.push(DeviceSpace { name: space.space.clone(), items }) }
+    }
+    out
+}
+
+priv fn Document.read(data: [u8]) -> Document fails { Error } {
+    let all = read_map(data, RESPONSE)?
+    let signed = cut(data, need(all, "deviceSigned", RESPONSE)?)
+    let own = read_map(signed, RESPONSE)?
+    let device_bytes = cut(signed, need(own, "nameSpaces", RESPONSE)?)
+    let auth = cut(signed, need(own, "deviceAuth", RESPONSE)?)
+    let proofs = read_map(auth, RESPONSE)?
+    // One or the other. With both, somebody could pass with the weaker one.
+    let proof = match (find(proofs, "deviceSignature"), find(proofs, "deviceMac")) {
+        (.Some(part), .None) => DeviceAuth.Signature(Sign1.read(cut(auth, part))?)
+        (.None, .Some(part)) => DeviceAuth.Mac(Mac0.read(cut(auth, part))?)
+        _ => fail malformed(RESPONSE)
+    }
+    let errors: Vec<(str, str, i64)> = []
+    if find(all, "errors") is .Some(part) {
+        let body = cut(data, part)
+        for space in read_map(body, RESPONSE)? {
+            let list = cut(body, space.value)
+            for one in read_map(list, RESPONSE)? { errors.push((name_of(space, RESPONSE)?, name_of(one, RESPONSE)?, read_i64(cut(list, one.value), RESPONSE)?)) }
+        }
+    }
+    Document {
+        doc_type: read_text(cut(data, need(all, "docType", RESPONSE)?), RESPONSE)?,
+        mdoc: Mdoc.read(cut(data, need(all, "issuerSigned", RESPONSE)?))?,
+        auth: proof, errors, device: read_device_spaces(read_embedded(device_bytes, RESPONSE)?)?,
+        device_bytes: std.slice.to_vec(device_bytes), bytes: std.slice.to_vec(data),
+    }
+}
+
+pub fn DeviceResponse.from_cbor(data: [u8]) -> DeviceResponse fails { Error } {
+    check_cbor(data, RESPONSE)?
+    let all = read_map(data, RESPONSE)?
+    let documents: Vec<Document> = []
+    let list = find(all, "documents")
+    if list is .Some(part) {
+        let body = cut(data, part)
+        let parts = read_array(body, RESPONSE)?
+        if parts.len() > MAX_DOCUMENTS { fail malformed(RESPONSE) }
+        for one in parts { documents.push(Document.read(cut(body, one))?) }
+    }
+    let document_errors: Vec<(str, i64)> = []
+    if find(all, "documentErrors") is .Some(part) {
+        let body = cut(data, part)
+        for item in read_array(body, RESPONSE)? {
+            let own = cut(body, item)
+            for one in read_map(own, RESPONSE)? { document_errors.push((name_of(one, RESPONSE)?, read_i64(cut(own, one.value), RESPONSE)?)) }
+        }
+    }
+    DeviceResponse {
+        version: read_text(cut(data, need(all, "version", RESPONSE)?), RESPONSE)?, documents, document_errors,
+        status: read_i64(cut(data, need(all, "status", RESPONSE)?), RESPONSE)?, has_documents: list.is_some(), bytes: std.slice.to_vec(data),
+    }
+}
+
+/// Reads the base64url that OpenID4VP transports.
+pub fn DeviceResponse.from_base64url(text: str) -> DeviceResponse fails { Error } { DeviceResponse.from_cbor(read_base64url(text, RESPONSE)?)? }
+
+pub fn DeviceResponse.to_cbor(r: DeviceResponse) -> [u8] { r.bytes }
+
+pub fn DeviceResponse.to_base64url(r: DeviceResponse) -> str { write_base64url(r.bytes) }
+
+/// A response from documents that are encoded already.
+priv fn wrap(documents: Vec<Vec<u8>>, version: str, status: i64) -> DeviceResponse fails { Error } {
+    let out = cbor.Encoder.new()
+    out.map(3)
+    out.text("version")
+    out.text(version)
+    out.text("status")
+    out.i64(status)
+    out.text("documents")
+    out.array(documents.len())
+    for one in documents { out.raw(one) }
+    DeviceResponse.from_cbor(out.view_of())?
+}
+
+/// One response for each document, for protocols that want them apart. The proofs of the device stay valid.
+/// Errors about documents that are not there are in none of them.
+pub fn DeviceResponse.split(r: DeviceResponse) -> Vec<DeviceResponse> fails { Error } {
+    if r.documents.is_empty() { fail refused("mdoc device response does not contain any mdocs") }
+    // A status that forbids documents must not disappear.
+    [wrap([own.bytes.clone()], r.version, r.status)? for own in r.documents]
+}
+
+/// One credential that a holder shows, and how.
+pub struct Showing {
+    pub mdoc: Mdoc,
+    /// Which part of the request it answers.
+    pub request: u64,
+    /// The elements to show, by namespace. `None` shows everything that the request asks for.
+    pub elements: Option<Vec<(str, Vec<str>)>> = .None,
+    /// Values that the device may sign itself. Only those that are asked for, chosen and authorized are used.
+    pub device: Vec<Elements> = [],
+    /// The private half of [[Mdoc.device_key]].
+    pub key: plasma.KeyRef,
+    /// With the reader's key, the device proves itself with a MAC and not with a signature. The key service must
+    /// then allow `key` to agree. Only a session nearby has such a key.
+    pub reader_key: Option<clot.Platelet> = .None,
+}
+
+/// What to show: the places of the issuer's elements, and the values that the device signs.
+priv struct Choice { picks: Vec<(u64, Vec<u64>)>, device: Vec<DeviceSpace> }
+
+priv fn choose(s: Showing, request: DocRequest) -> Choice fails { Error } {
+    if s.elements is .Some(chosen) {
+        for space in chosen { for name in space.1 { if !request.wants(space.0, name) { fail refused("the element '$name' in namespace '${space.0}' is chosen, but nobody asked for it") } } }
+    }
+    let pairing = pair_up(request, s.request, s.mdoc, device_spaces(s.device)?, .None)
+    let is_chosen: Vec<bool> = []
+    for claim in pairing.claims {
+        is_chosen.push(if s.elements is .Some(chosen) { chosen.any({ own => own.0 == claim.space && own.1.any({ one => one == claim.name }) }) } else { true })
+    }
+    let out = Choice { picks: [], device: [] }
+    let used: std.BTreeSet<u64> = std.BTreeSet.new()
+    for i in 0..pairing.claims.len() {
+        if !is_chosen[i] { continue }
+        let claim = pairing.claims[i]
+        let .Some(at) = pairing.places[i] else { fail refused(if claim.finding is .Missing { reason, .. } { reason } else { "an element is missing" }) }
+        // One age can answer two requests. Then leaving out only one of them would leave out nothing.
+        for j in 0..pairing.claims.len() {
+            if !is_chosen[j] && pairing.places[j] == .Some(at) { fail refused("the element '${claim.name}' is answered with '${pairing.all[at].name}', which also answers '${pairing.claims[j].name}'. Choose both or neither") }
+        }
+        if used.contains(at) { continue }
+        let _ = used.insert(at)
+        let own = pairing.all[at]
+        if own.item is .Some(place) {
+            let known = out.picks.find_index({ one => one.0 == place.0 })
+            if known is .Some(k) { out.picks[k].1.push(place.1) } else { out.picks.push((place.0, [place.1])) }
+        } else {
+            let known = out.device.find_index({ one => one.name == claim.space })
+            let pair = (own.name.clone(), own.value.clone())
+            if known is .Some(k) { out.device[k].items.push(pair) } else { out.device.push(DeviceSpace { name: claim.space.clone(), items: [pair] }) }
+        }
+    }
+    for space in request.spaces {
+        let ages: u64 = 0
+        for own in out.picks {
+            let from = s.mdoc.spaces[own.0]
+            if from.name == space.space { for at in own.1 { if age_of(from.items[at].name).is_some() { ages += 1 } } }
+        }
+        for own in out.device { if own.name == space.space { for one in own.items { if age_of(one.0).is_some() { ages += 1 } } } }
+        if ages > 2 { fail refused("at most two age_over_NN elements may be shown in a namespace, because together they tell the birthday") }
+    }
+    out
+}
+
+priv fn prove(tenant: plasma.Tenant, s: Showing, message: [u8], transcript: SessionTranscript) -> DeviceAuth needs { spleen.Keys } fails { Error } {
+    let .Some(reader) = s.reader_key else { return .Signature(Sign1.sign(tenant, s.key, s.mdoc.device_key()?, message, true, [])?) }
+    let z = spleen.Keys.agree(tenant, s.key, reader) catch { e => fail Error.Key(e) }
+    defer z.wipe()
+    let key = transcript.mac_key(z.expose_bytes())?
+    defer key.wipe()
+    .Mac(Mac0.make(key, .HS256, message, true)?)
+}
+
+priv fn show(tenant: plasma.Tenant, s: Showing, request: DocRequest, transcript: SessionTranscript) -> Vec<u8> needs { spleen.Keys } fails { Error } {
+    let doc_type = s.mdoc.object.doc_type
+    if doc_type != request.doc_type { fail refused("the credential has the type '$doc_type', but the request is for '${request.doc_type}'") }
+    let choice = choose(s, request)?
+    let own = cbor.Encoder.new()
+    own.map(choice.device.len())
+    for space in choice.device {
+        own.text(space.name)
+        own.map(space.items.len())
+        for one in space.items { own.text(one.0); own.raw(one.1) }
+    }
+    let device_bytes = embed(own.view_of())
+    let proof = prove(tenant, s, transcript.device_bytes(doc_type, device_bytes), transcript)?
+    let out = cbor.Encoder.new()
+    out.map(3)
+    out.text("docType")
+    out.text(doc_type)
+    out.text("issuerSigned")
+    out.raw(Mdoc.assemble(s.mdoc.spaces, choice.picks, s.mdoc.auth))
+    out.text("deviceSigned")
+    out.map(2)
+    out.text("nameSpaces")
+    out.raw(device_bytes)
+    out.text("deviceAuth")
+    out.map(1)
+    match proof {
+        .Signature(made) => { out.text("deviceSignature"); out.raw(made.to_cbor()) }
+        .Mac(made) => { out.text("deviceMac"); out.raw(made.to_cbor()) }
+    }
+    out.finish()
+}
+
+/// Answers a request with credentials (`DeviceResponse.createWithDeviceRequest`). Only elements that the request
+/// asks for are shown, and of those only the chosen ones. It fails if a chosen element can't be shown.
+pub fn DeviceResponse.answer(tenant: plasma.Tenant, request: DeviceRequest, transcript: SessionTranscript, showings: [Showing]) -> DeviceResponse
+    needs { spleen.Keys } fails { Error }
+{
+    if showings.len == 0 { fail refused("an answer needs a document") }
+    let documents: Vec<Vec<u8>> = []
+    for one in showings {
+        let .Some(part) = request.requests.get_view(one.request) else { fail refused("the request has no such part") }
+        documents.push(show(tenant, one, part, transcript)?)
+    }
+    wrap(documents, "1.0", 0)?
+}
+
+/// Shows the chosen elements of one credential, for DCQL and Presentation Exchange, where the caller found them
+/// with the query. `device` are values that the device signs itself.
+pub fn DeviceResponse.present(tenant: plasma.Tenant, mdoc: Mdoc, key: plasma.KeyRef, chosen: [(str, Vec<str>)], device: [Elements], transcript: SessionTranscript) -> DeviceResponse
+    needs { spleen.Keys } fails { Error }
+{
+    let spaces = [Wanted { space: own.0.clone(), items: [(name.clone(), false) for name in own.1] } for own in chosen]
+    let request = DeviceRequest.new([DocRequest.new(mdoc.object.doc_type, spaces)?])
+    DeviceResponse.answer(tenant, request, transcript, [Showing { mdoc: mdoc.clone(), request: 0, device: device.to_vec(), key: key.clone() }])?
+}
+
+/// Whether the holder of the device key made this document for this session. `mac_key` is empty if there is none.
+priv fn check_device(own: Document, transcript: SessionTranscript, mac_key: [u8], mut report: Report) {
+    let banned: Vec<str> = []
+    for space in own.device { for one in space.items { if !own.mdoc.object.authorizations.allows(space.name, one.0) { banned.push("'${one.0}' in namespace '${space.name}'") } } }
+    report.note(.DeviceAuth, "Device signed elements must be authorized by the key authorizations in the mobile security object", if banned.is_empty() { .None } else { .Some("The device key is not authorized to authenticate ${std.text.join(banned, ", ")}") })
+    report.test(.DeviceAuth, "Device Auth must contain either a deviceSignature or deviceMac element, but not both", true)
+    let message = transcript.device_bytes(own.doc_type, own.device_bytes)
+    match own.auth {
+        .Signature(proof) => {
+            let key = try own.mdoc.device_key()
+            let fault: Option<str> = match key {
+                .Ok(public) => if proof.is_signed(public, .Some(message)) { .None } else { .Some("Unable to verify deviceAuth signature (ECDSA/EdDSA): it was made with another key, or for another session") }
+                .Err(_) => .Some("Unable to verify deviceAuth signature (ECDSA/EdDSA): the device key is malformed or of an unknown kind")
+            }
+            report.note(.DeviceAuth, "Device signature must be valid", fault)
+        }
+        .Mac(proof) => {
+            report.test(.DeviceAuth, "Device MAC must use alg 5 (HMAC 256/256)", proof.algorithm() == .Some(.HS256))
+            report.test(.DeviceAuth, "Ephemeral private key must be present when using MAC authentication", mac_key.len > 0)
+            let is_good = false
+            let made = try clot.Factor.new(mac_key)
+            if move made is .Ok(key) {
+                is_good = proof.algorithm() == .Some(.HS256) && proof.is_made_with(key, .Some(message))
+                key.wipe()
+            }
+            report.test(.DeviceAuth, "Device MAC must be valid", is_good)
+        }
+    }
+}
+
+/// Adds every check of a response. `trusts` and `mac_keys` have an entry for each document.
+fn DeviceResponse.examine(r: DeviceResponse, transcript: SessionTranscript, trusts: [Vec<Trust>], moment: Moment, mac_keys: [Vec<u8>], mut report: Report, status: |StatusQuery| -> StatusAnswer fails E) fails E {
+    report.test(.DocumentFormat, "Device Response must include at least one document.", !r.documents.is_empty())
+    check_version(mut report, "Device Response", r.version)
+    report.test(.DocumentFormat, "Device Response must not include documents or at least one document.", !r.has_documents || !r.documents.is_empty())
+    let count = r.documents.len()
+    report.note(.DocumentFormat, "Device Response must not include documents when the status is not 0.", if r.status == 0 || count == 0 { .None } else { .Some("Device Response has status ${r.status} but returned $count document(s)") })
+    for i in 0..count {
+        let own = r.documents[i]
+        report.document = .Some(i)
+        let mac_key: [u8] = if i < mac_keys.len { mac_keys[i] } else { "" }
+        check_device(own, transcript, mac_key, mut report)
+        let trust: [Trust] = if i < trusts.len { trusts[i] } else { [] }
+        let _ = own.mdoc.examine(trust, moment, mut report, status)?
+        let signed = own.mdoc.object.doc_type
+        report.note(.IssuerAuth, "The docType of the document must match the docType of the mobile security object.", if own.doc_type == signed { .None } else { .Some("Document has docType '${own.doc_type}', but the mobile security object has docType '$signed'") })
+    }
+    report.document = .None
+}
+
+/// Checks every document of a response: that the holder of the device key made it for this session, and all
+/// that [[Mdoc.verify]] checks. The report has every check, and [[Report.is_valid]] the result.
+///
+/// A document that proves itself with a MAC is refused. [[DeviceResponse.verify_nearby]] takes those too.
+///
+/// This does not compare the response with what was asked for. [[DeviceRequest.match_response]] and DCQL do.
+pub fn DeviceResponse.verify(r: DeviceResponse, transcript: SessionTranscript, trust: [Trust], moment: Moment, status: |StatusQuery| -> StatusAnswer fails E) -> Report fails E {
+    let report = Report {}
+    r.examine(transcript, [trust.to_vec() for _ in r.documents], moment, [], mut report, status)?
+    report
+}
+
+/// The same for a reader with a key for this session, `reader_key`, whose public half is in the transcript. Fails
+/// if the key service can't use that key.
+pub fn DeviceResponse.verify_nearby(r: DeviceResponse, tenant: plasma.Tenant, reader_key: plasma.KeyRef, transcript: SessionTranscript, trust: [Trust], moment: Moment, status: |StatusQuery| -> StatusAnswer fails E) -> Report
+    needs { spleen.Keys } fails { Error, E }
+{
+    let report = Report {}
+    let keys: Vec<Vec<u8>> = []
+    defer wipe_all(mut keys)
+    for own in r.documents { keys.push(derive_mac_key(tenant, reader_key, own, transcript)?) }
+    r.examine(transcript, [trust.to_vec() for _ in r.documents], moment, keys, mut report, status)?
+    report
+}
+
+priv fn wipe_all(mut keys: Vec<Vec<u8>>) { for key in mut keys { std.crypto.Wipe.wipe_in_place(mut key) } }
+
+/// The key of a MAC, or nothing for a document that has a signature or a key that can't agree with the reader's.
+priv fn derive_mac_key(tenant: plasma.Tenant, reader_key: plasma.KeyRef, own: Document, transcript: SessionTranscript) -> Vec<u8> needs { spleen.Keys } fails { Error } {
+    if own.auth is .Signature(_) { return [] }
+    let .Ok(public) = try own.mdoc.device_key() else { return [] }
+    let z = spleen.Keys.agree(tenant, reader_key, public) catch {
+        spleen.Fault.Unsupported { .. } => return []
+        e => fail Error.Key(e)
+    }
+    defer z.wipe()
+    let key = transcript.mac_key(z.expose_bytes())?
+    defer key.wipe()
+    std.slice.to_vec(key.expose())
+}

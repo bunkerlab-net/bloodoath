@@ -1,0 +1,82 @@
+/// What a verifier checked, and how each check ended.
+namespace capsid
+
+@derive(Copy, Eq, Show)
+pub enum Outcome {
+    Passed,
+    Failed,
+    /// Something that the verifier should know, and that is no reason to refuse.
+    Warning,
+}
+
+/// Which part a check is about, by the names of the library behind Credo.
+@derive(Copy, Eq, Show)
+pub enum Category {
+    DocumentFormat,
+    DeviceAuth,
+    IssuerAuth,
+    DataIntegrity,
+    ReaderAuth,
+    /// The session of the Digital Credentials API. The library has no checks for it.
+    Session,
+}
+
+pub fn Category.name(c: Category) -> str {
+    match c {
+        .DocumentFormat => "DOCUMENT_FORMAT", .DeviceAuth => "DEVICE_AUTH", .IssuerAuth => "ISSUER_AUTH", .DataIntegrity => "DATA_INTEGRITY",
+        .ReaderAuth => "READER_AUTH", .Session => "SESSION",
+    }
+}
+
+@derive(Eq, Show)
+pub struct Check {
+    pub outcome: Outcome,
+    pub category: Category,
+    /// What must be so. The texts are those of the library, also `Issuer auth signature is invalid`, which it
+    /// says of a check that passed too.
+    pub name: str,
+    /// Why it is not so.
+    pub reason: Option<str>,
+    /// The place of the document or of the request that it is about.
+    pub document: Option<u64>,
+}
+
+/// Every check in the order in which it was made. Nothing is left out: if a check can't be made, it failed.
+@derive(Eq, Show)
+pub struct Report {
+    pub checks: Vec<Check> = [],
+    /// What new checks are about.
+    document: Option<u64> = .None,
+}
+
+/// Whether every check passed, or only warned. A report without checks is not valid.
+pub fn Report.is_valid(r: Report) -> bool { !r.checks.is_empty() && !r.checks.any({ own => own.outcome is .Failed }) }
+
+/// Why the first check that failed did, which is the only thing that Credo tells its caller.
+pub fn Report.fault(r: Report) -> Option<str> {
+    for own in r.checks { if own.outcome is .Failed { return .Some(own.reason.clone() ?? own.name.clone()) } }
+    .None
+}
+
+/// The check with this name, for the first document that has it.
+pub fn Report.find(r: Report, name: str) -> Option<view Check> {
+    for own in r.checks { if own.name == name { return .Some(own) } }
+    .None
+}
+
+/// Adds a check, which failed if there is a fault.
+fn Report.note(mut r: Report, category: Category, name: str, fault: Option<str>) {
+    r.checks.push(Check { outcome: if fault.is_some() { .Failed } else { .Passed }, category, name: name.clone(), reason: fault.clone(), document: r.document })
+}
+
+/// Adds a check that failed without more to say.
+fn Report.test(mut r: Report, category: Category, name: str, is_good: bool) {
+    r.checks.push(Check { outcome: if is_good { .Passed } else { .Failed }, category, name: name.clone(), reason: .None, document: r.document })
+}
+
+fn Report.warn(mut r: Report, category: Category, name: str, reason: Option<str>) {
+    r.checks.push(Check { outcome: if reason.is_some() { .Warning } else { .Passed }, category, name: name.clone(), reason: reason.clone(), document: r.document })
+}
+
+/// A text for why a chain of certificates fails.
+fn chain_fault(e: clot.Error) -> str { if e is .BadKey { why } { why.clone() } else { "the certificates can't be checked" } }

@@ -1,0 +1,65 @@
+namespace capsid
+
+/// The key in the examples of OpenID4VP 1.0, B.2.6.
+priv fn example_key() -> clot.Platelet fails { clot.Error } {
+    clot.Jwk.from_json("{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"DxiH5Q4Yx3UrukE2lWCErq8N8bqC9CHLLrAwLz5BmE0\",\"y\":\"XtLM4-3h5o3HUH0MHVJV0kyq0iBlrBwlh8qEDMZ4-Pc\",\"use\":\"enc\",\"alg\":\"ECDH-ES\",\"kid\":\"1\"}")?.key
+}
+
+test "the examples of OpenID4VP 1.0, B.2.6.1 and B.2.6.2" {
+    let nonce = "exc7gBkxjx1rdc9udRrveKvSsJIq80avlXeLHhGwqtA"
+    let redirect = SessionTranscript.openid4vp("x509_san_dns:example.com", "https://example.com/response", nonce, .Some(example_key()?))
+    assert std.enc.hex_str(redirect.to_cbor()) == "83f6f682714f70656e494434565048616e646f7665725820048bc053c00442af9b8eed494cefdd9d95240d254b046b11b68013722aad38ac"
+    let browser = SessionTranscript.dc_api("https://example.com", nonce, .Some(example_key()?))
+    assert std.enc.hex_str(browser.to_cbor()) == "83f6f682764f70656e4944345650444341504948616e646f7665725820fbece366f4212f9762c74cfdbf83b8c69e371d5d68cea09cb4c48ca6daab761a"
+}
+
+test "the transcript of the library's tests for ISO 18013-7 annex C" {
+    let info = "gmVkY2FwaaJlbm9uY2VQAAECAwQFBgcICQoLDA0OD3JyZWNpcGllbnRQdWJsaWNLZXmkAQIgASFYIA"
+    let made = SessionTranscript.iso_dc_api(info, "https://verifier.example.com")
+    assert std.enc.hex_str(made.to_cbor()) == "83f6f6826564636170695820b1d05b3cc73cfcc4ad210f14dc039258ba01a46832e929c0b336845c59f56c92"
+    assert made != SessionTranscript.iso_dc_api(info, "https://other.example.com")
+}
+
+test "every transcript is the one that the library makes" {
+    provide { std.sys.Host } {
+        let all = vectors("owf")?
+        let private = clot.Thrombin.from_jwk(jwk_p256(text_at(all, ["readerKey", "d"]), text_at(all, ["readerKey", "x"]), text_at(all, ["readerKey", "y"])))?
+        let key = private.public().to_owned()
+        private.wipe()
+        let (client, uri, nonce, origin) = ("x509_san_dns:example.com", "https://example.com/response", "n-0S6", "https://example.com")
+        let made = [
+            ("openid4vp", SessionTranscript.openid4vp(client, uri, nonce, .Some(key.clone()))),
+            ("openid4vp_plain", SessionTranscript.openid4vp(client, uri, nonce, .None)),
+            ("openid4vp_draft18", SessionTranscript.openid4vp_draft18(client, uri, nonce, "wallet-nonce")),
+            ("dc_api", SessionTranscript.dc_api(origin, nonce, .Some(key.clone()))),
+            ("dc_api_plain", SessionTranscript.dc_api(origin, nonce, .None)),
+            ("dc_api_draft24", SessionTranscript.dc_api_draft24(origin, "web-origin:$origin", nonce)),
+            ("qr", SessionTranscript.qr(unhex(text_at(all, ["engagement"]))?, cose_key(key)?)?),
+        ]
+        for one in made { assert "${one.0} ${std.enc.hex_str(one.1.to_cbor())}" == "${one.0} ${text_at(all, ["transcripts", one.0.clone()])}" }
+    }
+}
+
+test "the handover over NFC keeps the bytes of annex D" {
+    provide { std.sys.Host } {
+        let whole = SessionTranscript.from_cbor(unhex(text_at(vectors("annex_d")?, ["SESSION_TRANSCRIPT_BYTES"]))?)?
+        let parts = read_array(whole.to_cbor(), TRANSCRIPT)?
+        let engagement = read_embedded(cut(whole.to_cbor(), parts[0]), TRANSCRIPT)?
+        let reader = read_embedded(cut(whole.to_cbor(), parts[1]), TRANSCRIPT)?
+        let handover = cut(whole.to_cbor(), parts[2])
+        let messages = read_array(handover, TRANSCRIPT)?
+        let request = cut(handover, messages[1])
+        let made = SessionTranscript.nfc(engagement, reader, read_bytes(cut(handover, messages[0]), TRANSCRIPT)?, if kind_of(request) == .Some(.Null) { .None } else { .Some(read_bytes(request, TRANSCRIPT)?) })?
+        assert made == whole
+        assert made.to_embedded() == unhex(text_at(vectors("annex_d")?, ["SESSION_TRANSCRIPT_BYTES"]))?
+        // The device's answer to a website has the hash as the handover (ISO 18013-7, A.8).
+        let website = SessionTranscript.website(engagement, reader, [0xa0u8])?
+        let last = read_array(website.to_cbor(), TRANSCRIPT)?[2]
+        assert read_bytes(cut(website.to_cbor(), last), TRANSCRIPT)?.len() == 32 && website != whole
+    }
+}
+
+test "what is no transcript is refused" {
+    for text in ["", "80", "82f6f6", "84f6f6f6f6", "83f600f6", "83f6f6", "83f6f6f600", "d81843010203", "a0"] { assert (try SessionTranscript.from_cbor(unhex(text)?)).is_err() }
+    assert (try SessionTranscript.qr("", "")).is_err()
+}

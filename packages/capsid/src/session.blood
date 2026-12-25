@@ -1,0 +1,300 @@
+/// The verifier's side of `org-iso-mdoc`. A session is a record, because another replica may get the answer.
+/// Names in JSON are Credo's.
+namespace capsid
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SessionState { RequestCreated, ResponseVerified, Error }
+
+pub fn SessionState.name(s: SessionState) -> str { match s { .RequestCreated => "RequestCreated", .ResponseVerified => "ResponseVerified", .Error => "Error" } }
+
+/// An element that was asked for, with what the verifier demands of it.
+@derive(std.Json, Eq, Show)
+pub struct RequestedElement {
+    pub intentToRetain: bool,
+    @std.Json(omit_empty: true) pub optional: Option<bool> = .None,
+    /// `issuerSigned`, `deviceSigned` or `any`.
+    @std.Json(omit_empty: true) pub source: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct RequestedDocument { pub docType: str, pub nameSpaces: std.Map<str, std.Map<str, RequestedElement>> }
+
+@derive(std.Json)
+pub struct RequestDefinition {
+    pub docRequests: Vec<RequestedDocument>,
+    @std.Json(omit_empty: true) pub treatAmbiguousMultipleDocRequestsAsAlternatives: Option<bool> = .None,
+}
+
+/// What both sides need for the same transcript.
+@derive(std.Json, Eq, Show)
+pub struct StoredTranscript {
+    pub type: str,
+    pub encryptionInfoBase64Url: str,
+    pub nonce: str,
+    /// Set when an answer was verified.
+    @std.Json(omit_empty: true) pub origin: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct MdocVerificationSessionRecord {
+    pub state: SessionState,
+    @std.Json(omit_empty: true) pub errorMessage: Option<str> = .None,
+    pub deviceRequestBase64Url: str,
+    pub deviceRequestDefinition: RequestDefinition,
+    pub sessionTranscript: StoredTranscript,
+    /// The text form of the reference to the key that the answer is encrypted to.
+    pub sessionKeyId: str,
+    pub expiresAt: str,
+}
+
+impl marrow.record.Kept for MdocVerificationSessionRecord {
+    fn kind() -> str { "MdocVerificationSessionRecord" }
+    fn tags(x: Self) -> Vec<(str, str)> {
+        [("state", x.state.name()), ("sessionTranscriptType", x.sessionTranscript.type.clone()), ("nonce", x.sessionTranscript.nonce.clone())]
+    }
+    fn uniques(_x: Self) -> Vec<(str, str)> { [] }
+}
+
+/// The topic of the event for each change of a session. Its body is a [[StateChanged]] as JSON.
+pub const SESSION_CHANGED: str = "Mdoc.VerificationSessionStateChanged"
+
+@derive(std.Json)
+pub struct StateChanged { pub verificationSession: MdocVerificationSessionRecord, pub previousState: Option<SessionState> }
+
+/// A reader that signs its requests. `key` belongs to the first certificate.
+pub struct Reader {
+    pub key: plasma.KeyRef,
+    pub chain: Vec<clot.Certificate>,
+    /// The signature is good for this origin only.
+    pub origin: str,
+}
+
+/// What a verifier asks for.
+pub struct SessionDraft {
+    /// Types of documents, each with its elements.
+    pub documents: Vec<(str, Vec<Wanted>)>,
+    /// Exceptions to the rule that an answer must have every element, signed by the issuer. The wallet does not
+    /// see them.
+    pub demands: Vec<Demands> = [],
+    /// Whether one of the documents is enough. The wallet does not see this either.
+    pub are_alternatives: bool = false,
+    pub reader: Option<Reader> = .None,
+    pub expires_in_s: i64 = 300,
+}
+
+priv fn define(draft: SessionDraft) -> RequestDefinition fails { Error } {
+    let documents: Vec<RequestedDocument> = []
+    let used: u64 = 0
+    for number in 0..draft.documents.len() {
+        let own = draft.documents[number]
+        let spaces: std.Map<str, std.Map<str, RequestedElement>> = std.Map.new()
+        for space in own.1 {
+            let items: std.Map<str, RequestedElement> = std.Map.new()
+            for one in space.items {
+                let element = RequestedElement { intentToRetain: one.1 }
+                for demands in draft.demands {
+                    if demands.request != number { continue }
+                    for demand in demands.items {
+                        if demand.0 != space.space || demand.1 != one.0 { continue }
+                        used += 1
+                        element.optional = .Some(demand.2.is_optional)
+                        element.source = .Some(demand.2.source.name())
+                    }
+                }
+                items.insert(one.0.clone(), element)
+            }
+            spaces.insert(space.space.clone(), move items)
+        }
+        documents.push(RequestedDocument { docType: own.0.clone(), nameSpaces: move spaces })
+    }
+    let count: u64 = 0
+    for one in draft.demands { count += one.items.len() }
+    if used != count { fail refused("there is a demand for an element that is not in the request, or there are two for one element") }
+    RequestDefinition { docRequests: move documents, treatAmbiguousMultipleDocRequestsAsAlternatives: if draft.are_alternatives { .Some(true) } else { .None } }
+}
+
+fn RequestDefinition.demands(d: RequestDefinition) -> Vec<Demands> {
+    let out: Vec<Demands> = []
+    for number in 0..d.docRequests.len() {
+        let items: Vec<(str, str, Demand)> = []
+        for space in d.docRequests[number].nameSpaces.entries() {
+            for one in space.1.entries() {
+                let source = Allowed.from_name(one.1.source ?? "") ?? Allowed.IssuerSigned
+                items.push((space.0.clone(), one.0.clone(), Demand { is_optional: one.1.optional ?? false, source }))
+            }
+        }
+        out.push(Demands { request: number, items })
+    }
+    out
+}
+
+/// Makes a request, and the session that waits for its answer (`MdocDcApiService.createVerificationSession`). The
+/// answer is encrypted to a key of its own.
+pub fn create_dc_api_session(tenant: plasma.Tenant, draft: SessionDraft) -> (marrow.record.Record<MdocVerificationSessionRecord>, DcApiRequest)
+    needs { sql.Db, spleen.Keys, std.sys.Random } fails { Error }
+{
+    if draft.documents.is_empty() { fail refused("a request needs a document") }
+    if draft.expires_in_s <= 0 || draft.expires_in_s > 86_400 * 366 { fail refused("a session must end within a year") }
+    if draft.reader is .Some(own) { check_origin(own.origin)? }
+    let definition = define(draft)?
+    let requests = [DocRequest.new(own.0, own.1)? for own in draft.documents]
+    let (key, public) = spleen.Keys.create(tenant, .None, .P256, .Agree) catch { e => fail Error.Key(e) }
+    let made = try begin(tenant, draft, move definition, move requests, key, public ?? fail Error.Key(.NotFound))
+    match move made {
+        .Ok(own) => own
+        .Err(e) => {
+            // Nobody would ever delete it. If this fails too, the first failure is the one to report.
+            let _ = try spleen.Keys.delete(tenant, key)
+            fail e
+        }
+    }
+}
+
+priv fn begin(tenant: plasma.Tenant, draft: SessionDraft, move definition: RequestDefinition, move requests: Vec<DocRequest>, key: plasma.KeyRef, public: clot.Platelet) -> (marrow.record.Record<MdocVerificationSessionRecord>, DcApiRequest)
+    needs { sql.Db, spleen.Keys, std.sys.Random } fails { Error }
+{
+    let nonce = random_bytes(NONCE_LEN)?
+    let info = write_encryption_info(nonce, public)?
+    if draft.reader is .Some(own) {
+        let transcript = SessionTranscript.iso_dc_api(info, own.origin)
+        requests = [DocRequest.sign(tenant, one.clone(), transcript, own.key, own.chain)? for one in requests]
+    }
+    let request = write_base64url(DeviceRequest.new(move requests).to_cbor())
+    let now = marrow.database_time() catch { e => fail Error.Database(e) }
+    let record = MdocVerificationSessionRecord {
+        state: .RequestCreated, deviceRequestBase64Url: request.clone(), deviceRequestDefinition: move definition,
+        sessionTranscript: StoredTranscript { type: "isoMdocDcApi", encryptionInfoBase64Url: info.clone(), nonce: write_base64url(nonce) },
+        sessionKeyId: key.text(), expiresAt: time_text(now + draft.expires_in_s * 1_000, true),
+    }
+    let id = plasma.new_id() catch { std.os.Errno { .. } => fail Error.Crypto(.NoEntropy) };
+    (store_new(tenant, id, record)?, DcApiRequest { deviceRequest: request, encryptionInfo: info })
+}
+
+priv fn announce(tenant: plasma.Tenant, own: marrow.record.Record<MdocVerificationSessionRecord>, previous: Option<SessionState>) needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    marrow.event.emit(tenant, SESSION_CHANGED, own.id, std.json.encode(StateChanged { verificationSession: own.body.clone(), previousState: previous }))?
+}
+
+/// The record and its event are one transaction.
+priv fn store_new(tenant: plasma.Tenant, id: str, record: MdocVerificationSessionRecord) -> marrow.record.Record<MdocVerificationSessionRecord> needs { sql.Db, std.sys.Random } fails { Error } {
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> marrow.record.Record<MdocVerificationSessionRecord> {
+            provide { sql.InTx(tx.id()) } {
+                let own = marrow.record.create(tenant, id, record.clone())?
+                announce(tenant, own, .None)?
+                own
+            }
+        })?
+    } catch {
+        std.os.Errno { .. } => fail Error.Crypto(.NoEntropy)
+        e => fail Error.Database(e)
+    }
+}
+
+/// Stores the result, unless somebody else got one first. That is what makes an answer good for one time only.
+priv fn finish(tenant: plasma.Tenant, record: marrow.record.Record<MdocVerificationSessionRecord>) -> marrow.record.Record<MdocVerificationSessionRecord> needs { sql.Db, std.sys.Random } fails { Error } {
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> marrow.record.Record<MdocVerificationSessionRecord> {
+            provide { sql.InTx(tx.id()) } {
+                let own = record.clone()
+                marrow.record.save(tenant, mut own)?
+                announce(tenant, own, .Some(.RequestCreated))?
+                own
+            }
+        })?
+    } catch {
+        marrow.Conflict { .. } => fail Error.WrongState { state: "changed by another request" }
+        std.os.Errno { .. } => fail Error.Crypto(.NoEntropy)
+        e => fail Error.Database(e)
+    }
+}
+
+/// The result of an answer.
+pub struct Verdict {
+    /// The session as it is now stored: `ResponseVerified`, or `Error` with the reason.
+    pub session: marrow.record.Record<MdocVerificationSessionRecord>,
+    /// Every check, also those that failed.
+    pub report: Report,
+    /// The documents, only if every check passed.
+    pub response: Option<DeviceResponse>,
+    /// How the documents fit the request. `None` if the answer could not be read.
+    pub matched: Option<Match>,
+}
+
+priv fn waiting(tenant: plasma.Tenant, id: str) -> marrow.record.Record<MdocVerificationSessionRecord> needs { sql.Db } fails { Error } {
+    let found = marrow.record.find<MdocVerificationSessionRecord>(tenant, id) catch { e => fail Error.Database(e) }
+    let .Some(own) = found else { fail Error.NotFound { what: "MdocVerificationSessionRecord" } }
+    if own.body.state != .RequestCreated { fail Error.WrongState { state: own.body.state.name() } }
+    if own.body.sessionTranscript.type != "isoMdocDcApi" { fail Error.Unsupported { what: "a session of this type" } }
+    own
+}
+
+/// Decrypts an answer. `None` if it can't be, and then the report says why.
+priv fn receive(tenant: plasma.Tenant, own: marrow.record.Record<MdocVerificationSessionRecord>, response: DcApiResponse, transcript: SessionTranscript, mut report: Report) -> Option<DeviceResponse>
+    needs { sql.Db, spleen.Keys } fails { Error }
+{
+    let now = marrow.database_time() catch { e => fail Error.Database(e) }
+    let end = parse_time(own.body.expiresAt) ?? fail malformed("MdocVerificationSessionRecord")
+    let is_late = end < now
+    report.note(.Session, "The session must not have expired", if is_late { .Some("The mdoc DC API verification session has expired at ${own.body.expiresAt}") } else { .None })
+    if is_late { return .None }
+
+    let form = "The response must be an EncryptedResponse"
+    let .Ok(parts) = try read_encrypted(response.response) else { report.test(.Session, form, false); return .None }
+    report.test(.Session, form, true)
+
+    let key = plasma.KeyRef.parse(own.body.sessionKeyId) ?? fail malformed("MdocVerificationSessionRecord")
+    let public = read_encryption_info(own.body.sessionTranscript.encryptionInfoBase64Url)?
+    let plain = open_answer(tenant, key, public, transcript, parts.0, parts.1)?
+    report.note(.Session, "The response must be encrypted for this session and origin", if plain.is_some() { .None } else { .Some("Unable to decrypt the response: it was made for another session, key or origin, or it was changed") })
+    let .Some(bytes) = plain else { return .None }
+
+    let what = "The decrypted response must be a DeviceResponse"
+    let made = try DeviceResponse.from_cbor(bytes)
+    report.test(.Session, what, made.is_ok())
+    move made.ok()
+}
+
+/// Checks the answer to a request (`MdocDcApiService.verifyResponse`): that it was encrypted for this session and
+/// origin, all that [[DeviceResponse.verify]] checks, and that it has what was asked for.
+///
+/// `origin` is where the website called the browser, as the application knows it. `trust` gives the authorities
+/// for the issuer of each document. An answer that fails ends the session too. If this function itself fails, for
+/// example because the key service does not answer, the session still waits.
+pub fn verify_dc_api_response(tenant: plasma.Tenant, id: str, response: DcApiResponse, origin: str, moment: Moment, trust: |Signer| -> Vec<Trust> fails E, status: |StatusQuery| -> StatusAnswer fails E) -> Verdict
+    needs { sql.Db, spleen.Keys, std.sys.Random } fails { Error, E }
+{
+    let own = waiting(tenant, id)?
+    check_origin(origin)?
+    let transcript = SessionTranscript.iso_dc_api(own.body.sessionTranscript.encryptionInfoBase64Url, origin)
+    let report = Report {}
+    let answer = receive(tenant, own, response, transcript, mut report)?
+    let matched: Option<Match> = .None
+    if answer is .Some(got) {
+        let trusts: Vec<Vec<Trust>> = []
+        for one in got.documents { trusts.push(if (try one.mdoc.chain()) is .Ok(chain) && !chain.is_empty() { trust(Signer { chain, doc_type: one.mdoc.doc_type(), role: .Issuer })? } else { [] }) }
+        got.examine(transcript, trusts, moment, [], mut report, status)?
+        let definition = own.body.deviceRequestDefinition
+        let request = DeviceRequest.from_cbor(read_base64url(own.body.deviceRequestBase64Url, "DeviceRequest")?)?
+        let found = request.match_response(got, definition.demands(), definition.treatAmbiguousMultipleDocRequestsAsAlternatives ?? false)
+        found.note(mut report)
+        matched = .Some(move found)
+    }
+    let is_valid = report.is_valid()
+    if is_valid {
+        own.body.state = .ResponseVerified
+        own.body.sessionTranscript.origin = .Some(origin.clone())
+    } else {
+        own.body.state = .Error
+        own.body.errorMessage = report.fault()
+    }
+    Verdict { session: finish(tenant, own)?, report, response: if is_valid { move answer } else { .None }, matched }
+}
+
+/// Deletes a session, and its key unless `keeps_key`. Returns whether there was one.
+pub fn delete_dc_api_session(tenant: plasma.Tenant, id: str, keeps_key: bool) -> bool needs { sql.Db, spleen.Keys } fails { Error } {
+    let found = marrow.record.find<MdocVerificationSessionRecord>(tenant, id) catch { e => fail Error.Database(e) }
+    let .Some(own) = found else { return false }
+    // The key goes first. After a failure the record is still there to try again.
+    if !keeps_key && plasma.KeyRef.parse(own.body.sessionKeyId) is .Some(key) { let _ = spleen.Keys.delete(tenant, key) catch { e => fail Error.Key(e) } }
+    marrow.record.delete<MdocVerificationSessionRecord>(tenant, id) catch { e => fail Error.Database(e) }
+}

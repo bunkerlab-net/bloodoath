@@ -1,0 +1,338 @@
+/// Issuing, showing and checking, and that each kind of fraud fails the check that is meant for it.
+namespace capsid
+
+priv const SPACE: str = "org.iso.18013.5.1"
+
+priv fn licence() -> Vec<Elements> {
+    [elements(SPACE, [("family_name", "Mustermann"), ("given_name", "Erika"), ("issuing_country", "DE"), ("issuing_jurisdiction", "Hessen")]), elements("org.example", [("nickname", "Rika")])]
+}
+
+priv fn session() -> SessionTranscript { SessionTranscript.openid4vp("x509_san_dns:example.com", "https://example.com/response", "nonce", .None) }
+
+priv fn chosen() -> Vec<(str, Vec<str>)> { [(SPACE.clone(), ["family_name", "issuing_country", "issuing_jurisdiction"])] }
+
+priv fn noon() -> Moment { Moment { now_ms: NOON } }
+
+/// `data` with the first `from` replaced. Both have the same length, so that the CBOR stays well-formed.
+priv fn replaced(data: [u8], from: [u8], to: [u8]) -> Vec<u8> fails { std.Malformed } {
+    let at = std.bytes.find(data, 0, data.len, from)
+    if at >= data.len || from.len != to.len { fail std.Malformed { at: 0 } }
+    let out = std.slice.to_vec(data[..at])
+    out.push_bytes(to)
+    out.push_bytes(data[at + from.len..])
+    out
+}
+
+priv const NAME_DIGEST: str = "The calculated digest for org.iso.18013.5.1/family_name attribute must match the digest in the issuerAuth element"
+priv const SIGNATURE: str = "Issuer auth signature is invalid"
+priv const TRUSTED: str = "The issuance chain must lead to a trusted certificate"
+priv const NOW: str = "The MSO must be valid at the time of verification"
+
+test "an issued credential is valid and shows only what the holder chose" {
+    provide { std.sys.Host, vial.Keys.Memory() } {
+        let s = scene()?
+        let mdoc = s.issue(licence())?
+        assert_valid(mdoc.verify(s.trust(), noon(), no_status))
+        assert mdoc.doc_type() == "org.iso.18013.5.1.mDL" && mdoc.algorithm()? == .ES256 && mdoc.device_key()?.equals(s.device_public)
+        assert mdoc.object.validity == Validity { signed: NOON - DAY, from: NOON - DAY, until: NOON + 30 * DAY }
+        let again = Mdoc.from_base64url(mdoc.to_base64url())?
+        assert std.bytes.eq(again.to_cbor(), mdoc.to_cbor())
+
+        let response = DeviceResponse.present(s.tenant, mdoc, s.device, chosen(), [], session())?
+        assert_valid(DeviceResponse.from_base64url(response.to_base64url())?.verify(session(), s.trust(), noon(), no_status))
+        let shown = response.documents[0].mdoc
+        assert std.json.encode(shown.describe()?.claims) == "{\"org.iso.18013.5.1\":{\"family_name\":\"Mustermann\",\"issuing_country\":\"DE\",\"issuing_jurisdiction\":\"Hessen\"}}"
+        // Neither names nor values of the others are in it, only their digests.
+        for hidden in ["given_name", "Erika", "nickname", "Rika"] { assert std.bytes.find(response.to_cbor(), 0, response.to_cbor().len, hidden) == response.to_cbor().len }
+        assert (try DeviceResponse.present(s.tenant, mdoc, s.device, [(SPACE.clone(), ["portrait"])], [], session())).is_err()
+    }
+}
+
+test "salts and numbers of elements are random" {
+    provide { std.sys.Host, vial.Keys.Memory() } {
+        let s = scene()?
+        let a = s.issue(licence())?
+        let b = s.issue(licence())?
+        assert !std.bytes.eq(a.spaces[0].items[0].to_cbor(), b.spaces[0].items[0].to_cbor())
+        for item in a.spaces[0].items {
+            assert item.digest_id < 0x8000_0000
+            let inner = read_embedded(item.to_cbor(), ITEM)?
+            assert read_bytes(cut(inner, need(read_map(inner, ITEM)?, "random", ITEM)?), ITEM)?.len() == 32
+        }
+    }
+}
+
+test "the presentation is good for one session and one key" {
+    provide { std.sys.Host, vial.Keys.Memory() } {
+        let s = scene()?
+        let mdoc = s.issue(licence())?
+        let response = DeviceResponse.present(s.tenant, mdoc, s.device, chosen(), [], session())?
+        for other in [
+            SessionTranscript.openid4vp("x509_san_dns:example.com", "https://example.com/response", "another nonce", .None),
+            SessionTranscript.openid4vp("x509_san_dns:evil.example", "https://example.com/response", "nonce", .None),
+            SessionTranscript.openid4vp("x509_san_dns:example.com", "https://evil.example/response", "nonce", .None),
+            SessionTranscript.openid4vp("x509_san_dns:example.com", "https://example.com/response", "nonce", .Some(s.device_public.clone())),
+        ] { assert failed(response.verify(other, s.trust(), noon(), no_status)) == ["Device signature must be valid"] }
+
+        // The same document for the key of somebody else, with the signature of the first.
+        let (_, stranger) = spleen.Keys.create(s.tenant, .None, .P256, .Sign)?
+        let draft = s.draft(licence())
+        draft.device_key = stranger ?? s.device_public.clone()
+        let theirs = Mdoc.issue(s.tenant, draft, s.issuer, [s.leaf.clone()], NOON)?
+        let body = response.documents[0].bytes.clone()
+        let out = cbor.Encoder.new()
+        out.map(3)
+        out.text("docType")
+        out.text(theirs.doc_type())
+        out.text("issuerSigned")
+        out.raw(theirs.to_cbor())
+        out.text("deviceSigned")
+        out.raw(cut(body, need(read_map(body, RESPONSE)?, "deviceSigned", RESPONSE)?))
+        assert failed(wrap([out.finish()], "1.0", 0)?.verify(session(), s.trust(), noon(), no_status)) == ["Device signature must be valid"]
+        // Nobody can sign with a key that is not the document's.
+        assert (try DeviceResponse.present(s.tenant, theirs, s.device, chosen(), [], session())).is_err()
+    }
+}
+
+test "a changed element, digest or type is refused" {
+    provide { std.sys.Host, vial.Keys.Memory() } {
+        let s = scene()?
+        let mdoc = s.issue(licence())?
+        let response = DeviceResponse.present(s.tenant, mdoc, s.device, chosen(), [], session())?
+        let element = DeviceResponse.from_cbor(replaced(response.to_cbor(), "Mustermann", "Musterfrau")?)?
+        assert failed(element.verify(session(), s.trust(), noon(), no_status)) == [NAME_DIGEST.clone()]
+
+        let digest = Digest.Sha256.of(mdoc.spaces[0].items[0].to_cbor())
+        let other = digest.clone()
+        other[5] ^= 1
+        let changed = DeviceResponse.from_cbor(replaced(response.to_cbor(), digest, other)?)?
+        assert failed(changed.verify(session(), s.trust(), noon(), no_status)) == [SIGNATURE.clone(), NAME_DIGEST.clone()]
+
+        // The type outside of the security object comes first.
+        let typed = DeviceResponse.from_cbor(replaced(response.to_cbor(), "org.iso.18013.5.1.mDL", "org.iso.18013.5.1.xDL")?)?
+        assert failed(typed.verify(session(), s.trust(), noon(), no_status)) == ["Device signature must be valid", "The docType of the document must match the docType of the mobile security object."]
+    }
+}
+
+test "time is checked with the clock of the caller" {
+    provide { std.sys.Host, vial.Keys.Memory() } {
+        let s = scene()?
+        let mdoc = s.issue(licence())?
+        assert failed(mdoc.verify(s.trust(), Moment { now_ms: NOON + 31 * DAY }, no_status)) == [NOW.clone()]
+        assert failed(mdoc.verify(s.trust(), Moment { now_ms: NOON - 2 * DAY }, no_status)) == [NOW.clone()]
+        // Clocks may differ by 30 seconds, or by what the caller says.
+        let end = NOON + 30 * DAY
+        assert mdoc.verify(s.trust(), Moment { now_ms: end + 30_000 }, no_status).is_valid()
+        assert failed(mdoc.verify(s.trust(), Moment { now_ms: end + 30_001 }, no_status)) == [NOW.clone()]
+        assert failed(mdoc.verify(s.trust(), Moment { now_ms: end + 1, skew_s: 0 }, no_status)) == [NOW.clone()]
+        // The certificate ends after 1000 days.
+        assert failed(mdoc.verify(s.trust(), Moment { now_ms: NOON + 1_001 * DAY }, no_status)) == [CHAIN_CHECK.clone(), NOW.clone(), TRUSTED.clone()]
+        let draft = s.draft(licence())
+        draft.signed = .Some(NOON - 200 * DAY)
+        let early = Mdoc.issue(s.tenant, draft, s.issuer, [s.leaf.clone()], NOON)?
+        assert failed(early.verify(s.trust(), noon(), no_status)) == ["The MSO signed date must be within the validity period of the certificate"]
+    }
+}
+
+test "the certificate must be trusted and must fit the document" {
+    provide { std.sys.Host, vial.Keys.Memory() } {
+        let s = scene()?
+        let other = scene()?
+        let mdoc = s.issue(licence())?
+        assert failed(mdoc.verify(other.trust(), noon(), no_status)) == [CHAIN_CHECK.clone(), TRUSTED.clone()]
+        assert failed(mdoc.verify([], noon(), no_status)) == [CHAIN_CHECK.clone(), TRUSTED.clone()]
+        assert failed(mdoc.verify([Trust { issuance: [] }], noon(), no_status)) == [CHAIN_CHECK.clone(), TRUSTED.clone()]
+        // The signer's own certificate can be the trusted one.
+        assert_valid(mdoc.verify([Trust { issuance: [s.leaf.clone()] }], noon(), no_status))
+        // Somebody else's certificate over the same document.
+        assert (try Mdoc.issue(s.tenant, s.draft(licence()), s.issuer, [other.leaf.clone()], NOON)).is_err()
+
+        let abroad = s.issue([elements(SPACE, [("issuing_country", "FR"), ("issuing_jurisdiction", "Bayern")])])?
+        assert failed(abroad.verify(s.trust(), noon(), no_status)) == [
+            "The 'issuing_country' if present must match the 'countryName' in the subject field within the DS certificate",
+            "The 'issuing_jurisdiction' if present must match the 'stateOrProvinceName' in the subject field within the DS certificate",
+        ]
+
+        // `throws error when mdoc is invalid (missing C= in cert)` in Credo's `mdocServer.test.ts`.
+        let (key, public) = spleen.Keys.create(s.tenant, .None, .P256, .Sign)?
+        let own = public ?? s.device_public.clone()
+        let nameless = certify(s.tenant, "CN=Nobody", own, "CN=Nobody", key, own, (NOON - DAY * 10) / 1_000, (NOON + DAY * 10) / 1_000, false)?
+        let stray = Mdoc.issue(s.tenant, s.draft([elements("a", [("b", "c")])]), key, [nameless.clone()], NOON)?
+        assert failed(stray.verify([Trust { issuance: [nameless.clone()] }], noon(), no_status)) == ["Country name (C) must be present in the issuer certificate's subject distinguished name"]
+        // A certificate that signs certificates signs no documents.
+        let authority = certify(s.tenant, "C=DE,CN=Root", own, "C=DE,CN=Root", key, own, (NOON - DAY * 10) / 1_000, (NOON + DAY * 10) / 1_000, true)?
+        let wrong = Mdoc.issue(s.tenant, s.draft([elements("a", [("b", "c")])]), key, [authority.clone()], NOON)?
+        assert failed(wrong.verify([Trust { issuance: [authority.clone()] }], noon(), no_status)) == ["The issuer certificate must allow its key to sign"]
+    }
+}
+
+/// The checks that fail if the caller's list gives this answer for the entry 7.
+priv fn asked(mdoc: Mdoc, answer: StatusAnswer, trust: [Trust]) -> Vec<str> {
+    failed(mdoc.verify(trust, noon(), |q: StatusQuery| -> StatusAnswer { if q.list == .Some(StatusListEntry { uri: "https://example.com/list", index: 7 }) { answer.clone() } else { .Bad { why: "another entry" } } }))
+}
+
+test "the status goes to the caller, and who signed the list matters" {
+    provide { std.sys.Host, vial.Keys.Memory() } {
+        let s = scene()?
+        let other = scene()?
+        let draft = s.draft(licence())
+        draft.status = .Some(Status { list: .Some(StatusListEntry { uri: "https://example.com/list", index: 7 }) })
+        let mdoc = Mdoc.issue(s.tenant, draft, s.issuer, [s.leaf.clone()], NOON)?
+        let line: Vec<clot.Certificate> = [s.leaf.clone(), s.root.clone()]
+        assert asked(mdoc, .Good { chain: line.clone() }, s.trust()).is_empty()
+        assert asked(mdoc, .Bad { why: "revoked" }, s.trust()) == [STATUS_CHECK.clone()]
+        // Another signer below the same root, or below another one, only if the caller names its authority.
+        assert asked(mdoc, .Good { chain: [other.leaf.clone(), s.root.clone()] }, s.trust()) == [STATUS_CHECK.clone()]
+        assert asked(mdoc, .Good { chain: [other.leaf.clone(), other.root.clone()] }, s.trust()) == [STATUS_CHECK.clone()]
+        assert asked(mdoc, .Good { chain: [other.leaf.clone(), other.root.clone()] }, [Trust { issuance: [s.root.clone()], status: .Some([other.root.clone()]) }]).is_empty()
+        assert asked(mdoc, .Good { chain: line.clone() }, [Trust { issuance: [s.root.clone()], status: .Some([]) }]) == [STATUS_CHECK.clone()]
+        assert failed(mdoc.verify(s.trust(), noon(), no_status)) == [STATUS_CHECK.clone()]
+
+        // Nobody asks for the list of a document whose signature is wrong.
+        let forged = Mdoc.from_cbor(replaced(mdoc.to_cbor(), "https://example.com/list", "https://example.org/list")?)?
+        let report = forged.verify(s.trust(), noon(), |_: StatusQuery| -> StatusAnswer { std.test.fail_msg("asked for the list of a forged document"); .Bad { why: "" } })
+        assert failed(report) == [SIGNATURE.clone(), STATUS_CHECK.clone()]
+    }
+}
+
+test "the device signs only what the issuer allowed" {
+    provide { std.sys.Host, vial.Keys.Memory() } {
+        let s = scene()?
+        let draft = s.draft(licence())
+        draft.authorizations = .Some(KeyAuthorizations { elements: [("org.example.device", ["place"])] })
+        let mdoc = Mdoc.issue(s.tenant, draft, s.issuer, [s.leaf.clone()], NOON)?
+        assert mdoc.object.authorizations == KeyAuthorizations { elements: [("org.example.device", ["place"])] }
+        let values = [elements("org.example.device", [("place", "Kassel"), ("mood", "good")])]
+        let response = DeviceResponse.present(s.tenant, mdoc, s.device, [("org.example.device", ["place"])], values, session())?
+        assert_valid(response.verify(session(), s.trust(), noon(), no_status))
+        let own = response.documents[0].device_elements()
+        assert own.len() == 1 && own[0].1 == "place" && std.json.encode(own[0].2) == "\"Kassel\""
+        assert (try DeviceResponse.present(s.tenant, mdoc, s.device, [("org.example.device", ["mood"])], values, session())).is_err()
+
+        // A device that does it all the same.
+        let bytes = cbor.Encoder.new()
+        bytes.map(1)
+        bytes.text("org.example.device")
+        bytes.map(1)
+        bytes.text("mood")
+        bytes.text("good")
+        let signed = embed(bytes.view_of())
+        let proof = Sign1.sign(s.tenant, s.device, s.device_public, session().device_bytes(mdoc.doc_type(), signed), true, [])?
+        let out = cbor.Encoder.new()
+        out.map(3)
+        out.text("docType")
+        out.text(mdoc.doc_type())
+        out.text("issuerSigned")
+        out.raw(mdoc.to_cbor())
+        out.text("deviceSigned")
+        out.map(2)
+        out.text("nameSpaces")
+        out.raw(signed)
+        out.text("deviceAuth")
+        out.map(1)
+        out.text("deviceSignature")
+        out.raw(proof.to_cbor())
+        assert failed(wrap([out.finish()], "1.0", 0)?.verify(session(), s.trust(), noon(), no_status)) == ["Device signed elements must be authorized by the key authorizations in the mobile security object"]
+    }
+}
+
+test "every kind of device key signs, and P-256 also makes a MAC" {
+    provide { std.sys.Host, vial.Keys.Memory() } {
+        let s = scene()?
+        for shape in [spleen.KeyShape.P384, .P521, .Ed25519] {
+            let (key, public) = spleen.Keys.create(s.tenant, .None, shape, .Sign)?
+            let draft = s.draft(licence())
+            draft.device_key = public ?? s.device_public.clone()
+            draft.digest = if shape is .P384 { .Sha384 } else { .Sha512 }
+            let mdoc = Mdoc.issue(s.tenant, draft, s.issuer, [s.leaf.clone()], NOON)?
+            assert_valid(DeviceResponse.present(s.tenant, mdoc, key, chosen(), [], session())?.verify(session(), s.trust(), noon(), no_status))
+        }
+        let (key, public) = spleen.Keys.create(s.tenant, .None, .P256, .Agree)?
+        let (reader, reader_public) = spleen.Keys.create(s.tenant, .None, .P256, .Agree)?
+        let theirs = reader_public ?? s.device_public.clone()
+        let draft = s.draft(licence())
+        draft.device_key = public ?? s.device_public.clone()
+        let mdoc = Mdoc.issue(s.tenant, draft, s.issuer, [s.leaf.clone()], NOON)?
+        let request = DeviceRequest.new([DocRequest.new(mdoc.doc_type(), [Wanted { space: SPACE.clone(), items: [("family_name", false)] }])?])
+        let transcript = SessionTranscript.qr(unhex("a10063312e30")?, cose_key(theirs)?)?
+        let response = DeviceResponse.answer(s.tenant, request, transcript, [Showing { mdoc, request: 0, key, reader_key: .Some(theirs.clone()) }])?
+        assert response.documents[0].auth is .Mac(_)
+        assert_valid(response.verify_nearby(s.tenant, reader, transcript, s.trust(), noon(), no_status)?)
+        assert failed(response.verify_nearby(s.tenant, reader, session(), s.trust(), noon(), no_status)?) == ["Device MAC must be valid"]
+        // Without the reader's key nobody can say that the MAC is good, so it is not.
+        assert failed(response.verify(transcript, s.trust(), noon(), no_status)) == ["Ephemeral private key must be present when using MAC authentication", "Device MAC must be valid"]
+    }
+}
+
+/// An item with everything that a parser could tidy up: a length that is not there, numbers that are longer than
+/// they need to be, another order, and a member that nobody knows.
+priv fn odd_item(salt: [u8]) -> Vec<u8> fails { std.Malformed } {
+    let out = unhex("bf")?
+    out.push_bytes(unhex("6c656c656d656e7456616c7565")?)          // "elementValue"
+    out.push_bytes(unhex("7f63416461646c6f7665ff")?)              // "Ada" and "love"
+    out.push_bytes(unhex("686469676573744944")?)                  // "digestID"
+    out.push_bytes(unhex("1b0000000000000005")?)
+    out.push_bytes(unhex("63657874f5")?)                          // "ext": true
+    out.push_bytes(unhex("6672616e646f6d")?)                      // "random"
+    out.push_bytes(unhex("5820")?)
+    out.push_bytes(salt)
+    out.push_bytes(unhex("71656c656d656e744964656e746966696572")?) // "elementIdentifier"
+    out.push_bytes(unhex("6a676976656e5f6e616d65ff")?)            // "given_name"
+    out
+}
+
+test "unusual but valid encodings keep their bytes and stay valid" {
+    provide { std.sys.Host, vial.Keys.Memory() } {
+        let s = scene()?
+        let bytes = embed(odd_item([7u8; 32])?)
+        let object = ObjectDraft { doc_type: "org.iso.18013.5.1.mDL", digest: .Sha256, device_key: s.device_public.clone(), authorizations: .None, validity: Validity { signed: NOON, from: NOON, until: NOON + DAY }, status: .None }
+        let payload = object.write([(SPACE.clone(), [(5u64, Digest.Sha256.of(bytes))])])?
+        let auth = Sign1.sign(s.tenant, s.issuer, s.leaf.key, payload, false, [s.leaf.clone()])?
+        // The array of the namespace has no length either.
+        let out = unhex("a2")?
+        out.push_bytes(unhex("6a69737375657241757468")?)
+        out.push_bytes(auth.to_cbor())
+        out.push_bytes(unhex("6a6e616d65537061636573a1")?)
+        out.push_bytes(unhex("716f72672e69736f2e31383031332e352e319f")?)
+        out.push_bytes(bytes)
+        out.push(0xff)
+        let mdoc = Mdoc.from_cbor(out)?
+        assert std.bytes.eq(mdoc.to_cbor(), out) && std.bytes.eq(mdoc.spaces[0].items[0].to_cbor(), bytes)
+        assert mdoc.spaces[0].items[0].value()? == cbor.Value.Text { v: "Adalove" }
+        assert_valid(mdoc.verify(s.trust(), noon(), no_status))
+        let response = DeviceResponse.present(s.tenant, mdoc, s.device, [(SPACE.clone(), ["given_name"])], [], session())?
+        assert std.bytes.eq(response.documents[0].mdoc.spaces[0].items[0].to_cbor(), bytes)
+        assert_valid(response.verify(session(), s.trust(), noon(), no_status))
+    }
+}
+
+test "what no valid document can have is not issued" {
+    provide { std.sys.Host, vial.Keys.Memory() } {
+        let s = scene()?
+        let twice: Vec<Elements> = [elements(SPACE, [("a", "1"), ("a", "2")])]
+        assert (try s.issue(twice)).is_err()
+        assert (try s.issue([elements(SPACE, [("a", "1")]), elements(SPACE, [("b", "2")])])).is_err()
+        assert (try Mdoc.issue(s.tenant, s.draft(licence()), s.issuer, [], NOON)).is_err()
+        let late = s.draft(licence())
+        late.valid_until = NOON - 2 * DAY
+        assert (try Mdoc.issue(s.tenant, late, s.issuer, [s.leaf.clone()], NOON)).is_err()
+        let early = s.draft(licence())
+        early.valid_from = .Some(NOON - 3 * DAY)
+        assert (try Mdoc.issue(s.tenant, early, s.issuer, [s.leaf.clone()], NOON)).is_err()
+        assert (try full_date("1990-02-30")).is_err() && (try full_date("yesterday")).is_err()
+    }
+}
+
+test "a response without documents, or with a status, is not valid" {
+    provide { std.sys.Host, vial.Keys.Memory() } {
+        let s = scene()?
+        let empty = DeviceResponse.from_cbor(unhex("a26776657273696f6e63312e30667374617475730a")?)?
+        assert empty.status == 10
+        assert failed(empty.verify(session(), s.trust(), noon(), no_status)) == ["Device Response must include at least one document."]
+        let response = DeviceResponse.present(s.tenant, s.issue(licence())?, s.device, chosen(), [], session())?
+        let bad = wrap([response.documents[0].bytes.clone()], "2.0", 11)?
+        assert failed(bad.verify(session(), s.trust(), noon(), no_status)) == ["Device Response must have a supported version", "Device Response must not include documents when the status is not 0."]
+        // Splitting must not lose either.
+        assert failed(bad.split()?[0].verify(session(), s.trust(), noon(), no_status)).len() == 2
+    }
+}

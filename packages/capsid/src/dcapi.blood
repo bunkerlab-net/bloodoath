@@ -1,0 +1,196 @@
+/// `org-iso-mdoc` over the Digital Credentials API (ISO/IEC TS 18013-7:2025, annex C): the messages, and the
+/// side of the wallet. The verifier's side is in `session.blood`.
+namespace capsid
+
+/// The name of the protocol in the Digital Credentials API.
+pub const PROTOCOL: str = "org-iso-mdoc"
+
+/// The only suite that annex C allows (C.4).
+priv const SUITE: clot.Hpke = .Hpke0
+
+/// What a website passes to the browser as `data`.
+@derive(std.Json, Eq, Show)
+pub struct DcApiRequest { pub deviceRequest: str, pub encryptionInfo: str }
+
+/// What the browser gives back.
+@derive(std.Json, Eq, Show)
+pub struct DcApiResponse { pub response: str }
+
+/// C.2 wants 16 bytes at least.
+const NONCE_LEN: u64 = 16
+
+/// `["dcapi", {"nonce", "recipientPublicKey"}]`: how to encrypt the answer.
+fn write_encryption_info(nonce: [u8], key: clot.Platelet) -> str fails { Error } {
+    let out = cbor.Encoder.new()
+    out.array(2)
+    out.text("dcapi")
+    out.map(2)
+    out.text("nonce")
+    out.bytes(nonce)
+    out.text("recipientPublicKey")
+    out.raw(cose_key(key)?)
+    write_base64url(out.view_of())
+}
+
+/// The map in `["dcapi", {..}]`.
+priv fn read_dcapi(data: [u8], what: str) -> Vec<u8> fails { Error } {
+    check_cbor(data, what)?
+    let parts = read_array(data, what)?
+    if parts.len() != 2 || read_text(cut(data, parts[0]), what)? != "dcapi" { fail malformed(what) }
+    std.slice.to_vec(cut(data, parts[1]))
+}
+
+/// The key to encrypt the answer to.
+fn read_encryption_info(text: str) -> clot.Platelet fails { Error } {
+    let what = "EncryptionInfo"
+    let data = read_dcapi(read_base64url(text, what)?, what)?
+    let all = read_map(data, what)?
+    if read_bytes(cut(data, need(all, "nonce", what)?), what)?.len() < NONCE_LEN { fail malformed(what) }
+    let key = read_cose_key(cut(data, need(all, "recipientPublicKey", what)?))?
+    if key.kind() != (.Ec { curve: .P256 }) { fail Error.Unsupported { what: "a key for the answer that is not on P-256" } }
+    key
+}
+
+/// `["dcapi", {"enc", "cipherText"}]`.
+priv fn write_encrypted(message: clot.HpkeMessage) -> str {
+    let out = cbor.Encoder.with_capacity(message.sealed.len() + 128)
+    out.array(2)
+    out.text("dcapi")
+    out.map(2)
+    out.text("enc")
+    out.bytes(message.enc)
+    out.text("cipherText")
+    out.bytes(message.sealed)
+    write_base64url(out.view_of())
+}
+
+/// The encapsulated key and the encrypted `DeviceResponse`.
+fn read_encrypted(text: str) -> (Vec<u8>, Vec<u8>) fails { Error } {
+    let what = "EncryptedResponse"
+    let data = read_dcapi(read_base64url(text, what)?, what)?
+    let all = read_map(data, what)?;
+    (read_bytes(cut(data, need(all, "enc", what)?), what)?, read_bytes(cut(data, need(all, "cipherText", what)?), what)?)
+}
+
+/// Decrypts an answer with a key of the key service. `None` if it is not for this key, origin or session.
+fn open_answer(tenant: plasma.Tenant, key: plasma.KeyRef, public: clot.Platelet, transcript: SessionTranscript, enc: [u8], sealed: [u8]) -> Option<Vec<u8>>
+    needs { spleen.Keys } fails { Error }
+{
+    let .Ok(peer) = try SUITE.encapsulated(enc) else { return .None }
+    let z = spleen.Keys.agree(tenant, key, peer) catch { e => fail Error.Key(e) }
+    defer z.wipe()
+    (try SUITE.open_agreed(z.expose_bytes(), public, enc, transcript.to_cbor(), "", sealed)).ok()
+}
+
+/// Whether this is an origin as browsers write it, such as `https://example.com`. The transcript has the exact
+/// text, so a slash at the end would give a transcript that nobody else has.
+fn is_origin(text: str) -> bool {
+    let rest = if text.starts_with("https://") { text[8..] } else if text.starts_with("http://") { text[7..] } else { return false }
+    let own: [u8] = rest
+    // An address of IPv6 has colons itself.
+    let end = if rest.starts_with("[") { (std.bytes.find_byte_opt(own, ']') ?? return false) + 1 } else { std.bytes.find_byte_opt(own, ':') ?? own.len }
+    let host = own[..end]
+    let is_v6 = host.len > 0 && host[0] == '['
+    if host.len == 0 || host.len > 255 { return false }
+    if is_v6 { if !host[1..host.len - 1].all({ b => b >= '0' && b <= '9' || b >= 'a' && b <= 'f' || b == ':' }) || host.len < 4 { return false } }
+    else if !host.all({ b => b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b == '.' || b == '-' || b == '_' }) { return false }
+    if end == own.len { return true }
+    let port = own[end..]
+    if port.len < 2 || port.len > 6 || port[0] != ':' || port[1] == '0' || !port[1..].all({ b => b >= '0' && b <= '9' }) { return false }
+    let number = std.num.parse_u64(rest[end + 1..]) ?? return false
+    // Browsers leave out the port that the scheme has anyway.
+    number <= 65_535 && number != (if text.starts_with("https://") { 443 } else { 80 })
+}
+
+fn check_origin(origin: str) fails { Error } {
+    if origin.is_empty() { fail refused("the browser gave no origin, and without one nobody may answer (C.5)") }
+    if !is_origin(origin) { fail refused("the origin must be like https://example.com, without a path or a slash at the end") }
+}
+
+/// A request that the wallet understood, with what it could answer.
+pub struct Resolved {
+    pub origin: str,
+    pub request: DeviceRequest,
+    /// The form of the request, and the signature and certificate of each reader. If [[Report.is_valid]] says
+    /// no, [[Resolved.respond]] refuses to answer.
+    pub report: Report,
+    /// For each part of the request, how each of `records` fits it. `DocumentMatch.index` is a place in `records`.
+    pub matches: Match,
+    pub records: Vec<marrow.record.Record<MdocRecord>>,
+    priv transcript: SessionTranscript,
+    priv key: clot.Platelet,
+}
+
+/// What the wallet may do with a request.
+pub struct ResolveOptions {
+    /// Records without such a copy are left out.
+    pub mode: UseMode = .NewOrFirst,
+    /// Values that the device could sign itself.
+    pub device: Vec<Elements> = [],
+    /// Whether one part of the request is enough. The request itself can't say it.
+    pub are_alternatives: bool = false,
+}
+
+priv fn stored(tenant: plasma.Tenant, request: DeviceRequest, mode: UseMode) -> Vec<marrow.record.Record<MdocRecord>> needs { sql.Db } fails { Error } {
+    let types: std.BTreeSet<str> = std.BTreeSet.new()
+    for one in request.requests { let _ = types.insert(one.doc_type.clone()) }
+    let parts: Vec<marrow.record.Query> = []
+    for name in types.to_vec_cloned() { parts.push(marrow.record.Query.tag("docType", name)) }
+    // `Any` of nothing would be everything.
+    if parts.is_empty() { return [] }
+    let found = marrow.record.search<MdocRecord>(tenant, .Any(parts), marrow.record.Page {}) catch { e => fail Error.Database(e) }
+    [one.clone() for one in found if one.body.can_use(mode)]
+}
+
+/// Reads a request and finds the stored credentials that could answer it (`MdocDcApiService.resolveRequest`).
+///
+/// `origin` is from the browser, never from the website. `trusted` gives the authorities for a reader, and is
+/// called for each part that a reader signed.
+pub fn resolve_dc_api_request(tenant: plasma.Tenant, request: DcApiRequest, origin: str, moment: Moment, options: ResolveOptions, trusted: |Signer| -> Vec<clot.Certificate> fails E) -> Resolved
+    needs { sql.Db } fails { Error, E }
+{
+    check_origin(origin)?
+    let key = read_encryption_info(request.encryptionInfo)?
+    let asked = DeviceRequest.from_cbor(read_base64url(request.deviceRequest, "DeviceRequest")?)?
+    let transcript = SessionTranscript.iso_dc_api(request.encryptionInfo, origin)
+    let report = asked.verify(transcript, .Some(origin.clone()), moment, trusted)?
+    let records = stored(tenant, asked, options.mode)?
+    let candidates: Vec<(Mdoc, Vec<Elements>)> = []
+    for one in records { candidates.push((one.body.first()?, options.device.clone())) }
+    let matches = asked.match_credentials(candidates, options.are_alternatives)?
+    Resolved { origin: origin.clone(), request: asked, report, matches, records, transcript, key }
+}
+
+/// A credential that answers one part of a request.
+pub struct Answer {
+    /// The place of the part in the request.
+    pub request: u64,
+    /// The id of the [[MdocRecord]].
+    pub record: str,
+    pub mode: UseMode = .NewOrFirst,
+    /// The elements to show, by namespace. `None` shows everything that the request asks for.
+    pub elements: Option<Vec<(str, Vec<str>)>> = .None,
+    pub device: Vec<Elements> = [],
+}
+
+/// Answers a request with stored credentials, encrypted to the website (`MdocDcApiService.createResponse`). Ask
+/// the holder first.
+pub fn Resolved.respond(r: Resolved, tenant: plasma.Tenant, answers: [Answer]) -> DcApiResponse needs { sql.Db, spleen.Keys, std.sys.Random } fails { Error } {
+    if !r.report.is_valid() { fail refused("the request did not pass every check, so nobody may answer it") }
+    // Find mistakes before a copy is used up.
+    for one in answers {
+        let .Some(part) = r.request.requests.get_view(one.request) else { fail refused("the request has no such part") }
+        let found = marrow.record.find<MdocRecord>(tenant, one.record) catch { e => fail Error.Database(e) }
+        let .Some(record) = found else { fail Error.NotFound { what: "MdocRecord" } }
+        let _ = choose(one.show(Instance { mdoc: record.body.first()?, key: plasma.KeyRef { vault: .Kv, id: "" }, is_reused: true, is_last_new: false }), part)?
+    }
+    let showings: Vec<Showing> = []
+    for one in answers { showings.push(one.show(use_instance(tenant, one.record, one.mode)?)) }
+    let plain = DeviceResponse.answer(tenant, r.request, r.transcript, showings)?
+    let message = SUITE.seal(r.key, r.transcript.to_cbor(), "", plain.to_cbor()) catch { e => fail Error.Crypto(e) }
+    DcApiResponse { response: write_encrypted(message) }
+}
+
+priv fn Answer.show(a: Answer, own: Instance) -> Showing {
+    Showing { mdoc: own.mdoc.clone(), request: a.request, elements: a.elements.clone(), device: a.device.clone(), key: own.key.clone() }
+}

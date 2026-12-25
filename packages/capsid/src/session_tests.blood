@@ -1,0 +1,275 @@
+/// The records and the protocol `org-iso-mdoc`, after `mdocDcApi.test.ts` of Credo, on both databases.
+namespace capsid
+
+priv const ORIGIN: str = "https://verifier.example.com"
+priv const MDL_SPACE: str = "org.iso.18013.5.1"
+priv const MDL_TYPE: str = "org.iso.18013.5.1.mDL"
+
+priv fn today() -> Moment { Moment { now_ms: NOON } }
+
+/// A holder with one stored licence.
+priv fn keep(s: Scene, spaces: Vec<Elements>, copies: u64) -> str needs { sql.Db, spleen.Keys, std.sys.Random } fails { Error, sql.Error, std.os.Errno } {
+    let all: Vec<(Mdoc, plasma.KeyRef)> = []
+    for _ in 0..copies { all.push((s.issue(spaces)?, s.device.clone())) }
+    let id = plasma.new_id()?
+    let _ = marrow.record.create(s.tenant, id, MdocRecord.new(all)?)?
+    id
+}
+
+priv fn own_data() -> Vec<Elements> { [elements(MDL_SPACE, [("family_name", "Doe"), ("given_name", "John")])] }
+
+priv fn ask(names: Vec<str>) -> SessionDraft { SessionDraft { documents: [(MDL_TYPE.clone(), [Wanted { space: MDL_SPACE.clone(), items: [(name.clone(), false) for name in names] }])] } }
+
+priv fn resolve(s: Scene, request: DcApiRequest, origin: str) -> Resolved needs { sql.Db } fails { Error } {
+    resolve_dc_api_request(s.tenant, request, origin, today(), ResolveOptions {}, |_: Signer| -> Vec<clot.Certificate> { [s.root.clone()] })?
+}
+
+priv fn check(s: Scene, id: str, response: DcApiResponse, origin: str) -> Verdict needs { sql.Db, spleen.Keys, std.sys.Random } fails { Error } {
+    verify_dc_api_response(s.tenant, id, response, origin, today(), |_: Signer| -> Vec<Trust> { s.trust() }, no_status)?
+}
+
+priv fn is_state(e: Error, state: str) -> bool { e is .WrongState { state: own } && own == state }
+
+priv fn check_flow() needs { sql.Db, spleen.Keys, std.sys.Random, std.test.Asserts } fails { Error, sql.Error, std.os.Errno, spleen.Fault, clot.Error } {
+    let _ = marrow.migrate()?
+    let s = scene()?
+    let id = keep(s, own_data(), 1)?
+    let (made, request) = create_dc_api_session(s.tenant, ask(["family_name"]))?
+    assert made.body.state == .RequestCreated && marrow.event.since(s.tenant, 0, 10)?.len() == 1
+    let resolved = resolve(s, request, ORIGIN)?
+    assert resolved.report.is_valid() && resolved.matches.is_match() && resolved.records.len() == 1
+    let answer = resolved.respond(s.tenant, [Answer { request: 0, record: id.clone() }])?
+
+    // Another session is no place for this answer.
+    let (other, _) = create_dc_api_session(s.tenant, ask(["family_name"]))?
+    let wrong = check(s, other.id, answer, ORIGIN)?
+    assert failed(wrong.report) == ["The response must be encrypted for this session and origin"]
+    assert wrong.response.is_none() && wrong.session.body.state == .Error && wrong.session.body.errorMessage.is_some()
+
+    let verdict = check(s, made.id, answer, ORIGIN)?
+    assert_valid(verdict.report)
+    let .Some(response) = verdict.response else { fail Error.NotFound { what: "the response" } }
+    assert std.json.encode(response.documents[0].mdoc.describe()?.claims) == "{\"org.iso.18013.5.1\":{\"family_name\":\"Doe\"}}"
+    assert verdict.session.body.state == .ResponseVerified && verdict.session.body.sessionTranscript.origin == .Some(ORIGIN.clone())
+
+    // A second time is a replay, also when another replica has read the session before.
+    let again = try check(s, made.id, answer, ORIGIN)
+    assert again is .Err(e) && is_state(e, "ResponseVerified")
+    assert (try finish(s.tenant, made)) is .Err(.WrongState { .. })
+    let events = marrow.event.since(s.tenant, 0, 10)?
+    assert events.len() == 4 && events[0].topic == SESSION_CHANGED && events[3].record_id == made.id
+    assert std.bytes.find(events[3].body, 0, events[3].body.len(), "\"previousState\":\"RequestCreated\"") < events[3].body.len()
+
+    // The tags are Credo's.
+    for tag in [("state", "ResponseVerified", 1u64), ("sessionTranscriptType", "isoMdocDcApi", 2), ("nonce", made.body.sessionTranscript.nonce.clone(), 1)] {
+        assert marrow.record.count<MdocVerificationSessionRecord>(s.tenant, marrow.record.Query.tag(tag.0, tag.1))? == tag.2
+    }
+    assert (try check(plasma_twin(s)?, made.id, answer, ORIGIN)) is .Err(.NotFound { .. })
+}
+
+/// The same people, but another tenant.
+priv fn plasma_twin(s: Scene) -> Scene needs { std.sys.Random } fails { std.os.Errno } {
+    let out = s.clone()
+    out.tenant = plasma.Tenant.random()?
+    out
+}
+
+priv fn check_origins() needs { sql.Db, spleen.Keys, std.sys.Random, std.test.Asserts } fails { Error, sql.Error, std.os.Errno, spleen.Fault, clot.Error } {
+    let _ = marrow.migrate()?
+    let s = scene()?
+    let id = keep(s, own_data(), 1)?
+    // The wallet talked to another website, which passes the answer on.
+    let (made, request) = create_dc_api_session(s.tenant, ask(["family_name"]))?
+    let answer = resolve(s, request, "https://evil.example.com")?.respond(s.tenant, [Answer { request: 0, record: id.clone() }])?
+    let verdict = check(s, made.id, answer, ORIGIN)?
+    assert failed(verdict.report) == ["The response must be encrypted for this session and origin"] && verdict.response.is_none()
+    for origin in ["", "https://verifier.example.com/", "verifier.example.com", "https://Verifier.example.com", "https://verifier.example.com:443", "null", "https://a@b.com"] {
+        assert (try resolve(s, request, origin)).is_err()
+    }
+
+    // A signed request is good for its own origin only.
+    let draft = ask(["family_name"])
+    draft.reader = .Some(Reader { key: s.issuer.clone(), chain: [s.leaf.clone()], origin: ORIGIN.clone() })
+    let (_, signed) = create_dc_api_session(s.tenant, draft)?
+    assert_valid(resolve(s, signed, ORIGIN)?.report)
+    let moved = resolve(s, signed, "https://evil.example.com")?
+    assert failed(moved.report) == ["Reader auth signature must be valid"]
+    assert (try moved.respond(s.tenant, [Answer { request: 0, record: id.clone() }])) is .Err(.Refused { .. })
+    let stranger = resolve_dc_api_request(s.tenant, signed, ORIGIN, today(), ResolveOptions {}, |own: Signer| -> Vec<clot.Certificate> {
+        assert own.chain.len() == 1 && own.doc_type == MDL_TYPE && own.role is .Reader { origin: .Some(_), .. };
+        []
+    })?
+    assert failed(stranger.report) == ["Reader certificate chain must be trusted"]
+}
+
+priv fn check_ends() needs { sql.Db, spleen.Keys, std.sys.Random, std.test.Asserts } fails { Error, sql.Error, std.os.Errno, spleen.Fault, clot.Error } {
+    let _ = marrow.migrate()?
+    let s = scene()?
+    let id = keep(s, own_data(), 1)?
+    let (made, request) = create_dc_api_session(s.tenant, ask(["family_name"]))?
+    let answer = resolve(s, request, ORIGIN)?.respond(s.tenant, [Answer { request: 0, record: id.clone() }])?
+    let _ = marrow.record.change(s.tenant, made.id, |mut own: MdocVerificationSessionRecord| -> () { own.expiresAt = "2020-01-01T00:00:00.000Z" })?
+    let late = check(s, made.id, answer, ORIGIN)?
+    assert failed(late.report) == ["The session must not have expired"] && late.session.body.state == .Error
+    assert late.session.body.errorMessage == .Some("The mdoc DC API verification session has expired at 2020-01-01T00:00:00.000Z")
+
+    // The key goes with the session, unless somebody wants to keep it.
+    let key = plasma.KeyRef.parse(made.body.sessionKeyId) ?? fail spleen.Fault.NotFound
+    assert delete_dc_api_session(s.tenant, made.id, false)? && (try spleen.Keys.public(s.tenant, key)).is_err() && !delete_dc_api_session(s.tenant, made.id, false)?
+    let (kept, _) = create_dc_api_session(s.tenant, ask(["family_name"]))?
+    let other = plasma.KeyRef.parse(kept.body.sessionKeyId) ?? fail spleen.Fault.NotFound
+    assert delete_dc_api_session(s.tenant, kept.id, true)? && spleen.Keys.public(s.tenant, other)?.is_some()
+
+    // What is no answer at all ends the session as well.
+    let (bad, _) = create_dc_api_session(s.tenant, ask(["family_name"]))?
+    assert failed(check(s, bad.id, DcApiResponse { response: "AAAA" }, ORIGIN)?.report) == ["The response must be an EncryptedResponse"]
+    // An untrusted issuer.
+    let (last, asked) = create_dc_api_session(s.tenant, ask(["family_name"]))?
+    let good = resolve(s, asked, ORIGIN)?.respond(s.tenant, [Answer { request: 0, record: id.clone() }])?
+    let verdict = verify_dc_api_response(s.tenant, last.id, good, ORIGIN, today(), |_: Signer| -> Vec<Trust> { [] }, no_status)?
+    assert failed(verdict.report) == [CHAIN_CHECK.clone(), "The issuance chain must lead to a trusted certificate"] && verdict.response.is_none()
+}
+
+priv fn answer_all(s: Scene, id: str, request: DcApiRequest) -> DcApiResponse needs { sql.Db, spleen.Keys, std.sys.Random } fails { Error } {
+    resolve(s, request, ORIGIN)?.respond(s.tenant, [Answer { request: 0, record: id.clone() }])?
+}
+
+priv fn check_matches() needs { sql.Db, spleen.Keys, std.sys.Random, std.test.Asserts } fails { Error, sql.Error, std.os.Errno, spleen.Fault, clot.Error } {
+    let _ = marrow.migrate()?
+    let s = scene()?
+    let id = keep(s, own_data(), 1)?
+    // The holder leaves out an element. The verifier refuses, unless it said that it can do without.
+    let (made, request) = create_dc_api_session(s.tenant, ask(["family_name", "given_name"]))?
+    let less = [Answer { request: 0, record: id.clone(), elements: .Some([(MDL_SPACE.clone(), ["family_name"])]) }]
+    let short = check(s, made.id, resolve(s, request, ORIGIN)?.respond(s.tenant, less)?, ORIGIN)?
+    assert failed(short.report) == ["Device response must satisfy doc request 0 for docType 'org.iso.18013.5.1.mDL'"]
+    let draft = ask(["family_name", "given_name"])
+    draft.demands = [Demands { request: 0, items: [(MDL_SPACE.clone(), "given_name", Demand { is_optional: true })] }]
+    let (kind, second) = create_dc_api_session(s.tenant, draft)?
+    // The wallet is not told.
+    assert std.json.encode(kind.body.deviceRequestDefinition) == "{\"docRequests\":[{\"docType\":\"org.iso.18013.5.1.mDL\",\"nameSpaces\":{\"org.iso.18013.5.1\":{\"family_name\":{\"intentToRetain\":false},\"given_name\":{\"intentToRetain\":false,\"optional\":true,\"source\":\"issuerSigned\"}}}}]}"
+    assert_valid(check(s, kind.id, resolve(s, second, ORIGIN)?.respond(s.tenant, less)?, ORIGIN)?.report)
+
+    // Two documents, of which the holder has one.
+    let both = ask(["family_name"])
+    both.documents.push(("org.example.other", [Wanted { space: "a", items: [("b", false)] }]))
+    let (strict, third) = create_dc_api_session(s.tenant, both)?
+    assert !resolve(s, third, ORIGIN)?.matches.is_match()
+    assert failed(check(s, strict.id, answer_all(s, id, third)?, ORIGIN)?.report) == ["Device response must satisfy doc request 1 for docType 'org.example.other'"]
+    both.are_alternatives = true
+    let (either, fourth) = create_dc_api_session(s.tenant, both)?
+    assert_valid(check(s, either.id, answer_all(s, id, fourth)?, ORIGIN)?.report)
+
+    // Elements that the holder does not have.
+    let (_, fifth) = create_dc_api_session(s.tenant, ask(["portrait"]))?
+    let none = resolve(s, fifth, ORIGIN)?
+    assert !none.matches.is_match() && none.matches.requests[0].documents[0].claims[0].finding is .Missing { miss: .NotDisclosed, .. }
+    assert (try none.respond(s.tenant, [Answer { request: 0, record: id.clone() }])).is_err()
+    let typo = ask(["family_name"])
+    typo.demands = [Demands { request: 0, items: [(MDL_SPACE.clone(), "famly_name", Demand { is_optional: true })] }]
+    assert (try create_dc_api_session(s.tenant, typo)).is_err()
+}
+
+priv fn check_copies() needs { sql.Db, spleen.Keys, std.sys.Random, std.test.Asserts } fails { Error, sql.Error, std.os.Errno, spleen.Fault, clot.Error } {
+    let _ = marrow.migrate()?
+    let s = scene()?
+    let single = keep(s, own_data(), 1)?
+    let batch = keep(s, own_data(), 3)?
+    for tag in [("docType", MDL_TYPE.clone()), ("alg", "ES256")] { assert marrow.record.count<MdocRecord>(s.tenant, marrow.record.Query.tag(tag.0, tag.1))? == 2 }
+    assert marrow.record.count<MdocRecord>(s.tenant, marrow.record.Query.tag("multiInstanceState", "SingleInstanceUnused"))? == 1
+
+    // One copy: new once, and then only for those who take a used one.
+    let first = use_instance(s.tenant, single, .New)?
+    assert !first.is_reused && first.is_last_new && first.key == s.device
+    assert (try use_instance(s.tenant, single, .New)).is_err()
+    assert use_instance(s.tenant, single, .NewOrFirst)?.is_reused && use_instance(s.tenant, single, .NewIfReceivedInBatch)?.is_reused
+
+    // Three copies: the first goes last and stays.
+    let seen: Vec<str> = []
+    for left in [2u64, 1, 1] {
+        let own = use_instance(s.tenant, batch, .New)?
+        assert !own.is_reused && !seen.any({ one => one == own.mdoc.to_base64url() })
+        seen.push(own.mdoc.to_base64url())
+        let .Some(record) = marrow.record.find<MdocRecord>(s.tenant, batch)? else { fail sql.Error.NotFound }
+        assert record.body.credentialInstances.len() == left
+    }
+    let .Some(record) = marrow.record.find<MdocRecord>(s.tenant, batch)? else { fail sql.Error.NotFound }
+    assert record.body.multiInstanceState == .MultiInstanceFirstUsed && !record.body.can_use(.New) && !record.body.can_use(.NewIfReceivedInBatch) && record.body.can_use(.First)
+    assert (try use_instance(s.tenant, batch, .NewIfReceivedInBatch)).is_err() && use_instance(s.tenant, batch, .First)?.is_reused
+    assert (try use_instance(s.tenant, "nothing", .First)) is .Err(.NotFound { .. })
+    assert (try MdocRecord.new([])).is_err()
+}
+
+test "request, answer and check over the Digital Credentials API" {
+    provide { std.sys.Host, vial.Keys.Memory() } {
+        provide { sql.sqlite.Memory } { check_flow()? }
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_flow()? }
+        }
+    }
+}
+
+test "answers and signed requests are bound to the origin" {
+    provide { std.sys.Host, vial.Keys.Memory() } {
+        provide { sql.sqlite.Memory } { check_origins()? }
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_origins()? }
+        }
+    }
+}
+
+test "sessions end, by time, by a bad answer and by deletion" {
+    provide { std.sys.Host, vial.Keys.Memory() } {
+        provide { sql.sqlite.Memory } { check_ends()? }
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_ends()? }
+        }
+    }
+}
+
+test "an answer must have what was asked for" {
+    provide { std.sys.Host, vial.Keys.Memory() } {
+        provide { sql.sqlite.Memory } { check_matches()? }
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_matches()? }
+        }
+    }
+}
+
+test "each copy of a credential is new only once" {
+    provide { std.sys.Host, vial.Keys.Memory() } {
+        provide { sql.sqlite.Memory } { check_copies()? }
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_copies()? }
+        }
+    }
+}
+
+test "origins are written as browsers write them" {
+    for text in ["https://example.com", "http://localhost:3000", "https://example.com:8443", "http://127.0.0.1", "https://[::1]:8443", "https://xn--mnchen-3ya.de"] { assert text.len() > 0 && is_origin(text) }
+    for text in ["", "https://", "example.com", "https://example.com/", "https://example.com?x", "https://example.com:0", "https://example.com:443", "http://example.com:80", "https://example.com:65536", "https://example.com:", "https://[::1", "https://[]", "https://EXAMPLE.com", "android:apk-key-hash:abc", "https://a b"] {
+        assert "$text ${is_origin(text)}" == "$text false"
+    }
+}
+
+test "a request without enough randomness or with another curve is refused" {
+    provide { std.sys.Host, vial.Keys.Memory() } {
+        let tenant = plasma.Tenant.random()?
+        let (_, good) = spleen.Keys.create(tenant, .None, .P256, .Agree)?
+        let (_, large) = spleen.Keys.create(tenant, .None, .P384, .Agree)?
+        assert (try read_encryption_info(write_encryption_info([1u8; 16], good ?? fail spleen.Fault.NotFound)?)).is_ok()
+        assert (try read_encryption_info(write_encryption_info([1u8; 15], good ?? fail spleen.Fault.NotFound)?)).is_err()
+        assert (try read_encryption_info(write_encryption_info([1u8; 16], large ?? fail spleen.Fault.NotFound)?)).is_err()
+        for text in ["", "=", "gA", "gmVkY2FwaQ", "gmVkY2FwaaA"] { assert (try read_encryption_info(text)).is_err() && (try read_encrypted(text)).is_err() }
+    }
+}

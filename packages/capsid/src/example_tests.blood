@@ -1,0 +1,184 @@
+/// Documents that others made: `@owf/mdoc` 0.8.1, the wallets in its tests, and Credo's fixtures. See NOTICE.
+namespace capsid
+
+priv fn trust_in(pem: str) -> Vec<Trust> fails { clot.Error } { [Trust { issuance: [clot.Certificate.from_pem(pem)?] }] }
+
+priv fn at_noon() -> Moment { Moment { now_ms: NOON } }
+
+/// Vouches for every list, with the certificates that it would have if the issuer signed it itself.
+priv fn good_status(query: StatusQuery) -> StatusAnswer { .Good { chain: query.trusted.clone() } }
+
+test "credentials of the library are valid, with each algorithm and digest" {
+    provide { std.sys.Host } {
+        let all = vectors("owf")?
+        let trust = trust_in(text_at(all, ["root"]))?
+        let items = list_at(all, "credentials")
+        assert items.len() == 4
+        for one in items {
+            let mdoc = Mdoc.from_cbor(unhex(text_at(one, ["issuerSigned"]))?)?
+            assert mdoc.algorithm()?.name() == text_at(one, ["alg"])
+            let key = clot.Thrombin.from_jwk(std.json.encode(one.get("deviceKey") ?? .Null))?
+            let public = key.public().to_owned()
+            key.wipe()
+            assert mdoc.device_key()?.equals(public)
+            assert mdoc.object.authorizations.allows("org.example.device", "anything")
+            let report = mdoc.verify(trust, at_noon(), no_status)
+            // Two of them name a list, which nobody checked here.
+            assert failed(report) == (if mdoc.object.status.is_some() { [STATUS_CHECK.clone()] } else { [] })
+            assert std.json.encode(mdoc.describe()?.claims) == std.text.trim("""
+                {"org.iso.18013.5.1":{"family_name":"Müller","birth_date":"1990-01-31","issue_time":"2026-01-01T10:20:30.000Z","age_over_18":true,"age_over_21":false,"portrait":"AQID_w","height":180,"minus":-5,"half":1.5,"issuing_country":"DE","issuing_jurisdiction":"Hessen","driving_privileges":[{"vehicle_category_code":"B","issue_date":"2017-02-23"}]},"org.example":{"nickname":"M"}}
+                """)
+        }
+    }
+}
+
+test "the library's status entries reach the caller" {
+    provide { std.sys.Host } {
+        let all = vectors("owf")?
+        let items = list_at(all, "credentials")
+        let list = Mdoc.from_cbor(unhex(text_at(items[0], ["issuerSigned"]))?)?
+        assert list.object.status == .Some(Status { list: .Some(StatusListEntry { uri: "https://example.com/status/1", index: 412 }) })
+        let ids = Mdoc.from_cbor(unhex(text_at(items[1], ["issuerSigned"]))?)?
+        assert ids.object.status == .Some(Status { identifiers: .Some(IdentifierListEntry { uri: "https://example.com/ids/1", id: [9, 8, 7] }) })
+    }
+}
+
+test "responses of the library are valid in their own session only" {
+    provide { std.sys.Host, vial.Keys.Memory() } {
+        let all = vectors("owf")?
+        let tenant = plasma.Tenant.random()?
+        let (reader, _) = store_key(tenant, jwk_p256(text_at(all, ["readerKey", "d"]), text_at(all, ["readerKey", "x"]), text_at(all, ["readerKey", "y"])), .Agree)?
+        let trust = [Trust { issuance: [clot.Certificate.from_pem(text_at(all, ["root"]))?], status: .Some([clot.Certificate.from_pem(text_at(all, ["root"]))?]) }]
+        let items = list_at(all, "responses")
+        assert items.len() == 11
+        for one in items {
+            let transcript = SessionTranscript.from_cbor(unhex(text_at(all, ["transcripts", text_at(one, ["transcript"])]))?)?
+            let response = DeviceResponse.from_cbor(unhex(text_at(one, ["response"]))?)?
+            let is_mac = response.documents[0].auth is .Mac(_)
+            assert is_mac == (std.json.encode(one.get("mac") ?? .Null) == "true")
+            let proof = if is_mac { "Device MAC must be valid" } else { "Device signature must be valid" }
+            let report = response.verify_nearby(tenant, reader, transcript, trust, at_noon(), good_status)?
+            // The library's MAC is another one. See the next test.
+            if is_mac { assert failed(report) == [proof.clone()] } else { assert_valid(report) }
+            let other = SessionTranscript.openid4vp("x509_san_dns:example.com", "https://example.com/response", "other", .None)
+            assert failed(response.verify_nearby(tenant, reader, other, trust, at_noon(), good_status)?) == [proof.clone()]
+            let own = response.documents[0].device_elements()
+            assert own.len() == 1 && "${own[0].0} ${own[0].1} ${std.json.encode(own[0].2)}" == "org.example.device counter 7"
+            assert std.json.encode(response.documents[0].mdoc.describe()?.claims) == "{\"org.iso.18013.5.1\":{\"family_name\":\"Müller\",\"age_over_18\":true,\"issuing_country\":\"DE\"}}"
+        }
+    }
+}
+
+/// `@owf/mdoc` 0.8.1 leaves `external_aad` out of `MAC_structure`, against RFC 9052 (6.3) and annex D. Its later
+/// versions don't, and Credo 0.7.5 refuses every MAC. So this package follows the standard. The test shows that
+/// this is the only difference: the key and the message are the same.
+test "the library's MAC lacks only the empty external data" {
+    provide { std.sys.Host, vial.Keys.Memory() } {
+        let all = vectors("owf")?
+        let tenant = plasma.Tenant.random()?
+        let (reader, _) = store_key(tenant, jwk_p256(text_at(all, ["readerKey", "d"]), text_at(all, ["readerKey", "x"]), text_at(all, ["readerKey", "y"])), .Agree)?
+        let items = list_at(all, "responses")
+        let transcript = SessionTranscript.from_cbor(unhex(text_at(all, ["transcripts", "qr"]))?)?
+        let response = DeviceResponse.from_cbor(unhex(text_at(items[10], ["response"]))?)?
+        let own = response.documents[0]
+        let .Mac(proof) = own.auth else { fail std.Malformed { at: 0 } }
+        let message = cbor.Encoder.new()
+        message.array(3)
+        message.text("MAC0")
+        message.bytes(proof.body.protected)
+        message.bytes(transcript.device_bytes(own.doc_type, own.device_bytes))
+        let raw = derive_mac_key(tenant, reader, own, transcript)?
+        let key = clot.Factor.new(raw)?
+        let is_same = (try key.verify(.HS256, message.view_of(), proof.body.proof)).is_ok()
+        key.wipe()
+        assert is_same
+    }
+}
+
+test "the library's request and answer over the Digital Credentials API" {
+    provide { std.sys.Host, vial.Keys.Memory() } {
+        let all = vectors("owf")?
+        let tenant = plasma.Tenant.random()?
+        let origin = text_at(all, ["dcApi", "origin"])
+        let info = text_at(all, ["dcApi", "request", "encryptionInfo"])
+        let transcript = SessionTranscript.iso_dc_api(info, origin)
+        let request = DeviceRequest.from_cbor(read_base64url(text_at(all, ["dcApi", "request", "deviceRequest"]), REQUEST)?)?
+        let root = clot.Certificate.from_pem(text_at(all, ["root"]))?
+        assert_valid(request.verify(transcript, .Some(origin.clone()), at_noon(), |_: Signer| -> Vec<clot.Certificate> { [root.clone()] }))
+        assert failed(request.verify(transcript, .Some(origin.clone()), at_noon(), |_: Signer| -> Vec<clot.Certificate> { [] })) == ["Reader certificate chain must be trusted"]
+        let elsewhere = SessionTranscript.iso_dc_api(info, "https://evil.example.com")
+        assert failed(request.verify(elsewhere, .None, at_noon(), |_: Signer| -> Vec<clot.Certificate> { [root.clone()] })) == ["Reader auth signature must be valid"]
+
+        let (key, public) = store_key(tenant, jwk_p256(text_at(all, ["dcApi", "recipientKey", "d"]), text_at(all, ["dcApi", "recipientKey", "x"]), text_at(all, ["dcApi", "recipientKey", "y"])), .Agree)?
+        assert read_encryption_info(info)?.equals(public)
+        let (enc, sealed) = read_encrypted(text_at(all, ["dcApi", "response"]))?
+        assert open_answer(tenant, key, public, elsewhere, enc, sealed)?.is_none()
+        let plain = open_answer(tenant, key, public, transcript, enc, sealed)? ?? []
+        let response = DeviceResponse.from_cbor(plain)?
+        assert_valid(response.verify(transcript, [Trust { issuance: [root.clone()], status: .Some([root.clone()]) }], at_noon(), good_status))
+        assert request.match_response(response, [Demands { request: 0, items: [("org.example.device", "counter", Demand { source: .DeviceSigned })] }], false).is_match()
+        assert !request.match_response(response, [], false).is_match()
+    }
+}
+
+/// OpenID4VP 1.0 with only the thumbprint of the key.
+priv fn with_thumbprint(client: str, uri: str, nonce: str, thumbprint: [u8]) -> SessionTranscript {
+    let info = cbor.Encoder.new()
+    info.array(4)
+    info.text(client)
+    info.text(nonce)
+    info.bytes(thumbprint)
+    info.text(uri)
+    hashed("OpenID4VPHandover", info)
+}
+
+test "responses of five wallets in the library's tests" {
+    provide { std.sys.Host } {
+        let all = vectors("examples")?
+        let animo = with_thumbprint("x509_san_dns:playground.animo.id", "https://playground.animo.id/oid4vp/8caaebcc-d48c-471b-86b0-a534e15c4774/authorize?session=6c115dbc-1364-4e9f-a325-173eeec01a5a", "LMGPB6k--THpBUSkEBvLxmdMIi3Ee1fjHXXUUzBVa04", unhex("61a29f269176244d397cae26f7f80ab196bffcb65fe3052b540c78073dab7c1e")?)
+        let france = SessionTranscript.openid4vp_draft18("example.com", "https://example.com/12345/response", "abcdefgh1234567890", "")
+        let origin = "https://ellis-occurrence-ac-smoking.trycloudflare.com"
+        let google = SessionTranscript.dc_api_draft24(origin, "web-origin:$origin", "UwQek7MemM55VM2Lc7UPPsdsxa-vejebSUo75B_G7vk")
+        let ubique = SessionTranscript.openid4vp_draft18("Cq1anPb8vZU5j5C0d7hcsbuJLBpIawUJIDQRi2Ebwb4", "http://localhost:4000/api/presentation_request/dc8999df-d6ea-4c84-9985-37a8b81a82ec/callback", "abcdefg", "123456")
+        let samples = [("animo", animo, "2026-01-12"), ("france", france, "2021-09-25"), ("google", google, "2025-02-20"), ("ubique", ubique, "2025-02-01")]
+        for i in 0..samples.len() {
+            let name = samples[i].0
+            let text = text_at(all, [name.clone(), "response"])
+            // The French one is in hexadecimal.
+            let response = DeviceResponse.from_cbor(if text.starts_with("a4") { unhex(text)? } else { read_base64url(text, RESPONSE)? })?
+            let roots: Vec<clot.Certificate> = []
+            for pem in texts_at(all, [name.clone(), "certificates"]) { roots.push(clot.Certificate.from_pem(pem)?) }
+            let report = response.verify(samples[i].1, [Trust { issuance: roots }], Moment { now_ms: at_ms("${samples[i].2}T00:00:00Z")? }, no_status)
+            assert "$name ${std.text.join(failed(report), ", ")}" == "$name "
+        }
+        let bdr = Mdoc.from_base64url(text_at(all, ["bdr", "credential"]))?
+        assert_valid(bdr.verify(trust_in(texts_at(all, ["bdr", "certificates"])[0])?, Moment { now_ms: at_ms("2026-01-01T00:00:00Z")? }, no_status))
+    }
+}
+
+test "Credo's fixture of the SPRIND wallet competition" {
+    provide { std.sys.Host } {
+        let all = vectors("credo")?
+        let mdoc = Mdoc.from_base64url(text_at(all, ["sprind", "credential"]))?
+        assert mdoc.algorithm()? == .ES256 && mdoc.doc_type() == "eu.europa.ec.eudi.pid.1"
+        assert mdoc.device_key()?.to_multikey() == "zDnaeq8nbXthvXNTYAzxdyvdWXgm5ev5xLEUtjZpfj1YtQ5g2"
+        let claims = mdoc.describe()?.claims.get("eu.europa.ec.eudi.pid.1") ?? .Null
+        let .Object { keys, .. } = claims else { fail std.Malformed { at: 0 } }
+        assert keys.len() == 22
+        for pair in [
+            ("resident_country", "\"DE\""), ("age_over_12", "true"), ("age_birth_year", "1984"), ("resident_city", "\"KÖLN\""), ("birth_date", "\"1984-01-26\""), ("age_over_65", "false"),
+            ("expiry_date", "\"2024-08-26T14:49:42.124Z\""), ("issuance_date", "\"2024-08-12T14:49:42.124Z\""), ("age_in_years", "40"), ("nationality", "{\"value\":\"DE\",\"countryName\":\"Germany\"}"),
+        ] { assert "${pair.0} ${std.json.encode(claims.get(pair.0) ?? .Null)}" == "${pair.0} ${pair.1}" }
+        assert mdoc.to_base64url() == text_at(all, ["sprind", "credential"])
+    }
+}
+
+test "Credo's fixture of Google's wallet" {
+    provide { std.sys.Host } {
+        let all = vectors("credo")?
+        let response = DeviceResponse.from_base64url(text_at(all, ["google", "response"]))?
+        let transcript = SessionTranscript.dc_api_draft24("https://0663-217-123-18-26.ngrok-free.app", "x509_san_dns:7f95-217-123-18-26.ngrok-free.app", "121784205639044947422645")
+        let moment = Moment { now_ms: at_ms("2025-04-04T00:00:00Z")? }
+        assert_valid(response.verify(transcript, trust_in(texts_at(all, ["google", "certificates"])[0])?, moment, no_status))
+    }
+}

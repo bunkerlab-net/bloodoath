@@ -1,0 +1,254 @@
+/// Whether a credential is genuine: the checks of `IssuerSigned.verify` and `IssuerAuth.verify` in the library
+/// behind Credo, and those that Credo adds.
+namespace capsid
+
+/// Authorities that the caller trusts. `status` are those for revocation lists. Without it, a list must have
+/// exactly the certificates of the document itself, so that not everybody below the same root can write one.
+pub struct Trust { pub issuance: Vec<clot.Certificate>, pub status: Option<Vec<clot.Certificate>> = .None }
+
+/// Whose certificate chain it is, for a caller that decides for each one whom it trusts.
+pub struct Signer {
+    /// The signer's own certificate first. It is not checked yet.
+    pub chain: Vec<clot.Certificate>,
+    pub doc_type: str,
+    pub role: Role,
+}
+
+pub enum Role {
+    /// The issuer of a document.
+    Issuer,
+    /// A reader that asks for a document. `origin` is the website that it asks from, if there is one.
+    Reader { origin: Option<str>, spaces: Vec<Wanted> },
+}
+
+/// Asks the caller whether a credential was revoked. Exactly one of the two entries is set.
+pub struct StatusQuery {
+    pub list: Option<StatusListEntry> = .None,
+    pub identifiers: Option<IdentifierListEntry> = .None,
+    /// The authorities that the list has to lead to. It is never empty.
+    pub trusted: Vec<clot.Certificate>,
+    pub now_ms: i64,
+    pub skew_s: i64,
+}
+
+pub enum StatusAnswer {
+    /// The list is genuine and does not revoke the credential. `chain` are the certificates of its signer, as
+    /// `clot.check_chain` returns them.
+    Good { chain: Vec<clot.Certificate> },
+    /// The credential was revoked, or nobody can tell. Both are a reason to refuse it.
+    Bad { why: str },
+}
+
+/// For callers that can't read revocation lists. A document that names one is then refused.
+pub fn no_status(_query: StatusQuery) -> StatusAnswer { .Bad { why: "nobody checked the status of the document" } }
+
+/// Credo's default for clocks that differ.
+pub const SKEW_S: i64 = 30
+
+/// The time to check for, in milliseconds since 1970, and how much clocks may differ.
+@derive(Copy)
+pub struct Moment { pub now_ms: i64, pub skew_s: i64 = SKEW_S }
+
+fn Moment.seconds(m: Moment) -> i64 { std.i64.div_floor(m.now_ms, 1_000) }
+
+fn Moment.skew_ms(m: Moment) -> i64 { std.num.clamp(m.skew_s, 0, 86_400) * 1_000 }
+
+/// The namespace of the mobile driving licence. Its elements about the issuer must fit the certificate.
+priv const MDL: str = "org.iso.18013.5.1"
+
+priv const OID_STATE: [u8; 3] = [0x55, 0x04, 0x08]
+
+priv fn first_text(certificate: clot.Certificate, oid: [u8]) -> Option<str> {
+    let all = clot.name_texts(certificate.subject_der(), oid)
+    if all.is_empty() || all[0].is_empty() { .None } else { .Some(all[0].clone()) }
+}
+
+/// How the certificate of an issuer differs from annex B of ISO 18013-5. Credo does not look at this, and many
+/// certificates in use differ, so it is only a warning.
+priv fn profile_fault(certificate: clot.Certificate) -> Option<str> {
+    let .Ok(pedigree) = try certificate.pedigree() else { return .Some("its extensions are malformed") }
+    let faults: Vec<str> = []
+    if !pedigree.purpose_ids().any({ own => own == clot.PURPOSE_MDL }) { faults.push("it has no extended key usage for signing documents (${clot.PURPOSE_MDL})") }
+    if pedigree.is_authority { faults.push("it is the certificate of an authority") }
+    if !((try pedigree.key_uses()) is .Ok(.Some(_))) { faults.push("it does not say what its key may be used for") }
+    if faults.is_empty() { .None } else { .Some(std.text.join(faults, ", and ")) }
+}
+
+/// A key that its certificate reserves for other things signs no documents (RFC 5280, 4.2.1.3).
+priv fn may_sign(certificate: clot.Certificate) -> bool {
+    let made = try { certificate.pedigree()?.key_uses()? }
+    let .Ok(uses) = made else { return false }
+    if uses is .Some(own) { own.any({ one => one is .DigitalSignature }) } else { true }
+}
+
+/// A certificate and the time that it allows for signing, or why there is none.
+priv fn check_dates(mut report: Report, object: SecurityObject, leaf: Option<clot.Certificate>, moment: Moment) {
+    let name = "The MSO signed date must be within the validity period of the certificate"
+    let signed = object.validity.signed
+    let skew = moment.skew_ms()
+    if leaf is .Some(own) {
+        let (from, to) = (own.not_before * 1_000, own.not_after * 1_000)
+        let is_good = signed > from - skew && signed < to + skew
+        report.note(.IssuerAuth, name, if is_good { .None } else {
+            .Some("The MSO signed date (${time_text(signed, false)}) must be within the validity period of the certificate (${time_text(from, false)} to ${time_text(to, false)})")
+        })
+    } else { report.note(.IssuerAuth, name, .Some(NO_CERTIFICATE)) }
+    let is_now = object.validity.until + skew >= moment.now_ms && object.validity.from - skew <= moment.now_ms
+    report.note(.IssuerAuth, "The MSO must be valid at the time of verification", if is_now { .None } else { .Some("The MSO must be valid at the time of verification (${time_text(moment.now_ms, false)})") })
+}
+
+priv const NO_CERTIFICATE: str = "The issuer auth has no certificate"
+priv const CHAIN_CHECK: str = "Issuer certificate must be valid"
+priv const STATUS_CHECK: str = "Status information must be valid"
+
+/// The certificates from the issuer up to the one that the caller trusts.
+struct Lineage { line: Option<Vec<clot.Certificate>>, chain: Vec<clot.Certificate> }
+
+/// Checks the signature of the issuer and everything that it covers but the elements.
+priv fn check_auth(mdoc: Mdoc, trust: [Trust], moment: Moment, mut report: Report, status: |StatusQuery| -> StatusAnswer fails E) -> Lineage fails E {
+    let read = try mdoc.chain()
+    let is_broken = read.is_err()
+    let chain = (move read.ok()) ?? []
+    let leaf: Option<clot.Certificate> = if chain.is_empty() { .None } else { .Some(chain[0].clone()) }
+    let missing = if is_broken { "A certificate of the issuer auth is malformed" } else { NO_CERTIFICATE }
+
+    let country = "Country name (C) must be present in the issuer certificate's subject distinguished name"
+    let line: Option<Vec<clot.Certificate>> = .None
+    let is_signed = false
+    if leaf is .Some(own) {
+        report.test(.IssuerAuth, country, first_text(own, clot.OID_COUNTRY).is_some())
+        report.warn(.IssuerAuth, "The issuer certificate should have the profile of a document signer", profile_fault(own))
+        report.test(.IssuerAuth, "The issuer certificate must allow its key to sign", may_sign(own))
+        let roots: Vec<clot.Certificate> = []
+        for one in trust { for root in one.issuance { roots.push(root.clone()) } }
+        if roots.is_empty() { report.note(.IssuerAuth, CHAIN_CHECK, .Some("No trusted certificates found. Cannot verify issuer signature.")) } else {
+            let made = try clot.check_chain(chain, .Some(roots), moment.seconds())
+            report.note(.IssuerAuth, CHAIN_CHECK, if made is .Err(e) { .Some(chain_fault(e)) } else { .None })
+            line = move made.ok()
+        }
+        is_signed = mdoc.auth.is_signed(own.key, .None)
+        report.test(.IssuerAuth, "Issuer auth signature is invalid", is_signed)
+    } else {
+        for name in [country.clone(), CHAIN_CHECK, "Issuer auth signature is invalid"] { report.note(.IssuerAuth, name, .Some(missing.clone())) }
+    }
+
+    if mdoc.object.status is .Some(own) {
+        // The addresses of the lists are from the document, so nobody may go there before the issuer's signature
+        // is known to be good. A forged document must not choose what a server requests.
+        if !is_signed { report.note(.IssuerAuth, STATUS_CHECK, .Some("The status was not checked, because the signature of the issuer is not valid")) }
+        else if line is .Some(good) { check_status(own, good, trust, moment, mut report, status)? }
+        else { report.note(.IssuerAuth, STATUS_CHECK, .Some("The status was not checked, because no trusted certificate is known that could sign a list")) }
+    } else { report.test(.IssuerAuth, "The document names no list that could revoke it", true) }
+    check_dates(mut report, mdoc.object, leaf, moment)
+    report.note(.IssuerAuth, "The issuance chain must lead to a trusted certificate", if line.is_some() { .None } else {
+        .Some("Unable to determine a trusted issuance chain for the provided trusted certificates and the signer of the issuer auth")
+    })
+    Lineage { line, chain }
+}
+
+/// Asks the caller about each list that the document names, and whether whoever signed it may.
+priv fn check_status(own: Status, line: Vec<clot.Certificate>, trust: [Trust], moment: Moment, mut report: Report, status: |StatusQuery| -> StatusAnswer fails E) fails E {
+    if own.list.is_none() && own.identifiers.is_none() {
+        report.warn(.IssuerAuth, STATUS_CHECK, .Some("The document has a status of a kind that is unknown here"))
+        return
+    }
+    let anchor = line[line.len() - 1]
+    let trusted: Vec<clot.Certificate> = []
+    let is_dedicated = false
+    for one in trust {
+        if !one.issuance.any({ root => root.equals(anchor) }) { continue }
+        is_dedicated = one.status.is_some()
+        trusted = if one.status is .Some(list) { list.clone() } else { one.issuance.clone() }
+        break
+    }
+    if trusted.is_empty() {
+        report.note(.IssuerAuth, STATUS_CHECK, .Some("At least one certificate is required to check the status of the mdoc"))
+        return
+    }
+    let queries: Vec<StatusQuery> = []
+    if own.list is .Some(entry) { queries.push(StatusQuery { list: .Some(entry.clone()), trusted: trusted.clone(), now_ms: moment.now_ms, skew_s: moment.skew_s }) }
+    if own.identifiers is .Some(entry) { queries.push(StatusQuery { identifiers: .Some(entry.clone()), trusted: trusted.clone(), now_ms: moment.now_ms, skew_s: moment.skew_s }) }
+    for query in queries {
+        let kind = if query.list.is_some() { "status list" } else { "identifier list" }
+        let fault: Option<str> = match status(query)? {
+            .Bad { why } => .Some(why)
+            .Good { chain } => if is_dedicated || is_same_chain(chain, line) { .None } else {
+                .Some("Trusted $kind chain does not match the trusted issuance chain, and no trusted status certificates were provided for the trusted issuance certificate")
+            }
+        }
+        report.note(.IssuerAuth, STATUS_CHECK, fault)
+    }
+}
+
+priv fn is_same_chain(a: Vec<clot.Certificate>, b: Vec<clot.Certificate>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if !a[i].equals(b[i]) { return false } }
+    true
+}
+
+/// Checks each element against the digests that the issuer signed.
+priv fn check_items(mdoc: Mdoc, leaf: Option<clot.Certificate>, mut report: Report) {
+    let object = mdoc.object
+    let digest = Digest.from_name(object.digest)
+    report.test(.DataIntegrity, "Issuer Auth must include a supported digestAlgorithm element", digest.is_some())
+    report.note(.IssuerAuth, "The mobile security object must have a supported version", if is_known_version(object.version) { .None } else { .Some("The mobile security object has version '${object.version}', but only major version 1 is supported") })
+    for space in mdoc.spaces {
+        let known = object.digests_of(space.name)
+        report.test(.DataIntegrity, "Issuer Auth must include digests for namespace: ${space.name}", known.is_some())
+        let seen: std.BTreeSet<str> = std.BTreeSet.new()
+        let twice: Vec<str> = []
+        for item in space.items { if seen.contains(item.name) { twice.push("'${item.name}'") } else { let _ = seen.insert(item.name.clone()) } }
+        report.note(.DataIntegrity, "Namespace ${space.name} must not include multiple elements with the same element identifier", if twice.is_empty() { .None } else { .Some("Namespace ${space.name} includes multiple elements for ${std.text.join(twice, ", ")}") })
+        let country_fault: Option<str> = .None
+        let state_fault: Option<str> = .None
+        for item in space.items {
+            let is_good = false
+            if known is .Some(all) && digest is .Some(hash) {
+                let wanted = all.get_view(item.digest_id)
+                if wanted is .Some(own) { is_good = std.bytes.eq(hash.of(item.bytes), own.view_of()) }
+            }
+            report.test(.DataIntegrity, "The calculated digest for ${space.name}/${item.name} attribute must match the digest in the issuerAuth element", is_good)
+            if item.name == "issuing_country" && country_fault.is_none() { country_fault = place_fault(item, is_good, leaf, "countryName", clot.OID_COUNTRY, true) }
+            if item.name == "issuing_jurisdiction" && state_fault.is_none() { state_fault = place_fault(item, is_good, leaf, "stateOrProvinceName", OID_STATE, false) }
+        }
+        if space.name != MDL { continue }
+        let absent: Option<str> = .Some("The 'issuing_country' and 'issuing_jurisdiction' cannot be verified because the DS certificate was not provided")
+        report.note(.DataIntegrity, "The 'issuing_country' if present must match the 'countryName' in the subject field within the DS certificate", if leaf.is_none() { absent } else { country_fault })
+        report.note(.DataIntegrity, "The 'issuing_jurisdiction' if present must match the 'stateOrProvinceName' in the subject field within the DS certificate", if leaf.is_none() { absent } else { state_fault })
+    }
+}
+
+/// Why an element about the issuer does not fit the certificate (7.2.1). A certificate need not name a state.
+priv fn place_fault(item: Item, is_good: bool, leaf: Option<clot.Certificate>, field: str, oid: [u8], is_required: bool) -> Option<str> {
+    let .Some(certificate) = leaf else { return .None }
+    let wanted = first_text(certificate, oid)
+    let value = try item.value()
+    let own: Option<str> = if value is .Ok(.Text { v }) { .Some(v.clone()) } else { .None }
+    if is_good && (own.is_some() && own == wanted || wanted.is_none() && !is_required) { return .None }
+    .Some("The '${item.name}' (${own ?? "no text"}) must match the '$field' (${wanted ?? "undefined"}) in the subject field within the issuer certificate")
+}
+
+/// Adds the checks of the issuer's part to a report.
+fn Mdoc.examine(m: Mdoc, trust: [Trust], moment: Moment, mut report: Report, status: |StatusQuery| -> StatusAnswer fails E) -> Lineage fails E {
+    let out = check_auth(m, trust, moment, mut report, status)?
+    check_items(m, if out.chain.is_empty() { .None } else { .Some(out.chain[0].clone()) }, mut report)
+    out
+}
+
+/// Checks a credential, as `Mdoc.verify` of Credo does: the certificates, the signature, the dates, the status,
+/// and each element. The report has every check, and [[Report.is_valid]] the result.
+///
+/// `status` is called for each revocation list that the document names, but only if the issuer's signature is
+/// good. Pass [[no_status]] to refuse documents that need one.
+///
+/// This does not say that whoever sent the credential is its holder. [[DeviceResponse.verify]] does.
+pub fn Mdoc.verify(m: Mdoc, trust: [Trust], moment: Moment, status: |StatusQuery| -> StatusAnswer fails E) -> Report fails E {
+    let report = Report {}
+    let own = m.examine(trust, moment, mut report, status)?
+    // Certificates above the trusted one would be there without any check.
+    if own.line is .Some(line) {
+        let is_covered = own.chain.len() <= line.len() && is_same_chain(own.chain, [line[i].clone() for i in 0..std.num.min(own.chain.len(), line.len())])
+        report.note(.IssuerAuth, "The certificates of the document must be part of the trusted chain", if is_covered { .None } else { .Some("Certificate chain does not match the trusted issuance chain") })
+    }
+    report
+}

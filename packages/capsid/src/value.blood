@@ -1,0 +1,129 @@
+/// The values of data elements, and what they are in JSON.
+namespace capsid
+
+/// Tag 1004: a date without a time (RFC 8943). Birth dates are one.
+priv const TAG_FULL_DATE: u64 = 1004
+
+/// The elements of one namespace, with their values, in order.
+pub struct Elements { pub space: str, pub items: Vec<(str, cbor.Value)> }
+
+/// A date such as `1990-01-31`, which ISO 18013-5 calls `full-date` and Credo `DateOnly`.
+pub fn full_date(text: str) -> cbor.Value fails { Error } {
+    let _ = std.time.parse_date(text) catch { std.Malformed { .. } => fail refused("this is no date such as 1990-01-31") }
+    cbor.Value.tagged(TAG_FULL_DATE, .Text { v: text.clone() })
+}
+
+/// A date and time, in whole seconds.
+pub fn date_time(ms: i64) -> cbor.Value { cbor.Value.tagged(cbor.TAG_DATE_TIME_STR, .Text { v: time_text(ms, false) }) }
+
+/// The value that Credo would encode for this JSON. Texts stay texts, also those that look like dates: use
+/// [[full_date]] and [[date_time]] for those.
+pub fn value_from_json(value: std.json.Value) -> cbor.Value fails { Error } { from_json(value, 0)? }
+
+priv fn from_json(value: std.json.Value, depth: u64) -> cbor.Value fails { Error } {
+    if depth > MAX_DEPTH / 2 { fail refused("the value is nested too deeply") }
+    match value {
+        .Null => .Null
+        .Bool { value: own } => .Bool { v: own }
+        .Str { value: own } => .Text { v: own.clone() }
+        .Number { value: own } => {
+            let whole: Option<u64> = try std.num.parse_u64(own.text)
+            if whole is .Some(n) { return .Unsigned { v: n } }
+            let signed: Option<i64> = try std.num.parse_i64(own.text)
+            if signed is .Some(n) { return cbor.Value.from_i64(n) }
+            let made = try std.num.parse_f64(own.text)
+            if made is .Ok(x) && x.is_finite() { .Float { v: x } } else { fail refused("the number is too large") }
+        }
+        .List { items } => .Array { items: [from_json(item, depth + 1)? for item in items.view_of()] }
+        .Object { keys, values } => {
+            let entries: Vec<cbor.MapEntry> = []
+            for i in 0..keys.len() {
+                if entries.any({ one => one.key is .Text { v: own } && own == keys[i] }) { fail refused("an object has a member twice") }
+                entries.push(cbor.MapEntry { key: .Text { v: keys[i].clone() }, value: from_json(values[i], depth + 1)? })
+            }
+            .Map { entries }
+        }
+    }
+}
+
+/// What Credo's `JSON.stringify` makes of an element, and base64url for byte strings, where that function
+/// would write an object with a member for each byte.
+///
+/// - A date in tag 1004 is `1990-01-31`. A date with a time is in UTC with milliseconds.
+/// - Other tags are left out, as RFC 8949 (6.1) says.
+/// - Numbers as keys become texts. What JSON does not have is `null`.
+pub fn json_from_value(value: cbor.Value) -> std.json.Value { to_json(value, 0) }
+
+/// The same for an encoded value.
+fn json_of(data: [u8]) -> std.json.Value {
+    let made = try cbor.decode_with(data, cbor.Options { max_depth: MAX_DEPTH, max_items: MAX_ITEMS })
+    if made is .Ok(value) { to_json(value, 0) } else { .Null }
+}
+
+priv fn text_json(text: str) -> std.json.Value { .Str { value: text.clone() } }
+
+priv fn number_json(text: str) -> std.json.Value { .Number { value: std.json.Number { text: text.clone() } } }
+
+priv fn list_json(move all: Vec<std.json.Value>) -> std.json.Value {
+    let Vec { items } = move all
+    .List { items: move items }
+}
+
+priv fn object_json(move names: Vec<str>, move members: Vec<std.json.Value>) -> std.json.Value {
+    let Vec { items: keys } = move names
+    let Vec { items: values } = move members
+    .Object { keys: move keys, values: move values }
+}
+
+/// `n` is CBOR's form of the number `-1 - n`, which can be one more than fits.
+priv fn negative_text(n: u64) -> str { if n == std.u64.MAX { "-18446744073709551616" } else { "-${n + 1}" } }
+
+priv fn to_json(value: cbor.Value, depth: u64) -> std.json.Value {
+    // Encoded values inside of others start a new count, so the depth has to be limited here.
+    if depth > MAX_DEPTH { return .Null }
+    match value {
+        .Unsigned { v } => number_json("$v")
+        .Negative { v } => number_json(negative_text(v))
+        .Bytes { v } => text_json(write_base64url(v))
+        .Text { v } => text_json(v)
+        .Array { items } => list_json([to_json(item, depth + 1) for item in items])
+        .Map { entries } => {
+            let keys: Vec<str> = []
+            let values: Vec<std.json.Value> = []
+            for one in entries {
+                keys.push(key_text(one.key))
+                values.push(to_json(one.value, depth + 1))
+            }
+            object_json(move keys, move values)
+        }
+        .Tag { tag, value: inner } => tag_json(tag, inner.view(), depth)
+        .Bool { v } => .Bool { value: v }
+        .Null | .Undefined | .Simple { .. } => .Null
+        .Float { v } => if (try plasma.js_number(v)) is .Ok(text) { number_json(text) } else { .Null }
+    }
+}
+
+priv fn key_text(key: cbor.Value) -> str {
+    match key {
+        .Text { v } => v.clone()
+        .Unsigned { v } => "$v"
+        .Negative { v } => negative_text(v)
+        .Bytes { v } => write_base64url(v)
+        _ => std.json.encode(to_json(key, MAX_DEPTH - 1))
+    }
+}
+
+priv fn tag_json(tag: u64, inner: cbor.Value, depth: u64) -> std.json.Value {
+    match inner {
+        .Text { v } if tag == cbor.TAG_DATE_TIME_STR => if parse_time(v) is .Some(ms) { text_json(time_text(ms, true)) } else { text_json(v) }
+        .Unsigned { .. } | .Negative { .. } | .Float { .. } if tag == cbor.TAG_EPOCH_TIME => {
+            let bytes = try cbor.encode(inner)
+            if bytes is .Ok(own) && epoch_ms(own) is .Some(ms) { text_json(time_text(ms, true)) } else { to_json(inner, depth + 1) }
+        }
+        .Bytes { v } if tag == cbor.TAG_ENCODED_CBOR => {
+            let made = try cbor.decode_with(v, cbor.Options { max_depth: MAX_DEPTH, max_items: MAX_ITEMS })
+            if made is .Ok(own) { to_json(own, depth + 1) } else { to_json(inner, depth + 1) }
+        }
+        _ => to_json(inner, depth + 1)
+    }
+}

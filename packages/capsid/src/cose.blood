@@ -1,0 +1,269 @@
+/// COSE (RFC 9052 and 9053): keys, signatures and message authentication codes, as far as mdocs use them.
+namespace capsid
+
+/// The numbers of the algorithms that signatures may have. RSA is for certificates of issuers only.
+priv const SEALS: [(clot.Seal, i64); 13] = [
+    (.ES256, -7), (.ES384, -35), (.ES512, -36), (.EdDSA, -8), (.PS256, -37), (.PS384, -38), (.PS512, -39), (.RS256, -257), (.RS384, -258), (.RS512, -259),
+    (.HS256, 5), (.HS384, 6), (.HS512, 7),
+]
+
+/// The number of an algorithm in COSE. `None` for one that the library behind Credo does not have either.
+pub fn algorithm_id(seal: clot.Seal) -> Option<i64> {
+    for one in SEALS { if one.0 == seal { return .Some(one.1) } }
+    .None
+}
+
+pub fn algorithm_from_id(id: i64) -> Option<clot.Seal> {
+    for one in SEALS { if one.1 == id { return .Some(one.0) } }
+    .None
+}
+
+/// The algorithms that Credo signs mdocs with (`mdocSupportedSignatureAlgorithms`).
+pub const SIGNING: [clot.Seal; 4] = [.ES256, .ES384, .ES512, .EdDSA]
+
+/// The one of [[SIGNING]] that this key is for.
+pub fn signing_algorithm(key: clot.Platelet) -> clot.Seal fails { Error } {
+    for seal in key.seals() { if SIGNING.any({ own => own == seal }) { return seal } }
+    fail Error.Unsupported { what: "a key that is not on P-256, P-384 or P-521, nor an Edwards key" }
+}
+
+/// Writes a public key as a `COSE_Key`, with its members in the order of the library.
+pub fn cose_key(key: clot.Platelet) -> Vec<u8> fails { Error } {
+    let .Some(point) = key.point() else { fail Error.Unsupported { what: "an RSA or ML-DSA key as COSE_Key" } }
+    let out = cbor.Encoder.new()
+    if key.kind() is .Ec { curve } {
+        let id: i64 = match curve { .P256 => 1, .P384 => 2, .P521 => 3, .Secp256k1 => 8 }
+        let len = curve.len()
+        out.map(4)
+        for pair in [(1i64, 2i64), (-1, id)] { out.i64(pair.0); out.i64(pair.1) }
+        out.i64(-2)
+        out.bytes(point[1..1 + len])
+        out.i64(-3)
+        out.bytes(point[1 + len..])
+    } else {
+        let id: i64 = match key.kind() { .X25519 => 4, .Ed448 => 7, _ => 6 }
+        out.map(3)
+        for pair in [(1i64, 1i64), (-1, id)] { out.i64(pair.0); out.i64(pair.1) }
+        out.i64(-2)
+        out.bytes(point)
+    }
+    out.finish()
+}
+
+/// Reads the public half of a `COSE_Key`.
+pub fn read_cose_key(data: [u8]) -> clot.Platelet fails { Error } {
+    let what = "COSE_Key"
+    check_cbor(data, what)?
+    let all = read_map(data, what)?
+    let .Some(type_part) = find_number(all, 1) else { fail malformed(what) }
+    let .Some(curve_part) = find_number(all, -1) else { fail Error.Unsupported { what: "a COSE_Key without a curve" } }
+    let .Some(x_part) = find_number(all, -2) else { fail malformed(what) }
+    let type = read_i64(cut(data, type_part), what)?
+    let id = read_i64(cut(data, curve_part), what)?
+    let x = read_bytes(cut(data, x_part), what)?
+    let made = try {
+        if type == 1 {
+            match id {
+                4 => clot.Platelet.x25519(x)?
+                6 => clot.Platelet.ed25519(x)?
+                7 => clot.Platelet.ed448(x)?
+                _ => fail clot.Error.Unsupported { what: "this curve" }
+            }
+        } else if type == 2 {
+            let curve: clot.Curve = match id { 1 => .P256, 2 => .P384, 3 => .P521, 8 => .Secp256k1, _ => fail clot.Error.Unsupported { what: "this curve" } }
+            if x.len() != curve.len() { fail clot.Error.BadKey { why: "a coordinate has the wrong length" } }
+            clot.Platelet.ec(curve, ec_point(data, all, x))?
+        } else { fail clot.Error.Unsupported { what: "this type of COSE_Key" } }
+    }
+    match move made { .Ok(key) => key, .Err(e) => fail Error.Crypto(e) }
+}
+
+/// The point of an elliptic key. `y` can be only its sign (RFC 9053, 7.1.1).
+priv fn ec_point(data: [u8], all: [Entry], x: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let .Some(part) = find_number(all, -3) else { return out }
+    let own = cut(data, part)
+    if (try read_bool(own, "")) is .Ok(is_odd) { out.push(if is_odd { 3 } else { 2 }); out.push_bytes(x); return out }
+    if (try read_bytes(own, "")) is .Ok(y) && y.len() == x.len { out.push(4); out.push_bytes(x); out.push_bytes(y) }
+    out
+}
+
+/// What `COSE_Sign1` and `COSE_Mac0` have in common: four parts, of which the last is a signature or a tag.
+struct Envelope {
+    /// As it was received, or as it was made.
+    bytes: Vec<u8>,
+    /// The content of the byte string with the protected headers.
+    protected: Vec<u8>,
+    algorithm: Option<i64>,
+    /// Certificates in DER, from either header. The protected one wins.
+    chain: Vec<Vec<u8>>,
+    payload: Option<Vec<u8>>,
+    proof: Vec<u8>,
+}
+
+priv const HEADER_ALGORITHM: i64 = 1
+priv const HEADER_CRITICAL: i64 = 2
+priv const HEADER_CHAIN: i64 = 33
+
+/// Certificates that a header may have. `clot.check_chain` takes no more either.
+priv const MAX_CERTIFICATES: u64 = 16
+
+priv fn read_chain(headers: [u8], what: str) -> Option<Vec<Vec<u8>>> fails { Error } {
+    let .Some(part) = find_number(read_map(headers, what)?, HEADER_CHAIN) else { return .None }
+    let own = cut(headers, part)
+    if kind_of(own) == .Some(.Bytes) { return .Some([read_bytes(own, what)?]) }
+    let parts = read_array(own, what)?
+    if parts.len() > MAX_CERTIFICATES { fail malformed(what) }
+    .Some([read_bytes(cut(own, one), what)? for one in parts])
+}
+
+/// `data` is one item that was checked. A tag in front of it may only be `tag`.
+priv fn read_envelope(data: [u8], tag: u64, what: str) -> Envelope fails { Error } {
+    let inner = data
+    if read_tag(data) is .Some((own, part)) {
+        if own != tag { fail malformed(what) }
+        inner = cut(data, part)
+    }
+    let parts = read_array(inner, what)?
+    if parts.len() != 4 { fail malformed(what) }
+    let protected = read_bytes(cut(inner, parts[0]), what)?
+    let algorithm: Option<i64> = .None
+    let chain: Option<Vec<Vec<u8>>> = .None
+    // No headers can be no bytes at all.
+    if !protected.is_empty() {
+        check_cbor(protected, what)?
+        let headers = read_map(protected, what)?
+        // A critical header changes what the signature means, and none is known here.
+        if find_number(headers, HEADER_CRITICAL).is_some() { fail Error.Unsupported { what: "a critical COSE header" } }
+        if find_number(headers, HEADER_ALGORITHM) is .Some(part) { algorithm = .Some(read_i64(cut(protected, part), what)?) }
+        chain = read_chain(protected, what)?
+    }
+    let unprotected = cut(inner, parts[1])
+    if chain.is_none() { chain = read_chain(unprotected, what)? } else { let _ = read_map(unprotected, what)? }
+    let payload = cut(inner, parts[2])
+    Envelope {
+        bytes: std.slice.to_vec(data), protected, algorithm, chain: chain ?? [],
+        payload: if kind_of(payload) == .Some(.Null) { .None } else { .Some(read_bytes(payload, what)?) },
+        proof: read_bytes(cut(inner, parts[3]), what)?,
+    }
+}
+
+/// What is signed or authenticated (RFC 9052, 4.4 and 6.3). `external_aad` is empty in mdocs, but there.
+priv fn structure(context: str, protected: [u8], payload: [u8]) -> Vec<u8> {
+    let out = cbor.Encoder.with_capacity(payload.len + protected.len + 32)
+    out.array(4)
+    out.text(context)
+    out.bytes(protected)
+    out.bytes("")
+    out.bytes(payload)
+    out.finish()
+}
+
+/// The payload inside, or the one that the caller knows. Both at once are a mistake.
+priv fn Envelope.content(e: Envelope, detached: Option<Vec<u8>>) -> Vec<u8> fails { Error } {
+    if e.payload is .Some(own) { if detached.is_some() { fail refused("the payload is given twice") } else { own.clone() } } else { detached.clone() ?? fail refused("the payload is missing") }
+}
+
+priv fn protected_headers(seal: clot.Seal) -> Vec<u8> fails { Error } {
+    let out = cbor.Encoder.new()
+    out.map(1)
+    out.i64(HEADER_ALGORITHM)
+    out.i64(algorithm_id(seal) ?? fail Error.Unsupported { what: "this algorithm in COSE" })
+    out.finish()
+}
+
+/// Puts the four parts together. One certificate is a byte string, and several are an array (RFC 9360).
+priv fn seal_envelope(protected: [u8], algorithm: clot.Seal, chain: [clot.Certificate], payload: Option<Vec<u8>>, proof: [u8]) -> Envelope {
+    let out = cbor.Encoder.new()
+    out.array(4)
+    out.bytes(protected)
+    if chain.len == 0 { out.map(0) } else {
+        out.map(1)
+        out.i64(HEADER_CHAIN)
+        if chain.len > 1 { out.array(chain.len) }
+        for one in chain { out.bytes(one.to_der()) }
+    }
+    if payload is .Some(own) { out.bytes(own) } else { out.null() }
+    out.bytes(proof)
+    Envelope {
+        bytes: out.finish(), protected: std.slice.to_vec(protected), algorithm: algorithm_id(algorithm),
+        chain: [std.slice.to_vec(one.to_der()) for one in chain], payload: payload.clone(), proof: std.slice.to_vec(proof),
+    }
+}
+
+/// A signed message.
+pub struct Sign1 { priv body: Envelope }
+
+/// Reads a `COSE_Sign1`, with tag 18 or without it.
+pub fn Sign1.from_cbor(data: [u8]) -> Sign1 fails { Error } {
+    check_cbor(data, "COSE_Sign1")?
+    Sign1.read(data)?
+}
+
+fn Sign1.read(data: [u8]) -> Sign1 fails { Error } { Sign1 { body: read_envelope(data, 18, "COSE_Sign1")? } }
+
+/// The bytes that it was read from.
+pub fn Sign1.to_cbor(s: Sign1) -> [u8] { s.body.bytes }
+
+pub fn Sign1.payload(s: Sign1) -> Option<Vec<u8>> { s.body.payload.clone() }
+
+/// The algorithm in the protected header.
+pub fn Sign1.algorithm(s: Sign1) -> Option<clot.Seal> { if s.body.algorithm is .Some(id) { algorithm_from_id(id) } else { .None } }
+
+/// The certificates of `x5chain`, the signer's first. It is empty if there are none.
+pub fn Sign1.chain(s: Sign1) -> Vec<clot.Certificate> fails { Error } {
+    [clot.Certificate.from_der(der) catch { e => fail Error.Crypto(e) } for der in s.body.chain]
+}
+
+/// Whether `key` made the signature. `detached` is the payload if the message does not have it.
+pub fn Sign1.is_signed(s: Sign1, key: clot.Platelet, detached: Option<Vec<u8>>) -> bool {
+    let .Some(seal) = s.algorithm() else { return false }
+    if seal.is_symmetric() { return false }
+    let content = try s.body.content(detached)
+    let .Ok(payload) = content else { return false }
+    (try key.verify(seal, structure("Signature1", s.body.protected, payload), s.body.proof)).is_ok()
+}
+
+/// Signs with a key of the key service. `public` is its public half, and the signature is checked with it, so
+/// a wrong key can't go unnoticed. `chain` becomes `x5chain`.
+pub fn Sign1.sign(tenant: plasma.Tenant, key: plasma.KeyRef, public: clot.Platelet, payload: [u8], is_detached: bool, chain: [clot.Certificate]) -> Sign1
+    needs { spleen.Keys } fails { Error }
+{
+    let seal = signing_algorithm(public)?
+    let protected = protected_headers(seal)?
+    let message = structure("Signature1", protected, payload)
+    let signature = spleen.Keys.sign(tenant, key, seal, message) catch { e => fail Error.Key(e) }
+    if (try public.verify(seal, message, signature)).is_err() { fail refused("the key in the key service is not the one that the certificate or document names") }
+    Sign1 { body: seal_envelope(protected, seal, chain, if is_detached { .None } else { .Some(std.slice.to_vec(payload)) }, signature) }
+}
+
+/// A message with an authentication code.
+pub struct Mac0 { priv body: Envelope }
+
+/// Reads a `COSE_Mac0`, with tag 17 or without it.
+pub fn Mac0.from_cbor(data: [u8]) -> Mac0 fails { Error } {
+    check_cbor(data, "COSE_Mac0")?
+    Mac0.read(data)?
+}
+
+fn Mac0.read(data: [u8]) -> Mac0 fails { Error } { Mac0 { body: read_envelope(data, 17, "COSE_Mac0")? } }
+
+pub fn Mac0.to_cbor(m: Mac0) -> [u8] { m.body.bytes }
+
+pub fn Mac0.payload(m: Mac0) -> Option<Vec<u8>> { m.body.payload.clone() }
+
+pub fn Mac0.algorithm(m: Mac0) -> Option<clot.Seal> { if m.body.algorithm is .Some(id) { algorithm_from_id(id) } else { .None } }
+
+/// Whether somebody with this key made the code.
+pub fn Mac0.is_made_with(m: Mac0, key: clot.Factor, detached: Option<Vec<u8>>) -> bool {
+    let .Some(seal) = m.algorithm() else { return false }
+    let content = try m.body.content(detached)
+    let .Ok(payload) = content else { return false }
+    (try key.verify(seal, structure("MAC0", m.body.protected, payload), m.body.proof)).is_ok()
+}
+
+pub fn Mac0.make(key: clot.Factor, seal: clot.Seal, payload: [u8], is_detached: bool) -> Mac0 fails { Error } {
+    let protected = protected_headers(seal)?
+    let tag = key.mac(seal, structure("MAC0", protected, payload)) catch { e => fail Error.Crypto(e) }
+    Mac0 { body: seal_envelope(protected, seal, [], if is_detached { .None } else { .Some(std.slice.to_vec(payload)) }, tag) }
+}

@@ -1,0 +1,188 @@
+/// `DeviceRequest` (ISO 18013-5, 8.3.2.1.2.1): which documents and elements a reader asks for.
+namespace capsid
+
+/// Elements of one namespace that somebody asks for. The flag says that the reader wants to keep the value.
+@derive(Eq, Show)
+pub struct Wanted { pub space: str, pub items: Vec<(str, bool)> }
+
+/// The request for one document.
+pub struct DocRequest {
+    pub doc_type: str,
+    pub spaces: Vec<Wanted>,
+    /// `ItemsRequestBytes`, which the reader signs, as they were received.
+    priv items: Vec<u8>,
+    /// The signature of the reader.
+    pub auth: Option<Sign1>,
+}
+
+priv const REQUEST: str = "DeviceRequest"
+
+/// Fails if it asks for more than two ages in a namespace, because together they would tell the birthday
+/// (7.2.5), or for anything twice.
+pub fn DocRequest.new(doc_type: str, spaces: [Wanted]) -> DocRequest fails { Error } {
+    if too_many_ages(spaces).is_some() { fail refused("a request may ask for two age_over_NN elements in a namespace, not more") }
+    let out = cbor.Encoder.new()
+    out.map(2)
+    out.text("docType")
+    out.text(doc_type)
+    out.text("nameSpaces")
+    out.map(spaces.len())
+    for space in spaces {
+        out.text(space.space)
+        out.map(space.items.len())
+        for one in space.items { out.text(one.0); out.bool(one.1) }
+    }
+    // Reading it again finds names that are there twice.
+    DocRequest.read_items(embed(out.view_of())) catch { _ => fail refused("a request asks for something twice") }
+}
+
+fn DocRequest.read_items(items: [u8]) -> DocRequest fails { Error } {
+    let inner = read_embedded(items, REQUEST)?
+    let all = read_map(inner, REQUEST)?
+    let body = cut(inner, need(all, "nameSpaces", REQUEST)?)
+    let spaces: Vec<Wanted> = []
+    let count: u64 = 0
+    for space in read_map(body, REQUEST)? {
+        let list = cut(body, space.value)
+        let names = read_map(list, REQUEST)?
+        count += names.len()
+        if count > MAX_ELEMENTS { fail malformed(REQUEST) }
+        spaces.push(Wanted { space: name_of(space, REQUEST)?, items: [(name_of(one, REQUEST)?, read_bool(cut(list, one.value), REQUEST)?) for one in names] })
+    }
+    DocRequest { doc_type: read_text(cut(inner, need(all, "docType", REQUEST)?), REQUEST)?, spaces, items: std.slice.to_vec(items), auth: .None }
+}
+
+/// Signs the request, so that the wallet can tell who asks. It is good for this one session.
+pub fn DocRequest.sign(tenant: plasma.Tenant, move request: DocRequest, transcript: SessionTranscript, key: plasma.KeyRef, chain: [clot.Certificate]) -> DocRequest
+    needs { spleen.Keys } fails { Error }
+{
+    if chain.len == 0 { fail refused("a reader needs a certificate to sign") }
+    let made = Sign1.sign(tenant, key, chain[0].key, transcript.reader_bytes(request.items), true, chain)?
+    request.auth = .Some(made)
+    request
+}
+
+fn DocRequest.wants(r: DocRequest, space: str, name: str) -> bool {
+    r.spaces.any({ own => own.space == space && own.items.any({ one => one.0 == name }) })
+}
+
+pub struct DeviceRequest {
+    pub version: str,
+    pub requests: Vec<DocRequest>,
+    priv bytes: Vec<u8>,
+}
+
+pub fn DeviceRequest.new(move requests: Vec<DocRequest>) -> DeviceRequest {
+    let out = cbor.Encoder.new()
+    out.map(2)
+    out.text("version")
+    out.text("1.0")
+    out.text("docRequests")
+    out.array(requests.len())
+    for one in requests {
+        out.map(if one.auth.is_some() { 2 } else { 1 })
+        out.text("itemsRequest")
+        out.raw(one.items)
+        if one.auth is .Some(own) { out.text("readerAuth"); out.raw(own.to_cbor()) }
+    }
+    DeviceRequest { version: "1.0", requests, bytes: out.finish() }
+}
+
+pub fn DeviceRequest.from_cbor(data: [u8]) -> DeviceRequest fails { Error } {
+    check_cbor(data, REQUEST)?
+    let all = read_map(data, REQUEST)?
+    let list = cut(data, need(all, "docRequests", REQUEST)?)
+    let requests: Vec<DocRequest> = []
+    let parts = read_array(list, REQUEST)?
+    if parts.len() > MAX_DOCUMENTS { fail malformed(REQUEST) }
+    for part in parts {
+        let body = cut(list, part)
+        let own = read_map(body, REQUEST)?
+        let one = DocRequest.read_items(cut(body, need(own, "itemsRequest", REQUEST)?))?
+        if find(own, "readerAuth") is .Some(auth) { one.auth = .Some(Sign1.read(cut(body, auth))?) }
+        requests.push(one)
+    }
+    DeviceRequest { version: read_text(cut(data, need(all, "version", REQUEST)?), REQUEST)?, requests, bytes: std.slice.to_vec(data) }
+}
+
+pub fn DeviceRequest.to_cbor(r: DeviceRequest) -> [u8] { r.bytes }
+
+/// Versions are `1.` and a number, and an unknown number is no reason to refuse (8.1).
+fn is_known_version(version: str) -> bool {
+    let digits: [u8] = version
+    digits.len > 2 && digits[0] == '1' && digits[1] == '.' && digits[2..].all({ b => b >= '0' && b <= '9' })
+}
+
+fn check_version(mut report: Report, structure: str, version: str) {
+    let fault: Option<str> = if is_known_version(version) { .None } else { .Some("$structure has version '$version', but only major version 1 is supported") }
+    report.note(.DocumentFormat, "$structure must have a supported version", fault)
+}
+
+/// The number in `age_over_NN`, which always has two digits.
+fn age_of(name: str) -> Option<u64> {
+    let digits: [u8] = name
+    if digits.len != 11 || !name.starts_with("age_over_") { return .None }
+    let (a, b) = (digits[9], digits[10])
+    if a >= '0' && a <= '9' && b >= '0' && b <= '9' { .Some((a - '0').to_u64() * 10 + (b - '0').to_u64()) } else { .None }
+}
+
+/// The ages in the first namespace that has more than two.
+fn too_many_ages(spaces: [Wanted]) -> Option<str> {
+    for space in spaces {
+        let ages = ["'${one.0}'" for one in space.items if age_of(one.0).is_some()]
+        if ages.len() > 2 { return .Some("${std.text.join(ages, ", ")} in namespace '${space.space}'") }
+    }
+    .None
+}
+
+/// Checks the form of a request, and for each part the signature of the reader and its certificate. `trusted`
+/// gives the authorities for a reader, and is called for each part that a reader signed. `origin` is the website
+/// that asks, if there is one.
+///
+/// Readers need not sign (9.1.1.5), so a part without a signature only gets a warning.
+pub fn DeviceRequest.verify(r: DeviceRequest, transcript: SessionTranscript, origin: Option<str>, moment: Moment, trusted: |Signer| -> Vec<clot.Certificate> fails E) -> Report fails E {
+    let report = Report {}
+    r.examine(transcript, mut report)
+    for i in 0..r.requests.len() {
+        let own = r.requests[i]
+        if own.auth is .Some(auth) {
+            report.document = .Some(i)
+            let chain = (try auth.chain()).ok() ?? []
+            let roots = if chain.is_empty() { [] } else {
+                trusted(Signer { chain, doc_type: own.doc_type.clone(), role: .Reader { origin: origin.clone(), spaces: own.spaces.clone() } })?
+            }
+            check_reader(mut report, auth, roots, moment.now_ms)
+        }
+    }
+    report.document = .None
+    report
+}
+
+/// The checks that need no trust.
+fn DeviceRequest.examine(r: DeviceRequest, transcript: SessionTranscript, mut report: Report) {
+    check_version(mut report, "Device Request", r.version)
+    let faults: Vec<str> = []
+    for i in 0..r.requests.len() { if too_many_ages(r.requests[i].spaces) is .Some(ages) { faults.push("Doc request $i requests $ages") } }
+    report.note(.DocumentFormat, "Device request must not request more than 2 age_over_NN elements per namespace", if faults.is_empty() { .None } else { .Some(std.text.join(faults, "; ")) })
+    for i in 0..r.requests.len() {
+        report.document = .Some(i)
+        if r.requests[i].auth is .Some(auth) { report.note(.ReaderAuth, "Reader auth signature must be valid", reader_fault(auth, transcript.reader_bytes(r.requests[i].items))) }
+        else { report.warn(.ReaderAuth, "The reader should sign its request", .Some("The request is not signed, so nobody can tell who asks")) }
+    }
+    report.document = .None
+}
+
+priv fn reader_fault(auth: Sign1, message: Vec<u8>) -> Option<str> {
+    let .Ok(chain) = try auth.chain() else { return .Some("Unable to verify the reader auth signature: a certificate is malformed") }
+    if chain.is_empty() { return .Some("Unable to verify the reader auth signature: it has no certificate") }
+    if auth.is_signed(chain[0].key, .Some(message.clone())) { .None } else { .Some("Signature is invalid on the reader auth") }
+}
+
+/// Whether the certificate of a reader leads to one of `trusted`.
+priv fn check_reader(mut report: Report, auth: Sign1, trusted: Vec<clot.Certificate>, now_ms: i64) {
+    let name = "Reader certificate chain must be trusted"
+    let .Ok(chain) = try auth.chain() else { report.note(.ReaderAuth, name, .Some("a certificate is malformed")); return }
+    if trusted.is_empty() { report.note(.ReaderAuth, name, .Some("No trusted reader certificates provided.")); return }
+    let line = try clot.check_chain(chain, .Some(trusted.clone()), std.i64.div_floor(now_ms, 1_000))
+    report.note(.ReaderAuth, name, if line is .Err(e) { .Some(chain_fault(e)) } else { .None })
+}

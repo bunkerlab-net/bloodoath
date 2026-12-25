@@ -1,0 +1,190 @@
+/// Session transcripts (ISO 18013-5, 9.1.5.1). The device signs one with its answer, so the answer is of no use
+/// in any other session.
+namespace capsid
+
+/// What both sides know about the session, encoded.
+///
+/// | Session | Function |
+/// | --- | --- |
+/// | OpenID4VP 1.0 | [[SessionTranscript.openid4vp]] |
+/// | OpenID4VP drafts 18, 21 and 24, and ISO 18013-7:2024 annex B | [[SessionTranscript.openid4vp_draft18]] |
+/// | OpenID4VP 1.0 over the Digital Credentials API | [[SessionTranscript.dc_api]] |
+/// | OpenID4VP draft 24 over the Digital Credentials API | [[SessionTranscript.dc_api_draft24]] |
+/// | ISO 18013-7:2025 annex C, `org-iso-mdoc` | [[SessionTranscript.iso_dc_api]] |
+/// | ISO 18013-7 annex A, a website that reads over the Internet | [[SessionTranscript.website]] |
+/// | Close by | [[SessionTranscript.qr]] and [[SessionTranscript.nfc]] |
+/// | Anything else | [[SessionTranscript.from_cbor]] |
+@derive(Eq)
+pub struct SessionTranscript { priv bytes: Vec<u8> }
+
+priv const TRANSCRIPT: str = "SessionTranscript"
+
+/// Reads a transcript, with tag 24 or without it. Its parts keep their bytes.
+pub fn SessionTranscript.from_cbor(data: [u8]) -> SessionTranscript fails { Error } {
+    check_cbor(data, TRANSCRIPT)?
+    let bytes = if kind_of(data) == .Some(.Tag) { read_embedded(data, TRANSCRIPT)? } else { std.slice.to_vec(data) }
+    let parts = read_array(bytes, TRANSCRIPT)?
+    if parts.len() != 3 { fail malformed(TRANSCRIPT) }
+    for i in 0u64..2 {
+        let part = cut(bytes, parts[i])
+        if kind_of(part) != .Some(.Null) { let _ = read_embedded(part, TRANSCRIPT)? }
+    }
+    SessionTranscript { bytes }
+}
+
+/// The transcript as an array. HPKE takes it in this form.
+pub fn SessionTranscript.to_cbor(t: SessionTranscript) -> [u8] { t.bytes }
+
+/// `SessionTranscriptBytes`: the array in tag 24. The key of a MAC is derived with it.
+pub fn SessionTranscript.to_embedded(t: SessionTranscript) -> Vec<u8> { embed(t.bytes) }
+
+/// A transcript without engagement and reader key, for sessions that began online.
+priv fn online(handover: [u8]) -> SessionTranscript {
+    let out = cbor.Encoder.with_capacity(handover.len + 3)
+    out.array(3)
+    out.null()
+    out.null()
+    out.raw(handover)
+    SessionTranscript { bytes: out.finish() }
+}
+
+/// A handover of a name and the hash of what `info` has.
+priv fn hashed(name: str, info: cbor.Encoder) -> SessionTranscript {
+    let out = cbor.Encoder.new()
+    out.array(2)
+    out.text(name)
+    out.bytes(std.crypto.sha256(info.view_of()))
+    online(out.view_of())
+}
+
+/// The JWK thumbprint of the key that the answer is encrypted to, or null.
+priv fn push_thumbprint(mut out: cbor.Encoder, key: Option<clot.Platelet>) {
+    if key is .Some(own) { out.bytes(std.enc.base64_decode_vec(own.thumbprint(), .UrlNoPad) ?? []) } else { out.null() }
+}
+
+/// OpenID4VP 1.0 (B.2.6.1). `encryption_key` is the verifier's key if the answer is encrypted to it, as with
+/// `direct_post.jwt`.
+pub fn SessionTranscript.openid4vp(client_id: str, response_uri: str, nonce: str, encryption_key: Option<clot.Platelet>) -> SessionTranscript {
+    let info = cbor.Encoder.new()
+    info.array(4)
+    info.text(client_id)
+    info.text(nonce)
+    push_thumbprint(mut info, encryption_key)
+    info.text(response_uri)
+    hashed("OpenID4VPHandover", info)
+}
+
+/// The older form, which Credo uses for every draft of OpenID4VP. `mdoc_nonce` is from the wallet, and the
+/// verifier finds it in the member `apu` of the header of the encrypted answer.
+pub fn SessionTranscript.openid4vp_draft18(client_id: str, response_uri: str, nonce: str, mdoc_nonce: str) -> SessionTranscript {
+    let out = cbor.Encoder.new()
+    out.array(3)
+    push_pair_hash(mut out, client_id, mdoc_nonce)
+    push_pair_hash(mut out, response_uri, mdoc_nonce)
+    out.text(nonce)
+    online(out.view_of())
+}
+
+priv fn push_pair_hash(mut out: cbor.Encoder, text: str, nonce: str) {
+    let pair = cbor.Encoder.new()
+    pair.array(2)
+    pair.text(text)
+    pair.text(nonce)
+    out.bytes(std.crypto.sha256(pair.view_of()))
+}
+
+/// OpenID4VP 1.0 over the Digital Credentials API (B.2.6.2). `encryption_key` is for `dc_api.jwt`.
+pub fn SessionTranscript.dc_api(origin: str, nonce: str, encryption_key: Option<clot.Platelet>) -> SessionTranscript {
+    let info = cbor.Encoder.new()
+    info.array(3)
+    info.text(origin)
+    info.text(nonce)
+    push_thumbprint(mut info, encryption_key)
+    hashed("OpenID4VPDCAPIHandover", info)
+}
+
+pub fn SessionTranscript.dc_api_draft24(origin: str, client_id: str, nonce: str) -> SessionTranscript {
+    let info = cbor.Encoder.new()
+    info.array(3)
+    info.text(origin)
+    info.text(client_id)
+    info.text(nonce)
+    hashed("OpenID4VPDCAPIHandover", info)
+}
+
+/// `encryption_info` is the base64url text from the request itself, because the hash is of that text.
+pub fn SessionTranscript.iso_dc_api(encryption_info: str, origin: str) -> SessionTranscript {
+    let info = cbor.Encoder.new()
+    info.array(2)
+    info.text(encryption_info)
+    info.text(origin)
+    hashed("dcapi", info)
+}
+
+/// A transcript with the encoded `DeviceEngagement` and the `COSE_Key` of the reader, as they were sent and
+/// without their tag 24.
+priv fn nearby(engagement: [u8], reader_key: [u8], handover: [u8]) -> SessionTranscript fails { Error } {
+    check_cbor(engagement, "DeviceEngagement")?
+    let _ = read_cose_key(reader_key)?
+    let out = cbor.Encoder.new()
+    out.array(3)
+    out.raw(embed(engagement))
+    out.raw(embed(reader_key))
+    out.raw(handover)
+    SessionTranscript { bytes: out.finish() }
+}
+
+/// The reader scanned a QR code from the device.
+pub fn SessionTranscript.qr(engagement: [u8], reader_key: [u8]) -> SessionTranscript fails { Error } {
+    let handover = cbor.Encoder.new()
+    handover.null()
+    nearby(engagement, reader_key, handover.view_of())?
+}
+
+/// The two met over NFC. `request` is there if they negotiated.
+pub fn SessionTranscript.nfc(engagement: [u8], reader_key: [u8], select: [u8], request: Option<Vec<u8>>) -> SessionTranscript fails { Error } {
+    let handover = cbor.Encoder.new()
+    handover.array(2)
+    handover.bytes(select)
+    if request is .Some(own) { handover.bytes(own) } else { handover.null() }
+    nearby(engagement, reader_key, handover.view_of())?
+}
+
+/// The device answers a website. `reader_engagement` is the encoded `ReaderEngagement` without its tag 24.
+pub fn SessionTranscript.website(engagement: [u8], reader_key: [u8], reader_engagement: [u8]) -> SessionTranscript fails { Error } {
+    let handover = cbor.Encoder.new()
+    handover.bytes(std.crypto.sha256(embed(reader_engagement)))
+    nearby(engagement, reader_key, handover.view_of())?
+}
+
+/// `DeviceAuthenticationBytes`, which the device signs. `spaces` is the item in tag 24 with its own elements.
+fn SessionTranscript.device_bytes(t: SessionTranscript, doc_type: str, spaces: [u8]) -> Vec<u8> {
+    let out = cbor.Encoder.with_capacity(t.bytes.len() + spaces.len + 64)
+    out.array(4)
+    out.text("DeviceAuthentication")
+    out.raw(t.bytes)
+    out.text(doc_type)
+    out.raw(spaces)
+    embed(out.view_of())
+}
+
+/// `ReaderAuthenticationBytes`, which the reader signs. `items` is the request in tag 24.
+fn SessionTranscript.reader_bytes(t: SessionTranscript, items: [u8]) -> Vec<u8> {
+    let out = cbor.Encoder.with_capacity(t.bytes.len() + items.len + 64)
+    out.array(3)
+    out.text("ReaderAuthentication")
+    out.raw(t.bytes)
+    out.raw(items)
+    embed(out.view_of())
+}
+
+/// `EMacKey`, from the raw result of the key agreement between the device and the reader (9.1.3.5).
+fn SessionTranscript.mac_key(t: SessionTranscript, z: [u8]) -> clot.Factor fails { Error } {
+    let prk = std.crypto.hkdf_sha256_extract(std.crypto.sha256(t.to_embedded()), z)
+    let made = try std.crypto.hkdf_sha256_expand(prk, "EMacKey", 32)
+    std.mem.volatile_zero(mut prk)
+    let .Ok(key) = move made else { fail Error.Crypto(.Fault) }
+    let out = try clot.Factor.new(key)
+    std.crypto.Wipe.wipe_in_place(mut key)
+    match move out { .Ok(own) => move own, .Err(e) => fail Error.Crypto(e) }
+}

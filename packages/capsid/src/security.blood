@@ -1,0 +1,246 @@
+/// The mobile security object (ISO 18013-5, 9.1.2.4): what the issuer signs.
+namespace capsid
+
+@derive(Copy, Eq, Show)
+pub enum Digest { Sha256, Sha384, Sha512 }
+
+pub fn Digest.name(d: Digest) -> str { match d { .Sha256 => "SHA-256", .Sha384 => "SHA-384", .Sha512 => "SHA-512" } }
+
+pub fn Digest.from_name(name: str) -> Option<Digest> {
+    for d in [Digest.Sha256, .Sha384, .Sha512] { if d.name() == name { return .Some(d) } }
+    .None
+}
+
+fn Digest.of(d: Digest, data: [u8]) -> Vec<u8> {
+    match d {
+        .Sha256 => std.slice.to_vec(std.crypto.sha256(data))
+        .Sha384 => std.slice.to_vec(std.crypto.sha384(data))
+        .Sha512 => std.slice.to_vec(std.crypto.sha512(data))
+    }
+}
+
+/// When a document is valid, in milliseconds since 1970.
+@derive(Copy, Eq, Show)
+pub struct Validity {
+    pub signed: i64,
+    pub from: i64,
+    pub until: i64,
+    /// When the issuer expects to have a newer one.
+    pub update: Option<i64> = .None,
+}
+
+/// What the device key may sign by itself: all of a namespace, or single elements.
+@derive(Eq, Show)
+pub struct KeyAuthorizations { pub spaces: Vec<str> = [], pub elements: Vec<(str, Vec<str>)> = [] }
+
+fn KeyAuthorizations.allows(k: KeyAuthorizations, space: str, name: str) -> bool {
+    k.spaces.any({ own => own == space }) || k.elements.any({ own => own.0 == space && own.1.any({ one => one == name }) })
+}
+
+/// An entry of a token status list. The list says whether the credential is still valid.
+@derive(Eq, Show)
+pub struct StatusListEntry { pub uri: str, pub index: u64, pub certificate: Option<Vec<u8>> = .None }
+
+/// An id that the list at `uri` has if the credential was revoked.
+@derive(Eq, Show)
+pub struct IdentifierListEntry { pub uri: str, pub id: Vec<u8>, pub certificate: Option<Vec<u8>> = .None }
+
+/// How the issuer revokes the credential (second edition of ISO 18013-5, 12.3.6). A credential can have both.
+@derive(Eq, Show)
+pub struct Status { pub list: Option<StatusListEntry> = .None, pub identifiers: Option<IdentifierListEntry> = .None }
+
+pub struct SecurityObject {
+    pub version: str,
+    /// The name of the hash. [[Mdoc.verify]] fails for one that is unknown.
+    pub digest: str,
+    pub doc_type: str,
+    /// The digests of each namespace by their number.
+    priv digests: Vec<(str, std.BTreeMap<u64, Vec<u8>>)>,
+    priv device_key: Vec<u8>,
+    pub authorizations: KeyAuthorizations,
+    pub validity: Validity,
+    pub status: Option<Status>,
+}
+
+/// The key that the document is bound to. Fails for a curve that is unknown here.
+pub fn SecurityObject.device_key(s: SecurityObject) -> clot.Platelet fails { Error } { read_cose_key(s.device_key)? }
+
+fn SecurityObject.digests_of(s: SecurityObject, space: str) -> Option<view std.BTreeMap<u64, Vec<u8>>> {
+    for one in s.digests { if one.0 == space { return .Some(one.1) } }
+    .None
+}
+
+priv const OBJECT: str = "mobile security object"
+
+priv fn read_digests(data: [u8]) -> Vec<(str, std.BTreeMap<u64, Vec<u8>>)> fails { Error } {
+    let out: Vec<(str, std.BTreeMap<u64, Vec<u8>>)> = []
+    for space in read_map(data, OBJECT)? {
+        let body = cut(data, space.value)
+        let digests: std.BTreeMap<u64, Vec<u8>> = std.BTreeMap.new()
+        for one in read_map(body, OBJECT)? {
+            let .Number(id) = one.label else { fail malformed(OBJECT) }
+            if id < 0 { fail malformed(OBJECT) }
+            digests.insert(id.to_u64(), read_bytes(cut(body, one.value), OBJECT)?)
+        }
+        out.push((name_of(space, OBJECT)?, move digests))
+    }
+    out
+}
+
+priv fn read_authorizations(data: [u8]) -> KeyAuthorizations fails { Error } {
+    let all = read_map(data, OBJECT)?
+    let out = KeyAuthorizations {}
+    if find(all, "nameSpaces") is .Some(part) { out.spaces = read_texts(cut(data, part), OBJECT)? }
+    if find(all, "dataElements") is .Some(part) {
+        let body = cut(data, part)
+        for one in read_map(body, OBJECT)? { out.elements.push((name_of(one, OBJECT)?, read_texts(cut(body, one.value), OBJECT)?)) }
+    }
+    out
+}
+
+priv fn read_validity(data: [u8]) -> Validity fails { Error } {
+    let all = read_map(data, OBJECT)?
+    let update: Option<i64> = .None
+    if find(all, "expectedUpdate") is .Some(part) { update = .Some(read_time(cut(data, part), OBJECT)?) }
+    Validity {
+        signed: read_time(cut(data, need(all, "signed", OBJECT)?), OBJECT)?,
+        from: read_time(cut(data, need(all, "validFrom", OBJECT)?), OBJECT)?,
+        until: read_time(cut(data, need(all, "validUntil", OBJECT)?), OBJECT)?,
+        update,
+    }
+}
+
+priv fn read_certificate(data: [u8], all: [Entry]) -> Option<Vec<u8>> fails { Error } {
+    if find(all, "certificate") is .Some(part) { .Some(read_bytes(cut(data, part), OBJECT)?) } else { .None }
+}
+
+priv fn read_status(data: [u8]) -> Status fails { Error } {
+    let all = read_map(data, OBJECT)?
+    let out = Status {}
+    if find(all, "status_list") is .Some(part) {
+        let body = cut(data, part)
+        let own = read_map(body, OBJECT)?
+        out.list = .Some(StatusListEntry {
+            uri: read_text(cut(body, need(own, "uri", OBJECT)?), OBJECT)?,
+            index: read_u64(cut(body, need(own, "idx", OBJECT)?), OBJECT)?,
+            certificate: read_certificate(body, own)?,
+        })
+    }
+    if find(all, "identifier_list") is .Some(part) {
+        let body = cut(data, part)
+        let own = read_map(body, OBJECT)?
+        out.identifiers = .Some(IdentifierListEntry {
+            uri: read_text(cut(body, need(own, "uri", OBJECT)?), OBJECT)?,
+            id: read_bytes(cut(body, need(own, "id", OBJECT)?), OBJECT)?,
+            certificate: read_certificate(body, own)?,
+        })
+    }
+    out
+}
+
+/// Reads the payload of `IssuerAuth`: the object in tag 24.
+fn SecurityObject.read(payload: [u8]) -> SecurityObject fails { Error } {
+    check_cbor(payload, OBJECT)?
+    let data = read_embedded(payload, OBJECT)?
+    let all = read_map(data, OBJECT)?
+    let info = cut(data, need(all, "deviceKeyInfo", OBJECT)?)
+    let device = read_map(info, OBJECT)?
+    let device_key = cut(info, need(device, "deviceKey", OBJECT)?)
+    let _ = read_map(device_key, OBJECT)?
+    let status: Option<Status> = .None
+    // Some issuers write `null` for no status.
+    if find(all, "status") is .Some(part) && kind_of(cut(data, part)) != .Some(.Null) { status = .Some(read_status(cut(data, part))?) }
+    SecurityObject {
+        version: read_text(cut(data, need(all, "version", OBJECT)?), OBJECT)?,
+        digest: read_text(cut(data, need(all, "digestAlgorithm", OBJECT)?), OBJECT)?,
+        doc_type: read_text(cut(data, need(all, "docType", OBJECT)?), OBJECT)?,
+        digests: read_digests(cut(data, need(all, "valueDigests", OBJECT)?))?,
+        device_key: std.slice.to_vec(device_key),
+        authorizations: if find(device, "keyAuthorizations") is .Some(part) { read_authorizations(cut(info, part))? } else { KeyAuthorizations {} },
+        validity: read_validity(cut(data, need(all, "validityInfo", OBJECT)?))?,
+        status,
+    }
+}
+
+/// What a new object says, without the digests.
+struct ObjectDraft {
+    doc_type: str,
+    digest: Digest,
+    device_key: clot.Platelet,
+    authorizations: Option<KeyAuthorizations>,
+    validity: Validity,
+    status: Option<Status>,
+}
+
+priv fn push_texts(mut out: cbor.Encoder, texts: [str]) {
+    out.array(texts.len)
+    for one in texts { out.text(one) }
+}
+
+priv fn push_authorizations(mut out: cbor.Encoder, own: KeyAuthorizations) {
+    out.map((if own.spaces.is_empty() { 0 } else { 1 }) + (if own.elements.is_empty() { 0 } else { 1 }))
+    if !own.spaces.is_empty() {
+        out.text("nameSpaces")
+        push_texts(mut out, own.spaces)
+    }
+    if !own.elements.is_empty() {
+        out.text("dataElements")
+        out.map(own.elements.len())
+        for one in own.elements {
+            out.text(one.0)
+            push_texts(mut out, one.1)
+        }
+    }
+}
+
+priv fn push_status(mut out: cbor.Encoder, own: Status) {
+    out.map((if own.list.is_some() { 1 } else { 0 }) + (if own.identifiers.is_some() { 1 } else { 0 }))
+    if own.list is .Some(entry) {
+        out.text("status_list")
+        out.map(if entry.certificate.is_some() { 3 } else { 2 })
+        out.text("uri")
+        out.text(entry.uri)
+        out.text("idx")
+        out.u64(entry.index)
+        if entry.certificate is .Some(der) { out.text("certificate"); out.bytes(der) }
+    }
+    if own.identifiers is .Some(entry) {
+        out.text("identifier_list")
+        out.map(if entry.certificate.is_some() { 3 } else { 2 })
+        out.text("id")
+        out.bytes(entry.id)
+        out.text("uri")
+        out.text(entry.uri)
+        if entry.certificate is .Some(der) { out.text("certificate"); out.bytes(der) }
+    }
+}
+
+/// The payload of a new `IssuerAuth`. Each namespace comes with the numbers and digests of its elements.
+fn ObjectDraft.write(d: ObjectDraft, digests: Vec<(str, Vec<(u64, Vec<u8>)>)>) -> Vec<u8> fails { Error } {
+    let out = cbor.Encoder.new()
+    out.map(if d.status.is_some() { 7 } else { 6 })
+    out.text("version")
+    out.text("1.0")
+    out.text("digestAlgorithm")
+    out.text(d.digest.name())
+    out.text("valueDigests")
+    out.map(digests.len())
+    for space in digests {
+        out.text(space.0)
+        out.map(space.1.len())
+        for one in space.1 { out.u64(one.0); out.bytes(one.1) }
+    }
+    out.text("deviceKeyInfo")
+    out.map(if d.authorizations.is_some() { 2 } else { 1 })
+    out.text("deviceKey")
+    out.raw(cose_key(d.device_key)?)
+    if d.authorizations is .Some(own) { out.text("keyAuthorizations"); push_authorizations(mut out, own) }
+    out.text("docType")
+    out.text(d.doc_type)
+    out.text("validityInfo")
+    out.map(if d.validity.update.is_some() { 4 } else { 3 })
+    for pair in [("signed", d.validity.signed), ("validFrom", d.validity.from), ("validUntil", d.validity.until)] { out.text(pair.0); push_time(mut out, pair.1) }
+    if d.validity.update is .Some(ms) { out.text("expectedUpdate"); push_time(mut out, ms) }
+    if d.status is .Some(own) { out.text("status"); push_status(mut out, own) }
+    embed(out.view_of())
+}

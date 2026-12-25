@@ -1,0 +1,113 @@
+/// Which credential fits a request, after `match-device-request.test.ts` of the library.
+namespace capsid
+
+priv const SPACE_MDL: str = "org.iso.18013.5.1"
+priv const SPACE_DEVICE: str = "com.example.device"
+
+priv fn wanting(spaces: [(str, Vec<str>)]) -> DeviceRequest fails { Error } {
+    DeviceRequest.new([DocRequest.new("org.iso.18013.5.1.mDL", [Wanted { space: own.0.clone(), items: [(name.clone(), false) for name in own.1] } for own in spaces])?])
+}
+
+/// A licence with ages, whose device may sign its own namespace.
+priv fn aged(s: Scene) -> Mdoc needs { spleen.Keys, std.sys.Random } fails { Error } {
+    let ages: Vec<(str, cbor.Value)> = [("family_name", .Text { v: "Doe" }), ("age_over_16", .Bool { v: true }), ("age_over_21", .Bool { v: true }), ("age_over_60", .Bool { v: false }), ("age_over_65", .Bool { v: false })]
+    let draft = s.draft([Elements { space: SPACE_MDL.clone(), items: ages }])
+    draft.authorizations = .Some(KeyAuthorizations { spaces: [SPACE_DEVICE.clone()] })
+    Mdoc.issue(s.tenant, draft, s.issuer, [s.leaf.clone()], NOON)?
+}
+
+/// The names that answer a request, or `-` for an element that is missing.
+priv fn answers(m: Match) -> Vec<str> {
+    [if own.finding is .Found { name, .. } { name.clone() } else { "-" } for own in m.requests[0].documents[0].claims]
+}
+
+test "an age is answered with the nearest one that says as much" {
+    provide { std.sys.Host, vial.Keys.Memory() } {
+        let s = scene()?
+        let mdoc = aged(s)?
+        // Over 21 is over 18, and not over 60 is not over 62. Nothing says whether somebody is over 25.
+        let request = wanting([(SPACE_MDL.clone(), ["age_over_18", "age_over_62"])])?
+        assert answers(request.match_credentials([(mdoc.clone(), [])], false)?) == ["age_over_21", "age_over_60"]
+        assert answers(wanting([(SPACE_MDL.clone(), ["age_over_25", "age_over_16"])])?.match_credentials([(mdoc.clone(), [])], false)?) == ["-", "age_over_16"]
+        assert answers(wanting([(SPACE_MDL.clone(), ["age_over_xx"])])?.match_credentials([(mdoc.clone(), [])], false)?) == ["-"]
+
+        let transcript = SessionTranscript.dc_api("https://example.com", "n", .None)
+        let response = DeviceResponse.answer(s.tenant, request, transcript, [Showing { mdoc: mdoc.clone(), request: 0, key: s.device.clone() }])?
+        assert std.json.encode(response.documents[0].mdoc.describe()?.claims) == "{\"org.iso.18013.5.1\":{\"age_over_21\":true,\"age_over_60\":false}}"
+        assert request.match_response(response, [], false).is_match()
+        assert_valid(response.verify(transcript, s.trust(), Moment { now_ms: NOON }, no_status))
+
+        // One element answers both requests, so leaving out one of them would leave out nothing.
+        let both = wanting([(SPACE_MDL.clone(), ["age_over_18", "age_over_21"])])?
+        let one = Showing { mdoc, request: 0, elements: .Some([(SPACE_MDL.clone(), ["age_over_18"])]), key: s.device.clone() }
+        assert (try DeviceResponse.answer(s.tenant, both, transcript, [one])).is_err()
+    }
+}
+
+test "the device answers for what the issuer left to it" {
+    provide { std.sys.Host, vial.Keys.Memory() } {
+        let s = scene()?
+        let mdoc = aged(s)?
+        let transcript = SessionTranscript.dc_api("https://example.com", "n", .None)
+        let request = wanting([(SPACE_DEVICE.clone(), ["session_id"])])?
+        let values: Vec<Elements> = [elements(SPACE_DEVICE, [("session_id", "abc"), ("age_over_21", "x")])]
+        assert !request.match_credentials([(mdoc.clone(), [])], false)?.is_match()
+        assert request.match_credentials([(mdoc.clone(), values.clone())], false)?.is_match()
+        assert (try DeviceResponse.answer(s.tenant, request, transcript, [Showing { mdoc: mdoc.clone(), request: 0, key: s.device.clone() }])).is_err()
+        let response = DeviceResponse.answer(s.tenant, request, transcript, [Showing { mdoc: mdoc.clone(), request: 0, device: values, key: s.device.clone() }])?
+        // Nothing of the issuer is shown, so there is no list of namespaces, not even an empty one.
+        assert response.documents[0].mdoc.spaces.is_empty()
+        assert std.bytes.find(response.to_cbor(), 0, response.to_cbor().len, "session_id") < response.to_cbor().len
+        assert_valid(response.verify(transcript, s.trust(), Moment { now_ms: NOON }, no_status))
+
+        // The verifier decides whether that is enough.
+        let by_default = request.match_response(response, [], false)
+        assert by_default.requests[0].documents[0].claims[0].finding is .Missing { miss: .WrongSource { from: .DeviceSigned }, .. }
+        for source in [Allowed.DeviceSigned, .Any] { assert request.match_response(response, [Demands { request: 0, items: [(SPACE_DEVICE.clone(), "session_id", Demand { source })] }], false).is_match() }
+
+        // Values that the issuer did not leave to the device don't count.
+        let stranger = s.issue([elements(SPACE_MDL, [("family_name", "Doe")])])?
+        assert !request.match_credentials([(stranger, [elements(SPACE_DEVICE, [("session_id", "abc")])])], false)?.is_match()
+        // Nor does a value of the device for another age.
+        assert !wanting([(SPACE_DEVICE.clone(), ["age_over_18"])])?.match_credentials([(mdoc, [Elements { space: SPACE_DEVICE.clone(), items: [("age_over_21", .Bool { v: true })] }])], false)?.is_match()
+    }
+}
+
+test "too much, too many ages and other types" {
+    provide { std.sys.Host, vial.Keys.Memory() } {
+        let s = scene()?
+        let mdoc = aged(s)?
+        let transcript = SessionTranscript.dc_api("https://example.com", "n", .None)
+        let large = wanting([(SPACE_MDL.clone(), ["family_name", "age_over_21"])])?
+        let response = DeviceResponse.answer(s.tenant, large, transcript, [Showing { mdoc: mdoc.clone(), request: 0, key: s.device.clone() }])?
+        let small = wanting([(SPACE_MDL.clone(), ["family_name"])])?.match_response(response, [], false)
+        assert small.is_match() && small.requests[0].documents[0].extras == [(SPACE_MDL.clone(), "age_over_21", Source.IssuerSigned)]
+        let report = Report {}
+        small.note(mut report)
+        let .Some(own) = report.find("Document 0 must not disclose elements that were not requested") else { fail std.Malformed { at: 0 } }
+        assert own.outcome is .Warning && report.is_valid()
+
+        // Somebody else's software may ask for three ages. Nothing matches, and the wallet shows two at most.
+        let raw = cbor.Encoder.new()
+        raw.map(2)
+        raw.text("docType")
+        raw.text("org.iso.18013.5.1.mDL")
+        raw.text("nameSpaces")
+        raw.map(1)
+        raw.text(SPACE_MDL)
+        raw.map(3)
+        for name in ["age_over_16", "age_over_21", "age_over_65"] { raw.text(name); raw.bool(false) }
+        let many = DeviceRequest.new([DocRequest.read_items(embed(raw.view_of()))?])
+        let matched = many.match_credentials([(mdoc.clone(), [])], false)?
+        assert !matched.is_match() && matched.requests[0].fault.is_some()
+        assert failed(many.verify(transcript, .None, Moment { now_ms: NOON }, |_: Signer| -> Vec<clot.Certificate> { [] })) == ["Device request must not request more than 2 age_over_NN elements per namespace"]
+        assert (try DeviceResponse.answer(s.tenant, many, transcript, [Showing { mdoc: mdoc.clone(), request: 0, key: s.device.clone() }])).is_err()
+        let two = Showing { mdoc: mdoc.clone(), request: 0, elements: .Some([(SPACE_MDL.clone(), ["age_over_16", "age_over_65"])]), key: s.device.clone() }
+        assert (try DeviceResponse.answer(s.tenant, many, transcript, [two])).is_ok()
+
+        let other = DeviceRequest.new([DocRequest.new("org.example.other", [Wanted { space: SPACE_MDL.clone(), items: [("family_name", false)] }])?])
+        assert !other.match_credentials([(mdoc.clone(), [])], false)?.is_match() && !other.match_response(response, [], false).is_match()
+        assert other.match_response(response, [], false).extras == [(0u64, "org.iso.18013.5.1.mDL")]
+        assert (try DeviceResponse.answer(s.tenant, other, transcript, [Showing { mdoc, request: 0, key: s.device.clone() }])).is_err()
+    }
+}

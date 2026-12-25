@@ -1,0 +1,236 @@
+/// Reading CBOR from strangers, and writing our own.
+///
+/// ISO 18013-5 signs and hashes bytes "as they are sent or received", so nothing here turns a document into
+/// values and back. A reader gets the place of each part, and whoever passes a part on copies its bytes.
+namespace capsid
+
+/// What can go wrong, besides a check that fails: those are in a [[Report]].
+@derive(Eq, Show)
+pub enum Error {
+    /// Bytes that are not what they should be. `what` names the structure.
+    Malformed { what: str },
+    /// Correct input that this package does not support.
+    Unsupported { what: str },
+    /// The caller asked for something that no valid document can have.
+    Refused { why: str },
+    NotFound { what: str },
+    /// Another replica or request was faster, or the session has already got an answer.
+    WrongState { state: str },
+    Crypto(clot.Error),
+    Key(spleen.Fault),
+    Database(sql.Error),
+}
+
+/// More than a document with portraits, fingerprints and all has.
+pub const MAX_BYTES: u64 = 8_388_608
+/// Deeper than any real element, and shallow enough for functions that call themselves.
+priv const MAX_DEPTH: u64 = 32
+/// Items in one encoded structure. A structure inside of a byte string has its own count.
+priv const MAX_ITEMS: u64 = 65_536
+/// Elements in a request, or in one part of a document. Matching compares all of one with all of the other.
+const MAX_ELEMENTS: u64 = 2_000
+/// Documents in an answer, and in a request.
+const MAX_DOCUMENTS: u64 = 64
+
+fn malformed(what: str) -> Error { .Malformed { what: what.clone() } }
+
+fn refused(why: str) -> Error { .Refused { why: why.clone() } }
+
+fn random_bytes(len: u64) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+    std.sys.Random.bytes(len) catch { std.os.Errno { .. } => fail Error.Crypto(.NoEntropy) }
+}
+
+/// A part of some bytes.
+@derive(Copy)
+struct Part { from: u64, to: u64 }
+
+fn cut(data: [u8], part: Part) -> [u8] { data[part.from..part.to] }
+
+/// Checks a whole item: well-formed, within the limits, no key twice, and nothing behind it. Every other
+/// function here expects bytes that passed.
+fn check_cbor(data: [u8], what: str) fails { Error } {
+    let limits = cbor.Options { max_bytes: MAX_BYTES, max_depth: MAX_DEPTH, max_items: MAX_ITEMS, max_string_bytes: MAX_BYTES, reject_duplicate_keys: true }
+    cbor.validate(data, limits) catch { _ => fail malformed(what) }
+}
+
+/// A decoder for bytes that were checked.
+priv fn walker(data: [u8]) -> cbor.Decoder fails { cbor.Error } { cbor.Decoder.new(data, cbor.Options { allow_trailing: true })? }
+
+/// The key of a map. COSE uses numbers, and everything else texts.
+@derive(Eq)
+enum Label { Number(i64), Text(str), Other }
+
+struct Entry { label: Label, value: Part }
+
+priv fn read_label(data: [u8], key: Part) -> Label {
+    let own = cut(data, key)
+    let made = try {
+        let d = walker(own)?
+        match d.peek_kind(own)? { .Unsigned | .Negative => Label.Number(d.i64(own)?), .Text => Label.Text(d.text(own)?), _ => Label.Other }
+    }
+    // A number that is too large is a key that nobody looks for.
+    (move made.ok()) ?? .Other
+}
+
+/// Steps over one item and returns where it was.
+priv fn step(mut d: cbor.Decoder, data: [u8]) -> Part fails { cbor.Error } {
+    let from = d.at()
+    d.skip(data)?
+    Part { from, to: d.at() }
+}
+
+fn read_map(data: [u8], what: str) -> Vec<Entry> fails { Error } {
+    try {
+        let d = walker(data)?
+        let count = d.map(data)?
+        let out: Vec<Entry> = []
+        while if count is .Some(all) { out.len() < all } else { d.peek_kind(data)? != .Break } {
+            let key = step(mut d, data)?
+            out.push(Entry { label: read_label(data, key), value: step(mut d, data)? })
+        }
+        out
+    } catch { _ => fail malformed(what) }
+}
+
+fn read_array(data: [u8], what: str) -> Vec<Part> fails { Error } {
+    try {
+        let d = walker(data)?
+        let count = d.array(data)?
+        let out: Vec<Part> = []
+        while if count is .Some(all) { out.len() < all } else { d.peek_kind(data)? != .Break } { out.push(step(mut d, data)?) }
+        out
+    } catch { _ => fail malformed(what) }
+}
+
+fn find(entries: [Entry], name: str) -> Option<Part> {
+    for one in entries { if one.label is .Text(own) && own == name { return .Some(one.value) } }
+    .None
+}
+
+fn find_number(entries: [Entry], number: i64) -> Option<Part> {
+    for one in entries { if one.label is .Number(own) && own == number { return .Some(one.value) } }
+    .None
+}
+
+/// The value of a key that must be there.
+fn need(entries: [Entry], name: str, what: str) -> Part fails { Error } { find(entries, name) ?? fail malformed(what) }
+
+/// The name in a map that has only texts as keys.
+fn name_of(entry: Entry, what: str) -> str fails { Error } { if entry.label is .Text(own) { own.clone() } else { fail malformed(what) } }
+
+fn kind_of(data: [u8]) -> Option<cbor.Kind> {
+    let made = try { walker(data)?.peek_kind(data)? }
+    move made.ok()
+}
+
+fn read_bytes(data: [u8], what: str) -> Vec<u8> fails { Error } {
+    try { let d = walker(data)?; d.bytes(data)? } catch { _ => fail malformed(what) }
+}
+
+fn read_text(data: [u8], what: str) -> str fails { Error } {
+    try { let d = walker(data)?; d.text(data)? } catch { _ => fail malformed(what) }
+}
+
+fn read_i64(data: [u8], what: str) -> i64 fails { Error } {
+    try { let d = walker(data)?; d.i64(data)? } catch { _ => fail malformed(what) }
+}
+
+fn read_u64(data: [u8], what: str) -> u64 fails { Error } {
+    try { let d = walker(data)?; d.u64(data)? } catch { _ => fail malformed(what) }
+}
+
+fn read_bool(data: [u8], what: str) -> bool fails { Error } {
+    try { let d = walker(data)?; d.bool(data)? } catch { _ => fail malformed(what) }
+}
+
+fn read_texts(data: [u8], what: str) -> Vec<str> fails { Error } { [read_text(cut(data, part), what)? for part in read_array(data, what)?] }
+
+/// The tag of an item, and what it is on.
+fn read_tag(data: [u8]) -> Option<(u64, Part)> {
+    if kind_of(data) != .Some(.Tag) { return .None }
+    let made = try { let d = walker(data)?; let tag = d.tag(data)?; (tag, Part { from: d.at(), to: data.len }) }
+    move made.ok()
+}
+
+/// The item inside of a tag 24, which is checked like any other.
+fn read_embedded(data: [u8], what: str) -> Vec<u8> fails { Error } {
+    let .Some((tag, part)) = read_tag(data) else { fail malformed(what) }
+    if tag != cbor.TAG_ENCODED_CBOR { fail malformed(what) }
+    let inner = read_bytes(cut(data, part), what)?
+    check_cbor(inner, what)?
+    inner
+}
+
+/// An item as a byte string in tag 24.
+fn embed(item: [u8]) -> Vec<u8> {
+    let out = cbor.Encoder.with_capacity(item.len + 12)
+    out.tag(cbor.TAG_ENCODED_CBOR)
+    out.bytes(item)
+    out.finish()
+}
+
+/// Reads base64url as `z.base64url()` and the decoder of the library do: without padding.
+fn read_base64url(text: str, what: str) -> Vec<u8> fails { Error } {
+    if text.len() / 4 * 3 > MAX_BYTES { fail malformed(what) }
+    std.enc.base64_decode_vec(text, .UrlNoPad) catch { std.Malformed { .. } => fail malformed(what) }
+}
+
+fn write_base64url(data: [u8]) -> str { std.enc.base64_str(data, .UrlNoPad) }
+
+priv const DAY_MS: i64 = 86_400_000
+
+/// Milliseconds since 1970 from a date and time of RFC 3339. `std.time` stops in the year 2262, and
+/// documents without an end are valid until 9999.
+fn parse_time(text: str) -> Option<i64> {
+    if text.len() < 20 || !std.bytes.is_ascii(text) { return .None }
+    try {
+        let date = std.time.parse_date(text[..10])?
+        let time = std.time.parse_rfc3339("1970-01-01${text[10..]}")?
+        .Some(std.time.days_from_civil(date) * DAY_MS + std.i64.div_floor(time.ns, 1_000_000))
+    } catch { std.Malformed { .. } => .None }
+}
+
+/// The first and last millisecond that a text of RFC 3339 can name.
+priv const FIRST_MS: i64 = -62_167_219_200_000
+priv const LAST_MS: i64 = 253_402_300_799_999
+
+/// `2026-01-02T03:04:05Z`, with milliseconds if `is_exact`, as JavaScript's `toISOString` writes them. A time
+/// that no text can name becomes the nearest one that can.
+fn time_text(ms: i64, is_exact: bool) -> str {
+    let at = std.num.clamp(ms, FIRST_MS, LAST_MS)
+    let day = std.i64.div_floor(at, DAY_MS)
+    let rest = at - day * DAY_MS
+    let clock = std.time.format_rfc3339(std.time.Timestamp { ns: rest / 1_000 * 1_000_000_000 })
+    let out = std.time.format_date(std.time.civil_from_days(day))
+    out.push(clock[10..19])
+    if is_exact {
+        let digits = "${1_000 + rest % 1_000}"
+        out.push(".")
+        out.push(digits[1..])
+    }
+    out.push("Z")
+    out
+}
+
+/// Reads a `tdate`, which is a text in tag 0. The library also takes the seconds of tag 1.
+fn read_time(data: [u8], what: str) -> i64 fails { Error } {
+    let .Some((tag, part)) = read_tag(data) else { fail malformed(what) }
+    let inner = cut(data, part)
+    if tag == cbor.TAG_DATE_TIME_STR { return parse_time(read_text(inner, what)?) ?? fail malformed(what) }
+    if tag != cbor.TAG_EPOCH_TIME { fail malformed(what) }
+    epoch_ms(inner) ?? fail malformed(what)
+}
+
+/// Seconds since 1970, whole or not, in milliseconds.
+fn epoch_ms(data: [u8]) -> Option<i64> {
+    let made = try { let d = walker(data)?; match d.peek_kind(data)? { .Unsigned | .Negative => d.i64(data)?.to_f64(), _ => d.f64(data)? } }
+    let .Ok(seconds) = made else { return .None }
+    let ms = seconds * 1_000.0
+    if ms >= FIRST_MS.to_f64() && ms <= LAST_MS.to_f64() { .Some(ms.to_i64()) } else { .None }
+}
+
+/// Without a fraction of seconds, which ISO 18013-5 forbids.
+fn push_time(mut out: cbor.Encoder, ms: i64) {
+    out.tag(cbor.TAG_DATE_TIME_STR)
+    out.text(time_text(ms, false))
+}

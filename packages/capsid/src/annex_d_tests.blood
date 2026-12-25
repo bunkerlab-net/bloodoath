@@ -1,0 +1,123 @@
+/// The examples of ISO/IEC 18013-5 annex D, from the tests of Multipaz. See NOTICE.
+namespace capsid
+
+priv fn hex_key(root: std.json.Value, prefix: str) -> str fails { std.Malformed } {
+    jwk_p256(b64url(unhex(text_at(root, ["${prefix}_D"]))?), b64url(unhex(text_at(root, ["${prefix}_X"]))?), b64url(unhex(text_at(root, ["${prefix}_Y"]))?))
+}
+
+test "the response of annex D is valid, with its MAC" {
+    provide { std.sys.Host, vial.Keys.Memory() } {
+        let all = vectors("annex_d")?
+        let tenant = plasma.Tenant.random()?
+        let (reader, _) = store_key(tenant, hex_key(all, "EPHEMERAL_READER_KEY")?, .Agree)?
+        let transcript = SessionTranscript.from_cbor(unhex(text_at(all, ["SESSION_TRANSCRIPT_BYTES"]))?)?
+        let data = unhex(text_at(all, ["DEVICE_RESPONSE"]))?
+        let response = DeviceResponse.from_cbor(data)?
+        assert response.documents.len() == 1 && response.documents[0].auth is .Mac(_)
+        assert std.bytes.eq(response.to_cbor(), data)
+        let trust = [Trust { issuance: [clot.Certificate.from_der(unhex(text_at(all, ["DS_CERT"]))?)?] }]
+        let moment = Moment { now_ms: at_ms("2021-01-01T00:00:00Z")? }
+        let report = response.verify_nearby(tenant, reader, transcript, trust, moment, no_status)?
+        assert_valid(report)
+        assert report.find("Device MAC must be valid").is_some()
+
+        let mdoc = response.documents[0].mdoc
+        assert mdoc.doc_type() == "org.iso.18013.5.1.mDL" && mdoc.algorithm()? == .ES256
+        let .Some(space) = mdoc.space("org.iso.18013.5.1") else { fail std.Malformed { at: 0 } }
+        assert std.text.join([item.name.clone() for item in space.items], " ") == "family_name issue_date expiry_date document_number portrait driving_privileges"
+        assert std.json.encode(space.items[1].json()) == "\"2019-10-20\""
+        let .Bytes { v: portrait } = space.items[4].value()? else { fail std.Malformed { at: 0 } }
+        assert std.enc.hex_str(portrait) == text_at(all, ["DEVICE_RESPONSE_PORTRAIT_DATA"])
+        assert std.json.encode(space.items[5].json()) == "[{\"vehicle_category_code\":\"A\",\"issue_date\":\"2018-08-09\",\"expiry_date\":\"2024-10-20\"},{\"vehicle_category_code\":\"B\",\"issue_date\":\"2017-02-23\",\"expiry_date\":\"2024-10-20\"}]"
+        let key = mdoc.device_key()?.point() ?? []
+        assert std.enc.hex_str(key) == "04${text_at(all, ["STATIC_DEVICE_KEY_X"])}${text_at(all, ["STATIC_DEVICE_KEY_Y"])}"
+
+        // Without the reader's key nobody can check the MAC, and another key does not fit.
+        assert failed(response.verify(transcript, trust, moment, no_status)) == ["Ephemeral private key must be present when using MAC authentication", "Device MAC must be valid"]
+        let (other, _) = spleen.Keys.create(tenant, .None, .P256, .Agree)?
+        assert failed(response.verify_nearby(tenant, other, transcript, trust, moment, no_status)?) == ["Device MAC must be valid"]
+        // A key that is not there says nothing about the document.
+        let gone = plasma.KeyRef { vault: .Kv, id: "gone" }
+        assert (try response.verify_nearby(tenant, gone, transcript, trust, moment, no_status)) is .Err(.Key(.NotFound))
+    }
+}
+
+test "the request of annex D is signed by its reader" {
+    provide { std.sys.Host } {
+        let all = vectors("annex_d")?
+        let data = unhex(text_at(all, ["DEVICE_REQUEST"]))?
+        let request = DeviceRequest.from_cbor(data)?
+        assert std.bytes.eq(request.to_cbor(), data) && request.requests.len() == 1
+        let one = request.requests[0]
+        assert one.doc_type == "org.iso.18013.5.1.mDL" && one.spaces.len() == 1
+        assert one.spaces[0].items == [("family_name", true), ("document_number", true), ("driving_privileges", true), ("issue_date", true), ("expiry_date", true), ("portrait", false)]
+        let transcript = SessionTranscript.from_cbor(unhex(text_at(all, ["SESSION_TRANSCRIPT_BYTES"]))?)?
+        let report = Report {}
+        request.examine(transcript, mut report)
+        assert_valid(report)
+        assert report.find("Reader auth signature must be valid").is_some()
+        let .Some(auth) = one.auth else { fail std.Malformed { at: 0 } }
+        assert std.enc.hex_str(auth.chain()?[0].to_der()) == text_at(all, ["READER_CERT"])
+
+        // The signature is for this session only.
+        let other = Report {}
+        request.examine(SessionTranscript.iso_dc_api("x", "https://example.com"), mut other)
+        assert failed(other) == ["Reader auth signature must be valid"]
+    }
+}
+
+test "annex D of the second edition: signature and reader" {
+    provide { std.sys.Host } {
+        let all = vectors("annex_d_second")?
+        let moment = Moment { now_ms: at_ms("2027-02-01T12:00:00Z")? }
+        let transcript = SessionTranscript.from_cbor(unhex(text_at(all, ["D4_SESSION_TRANSCRIPT"]))?)?
+        let response = DeviceResponse.from_cbor(unhex(text_at(all, ["D4_DEVICE_RESPONSE"]))?)?
+        let own = response.documents[0]
+        assert own.auth is .Signature(_)
+        assert std.enc.hex_str(transcript.device_bytes(own.doc_type, own.device_bytes)) == text_at(all, ["D4_DEVICE_AUTHENTICATION_BYTES"])
+        let trust = [Trust { issuance: own.mdoc.chain()? }]
+        assert_valid(response.verify(transcript, trust, moment, no_status))
+        let key = own.mdoc.chain()?[0].key.point() ?? []
+        assert std.enc.hex_str(key) == "04${text_at(all, ["D2_K_DS_X"])}${text_at(all, ["D2_K_DS_Y"])}"
+
+        let request = DeviceRequest.from_cbor(unhex(text_at(all, ["D6_2_DEVICE_REQUEST"]))?)?
+        assert std.enc.hex_str(transcript.reader_bytes(request.requests[0].items)) == text_at(all, ["D6_2_READER_AUTHENTICATION_BYTES_0"])
+        let report = Report {}
+        request.examine(transcript, mut report)
+        assert_valid(report)
+    }
+}
+
+test "annex D of the second edition: MAC" {
+    provide { std.sys.Host, vial.Keys.Memory() } {
+        let all = vectors("annex_d_second")?
+        let tenant = plasma.Tenant.random()?
+        let transcript = SessionTranscript.from_cbor(unhex(text_at(all, ["D4_SESSION_TRANSCRIPT"]))?)?
+        let key = transcript.mac_key(unhex(text_at(all, ["D6_4_ZAB"]))?)?
+        assert std.enc.hex_str(key.expose()) == text_at(all, ["D6_4_E_MAC_KEY"])
+        key.wipe()
+        let (reader, _) = store_key(tenant, hex_key(all, "D2_K_ER")?, .Agree)?
+        let response = DeviceResponse.from_cbor(unhex(text_at(all, ["D6_4_DEVICE_RESPONSE"]))?)?
+        let trust = [Trust { issuance: response.documents[0].mdoc.chain()? }]
+        let report = response.verify_nearby(tenant, reader, transcript, trust, Moment { now_ms: at_ms("2027-02-01T12:00:00Z")? }, no_status)?
+        assert_valid(report)
+        assert response.documents[0].auth is .Mac(_)
+    }
+}
+
+test "annex D of the second edition: the status in the security object" {
+    provide { std.sys.Host } {
+        let all = vectors("annex_d_second")?
+        for name in ["D3_C_MDL_A_ISSUER_AUTH", "D3_C_PHOTOID_A_ISSUER_AUTH"] {
+            let auth = Sign1.from_cbor(unhex(text_at(all, [name.clone()]))?)?
+            assert auth.is_signed(auth.chain()?[0].key, .None)
+            assert SecurityObject.read(auth.payload() ?? [])?.status.is_none()
+        }
+        let auth = Sign1.from_cbor(unhex(text_at(all, ["D3_C_MDL_A_REV_ISSUER_AUTH"]))?)?
+        let object = SecurityObject.read(auth.payload() ?? [])?
+        let .Some(status) = object.status else { fail std.Malformed { at: 0 } }
+        let .Some(entry) = status.identifiers else { fail std.Malformed { at: 0 } }
+        assert status.list.is_none() && entry.uri == "https://example.org/utopia/identifierlists/1"
+        assert std.enc.hex_str(entry.id) == "2796e9f0823f99468dcc270a778286ae" && entry.certificate.is_some()
+    }
+}

@@ -1,0 +1,112 @@
+/// What the tests of this package share.
+namespace capsid
+
+priv const DATA: str = "packages/capsid/testdata"
+
+/// A file of vectors.
+fn vectors(name: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.json.decode<std.json.Value>(std.sys.Fs.read_text("$DATA/$name.json")?)?
+}
+
+/// A text in a file of vectors, by the names on the way to it. A missing one is empty, which no test accepts.
+fn text_at(root: std.json.Value, path: [str]) -> str {
+    let at = root.clone()
+    for name in path { at = at.get(name) ?? .Null }
+    if at is .Str { value } { value.clone() } else { "" }
+}
+
+fn texts_at(root: std.json.Value, path: [str]) -> Vec<str> {
+    let at = root.clone()
+    for name in path { at = at.get(name) ?? .Null }
+    let .List { items } = at else { return [] }
+    let out: Vec<str> = []
+    for item in items.view_of() { if item is .Str { value } { out.push(value.clone()) } }
+    out
+}
+
+fn list_at(root: std.json.Value, name: str) -> Vec<std.json.Value> {
+    let .List { items } = root.get(name) ?? .Null else { return [] }
+    [one.clone() for one in items.view_of()]
+}
+
+fn unhex(text: str) -> Vec<u8> fails { std.Malformed } { std.enc.hex_decode_vec(text)? }
+
+fn b64url(data: [u8]) -> str { std.enc.base64_str(data, .UrlNoPad) }
+
+/// Milliseconds of a date and time.
+fn at_ms(text: str) -> i64 fails { std.Malformed } { parse_time(text) ?? fail std.Malformed { at: 0 } }
+
+/// A private key on P-256 as JWK.
+fn jwk_p256(d: str, x: str, y: str) -> str { "{\"kty\":\"EC\",\"crv\":\"P-256\",\"d\":\"$d\",\"x\":\"$x\",\"y\":\"$y\"}" }
+
+/// Stores a private key in the key service.
+fn store_key(tenant: plasma.Tenant, jwk: str, purpose: spleen.Purpose) -> (plasma.KeyRef, clot.Platelet) needs { spleen.Keys } fails { clot.Error, spleen.Fault } {
+    let key = clot.Thrombin.from_jwk(jwk)?
+    defer key.wipe()
+    let made = spleen.Keys.import(tenant, .None, key, purpose)?;
+    (made, key.public().to_owned())
+}
+
+/// Fails with the whole report, so that a failed test says which check it was.
+fn assert_valid(report: Report) needs { std.test.Asserts } {
+    for own in report.checks { if own.outcome is .Failed { std.test.fail_msg("${own.name}: ${own.reason ?? "no reason"}") } }
+    assert report.is_valid()
+}
+
+/// The names of the checks that failed.
+fn failed(report: Report) -> Vec<str> { [own.name.clone() for own in report.checks if own.outcome is .Failed] }
+
+/// A certificate for `key`, signed by `by`. It can be the same key, for one that signs itself.
+fn certify(tenant: plasma.Tenant, subject: str, key: clot.Platelet, issuer: str, by: plasma.KeyRef, by_key: clot.Platelet, from_s: i64, to_s: i64, is_authority: bool) -> clot.Certificate
+    needs { spleen.Keys, std.sys.Random } fails { clot.Error, spleen.Fault }
+{
+    let draft = clot.CertificateDraft {
+        subject: clot.name_from_text(subject)?, issuer: clot.name_from_text(issuer)?, key: key.clone(), not_before: from_s, not_after: to_s,
+        serial: clot.random_serial()?,
+        extensions: if is_authority { [clot.Extension.authority(.None, true), clot.Extension.key_usage([.KeyCertSign], true)] } else { [clot.Extension.key_usage([.DigitalSignature], true), clot.Extension.purposes([clot.PURPOSE_MDL], true)?] },
+    }
+    let seal = by_key.seals()[0]
+    clot.Certificate.build(draft, by_key, seal) { message => spleen.Keys.sign(tenant, by, seal, message)? }?
+}
+
+/// An issuer, a holder, and the time at which they meet.
+struct Scene {
+    tenant: plasma.Tenant,
+    root: clot.Certificate,
+    leaf: clot.Certificate,
+    issuer: plasma.KeyRef,
+    device: plasma.KeyRef,
+    device_public: clot.Platelet,
+}
+
+/// 2026-06-01T12:00:00Z
+const NOON: i64 = 1_780_315_200_000
+const DAY: i64 = 86_400_000
+
+fn scene() -> Scene needs { spleen.Keys, std.sys.Random } fails { clot.Error, spleen.Fault, std.os.Errno } {
+    let tenant = plasma.Tenant.random()?
+    let (root_key, root_public) = spleen.Keys.create(tenant, .None, .P256, .Sign)?
+    let (issuer, issuer_public) = spleen.Keys.create(tenant, .None, .P256, .Sign)?
+    let (device, device_public) = spleen.Keys.create(tenant, .None, .P256, .Sign)?
+    let above = root_public ?? fail spleen.Fault.NotFound
+    let own = issuer_public ?? fail spleen.Fault.NotFound
+    let (from, to) = ((NOON - 100 * DAY) / 1_000, (NOON + 1_000 * DAY) / 1_000)
+    Scene {
+        root: certify(tenant, "C=DE,CN=Root", above, "C=DE,CN=Root", root_key, above, from, to, true)?,
+        leaf: certify(tenant, "C=DE,ST=Hessen,CN=Leaf", own, "C=DE,CN=Root", root_key, above, from, to, false)?,
+        issuer, device, device_public: device_public ?? fail spleen.Fault.NotFound, tenant,
+    }
+}
+
+/// Elements from pairs of texts.
+fn elements(space: str, pairs: [(str, str)]) -> Elements { Elements { space: space.clone(), items: [(one.0.clone(), cbor.Value.Text { v: one.1.clone() }) for one in pairs] } }
+
+fn Scene.trust(s: Scene) -> Vec<Trust> { [Trust { issuance: [s.root.clone()] }] }
+
+fn Scene.draft(s: Scene, spaces: Vec<Elements>) -> Draft {
+    Draft { doc_type: "org.iso.18013.5.1.mDL", spaces: spaces.clone(), device_key: s.device_public.clone(), valid_until: NOON + 30 * DAY, signed: .Some(NOON - DAY), valid_from: .Some(NOON - DAY) }
+}
+
+fn Scene.issue(s: Scene, spaces: Vec<Elements>) -> Mdoc needs { spleen.Keys, std.sys.Random } fails { Error } {
+    Mdoc.issue(s.tenant, s.draft(spaces), s.issuer, [s.leaf.clone()], NOON)?
+}

@@ -1,0 +1,142 @@
+/// `MdocRecord`: the credentials that a holder keeps. Names in JSON are Credo's.
+namespace capsid
+
+/// Which copies of a credential were shown already. An issuer can give several copies with different device
+/// keys, so that verifiers can't tell that two answers are from one holder.
+@derive(Copy, Eq, Show, std.Json)
+pub enum InstanceState { SingleInstanceUsed, SingleInstanceUnused, MultiInstanceFirstUsed, MultiInstanceFirstUnused }
+
+/// Which copy to show.
+@derive(Copy, Eq, Show, std.Json)
+pub enum UseMode {
+    /// One that nobody has seen. Fails if there is none.
+    New,
+    /// The same if there were several copies, and otherwise the only one.
+    NewIfReceivedInBatch,
+    /// One that nobody has seen, or else the first.
+    NewOrFirst,
+    /// Always the first.
+    First,
+}
+
+@derive(std.Json, Eq)
+pub struct MdocInstance {
+    pub issuerSignedBase64Url: str,
+    /// The text form of the reference to the device key. Credentials can't be shown without it.
+    @std.Json(omit_empty: true) pub kmsKeyId: Option<str> = .None,
+}
+
+/// A stored credential with all of its copies. Use `marrow.record` to store, find and delete it.
+@derive(std.Json)
+pub struct MdocRecord {
+    pub credentialInstances: Vec<MdocInstance>,
+    pub multiInstanceState: InstanceState = .SingleInstanceUsed,
+    /// Tags of the application, besides `docType`, `alg` and `multiInstanceState`.
+    pub tags: std.Map<str, str> = std.Map.new(),
+}
+
+impl marrow.record.Kept for MdocRecord {
+    fn kind() -> str { "MdocRecord" }
+    fn tags(x: Self) -> Vec<(str, str)> {
+        let out = x.tags.entries()
+        out.push(("multiInstanceState", x.multiInstanceState.name()))
+        let first = try x.first()
+        if first is .Ok(own) {
+            out.push(("docType", own.doc_type()))
+            if own.auth.algorithm() is .Some(seal) { out.push(("alg", seal.name())) }
+        }
+        out
+    }
+    fn uniques(_x: Self) -> Vec<(str, str)> { [] }
+}
+
+pub fn InstanceState.name(s: InstanceState) -> str {
+    match s {
+        .SingleInstanceUsed => "SingleInstanceUsed", .SingleInstanceUnused => "SingleInstanceUnused",
+        .MultiInstanceFirstUsed => "MultiInstanceFirstUsed", .MultiInstanceFirstUnused => "MultiInstanceFirstUnused",
+    }
+}
+
+/// A new record. Every copy comes with the reference to its device key.
+pub fn MdocRecord.new(copies: [(Mdoc, plasma.KeyRef)]) -> MdocRecord fails { Error } {
+    if copies.len == 0 { fail refused("a record needs a credential") }
+    let doc_type = copies[0].0.doc_type()
+    if copies.any({ one => one.0.object.doc_type != doc_type }) { fail refused("the copies in a record must have the same type") }
+    MdocRecord {
+        credentialInstances: [MdocInstance { issuerSignedBase64Url: one.0.to_base64url(), kmsKeyId: .Some(one.1.text()) } for one in copies],
+        multiInstanceState: if copies.len == 1 { .SingleInstanceUnused } else { .MultiInstanceFirstUnused },
+    }
+}
+
+/// The copy to match queries with. It never leaves the record.
+pub fn MdocRecord.first(r: MdocRecord) -> Mdoc fails { Error } {
+    if r.credentialInstances.is_empty() { fail malformed("MdocRecord") }
+    Mdoc.from_base64url(r.credentialInstances[0].issuerSignedBase64Url)?
+}
+
+priv fn InstanceState.is_unused(s: InstanceState) -> bool { s is .SingleInstanceUnused | .MultiInstanceFirstUnused }
+
+priv fn InstanceState.is_single(s: InstanceState) -> bool { s is .SingleInstanceUnused | .SingleInstanceUsed }
+
+/// Whether [[use_instance]] finds a copy (`canUseInstanceFromCredentialRecord`). Credo looks only at whether the
+/// first copy is unused, and so refuses a record that still has others.
+pub fn MdocRecord.can_use(r: MdocRecord, mode: UseMode) -> bool {
+    match mode {
+        .First | .NewOrFirst => !r.credentialInstances.is_empty()
+        .New => r.credentialInstances.len() > 1 || r.multiInstanceState.is_unused()
+        .NewIfReceivedInBatch => r.multiInstanceState.is_single() || r.credentialInstances.len() > 1 || r.multiInstanceState.is_unused()
+    }
+}
+
+/// A copy to show.
+pub struct Instance {
+    pub mdoc: Mdoc,
+    pub key: plasma.KeyRef,
+    /// Whether somebody has seen it before.
+    pub is_reused: bool,
+    /// Whether no other unused copy is left. The holder could then ask the issuer for more.
+    pub is_last_new: bool,
+}
+
+priv struct Taken { copy: MdocInstance, is_reused: bool, is_last_new: bool }
+
+/// Takes a copy out of the record. The first one always stays, for queries and as the last resort.
+priv fn MdocRecord.take(mut r: MdocRecord, mode: UseMode) -> Option<Taken> {
+    if r.credentialInstances.is_empty() || !r.can_use(mode) { return .None }
+    if r.credentialInstances.len() > 1 && !(mode is .First) {
+        let .Some(copy) = (try r.credentialInstances.pop()).ok() else { return .None }
+        return .Some(Taken { copy, is_reused: false, is_last_new: false })
+    }
+    let is_new = r.multiInstanceState.is_unused()
+    if is_new { r.multiInstanceState = if r.multiInstanceState.is_single() { .SingleInstanceUsed } else { .MultiInstanceFirstUsed } }
+    .Some(Taken { copy: r.credentialInstances[0].clone(), is_reused: !is_new, is_last_new: is_new })
+}
+
+/// How often to start again if somebody else takes a copy at the same time.
+priv const ATTEMPTS: u64 = 50
+
+/// Whether the record was still the same.
+priv fn is_saved(tenant: plasma.Tenant, record: marrow.record.Record<MdocRecord>) -> bool needs { sql.Db } fails { Error } {
+    let own = record.clone()
+    try {
+        marrow.record.save(tenant, mut own)?
+        true
+    } catch {
+        marrow.Conflict { .. } => false
+        e => fail Error.Database(e)
+    }
+}
+
+/// Takes a copy of a stored credential to show it (`useInstanceFromCredentialRecord`). A new copy is removed from
+/// the record before it is returned, so no two requests get the same one.
+pub fn use_instance(tenant: plasma.Tenant, id: str, mode: UseMode) -> Instance needs { sql.Db } fails { Error } {
+    for _ in 0..ATTEMPTS {
+        let found = marrow.record.find<MdocRecord>(tenant, id) catch { e => fail Error.Database(e) }
+        let .Some(record) = found else { fail Error.NotFound { what: "MdocRecord" } }
+        let .Some(taken) = record.body.take(mode) else { fail refused("the record has no copy that is still unused") }
+        if !taken.is_reused && !is_saved(tenant, record)? { continue }
+        let key = plasma.KeyRef.parse(taken.copy.kmsKeyId ?? "") ?? fail refused("the record does not say where the device key is")
+        return Instance { mdoc: Mdoc.from_base64url(taken.copy.issuerSignedBase64Url)?, key, is_reused: taken.is_reused, is_last_new: taken.is_last_new }
+    }
+    fail Error.Database(.Busy)
+}

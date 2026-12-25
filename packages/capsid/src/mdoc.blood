@@ -1,0 +1,250 @@
+/// `IssuerSigned`: the credential that a holder stores, and issuing one.
+namespace capsid
+
+/// One element that the issuer signed.
+pub struct Item {
+    /// The item in tag 24, as it was received. The digest is of these bytes.
+    priv bytes: Vec<u8>,
+    pub digest_id: u64,
+    pub name: str,
+    priv value: Vec<u8>,
+}
+
+/// The value of the element, as CBOR and as JSON. See [[json_from_value]].
+pub fn Item.value(i: Item) -> cbor.Value fails { Error } { cbor.decode_with(i.value, cbor.Options { max_depth: MAX_DEPTH, max_items: MAX_ITEMS }) catch { _ => fail malformed(ITEM) } }
+
+pub fn Item.json(i: Item) -> std.json.Value { json_of(i.value) }
+
+/// The item as it was received.
+pub fn Item.to_cbor(i: Item) -> [u8] { i.bytes }
+
+priv const ITEM: str = "IssuerSignedItem"
+
+priv fn Item.read(data: [u8]) -> Item fails { Error } {
+    let inner = read_embedded(data, ITEM)?
+    let all = read_map(inner, ITEM)?
+    // The salt only has to be there. The digest covers it.
+    let _ = read_bytes(cut(inner, need(all, "random", ITEM)?), ITEM)?
+    Item {
+        bytes: std.slice.to_vec(data),
+        digest_id: read_u64(cut(inner, need(all, "digestID", ITEM)?), ITEM)?,
+        name: read_text(cut(inner, need(all, "elementIdentifier", ITEM)?), ITEM)?,
+        value: std.slice.to_vec(cut(inner, need(all, "elementValue", ITEM)?)),
+    }
+}
+
+priv fn Item.make(digest_id: u64, salt: [u8], name: str, value: [u8]) -> Item {
+    let out = cbor.Encoder.with_capacity(value.len + 128)
+    out.map(4)
+    out.text("digestID")
+    out.u64(digest_id)
+    out.text("random")
+    out.bytes(salt)
+    out.text("elementIdentifier")
+    out.text(name)
+    out.text("elementValue")
+    out.raw(value)
+    Item { bytes: embed(out.view_of()), digest_id, name: name.clone(), value: std.slice.to_vec(value) }
+}
+
+/// The elements of one namespace.
+pub struct Space { pub name: str, pub items: Vec<Item> }
+
+/// A credential as its issuer made it, which Credo calls `Mdoc` and ISO 18013-5 `IssuerSigned`.
+///
+/// Reading one says nothing about whether it is genuine. [[Mdoc.verify]] does.
+pub struct Mdoc {
+    priv bytes: Vec<u8>,
+    pub spaces: Vec<Space>,
+    /// The signature of the issuer.
+    pub auth: Sign1,
+    /// What the signature covers.
+    pub object: SecurityObject,
+}
+
+priv const MDOC: str = "IssuerSigned"
+
+pub fn Mdoc.from_cbor(data: [u8]) -> Mdoc fails { Error } {
+    check_cbor(data, MDOC)?
+    Mdoc.read(data)?
+}
+
+/// Reads the base64url that OpenID4VCI transports and [[MdocRecord]] stores.
+pub fn Mdoc.from_base64url(text: str) -> Mdoc fails { Error } { Mdoc.from_cbor(read_base64url(text, MDOC)?)? }
+
+/// `data` was checked.
+fn Mdoc.read(data: [u8]) -> Mdoc fails { Error } {
+    let all = read_map(data, MDOC)?
+    let auth = Sign1.read(cut(data, need(all, "issuerAuth", MDOC)?))?
+    let payload = auth.payload() ?? fail malformed(MDOC)
+    let spaces: Vec<Space> = []
+    let count: u64 = 0
+    if find(all, "nameSpaces") is .Some(part) {
+        let body = cut(data, part)
+        for one in read_map(body, MDOC)? {
+            let list = cut(body, one.value)
+            let items = read_array(list, MDOC)?
+            count += items.len()
+            if count > MAX_ELEMENTS { fail malformed(MDOC) }
+            spaces.push(Space { name: name_of(one, MDOC)?, items: [Item.read(cut(list, item))? for item in items] })
+        }
+    }
+    Mdoc { bytes: std.slice.to_vec(data), spaces, object: SecurityObject.read(payload)?, auth }
+}
+
+/// The bytes that it was read from.
+pub fn Mdoc.to_cbor(m: Mdoc) -> [u8] { m.bytes }
+
+pub fn Mdoc.to_base64url(m: Mdoc) -> str { write_base64url(m.bytes) }
+
+pub fn Mdoc.doc_type(m: Mdoc) -> str { m.object.doc_type.clone() }
+
+/// The algorithm of the issuer's signature.
+pub fn Mdoc.algorithm(m: Mdoc) -> clot.Seal fails { Error } {
+    m.auth.algorithm() ?? fail Error.Unsupported { what: "the algorithm of the issuer's signature" }
+}
+
+/// The certificates of the issuer, the one that signed first.
+pub fn Mdoc.chain(m: Mdoc) -> Vec<clot.Certificate> fails { Error } { m.auth.chain()? }
+
+/// The key that the holder proves to have.
+pub fn Mdoc.device_key(m: Mdoc) -> clot.Platelet fails { Error } { m.object.device_key()? }
+
+pub fn Mdoc.space(m: Mdoc, name: str) -> Option<view Space> {
+    for one in m.spaces { if one.name == name { return .Some(one) } }
+    .None
+}
+
+/// A credential as far as a query of DCQL or Presentation Exchange can ask about it.
+pub struct Description {
+    pub doc_type: str,
+    /// An object of namespaces, each an object of elements. See [[json_from_value]].
+    pub claims: std.json.Value,
+    /// The algorithm of the issuer's signature and its number in COSE, for `alg` and `issuerauth_alg_values`.
+    pub algorithm: Option<clot.Seal>,
+    pub algorithm_id: Option<i64>,
+    /// The algorithm of the device's signature, for `deviceauth_alg_values`. `None` for a key that can't sign.
+    pub device_algorithm: Option<clot.Seal>,
+    pub device_algorithm_id: Option<i64>,
+    /// The authority key ids of the certificates in base64url, for `trusted_authorities` of the type `aki`.
+    pub authority_key_ids: Vec<str>,
+}
+
+/// Describes a credential in plain data, for a package that decides which one fits. [[Document.mdoc]] is one too,
+/// with only the elements that the holder shows.
+pub fn Mdoc.describe(m: Mdoc) -> Description fails { Error } {
+    let names: Vec<str> = []
+    let members: Vec<std.json.Value> = []
+    for space in m.spaces {
+        names.push(space.name.clone())
+        let keys: Vec<str> = []
+        let values: Vec<std.json.Value> = []
+        for item in space.items {
+            // An element twice would be a member twice, which no JSON may have. [[Mdoc.verify]] refuses it.
+            if keys.any({ own => own == item.name }) { fail malformed(MDOC) }
+            keys.push(item.name.clone())
+            values.push(item.json())
+        }
+        members.push(object_json(move keys, move values))
+    }
+    let ids: Vec<str> = []
+    for one in m.chain()? {
+        let id = try { one.pedigree()?.authority_key_id()? }
+        if id is .Ok(.Some(own)) { ids.push(write_base64url(own)) }
+    }
+    let device: Option<clot.Seal> = try signing_algorithm(m.device_key()?)
+    Description {
+        doc_type: m.doc_type(), claims: object_json(move names, move members), algorithm: m.auth.algorithm(), algorithm_id: m.auth.body.algorithm,
+        device_algorithm: device, device_algorithm_id: if device is .Some(own) { algorithm_id(own) } else { .None }, authority_key_ids: ids,
+    }
+}
+
+/// `IssuerSigned` from parts that stay as they are. `picks` are the places of namespaces and of items in them.
+fn Mdoc.assemble(spaces: Vec<Space>, picks: Vec<(u64, Vec<u64>)>, auth: Sign1) -> Vec<u8> {
+    let out = cbor.Encoder.new()
+    // A document that shows no element of the issuer has no `nameSpaces`.
+    out.map(if picks.is_empty() { 1 } else { 2 })
+    if !picks.is_empty() {
+        out.text("nameSpaces")
+        out.map(picks.len())
+        for pick in picks {
+            let space = spaces[pick.0]
+            out.text(space.name)
+            out.array(pick.1.len())
+            for at in pick.1 { out.raw(space.items[at].bytes) }
+        }
+    }
+    out.text("issuerAuth")
+    out.raw(auth.to_cbor())
+    out.finish()
+}
+
+/// What an issuer wants to sign.
+pub struct Draft {
+    pub doc_type: str,
+    pub spaces: Vec<Elements>,
+    /// The key of the holder.
+    pub device_key: clot.Platelet,
+    /// Milliseconds since 1970. Documents have whole seconds.
+    pub valid_until: i64,
+    /// The time of issuing if it is not set, as is `valid_from`.
+    pub signed: Option<i64> = .None,
+    pub valid_from: Option<i64> = .None,
+    pub expected_update: Option<i64> = .None,
+    pub authorizations: Option<KeyAuthorizations> = .None,
+    pub status: Option<Status> = .None,
+    pub digest: Digest = .Sha256,
+}
+
+/// Salt for each element, so that nobody can guess an element from its digest.
+priv const SALT_LEN: u64 = 32
+
+/// A random number below 2^31, as ISO 18013-5 wants it, that is not in use yet. The order of the elements
+/// would otherwise say something about those that a holder leaves out.
+priv fn fresh_id(taken: Vec<(u64, Vec<u8>)>) -> u64 needs { std.sys.Random } fails { Error } {
+    loop {
+        let raw = random_bytes(4)?
+        let id = raw[0].to_u64() << 24 | raw[1].to_u64() << 16 | raw[2].to_u64() << 8 | raw[3].to_u64()
+        id = id & 0x7fff_ffff
+        if !taken.any({ one => one.0 == id }) { break id }
+    }
+}
+
+/// Issues a credential, as `Mdoc.sign` of Credo does. The first certificate of `chain` is that of `key`.
+///
+/// The key's own id is not written into the document. Credo does write it, and later versions of its library
+/// stopped that, because it says how the issuer keeps its keys.
+pub fn Mdoc.issue(tenant: plasma.Tenant, draft: Draft, key: plasma.KeyRef, chain: [clot.Certificate], now_ms: i64) -> Mdoc
+    needs { spleen.Keys, std.sys.Random } fails { Error }
+{
+    if chain.len == 0 { fail refused("a document needs the certificate of its issuer") }
+    let validity = Validity { signed: draft.signed ?? now_ms, from: draft.valid_from ?? now_ms, until: draft.valid_until, update: draft.expected_update }
+    if validity.from < validity.signed { fail refused("a document can't be valid before it is signed") }
+    if validity.until <= validity.from { fail refused("a document must end after it starts") }
+    let spaces: Vec<Space> = []
+    let digests: Vec<(str, Vec<(u64, Vec<u8>)>)> = []
+    for given in draft.spaces {
+        if given.items.is_empty() { continue }
+        if spaces.any({ own => own.name == given.space }) { fail refused("a namespace is given twice") }
+        let items: Vec<Item> = []
+        let own: Vec<(u64, Vec<u8>)> = []
+        for one in given.items {
+            if items.any({ item => item.name == one.0 }) { fail refused("a namespace has an element twice") }
+            let value = cbor.encode(one.1) catch { _ => fail refused("the value of an element can't be encoded") }
+            let item = Item.make(fresh_id(own)?, random_bytes(SALT_LEN)?, one.0, value)
+            own.push((item.digest_id, draft.digest.of(item.bytes)))
+            items.push(item)
+        }
+        spaces.push(Space { name: given.space.clone(), items })
+        digests.push((given.space.clone(), own))
+    }
+    let object = ObjectDraft {
+        doc_type: draft.doc_type.clone(), digest: draft.digest, device_key: draft.device_key.clone(),
+        authorizations: draft.authorizations.clone(), validity, status: draft.status.clone(),
+    }
+    let auth = Sign1.sign(tenant, key, chain[0].key, object.write(digests)?, false, chain)?
+    let picks: Vec<(u64, Vec<u64>)> = []
+    for i in 0..spaces.len() { picks.push((i, [at for at in 0..spaces[i].items.len()])) }
+    // What cannot be read again must not be issued.
+    Mdoc.from_cbor(Mdoc.assemble(spaces, picks, auth))?
+}

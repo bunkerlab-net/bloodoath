@@ -1,0 +1,126 @@
+/// Input from strangers, COSE by itself, and values as JSON.
+namespace capsid
+
+priv fn refuses(hex: str) -> bool fails { std.Malformed } { (try DeviceResponse.from_cbor(unhex(hex)?)).is_err() }
+
+test "CBOR that the specification forbids is refused" {
+    assert !refuses("a26776657273696f6e63312e306673746174757300")?
+    assert refuses("a26776657273696f6e63312e30667374617475730000")?           // a byte behind it
+    assert refuses("a36776657273696f6e63312e3066737461747573006673746174757300")? // a key twice
+    // The same, but the second key has a longer length than it needs.
+    assert refuses("a36776657273696f6e63312e306673746174757300780673746174757300")?
+    assert !refuses("a26776657273696f6e63312e30780673746174757300")?
+    assert refuses("a16776657273696f6e63312e30")? && refuses("80")? && refuses("")? && refuses("a26776657273696f6e63312e3066737461747573")?
+    // Lengths that nobody could store, for a text, an array and a map.
+    for head in ["7b7fffffffffffffff", "9b7fffffffffffffff", "bb7fffffffffffffff", "9bffffffffffffffff"] {
+        assert refuses(head)?
+        assert refuses("a26776657273696f6e63312e3069646f63756d656e7473$head")?
+    }
+    // Arrays in arrays.
+    let deep = [0x81u8; 100_000]
+    assert (try DeviceResponse.from_cbor(deep)).is_err() && (try SessionTranscript.from_cbor(deep)).is_err() && (try Mdoc.from_cbor(deep)).is_err()
+    let nested = std.json.decode<std.json.Value>("[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]")?
+    assert (try value_from_json(nested)).is_err()
+}
+
+test "damaged documents never stop the process" {
+    provide { std.sys.Host } {
+        let all = vectors("annex_d")?
+        let response = unhex(text_at(all, ["DEVICE_RESPONSE"]))?
+        let request = unhex(text_at(all, ["DEVICE_REQUEST"]))?
+        let read: u64 = 0
+        let flips = [0x01u8, 0x20, 0xff]
+        for at in 0..response.len() {
+            let own = response.clone()
+            own[at] ^= flips[at % 3]
+            if (try DeviceResponse.from_cbor(own)).is_ok() { read += 1 }
+        }
+        for at in 0..response.len() { if at % 7 == 0 { assert (try DeviceResponse.from_cbor(response[..at])).is_err() } }
+        for at in 0..request.len() {
+            let own = request.clone()
+            own[at] ^= 0x41
+            if (try DeviceRequest.from_cbor(own)).is_ok() { read += 1 }
+            assert (try DeviceRequest.from_cbor(request[..at])).is_err()
+        }
+        // Damage to texts and hashes can be read, and is for the checks to find.
+        assert read > 500
+    }
+}
+
+test "a request can't ask for more than two ages, or twice" {
+    let space = "org.iso.18013.5.1"
+    assert (try DocRequest.new("a", [Wanted { space: space.clone(), items: [("age_over_18", false), ("age_over_21", false)] }])).is_ok()
+    assert (try DocRequest.new("a", [Wanted { space: space.clone(), items: [("age_over_18", false), ("age_over_21", false), ("age_over_65", false)] }])).is_err()
+    assert (try DocRequest.new("a", [Wanted { space: space.clone(), items: [("x", false), ("x", true)] }])).is_err()
+    let own = DeviceRequest.new([DocRequest.new("a", [Wanted { space: space.clone(), items: [("x", true)] }])?])
+    let again = DeviceRequest.from_cbor(own.to_cbor())?
+    assert again.requests[0].doc_type == "a" && again.requests[0].spaces == [Wanted { space: space.clone(), items: [("x", true)] }]
+}
+
+test "COSE keys of every curve" {
+    provide { std.sys.Random.Live, vial.Keys.Memory() } {
+        let tenant = plasma.Tenant.random()?
+        for shape in [spleen.KeyShape.P256, .P384, .P521, .Secp256k1, .Ed25519, .X25519] {
+            let (_, public) = spleen.Keys.create(tenant, .None, shape, if shape is .X25519 { .Agree } else { .Sign })?
+            let .Some(key) = public else { fail spleen.Fault.NotFound }
+            let kind = key.kind()
+            let bytes = cose_key(key)?
+            assert read_cose_key(bytes)?.equals(key)
+            // The short form has only the sign of `y`.
+            let .Some(short) = key.compressed_point() else { continue }
+            if !(kind is .Ec { .. }) { continue }
+            let out = cbor.Encoder.new()
+            out.map(4)
+            out.i64(1)
+            out.i64(2)
+            out.i64(-1)
+            out.i64(match kind { .Ec { curve } => match curve { .P256 => 1, .P384 => 2, .P521 => 3, .Secp256k1 => 8 }, _ => 0 })
+            out.i64(-2)
+            out.bytes(short[1..])
+            out.i64(-3)
+            out.bool(short[0] == 3)
+            assert read_cose_key(out.view_of())?.equals(key)
+        }
+    }
+    // Not a point, an unknown curve, no curve, and no map.
+    let one = "0000000000000000000000000000000000000000000000000000000000000001"
+    for text in ["a4010220012158200000000000000000000000000000000000000000000000000000000000000000225820$one", "a301012009215820$one", "a10102", "80"] {
+        assert (try read_cose_key(unhex(text)?)).is_err()
+    }
+}
+
+test "signatures with the payload inside and outside" {
+    provide { std.sys.Host, vial.Keys.Memory() } {
+        let s = scene()?
+        let inside = Sign1.sign(s.tenant, s.issuer, s.leaf.key, "hello", false, [s.leaf.clone(), s.root.clone()])?
+        assert inside.is_signed(s.leaf.key, .None) && !inside.is_signed(s.root.key, .None)
+        // A payload that the message has already must not come from somewhere else too.
+        assert !inside.is_signed(s.leaf.key, .Some(std.slice.to_vec("hello")))
+        let again = Sign1.from_cbor(inside.to_cbor())?
+        assert again.chain()?.len() == 2 && again.chain()?[0].equals(s.leaf) && again.payload() == .Some(std.slice.to_vec("hello"))
+        let outside = Sign1.sign(s.tenant, s.issuer, s.leaf.key, "hello", true, [])?
+        assert outside.payload().is_none() && !outside.is_signed(s.leaf.key, .None)
+        assert outside.is_signed(s.leaf.key, .Some(std.slice.to_vec("hello"))) && !outside.is_signed(s.leaf.key, .Some(std.slice.to_vec("hullo")))
+        // Tag 18 is right, and tag 17 is that of a MAC.
+        let tagged = [0xd2u8].to_vec()
+        tagged.push_bytes(inside.to_cbor())
+        assert (try Sign1.from_cbor(tagged)).is_ok() && (try Mac0.from_cbor(tagged)).is_err()
+        assert (try Sign1.sign(s.tenant, s.issuer, s.root.key, "hello", true, [])).is_err()
+    }
+    // A critical header, and an algorithm only in the header that nobody signs.
+    assert (try Sign1.from_cbor(unhex("8445a10281182aa0f640")?)).is_err()
+    assert Sign1.from_cbor(unhex("8440a10126f640")?)?.algorithm().is_none()
+}
+
+test "values are in JSON what Credo makes of them" {
+    let tests = [
+        ("d903ec6a313939302d30312d3331", "\"1990-01-31\""), ("c074323031332d30332d32315432303a30343a30305a", "\"2013-03-21T20:04:00.000Z\""), ("c11a514b67b0", "\"2013-03-21T20:04:00.000Z\""),
+        ("c1fb41d452d9ec200000", "\"2013-03-21T20:04:00.500Z\""), ("c074393939392d31322d33315432333a35393a35395a", "\"9999-12-31T23:59:59.000Z\""),
+        ("4401020304", "\"AQIDBA\""), ("1bffffffffffffffff", "18446744073709551615"), ("3bffffffffffffffff", "-18446744073709551616"), ("f97e00", "null"), ("f93e00", "1.5"), ("f7", "null"),
+        ("a2016161026162", "{\"1\":\"a\",\"2\":\"b\"}"), ("d818456449455446", "\"IETF\""), ("c249010000000000000000", "\"AQAAAAAAAAAA\""),
+    ]
+    for one in tests { assert "${one.0} ${std.json.encode(json_of(unhex(one.0)?))}" == "${one.0} ${one.1}" }
+    let text = "{\"a\":[1,-2,1.5,true,null,\"x\"],\"b\":{\"c\":18446744073709551615}}"
+    assert std.json.encode(json_from_value(value_from_json(std.json.decode<std.json.Value>(text)?)?)) == text
+    assert std.json.encode(json_from_value(full_date("1990-01-31")?)) == "\"1990-01-31\"" && std.json.encode(json_from_value(date_time(1_500))) == "\"1970-01-01T00:00:01.000Z\""
+}
