@@ -1,0 +1,107 @@
+/// Keys, and the operations with them. OpenBao holds every key, and no function gives one to its caller.
+///
+/// Checking a signature or encrypting to somebody needs only a public key. `clot` does that without this package.
+namespace spleen
+
+@derive(Copy, Eq, Show)
+pub enum KeyShape { Ed25519, X25519, P256, P384, P521, Secp256k1, Rsa2048, Rsa3072, Rsa4096, Aes128, Aes192, Aes256, C20P, Hmac256, Hmac384, Hmac512 }
+
+/// What a key is for. It never changes, and other uses fail with `WrongPurpose`.
+@derive(Copy, Eq, Show)
+pub enum Purpose {
+    Sign,
+    /// Diffie-Hellman.
+    Agree,
+    /// Both with one key, as DIDComm v1 wants it of Ed25519. OpenBao can't do that itself, so prefer `Sign`.
+    SignAndAgree,
+    /// Encrypt and decrypt with a shared key.
+    Encrypt,
+}
+
+@derive(Eq, Show)
+pub enum Fault {
+    NotFound,
+    /// There is a key with this id already. Nothing was changed.
+    Duplicate,
+    WrongPurpose,
+    /// The key can't do this, or nobody can: an algorithm of another curve, or an id with other characters.
+    Unsupported { what: str },
+    /// Decryption failed. It says no more, because the reason would help an attacker.
+    Undecryptable,
+    /// The key service did not answer, or refused the login. Trying again later can help.
+    Unavailable { why: str },
+}
+
+/// An encrypted text with what is needed to read it again.
+pub struct Sealed { pub iv: Vec<u8>, pub tag: Vec<u8>, pub bytes: Vec<u8> }
+
+/// Where the keys are. Ids belong to a tenant, so two tenants can use the same one.
+///
+/// A new id is random if the caller gives none. Private keys and secrets that a caller hands over stay the
+/// caller's to wipe.
+pub shareable service Keys {
+    /// Makes a key. The second part is its public half, which a shared key does not have.
+    fn create(tenant: plasma.Tenant, id: Option<str>, shape: KeyShape, purpose: Purpose) -> (plasma.KeyRef, Option<clot.Platelet>) fails { Fault }
+    fn import(tenant: plasma.Tenant, id: Option<str>, key: clot.Thrombin, purpose: Purpose) -> plasma.KeyRef fails { Fault }
+    /// Takes a shared key. `purpose` is `Sign` for HMAC, or `Encrypt`.
+    fn import_shared(tenant: plasma.Tenant, id: Option<str>, key: clot.Factor, purpose: Purpose) -> plasma.KeyRef fails { Fault }
+    /// The public half, or `None` for a shared key or a secret.
+    fn public(tenant: plasma.Tenant, key: plasma.KeyRef) -> Option<clot.Platelet> fails { Fault }
+    /// Signs as `clot.Thrombin.sign` does, so ECDSA gives `r || s`. With an HMAC key, this is the tag.
+    fn sign(tenant: plasma.Tenant, key: plasma.KeyRef, seal: clot.Seal, message: [u8]) -> Vec<u8> fails { Fault }
+    /// The raw result of Diffie-Hellman, before any key derivation. An Ed25519 key takes part as the X25519
+    /// key that follows from it, and `peer` must then be an X25519 key.
+    fn agree(tenant: plasma.Tenant, key: plasma.KeyRef, peer: clot.Platelet) -> std.crypto.Secret<Vec<u8>> fails { Fault }
+    /// Encrypts with a random `iv`.
+    fn encrypt(tenant: plasma.Tenant, key: plasma.KeyRef, cipher: clot.Cipher, plain: [u8], aad: [u8]) -> Sealed fails { Fault }
+    fn decrypt(tenant: plasma.Tenant, key: plasma.KeyRef, cipher: clot.Cipher, sealed: Sealed, aad: [u8]) -> std.crypto.Secret<Vec<u8>> fails { Fault }
+    /// Stores a secret that only its owner understands, such as an AnonCreds key.
+    fn keep(tenant: plasma.Tenant, id: Option<str>, secret: std.crypto.Secret<Vec<u8>>) -> plasma.KeyRef fails { Fault }
+    /// Gives back what [[keep]] stored. No other key can be read.
+    fn reveal(tenant: plasma.Tenant, key: plasma.KeyRef) -> std.crypto.Secret<Vec<u8>> fails { Fault }
+    /// Whether there was such a key.
+    fn delete(tenant: plasma.Tenant, key: plasma.KeyRef) -> bool fails { Fault }
+}
+
+/// Which part of OpenBao holds such a key. It fails if the shape can't serve the purpose.
+///
+/// Transit calculates inside of OpenBao, so a key there never leaves it. It can't do Diffie-Hellman or
+/// secp256k1, and its ciphers don't take the headers and nonces that credentials need.
+pub fn place(shape: KeyShape, purpose: Purpose) -> plasma.Vault fails { Fault } {
+    match shape {
+        .Ed25519 | .P256 | .P384 | .P521 => match purpose {
+            .Sign => .Transit
+            .Agree | .SignAndAgree => .Kv
+            .Encrypt => fail Fault.WrongPurpose
+        }
+        .Rsa2048 | .Rsa3072 | .Rsa4096 => if purpose is .Sign { .Transit } else { fail Fault.WrongPurpose }
+        .X25519 => if purpose is .Agree { .Kv } else { fail Fault.WrongPurpose }
+        .Secp256k1 => if purpose is .Encrypt { fail Fault.WrongPurpose } else { .Kv }
+        .Hmac256 | .Hmac384 | .Hmac512 => if purpose is .Sign { .Kv } else { fail Fault.WrongPurpose }
+        .Aes128 | .Aes192 | .Aes256 | .C20P => if purpose is .Encrypt { .Kv } else { fail Fault.WrongPurpose }
+    }
+}
+
+/// The shape of a private key, for [[place]].
+pub fn shape_of(key: clot.Platelet) -> KeyShape fails { Fault } {
+    match key.kind() {
+        .Rsa { bits } => match bits {
+            2048 => .Rsa2048
+            3072 => .Rsa3072
+            4096 => .Rsa4096
+            _ => fail Fault.Unsupported { what: "an RSA key of this size" }
+        }
+        .Ec { curve } => match curve { .P256 => .P256, .P384 => .P384, .P521 => .P521, .Secp256k1 => .Secp256k1 }
+        .Ed25519 => .Ed25519
+        .X25519 => .X25519
+        .Ed448 | .MlDsa { .. } => fail Fault.Unsupported { what: "a key of this kind" }
+    }
+}
+
+/// Makes the reference to a key, with a random id if `id` is `None`.
+pub fn refer(vault: plasma.Vault, id: Option<str>) -> plasma.KeyRef needs { std.sys.Random } fails { Fault } {
+    let own = if id is .Some(given) { given.clone() } else {
+        plasma.new_id() catch { std.os.Errno { .. } => fail Fault.Unavailable { why: "the system gave no random bytes" } }
+    }
+    plasma.KeyRef.new(vault, move own) ?? fail Fault.Unsupported { what: "a key id with these characters or this length" }
+}

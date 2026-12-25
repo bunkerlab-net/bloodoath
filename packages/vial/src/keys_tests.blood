@@ -1,0 +1,68 @@
+namespace vial
+
+/// Why a call gave no secret.
+priv fn refusal(move result: Result<std.crypto.Secret<Vec<u8>>, spleen.Fault>) -> Option<spleen.Fault> {
+    match move result {
+        .Ok(secret) => { secret.wipe(); .None }
+        .Err(fault) => .Some(fault)
+    }
+}
+
+test "keys in memory follow the rules of the key service" {
+    provide { std.sys.Host, Keys.Memory() } {
+        let one = plasma.Tenant.random()?
+        let two = plasma.Tenant.random()?
+        let (key, public) = spleen.Keys.create(one, .None, .P256, .Sign)?
+        assert key.vault is .Transit
+        let signature = spleen.Keys.sign(one, key, .ES256, "hello")?
+        let .Some(own) = public else { fail spleen.Fault.NotFound }
+        own.verify(.ES256, "hello", signature)?
+        assert (try spleen.Keys.sign(one, key, .ES384, "hello")).is_err()
+        assert refusal(try spleen.Keys.agree(one, key, own)) is .Some(.WrongPurpose)
+        assert refusal(try spleen.Keys.reveal(one, key)) is .Some(.WrongPurpose)
+        // Nobody reaches the key of another tenant.
+        assert (try spleen.Keys.sign(two, key, .ES256, "hello")) is .Err(.NotFound)
+        assert !spleen.Keys.delete(two, key)?
+        assert spleen.Keys.delete(one, key)? && !spleen.Keys.delete(one, key)?
+        assert (try spleen.Keys.public(one, key)) is .Err(.NotFound)
+    }
+}
+
+test "an Ed25519 key for DIDComm signs and agrees" {
+    provide { std.sys.Host, Keys.Memory() } {
+        let one = plasma.Tenant.root()
+        let (a, a_public) = spleen.Keys.create(one, .Some("a"), .Ed25519, .SignAndAgree)?
+        let (b, b_public) = spleen.Keys.create(one, .None, .X25519, .Agree)?
+        assert a.text() == "k:a"
+        assert (try spleen.Keys.create(one, .Some("a"), .Ed25519, .SignAndAgree)) is .Err(.Duplicate)
+        assert (try spleen.Keys.create(one, .Some("../a"), .Ed25519, .Sign)) is .Err(.Unsupported { .. })
+        let .Some(own) = a_public else { fail spleen.Fault.NotFound }
+        let .Some(other) = b_public else { fail spleen.Fault.NotFound }
+        let left = spleen.Keys.agree(one, a, other)?
+        defer left.wipe()
+        let right = spleen.Keys.agree(one, b, own.to_x25519()?)?
+        defer right.wipe()
+        assert std.bytes.eq(left.expose_bytes(), right.expose_bytes())
+    }
+}
+
+test "shared keys encrypt, and secrets come back" {
+    provide { std.sys.Host, Keys.Memory() } {
+        let one = plasma.Tenant.root()
+        let (key, public) = spleen.Keys.create(one, .None, .Aes256, .Encrypt)?
+        assert public.is_none()
+        let sealed = spleen.Keys.encrypt(one, key, .A256GCM, "plain", "header")?
+        let plain = spleen.Keys.decrypt(one, key, .A256GCM, sealed, "header")?
+        defer plain.wipe()
+        assert std.bytes.eq(plain.expose_bytes(), std.bytes.of_str("plain"))
+        assert refusal(try spleen.Keys.decrypt(one, key, .A256GCM, sealed, "other")) is .Some(.Undecryptable)
+
+        let secret = std.crypto.Secret.new(std.bytes.of_str("link"))
+        defer secret.wipe()
+        let kept = spleen.Keys.keep(one, .Some("link"), secret)?
+        let again = spleen.Keys.reveal(one, kept)?
+        defer again.wipe()
+        assert std.bytes.eq(again.expose_bytes(), std.bytes.of_str("link"))
+        assert (try spleen.Keys.sign(one, kept, .HS256, "x")) is .Err(.WrongPurpose)
+    }
+}

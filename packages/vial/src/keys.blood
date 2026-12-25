@@ -1,0 +1,176 @@
+/// Keys in memory, so that a test needs no OpenBao. They follow the same rules, but nothing protects them.
+namespace vial
+
+/// A key as `clot` writes it, or the bytes of a secret.
+priv struct Kept { purpose: Option<spleen.Purpose>, public: Option<clot.Platelet>, bytes: Vec<u8> }
+
+priv struct Ring { all: std.sync.Mutex<Map<str, Kept>> }
+
+priv fn new_ring() -> Ring { Ring { all: std.sync.Mutex.new(Map.new<str, Kept>()) } }
+
+priv fn melt(move ring: Ring) {
+    let Ring { all } = move ring
+    let _ = std.sync.Mutex.into_inner(move all)
+}
+
+priv fn slot(tenant: plasma.Tenant, key: plasma.KeyRef) -> str { "${tenant.id()}/${key.text()}" }
+
+priv fn clot_fault(e: clot.Error) -> spleen.Fault {
+    match e {
+        .Undecryptable => .Undecryptable
+        .NoEntropy | .Fault => .Unavailable { why: "the calculation failed" }
+        _ => .Unsupported { what: "this key with this algorithm" }
+    }
+}
+
+priv fn store(ring: Ring, tenant: plasma.Tenant, key: plasma.KeyRef, kept: Kept) fails { spleen.Fault } {
+    let name = slot(tenant, key)
+    let is_new = ring.all.with { mut all =>
+        if all.contains(name) { false } else {
+            all.insert(name.clone(), Kept { purpose: kept.purpose, public: kept.public.clone(), bytes: kept.bytes.clone() })
+            true
+        }
+    }
+    if !is_new { fail spleen.Fault.Duplicate }
+}
+
+priv fn fetch(ring: Ring, tenant: plasma.Tenant, key: plasma.KeyRef) -> Kept fails { spleen.Fault } {
+    let name = slot(tenant, key)
+    let found: Option<Kept> = ring.all.with { all =>
+        if all.get_view(name) is .Some(k) { .Some(Kept { purpose: k.purpose, public: k.public.clone(), bytes: k.bytes.clone() }) } else { .None }
+    }
+    found ?? fail spleen.Fault.NotFound
+}
+
+priv fn put_private(ring: Ring, tenant: plasma.Tenant, id: Option<str>, key: clot.Thrombin, purpose: spleen.Purpose) -> plasma.KeyRef
+    needs { std.sys.Random } fails { spleen.Fault }
+{
+    let vault = spleen.place(spleen.shape_of(key.public())?, purpose)?
+    let own = spleen.refer(vault, id)?
+    let file = key.to_pkcs8()
+    defer file.wipe()
+    store(ring, tenant, own, Kept { purpose: .Some(purpose), public: .Some(key.public().to_owned()), bytes: std.slice.to_vec(file.expose_bytes()) })?
+    own
+}
+
+priv fn put_shared(ring: Ring, tenant: plasma.Tenant, id: Option<str>, key: clot.Factor, purpose: spleen.Purpose) -> plasma.KeyRef
+    needs { std.sys.Random } fails { spleen.Fault }
+{
+    if !(purpose is .Sign | .Encrypt) { fail spleen.Fault.WrongPurpose }
+    let own = spleen.refer(.Kv, id)?
+    store(ring, tenant, own, Kept { purpose: .Some(purpose), public: .None, bytes: std.slice.to_vec(key.expose()) })?
+    own
+}
+
+priv fn make(ring: Ring, tenant: plasma.Tenant, id: Option<str>, shape: spleen.KeyShape, purpose: spleen.Purpose) -> (plasma.KeyRef, Option<clot.Platelet>)
+    needs { std.sys.Random } fails { spleen.Fault }
+{
+    let _ = spleen.place(shape, purpose)?
+    let shared: u64 = match shape { .Aes128 => 16, .Aes192 => 24, .Aes256 | .C20P | .Hmac256 => 32, .Hmac384 => 48, .Hmac512 => 64, _ => 0 }
+    if shared > 0 {
+        let key = clot.Factor.random(shared) catch { e => fail clot_fault(e) }
+        defer key.wipe()
+        return (put_shared(ring, tenant, id, key, purpose)?, .None)
+    }
+    let key = generate(shape) catch { e => fail clot_fault(e) }
+    defer key.wipe()
+    (put_private(ring, tenant, id, key, purpose)?, .Some(key.public().to_owned()))
+}
+
+priv fn generate(shape: spleen.KeyShape) -> clot.Thrombin needs { std.sys.Random } fails { clot.Error } {
+    match shape {
+        .Ed25519 => clot.Thrombin.generate_ed25519()?
+        .X25519 => clot.Thrombin.generate_x25519()?
+        .P256 => clot.Thrombin.generate_ec(.P256)?
+        .P384 => clot.Thrombin.generate_ec(.P384)?
+        .P521 => clot.Thrombin.generate_ec(.P521)?
+        .Secp256k1 => clot.Thrombin.generate_ec(.Secp256k1)?
+        .Rsa2048 => clot.Thrombin.generate_rsa(2048)?
+        .Rsa3072 => clot.Thrombin.generate_rsa(3072)?
+        .Rsa4096 => clot.Thrombin.generate_rsa(4096)?
+        _ => fail clot.Error.Unsupported { what: "a private key of this shape" }
+    }
+}
+
+priv fn seal_with(ring: Ring, tenant: plasma.Tenant, key: plasma.KeyRef, seal: clot.Seal, message: [u8]) -> Vec<u8>
+    needs { std.sys.Random } fails { spleen.Fault }
+{
+    let kept = fetch(ring, tenant, key)?
+    if !(kept.purpose is .Some(.Sign) | .Some(.SignAndAgree)) { fail spleen.Fault.WrongPurpose }
+    try {
+        if kept.public.is_none() {
+            let shared = clot.Factor.new(kept.bytes)?
+            defer shared.wipe()
+            return shared.mac(seal, message)?
+        }
+        let own = clot.Thrombin.from_der(kept.bytes)?
+        defer own.wipe()
+        own.sign(seal, message)?
+    } catch { e => fail clot_fault(e) }
+}
+
+priv fn agree_with(ring: Ring, tenant: plasma.Tenant, key: plasma.KeyRef, peer: clot.Platelet) -> std.crypto.Secret<Vec<u8>> fails { spleen.Fault } {
+    let kept = fetch(ring, tenant, key)?
+    if !(kept.purpose is .Some(.Agree) | .Some(.SignAndAgree)) { fail spleen.Fault.WrongPurpose }
+    try {
+        let own = clot.Thrombin.from_der(kept.bytes)?
+        defer own.wipe()
+        if own.public().kind() is .Ed25519 {
+            let turned = own.to_x25519()?
+            defer turned.wipe()
+            return turned.shared_secret(peer)?
+        }
+        own.shared_secret(peer)?
+    } catch { e => fail clot_fault(e) }
+}
+
+priv fn encrypt_with(ring: Ring, tenant: plasma.Tenant, key: plasma.KeyRef, cipher: clot.Cipher, plain: [u8], aad: [u8]) -> spleen.Sealed
+    needs { std.sys.Random } fails { spleen.Fault }
+{
+    let kept = fetch(ring, tenant, key)?
+    if !(kept.purpose is .Some(.Encrypt)) { fail spleen.Fault.WrongPurpose }
+    let iv = std.sys.Random.bytes(cipher.iv_len()) catch { std.os.Errno { .. } => fail spleen.Fault.Unavailable { why: "the system gave no random bytes" } }
+    let (bytes, tag) = cipher.encrypt(kept.bytes, iv, aad, plain) catch { e => fail clot_fault(e) }
+    spleen.Sealed { iv, tag, bytes }
+}
+
+priv fn decrypt_with(ring: Ring, tenant: plasma.Tenant, key: plasma.KeyRef, cipher: clot.Cipher, sealed: spleen.Sealed, aad: [u8]) -> std.crypto.Secret<Vec<u8>> fails { spleen.Fault } {
+    let kept = fetch(ring, tenant, key)?
+    if !(kept.purpose is .Some(.Encrypt)) { fail spleen.Fault.WrongPurpose }
+    std.crypto.Secret.new(cipher.decrypt(kept.bytes, sealed.iv, aad, sealed.bytes, sealed.tag) catch { e => fail clot_fault(e) })
+}
+
+priv fn keep_secret(ring: Ring, tenant: plasma.Tenant, id: Option<str>, secret: std.crypto.Secret<Vec<u8>>) -> plasma.KeyRef
+    needs { std.sys.Random } fails { spleen.Fault }
+{
+    let own = spleen.refer(.Kv, id)?
+    store(ring, tenant, own, Kept { purpose: .None, public: .None, bytes: std.slice.to_vec(secret.expose_bytes()) })?
+    own
+}
+
+priv fn reveal_secret(ring: Ring, tenant: plasma.Tenant, key: plasma.KeyRef) -> std.crypto.Secret<Vec<u8>> fails { spleen.Fault } {
+    let kept = fetch(ring, tenant, key)?
+    if kept.purpose.is_some() { fail spleen.Fault.WrongPurpose }
+    std.crypto.Secret.new(kept.bytes)
+}
+
+/// `spleen.Keys` in memory. The keys are gone when the `provide` block ends.
+pub layer Keys.Memory(): spleen.Keys needs { std.sys.Random } {
+    let ring: Ring = new_ring()
+    defer melt(move ring)
+
+    fn create(tenant: plasma.Tenant, id: Option<str>, shape: spleen.KeyShape, purpose: spleen.Purpose) -> (plasma.KeyRef, Option<clot.Platelet>) fails { spleen.Fault } { make(ring, tenant, id, shape, purpose)? }
+    fn import(tenant: plasma.Tenant, id: Option<str>, key: clot.Thrombin, purpose: spleen.Purpose) -> plasma.KeyRef fails { spleen.Fault } { put_private(ring, tenant, id, key, purpose)? }
+    fn import_shared(tenant: plasma.Tenant, id: Option<str>, key: clot.Factor, purpose: spleen.Purpose) -> plasma.KeyRef fails { spleen.Fault } { put_shared(ring, tenant, id, key, purpose)? }
+    fn public(tenant: plasma.Tenant, key: plasma.KeyRef) -> Option<clot.Platelet> fails { spleen.Fault } { fetch(ring, tenant, key)?.public.clone() }
+    fn sign(tenant: plasma.Tenant, key: plasma.KeyRef, seal: clot.Seal, message: [u8]) -> Vec<u8> fails { spleen.Fault } { seal_with(ring, tenant, key, seal, message)? }
+    fn agree(tenant: plasma.Tenant, key: plasma.KeyRef, peer: clot.Platelet) -> std.crypto.Secret<Vec<u8>> fails { spleen.Fault } { agree_with(ring, tenant, key, peer)? }
+    fn encrypt(tenant: plasma.Tenant, key: plasma.KeyRef, cipher: clot.Cipher, plain: [u8], aad: [u8]) -> spleen.Sealed fails { spleen.Fault } { encrypt_with(ring, tenant, key, cipher, plain, aad)? }
+    fn decrypt(tenant: plasma.Tenant, key: plasma.KeyRef, cipher: clot.Cipher, sealed: spleen.Sealed, aad: [u8]) -> std.crypto.Secret<Vec<u8>> fails { spleen.Fault } { decrypt_with(ring, tenant, key, cipher, sealed, aad)? }
+    fn keep(tenant: plasma.Tenant, id: Option<str>, secret: std.crypto.Secret<Vec<u8>>) -> plasma.KeyRef fails { spleen.Fault } { keep_secret(ring, tenant, id, secret)? }
+    fn reveal(tenant: plasma.Tenant, key: plasma.KeyRef) -> std.crypto.Secret<Vec<u8>> fails { spleen.Fault } { reveal_secret(ring, tenant, key)? }
+    fn delete(tenant: plasma.Tenant, key: plasma.KeyRef) -> bool fails { spleen.Fault } {
+        let name = slot(tenant, key)
+        ring.all.with { mut all => all.remove(name).is_some() }
+    }
+}
