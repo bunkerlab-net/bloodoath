@@ -1,0 +1,189 @@
+/// The DID document. It keeps the JSON as it was written, so that members that nobody knows here stay,
+/// and so that the DID of a `did:peer`, which is made from the text, is the same as Credo's.
+namespace genome
+
+pub const DID_V1_CONTEXT: str = "https://www.w3.org/ns/did/v1"
+
+@derive(std.Eq)
+pub struct DidDocument { priv json: std.json.Value }
+
+/// The order in which Credo's class declares the members. A member that is added goes to its place.
+priv fn document_rank(name: str) -> u64 {
+    match name {
+        "@context" => 0
+        "id" => 1
+        "alsoKnownAs" => 2
+        "controller" => 3
+        "verificationMethod" => 4
+        "service" => 5
+        "authentication" => 6
+        "assertionMethod" => 7
+        "keyAgreement" => 8
+        "capabilityInvocation" => 9
+        "capabilityDelegation" => 10
+        _ => 11
+    }
+}
+
+/// A document with a context and an id, and nothing else.
+pub fn DidDocument.new(id: str) -> DidDocument {
+    let out = std.json.object()
+    out.push("@context", texts_value([DID_V1_CONTEXT]))
+    out.push("id", text_value(id))
+    DidDocument { json: out.finish() }
+}
+
+/// The member, if it is there and not `null`.
+priv fn present(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let .Some(found) = v.get_view(key) else { return .None }
+    if found.is_null() { .None } else { .Some(found.to_owned()) }
+}
+
+priv fn array_of(v: std.json.Value, key: str) -> Vec<std.json.Value> fails { Fault } {
+    let .Some(found) = present(v, key) else { return [] }
+    if !found.is_array() { fail Fault.Invalid { why: "$key must be an array" } }
+    elements(found)
+}
+
+/// The most keys, references to keys, services and recipient keys of a document together. Looking a key up
+/// compares it with all of them.
+pub const MAX_DOCUMENT_ENTRIES: u64 = 1_000
+
+/// Checks what Credo's class validation checks. A document without `@context` gets the default one.
+pub fn DidDocument.from_value(v: std.json.Value) -> DidDocument fails { Fault } {
+    if !v.is_object() { fail Fault.Invalid { why: "a DID document must be an object" } }
+    let _ = required_text(v, "id")?
+    if present(v, "@context") is .Some(context) { let _ = one_or_many(context, "@context")? }
+    if present(v, "alsoKnownAs") is .Some(names) { let _ = text_list(names, "alsoKnownAs")? }
+    if present(v, "controller") is .Some(controller) { let _ = one_or_many(controller, "controller")? }
+    let count: u64 = 0
+    for service in array_of(v, "service")? { count += 1 + Service.from_value(service)?.recipient_keys.len() }
+    for relationship in Relationship.all() {
+        for entry in array_of(v, relationship.member())? {
+            count += 1
+            if relationship is .VerificationMethod || !entry.is_str() { let _ = VerificationMethod.from_value(entry)? }
+        }
+    }
+    if count > MAX_DOCUMENT_ENTRIES { fail Fault.Invalid { why: "the DID document has too many keys and services" } }
+    let json = v.clone()
+    if present(json, "@context").is_none() { set_member(mut json, "@context", texts_value([DID_V1_CONTEXT]), document_rank) }
+    DidDocument { json }
+}
+
+/// Reads a document from text that came from outside.
+pub fn DidDocument.parse(text: str) -> DidDocument fails { Fault } { DidDocument.from_value(read_json(text, DOCUMENT_LIMITS)?)? }
+
+pub fn DidDocument.to_value(d: DidDocument) -> std.json.Value { d.json.clone() }
+
+pub fn DidDocument.to_json(d: DidDocument) -> str { d.json.encode() }
+
+pub fn DidDocument.id(d: DidDocument) -> str { member_text(d.json, "id") ?? "" }
+
+priv fn strings_of(d: DidDocument, key: str) -> Vec<str> {
+    let .Some(found) = present(d.json, key) else { return [] }
+    if found.as_str() is .Some(one) { return [one] }
+    let out: Vec<str> = []
+    for entry in elements(found) { if entry.as_str() is .Some(text) { out.push(text) } }
+    out
+}
+
+pub fn DidDocument.context(d: DidDocument) -> Vec<str> { strings_of(d, "@context") }
+
+pub fn DidDocument.also_known_as(d: DidDocument) -> Vec<str> { strings_of(d, "alsoKnownAs") }
+
+pub fn DidDocument.controller(d: DidDocument) -> Vec<str> { strings_of(d, "controller") }
+
+priv fn entries(d: DidDocument, key: str) -> Vec<std.json.Value> {
+    if present(d.json, key) is .Some(found) { elements(found) } else { [] }
+}
+
+/// The verification methods of the list `verificationMethod`, without those inside of relationships.
+pub fn DidDocument.verification_methods(d: DidDocument) -> Vec<VerificationMethod> {
+    let out: Vec<VerificationMethod> = []
+    for entry in entries(d, "verificationMethod") {
+        // Every document was checked when it was read.
+        if (try VerificationMethod.from_value(entry)) is .Ok(method) { out.push(method.clone()) }
+    }
+    out
+}
+
+pub fn DidDocument.relationship(d: DidDocument, relationship: Relationship) -> Vec<VerificationRef> {
+    let out: Vec<VerificationRef> = []
+    for entry in entries(d, relationship.member()) {
+        if entry.as_str() is .Some(id) { out.push(.Reference(id)) }
+        else if (try VerificationMethod.from_value(entry)) is .Ok(method) { out.push(.Embedded(method.clone())) }
+    }
+    out
+}
+
+pub fn DidDocument.services(d: DidDocument) -> Vec<Service> {
+    let out: Vec<Service> = []
+    for entry in entries(d, "service") {
+        if (try Service.from_value(entry)) is .Ok(service) { out.push(service.clone()) }
+    }
+    out
+}
+
+// Changing a document, as Credo's `DidDocumentBuilder` does.
+
+pub fn DidDocument.set_id(mut d: DidDocument, id: str) { set_member(mut d.json, "id", text_value(id), document_rank) }
+
+pub fn DidDocument.add_context(mut d: DidDocument, context: str) {
+    let all = d.context()
+    if all.contains(context) { return }
+    all.push(context.clone())
+    set_member(mut d.json, "@context", texts_value(all), document_rank)
+}
+
+pub fn DidDocument.add_controller(mut d: DidDocument, controller: str) {
+    let all = d.controller()
+    if all.contains(controller) { return }
+    all.push(controller.clone())
+    set_member(mut d.json, "controller", texts_value(all), document_rank)
+}
+
+pub fn DidDocument.set_also_known_as(mut d: DidDocument, names: [str]) {
+    set_member(mut d.json, "alsoKnownAs", texts_value(names), document_rank)
+}
+
+pub fn DidDocument.add_service(mut d: DidDocument, service: Service) {
+    append_member(mut d.json, "service", service.to_value(), document_rank)
+}
+
+pub fn DidDocument.set_services(mut d: DidDocument, services: Vec<Service>) {
+    let all: Vec<std.json.Value> = []
+    for service in services { all.push(service.to_value()) }
+    set_member(mut d.json, "service", list_value(move all), document_rank)
+}
+
+pub fn DidDocument.add_verification_method(mut d: DidDocument, method: VerificationMethod) {
+    append_member(mut d.json, "verificationMethod", method.to_value(), document_rank)
+}
+
+/// Gives a key, named by its id, a relationship.
+pub fn DidDocument.add_reference(mut d: DidDocument, relationship: Relationship, id: str) {
+    append_member(mut d.json, relationship.member(), text_value(id), document_rank)
+}
+
+/// Adds a key that belongs to one relationship only.
+pub fn DidDocument.add_embedded(mut d: DidDocument, relationship: Relationship, method: VerificationMethod) {
+    append_member(mut d.json, relationship.member(), method.to_value(), document_rank)
+}
+
+/// Removes a member, such as `service` or `keyAgreement`.
+pub fn DidDocument.remove(mut d: DidDocument, member: str) { remove_member(mut d.json, member) }
+
+impl std.Json for DidDocument {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(x.json, mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> DidDocument fails { std.json.Bad } {
+        let value: std.json.Value = std.Json.from_json(bytes, mut at)?
+        DidDocument.from_value(value) catch { _ => fail std.json.Bad { at, field: .None, expected: "a DID document", found: .Other } }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> DidDocument fails { std.json.Bad } {
+        let value: std.json.Value = std.Json.from_json_at(bytes, mut at, depth)?
+        DidDocument.from_value(value) catch { _ => fail std.json.Bad { at, field: .None, expected: "a DID document", found: .Other } }
+    }
+    fn absent() -> DidDocument fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "a DID document", found: .Missing }
+    }
+}

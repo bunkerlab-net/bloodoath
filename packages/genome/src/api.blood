@@ -1,0 +1,73 @@
+/// The rest of Credo's `DidsApi`. Resolving, creating, updating and deactivating are [[resolve]],
+/// [[create]], [[update]] and [[deactivate]]; `getCreatedDids` is [[get_created_dids]] and
+/// `findAllByQuery` is [[find_did_records]].
+namespace genome
+
+/// Stores a DID that was made elsewhere as one of ours, as `dids.import`. Without a document, the DID is
+/// resolved. Each key must name a method of the document. A record of the DID is only replaced with
+/// `overwrite`.
+pub fn import_did(tenant: plasma.Tenant, did: str, document: Option<DidDocument>, keys: Vec<DidDocumentKey>, overwrite: bool)
+    needs { Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, marrow.Conflict, Fault }
+{
+    if document is .Some(given) {
+        if given.id() != did { fail Fault.Invalid { why: "Did document id ${given.id()} does not match did $did" } }
+    }
+    let existing = find_created_did(tenant, did)?
+    if existing.is_some() && !overwrite {
+        fail Fault.Invalid { why: "A created did $did already exists. If you want to override the existing did, set the 'overwrite' option to update the did." }
+    }
+    let used = if document is .Some(given) { DidDocument.from_value(given.to_value())? } else { resolve_did_document(tenant, did)? }
+    for key in keys { let _ = used.dereference_key(key.relative_id, [])? }
+    let alternatives: Vec<str> = if is_valid_peer_did(used.id()) { alternative_dids_for_peer_did(did) } else { [] }
+    if existing is .Some(stored) {
+        let changed = stored
+        changed.body.document = .Some(DidDocument.from_value(used.to_value())?)
+        changed.body.keys = keys.clone()
+        changed.body.alternative_dids = alternatives.clone()
+        update_did_record(tenant, mut changed)?
+        return
+    }
+    let _ = store_created_did(tenant, did, .Some(used), keys, alternatives)?
+}
+
+/// The document and the keys of a DID of ours.
+pub struct CreatedDid {
+    pub document: DidDocument,
+    pub keys: Vec<DidDocumentKey>,
+}
+
+/// As `resolveCreatedDidDocumentWithKeys`: the stored document, or the resolved one.
+pub fn resolve_created_did_document_with_keys(tenant: plasma.Tenant, did: str) -> CreatedDid
+    needs { Resolvers, sql.Db, std.sys.Clock } fails { sql.Error, Fault }
+{
+    let records = get_created_dids(tenant, .None, .Some(did.clone()))?
+    if records.is_empty() { fail Fault.NotFound { why: "Created did '$did' not found" } }
+    let keys = records[0].body.keys.clone()
+    if records[0].body.document is .Some(document) {
+        return CreatedDid { document: DidDocument.from_value(document.to_value())?, keys }
+    }
+    CreatedDid { document: resolve_did_document(tenant, records[0].body.did)?, keys }
+}
+
+/// A verification method of a DID of ours, with its public key and the key service's name for it.
+pub struct CreatedKey {
+    pub method: VerificationMethod,
+    pub key: clot.Platelet,
+    /// `.None` if the record names no key for the method.
+    pub key_ref: Option<plasma.KeyRef>,
+}
+
+/// As `resolveVerificationMethodFromCreatedDidRecord`: the method that a DID URL names. An empty list of
+/// relationships means all of them. A query such as `?versionId=1` is part of the name and selects no version.
+pub fn resolve_verification_method_from_created_did(tenant: plasma.Tenant, did_url: str, allowed: [Relationship]) -> CreatedKey
+    needs { Resolvers, sql.Db, std.sys.Clock } fails { sql.Error, Fault }
+{
+    let .Some(parsed) = parse_did(did_url) else { fail Fault.Invalid { why: "Error parsing did '$did_url'" } }
+    let created = resolve_created_did_document_with_keys(tenant, parsed.did)?
+    // Without the DID, because the document of a `did:peer:4` has the long form as its id.
+    let method = created.document.dereference_key(did_url[parsed.did.len()..], allowed)?
+    let key = public_key_of(method)?
+    let key_ref: Option<plasma.KeyRef> = .None
+    if kms_key_id_for(created.document.id(), method, created.keys) is .Some(text) { key_ref = plasma.KeyRef.parse(text) }
+    CreatedKey { method, key, key_ref }
+}

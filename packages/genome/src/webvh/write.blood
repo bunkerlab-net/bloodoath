@@ -1,0 +1,193 @@
+/// Making log entries. The keys stay with the key service, which signs.
+///
+/// These functions take every parameter of the method. The registrar uses the part of them that Credo
+/// uses, and an application that wants witnesses, pre-rotation or portability builds its logs here.
+namespace genome.webvh
+
+/// The contexts of a new document.
+pub const WEBVH_CONTEXTS: [str; 2] = ["https://www.w3.org/ns/did/v1", "https://w3id.org/security/multikey/v1"]
+
+/// A key of the key service that may sign entries or witness proofs.
+pub struct Signer {
+    pub key: plasma.KeyRef,
+    /// Its Ed25519 public key as a multikey.
+    pub multikey: str,
+}
+
+/// Looks up the public key of a signing key.
+pub fn Signer.of(tenant: plasma.Tenant, key: plasma.KeyRef) -> Signer needs { spleen.Keys } fails { spleen.Fault } {
+    let public = spleen.Keys.public(tenant, key)?
+    let .Some(found) = public else { fail spleen.Fault.Unsupported { what: "a did:webvh entry needs an Ed25519 key" } }
+    if !(found.kind() is .Ed25519) { fail spleen.Fault.Unsupported { what: "a did:webvh entry needs an Ed25519 key" } }
+    Signer { key: key.clone(), multikey: found.to_multikey() }
+}
+
+/// A `eddsa-jcs-2022` proof over `document`.
+priv fn make_proof(tenant: plasma.Tenant, signer: Signer, document: std.json.Value, created: str) -> std.json.Value
+    needs { spleen.Keys } fails { spleen.Fault, Rejected }
+{
+    let out = std.json.object()
+    out.push("type", genome.text_value("DataIntegrityProof"))
+    out.push("cryptosuite", genome.text_value("eddsa-jcs-2022"))
+    out.push("verificationMethod", genome.text_value("did:key:${signer.multikey}#${signer.multikey}"))
+    out.push("created", genome.text_value(created))
+    out.push("proofPurpose", genome.text_value("assertionMethod"))
+    let proof = out.finish()
+    let signature = spleen.Keys.sign(tenant, signer.key, .EdDSA, signing_input(proof, document)?)?
+    genome.put_member(mut proof, "proofValue", genome.text_value(plasma.multibase(signature)))
+    proof
+}
+
+/// Puts the proof into the entry.
+priv fn signed(tenant: plasma.Tenant, signer: Signer, move entry: std.json.Value, created: str) -> std.json.Value
+    needs { spleen.Keys } fails { spleen.Fault, Rejected }
+{
+    let proof = make_proof(tenant, signer, entry, created)?
+    genome.put_member(mut entry, "proof", genome.list_value([proof]))
+    entry
+}
+
+priv fn entry_value(version_id: str, time: str, move parameters: std.json.Value, move state: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push("versionId", genome.text_value(version_id))
+    out.push("versionTime", genome.text_value(time))
+    out.push("parameters", parameters)
+    out.push("state", state)
+    out.finish()
+}
+
+/// The first entry of a log.
+pub struct Genesis {
+    /// The document, with `{SCID}` where the SCID will stand, as in `did:webvh:{SCID}:example.com`.
+    pub state: std.json.Value,
+    pub update_keys: Vec<str>,
+    pub next_key_hashes: Vec<str> = [],
+    pub witness: Witness = Witness.none(),
+    pub watchers: Vec<str> = [],
+    pub portable: bool = false,
+}
+
+/// Makes the SCID, the first entry and its proof.
+pub fn create_entry(tenant: plasma.Tenant, signer: Signer, genesis: Genesis, now_ms: i64) -> std.json.Value
+    needs { spleen.Keys } fails { spleen.Fault, Rejected }
+{
+    let parameters = std.json.object()
+    parameters.push("method", genome.text_value(METHOD_1_0))
+    parameters.push("scid", genome.text_value(SCID_PLACEHOLDER))
+    parameters.push("updateKeys", genome.texts_value(genesis.update_keys))
+    parameters.push("portable", genome.bool_value(genesis.portable))
+    parameters.push("nextKeyHashes", genome.texts_value(genesis.next_key_hashes))
+    parameters.push("watchers", genome.texts_value(genesis.watchers))
+    parameters.push("witness", genesis.witness.to_value())
+    parameters.push("deactivated", genome.bool_value(false))
+    let time = format_version_time(now_ms)
+    let draft = entry_value(SCID_PLACEHOLDER, time, parameters.finish(), genesis.state.clone())
+    let scid = value_hash(draft)?
+    let entry = genome.replace_text(draft, SCID_PLACEHOLDER, scid)
+    let hash = value_hash(entry)?
+    genome.put_member(mut entry, "versionId", genome.text_value("1-$hash"))
+    signed(tenant, signer, move entry, time)?
+}
+
+/// The time of the next entry: now, or a second after the last one if the clock is not ahead of it.
+priv fn next_time(previous: str, now_ms: i64) -> str fails { Rejected } {
+    let last = parse_version_time(previous) ?? fail invalid("previous versionTime must be a valid UTC ISO8601 timestamp")
+    let now = format_version_time(now_ms)
+    if (parse_version_time(now) ?? 0) > last { now } else { format_version_time(last + 1_000) }
+}
+
+/// What an entry after the first one changes. What is left out stays as it is.
+pub struct Change {
+    pub state: std.json.Value,
+    pub update_keys: Option<Vec<str>> = .None,
+    pub next_key_hashes: Option<Vec<str>> = .None,
+    pub witness: Option<Witness> = .None,
+    pub watchers: Option<Vec<str>> = .None,
+    /// Once `false`, the DID can't be moved again.
+    pub portable: Option<bool> = .None,
+    pub deactivated: bool = false,
+}
+
+/// The entry that follows `meta`, which is what reading the log so far gave. `signer` must be one of
+/// the keys that may sign it: a key of `meta.update_keys`, or with pre-rotation one of the new
+/// `update_keys`.
+pub fn next_entry(tenant: plasma.Tenant, signer: Signer, meta: Meta, change: Change, number: u64, now_ms: i64) -> std.json.Value
+    needs { spleen.Keys } fails { spleen.Fault, Rejected }
+{
+    let parameters = std.json.object()
+    if change.update_keys is .Some(keys) { parameters.push("updateKeys", genome.texts_value(keys)) }
+    if change.next_key_hashes is .Some(hashes) { parameters.push("nextKeyHashes", genome.texts_value(hashes)) }
+    if change.witness is .Some(witness) { parameters.push("witness", witness.to_value()) }
+    if change.watchers is .Some(watchers) { parameters.push("watchers", genome.texts_value(watchers)) }
+    if change.portable is .Some(portable) { parameters.push("portable", genome.bool_value(portable)) }
+    if change.deactivated { parameters.push("deactivated", genome.bool_value(true)) }
+    let time = next_time(meta.updated, now_ms)?
+    let entry = entry_value(meta.version_id, time, parameters.finish(), change.state.clone())
+    let hash = value_hash(entry)?
+    genome.put_member(mut entry, "versionId", genome.text_value("$number-$hash"))
+    signed(tenant, signer, move entry, time)?
+}
+
+/// The proof of a witness for a version, for `did-witness.json`. The witness is the `did:key` of the
+/// signing key.
+pub fn sign_witness_proof(tenant: plasma.Tenant, signer: Signer, version_id: str, now_ms: i64) -> std.json.Value
+    needs { spleen.Keys } fails { spleen.Fault, Rejected }
+{
+    let document = std.json.object()
+    document.push("versionId", genome.text_value(version_id))
+    make_proof(tenant, signer, document.finish(), format_version_time(now_ms))?
+}
+
+/// The content of `did.jsonl`: one entry on each line.
+pub fn log_text(entries: [std.json.Value]) -> str {
+    let out = ""
+    for entry in entries {
+        out.push(entry.encode())
+        out.push("\n")
+    }
+    out
+}
+
+/// The `did:web` document that can be published beside the log, as "Publishing a Parallel did:web DID"
+/// describes it. It can't be verified as the `did:webvh` can.
+pub fn did_web_document(state: std.json.Value) -> std.json.Value fails { Rejected } {
+    let did = genome.member_text(state, "id") ?? fail invalid("DID document id is missing")
+    let location = location_of(did)?
+    let base = location.base_url()
+    let out = state.clone()
+    let services = if out.get_view("service") is .Some(found) { genome.elements(found.to_owned()) } else { [] }
+    let has_files = false
+    let has_whois = false
+    for service in services {
+        let id = genome.member_text(service, "id") ?? ""
+        if id.ends_with("#files") { has_files = true }
+        if id.ends_with("#whois") { has_whois = true }
+    }
+    if !has_files {
+        let files = std.json.object()
+        files.push("id", genome.text_value("#files"))
+        files.push("type", genome.text_value("relativeRef"))
+        files.push("serviceEndpoint", genome.text_value("$base/"))
+        services.push(files.finish())
+    }
+    if !has_whois {
+        let whois = std.json.object()
+        whois.push("@context", genome.text_value("https://identity.foundation/linked-vp/contexts/v1"))
+        whois.push("id", genome.text_value("#whois"))
+        whois.push("type", genome.text_value("LinkedVerifiablePresentation"))
+        whois.push("serviceEndpoint", genome.text_value("$base/whois.vp"))
+        services.push(whois.finish())
+    }
+    genome.put_member(mut out, "service", genome.list_value(move services))
+    let renamed = genome.replace_text(out, "did:webvh:${location.scid}:", "did:web:")
+    let web = genome.member_text(renamed, "id") ?? fail invalid("DID document id is missing")
+    let aliases: Vec<str> = []
+    if renamed.get_view("alsoKnownAs") is .Some(found) {
+        for name in genome.elements(found.to_owned()) {
+            if name.as_str() is .Some(text) { if text != web && !aliases.contains(text) { aliases.push(text) } }
+        }
+    }
+    if !aliases.contains(did) { aliases.push(did) }
+    genome.put_member(mut renamed, "alsoKnownAs", genome.texts_value(aliases))
+    renamed
+}

@@ -1,0 +1,227 @@
+/// DIDs, DID URLs and documents. The cases are those of Credo's `DidDocument.test.ts`,
+/// `DidcommV2Service.test.ts` and `matchingEd25519Key.test.ts`, with its fixtures.
+namespace genome
+
+test "a DID URL is taken apart as did-resolver does" {
+    let .Some(plain) = parse_did("did:example:123") else { fail Fault.Invalid { why: "not parsed" } }
+    assert plain.did == "did:example:123" && plain.method == "example" && plain.id == "123"
+    assert plain.path.is_none() && plain.query.is_none() && plain.fragment.is_none() && plain.params.is_empty()
+
+    let .Some(full) = parse_did("did:web:example.com%3A8443:user;service=a;v=1/some/path?x=1&y#frag/?") else { fail Fault.Invalid { why: "not parsed" } }
+    assert full.did == "did:web:example.com%3A8443:user" && full.method == "web" && full.id == "example.com%3A8443:user"
+    assert full.path == .Some("/some/path") && full.query == .Some("x=1&y") && full.fragment == .Some("frag/?")
+    assert full.params.len() == 2 && full.params[0].0 == "service" && full.params[0].1 == "a" && full.params[1].0 == "v"
+    assert full.did_url.ends_with("#frag/?")
+
+    for bad in ["", "did:", "did:example", "did::123", "did:Example:123", "DID:example:123", "did:example:", "did:example:a b", "did:example:1:", "urn:x:y", "did:example:1;=a", " did:example:1"] {
+        assert parse_did(bad).is_none()
+    }
+    // As in `did-resolver`, a fragment is everything after the first `#`.
+    let .Some(twice) = parse_did("did:example:1#a#b") else { fail Fault.Invalid { why: "not parsed" } }
+    assert twice.fragment == .Some("a#b")
+    let long = "did:example:${"a".repeat(MAX_DID)}"
+    assert parse_did(long).is_none()
+}
+
+test "a percent encoding is decoded once or refused" {
+    assert percent_decode("a%3Ab%253A") == .Some("a:b%3A")
+    for bad in ["%", "%1", "%zz", "%ff", "a%C3"] { assert percent_decode(bad).is_none() }
+}
+
+test "a document is read and written back with every member" {
+    provide { std.sys.Host } {
+        let given = fixture("credo/didExample123.json")?
+        let document = DidDocument.from_value(given)?
+        assert same(document.to_value())? == same(given)?
+        assert same(parsed(document.to_json())?)? == same(given)?
+        assert document.id() == "did:example:123"
+        assert document.also_known_as() == ["did:example:456"] && document.controller() == ["did:example:456"]
+        assert document.context() == ["https://www.w3.org/ns/did/v1"]
+
+        let methods = document.verification_methods()
+        assert methods.len() == 3 && methods[0].kind == "RsaVerificationKey2018" && methods[0].public_key_pem == .Some("-----BEGIN PUBLIC X...")
+        let services = document.services()
+        assert services.len() == 3 && services[0].class() == .Other && services[1].class() == .IndyAgent && services[2].class() == .DidCommV1
+        for relationship in [Relationship.Authentication, .AssertionMethod, .CapabilityDelegation, .CapabilityInvocation, .KeyAgreement] {
+            let entries = document.relationship(relationship)
+            assert entries.len() >= 2
+            assert entries[0] == VerificationRef.Reference("did:example:123#key-1")
+            assert entries[1] is .Embedded(_)
+        }
+
+        // A member that no type here names stays, at the top and inside of a method and a service.
+        let extra = parsed(r##"{"@context":["https://www.w3.org/ns/did/v1"],"id":"did:example:1","x-own":{"a":[1]},"verificationMethod":[{"id":"#k","type":"T","controller":"did:example:1","x-inner":true}],"service":[{"id":"#s","type":"T","serviceEndpoint":"https://a.example","x-inner":2}]}"##)?
+        assert same(DidDocument.from_value(extra)?.to_value())? == same(extra)?
+        // As in Credo, a document without a context gets the one of DID Core.
+        assert DidDocument.parse(r#"{"id":"did:example:1"}"#)?.context() == [DID_V1_CONTEXT]
+    }
+}
+
+test "a damaged document is refused" {
+    provide { std.sys.Host } {
+        // Credo's fixture: a verification method without a type.
+        assert (try DidDocument.from_value(fixture("credo/didExample456Invalid.json")?)) is .Err(.Invalid { .. })
+        for bad in [
+            "[]", "1", r#"{}"#, r#"{"id":1}"#,
+            r#"{"id":"did:example:1","verificationMethod":{}}"#,
+            r#"{"id":"did:example:1","verificationMethod":[1]}"#,
+            r#"{"id":"did:example:1","verificationMethod":[{"id":"a","type":"T"}]}"#,
+            r#"{"id":"did:example:1","authentication":[1]}"#,
+            r#"{"id":"did:example:1","service":[{"id":"a","type":"T"}]}"#,
+            r#"{"id":"did:example:1","service":[{"id":"a","type":"T","serviceEndpoint":1}]}"#,
+        ] {
+            assert (try DidDocument.parse(bad)) is .Err(.Invalid { .. })
+        }
+        assert (try DidDocument.parse(r#"{"id":"did:example:1""#)) is .Err(.Invalid { .. })
+    }
+}
+
+test "a key id is found written as a whole and as a fragment" {
+    provide { std.sys.Host } {
+        let document = DidDocument.parse(r##"{"@context":["https://www.w3.org/ns/did/v1","https://w3id.org/security/suites/jws-2020/v1"],"id":"did:web:verifier.dev.eduid.nl","verificationMethod":[{"id":"did:web:verifier.dev.eduid.nl#0","type":"JsonWebKey2020","publicKeyJwk":{"kty":"EC","crv":"P-256","x":"Q18oHS1KK8Lu1qh7wkpOe6H39ydsm8H_3W4ntYY42b4","y":"zF-vLyHCwUNlVjf8xC4vgZzZ6mJFEACXe-A4jOU3YJI"},"controller":"did:web:verifier.dev.eduid.nl"}],"authentication":["#0"],"assertionMethod":["#0"],"capabilityDelegation":["#0"],"capabilityInvocation":["#0"]}"##)?
+        let wanted = document.verification_methods()[0].id.clone()
+        assert document.dereference_key("did:web:verifier.dev.eduid.nl#0", [.Authentication])?.id == wanted
+        assert document.dereference_key("#0", [.AssertionMethod])?.id == wanted
+        assert document.dereference_verification_method("#0")?.id == wanted
+        assert (try document.dereference_key("#0", [.KeyAgreement])) is .Err(.NotFound { .. })
+        assert (try document.dereference_key("#1", [])) is .Err(.NotFound { .. })
+        assert (try document.dereference_verification_method("did:web:other#0")) is .Err(.NotFound { .. })
+    }
+}
+
+priv const HELD: str = r##"{"id":"did:example:1","authentication":["#a","keys/1"],"verificationMethod":[
+    {"id":"did:example:1#a","type":"Multikey","controller":"did:example:1","publicKeyMultibase":"z6MkmjY8GnV5i9YTDtPETC2uUAW6ejw3nk5mXF5yci5ab7th"},
+    {"id":"/x/../keys/1","type":"Multikey","controller":"did:example:1"},
+    {"id":"did:example:12#a","type":"Other","controller":"did:example:12"}],
+    "assertionMethod":[{"id":"#inline","type":"Multikey","controller":"did:example:1"}]}"##
+
+test "ids are resolved against the DID and compared as a whole" {
+    let document = DidDocument.parse(HELD)?
+    assert document.dereference_key("keys/1", [.Authentication])?.id == "/x/../keys/1"
+    assert document.dereference_key("did:example:1/keys/1", [.Authentication])?.id == "/x/../keys/1"
+    assert document.dereference_verification_method("did:example:1#inline")?.id == "#inline"
+    assert document.dereference_verification_method("did:example:12#a")?.kind == "Other"
+    for wrong in ["1", "a", "#1", "", "did:example:1", "did:example:1?versionId=1#a", "did:example:2#a", "2#a", "did:example:1/x/keys/1"] {
+        assert document.find_verification_method(wrong)?.is_none()
+    }
+
+    // The key service's key belongs to one method only, and not to all whose id ends in the same way.
+    let keys = [DidDocumentKey { kms_key_id: "t:one", relative_id: "keys/1" }, DidDocumentKey { kms_key_id: "t:two", relative_id: "#a" }]
+    let method = document.dereference_verification_method("#a")?
+    assert kms_key_id_for("did:example:1", method, keys) == .Some("t:two")
+    for id in ["subkeys/1", "did:example:1/sub/keys/1", "did:example:12#a", "#b#a"] {
+        method.id = id.clone()
+        assert kms_key_id_for("did:example:1", method, keys).is_none()
+    }
+}
+
+test "two different keys with one id are refused, and the same key twice is not" {
+    let one = r##"{"id":"#a","type":"Multikey","controller":"did:example:1","publicKeyMultibase":"z1"}"##
+    let same = r##"{"id":"#a","type":"Multikey","controller":"did:example:1","publicKeyMultibase":"z1"}"##
+    let other = r##"{"id":"did:example:1#a","type":"Multikey","controller":"did:example:1","publicKeyMultibase":"z2"}"##
+    let twice = DidDocument.parse("{\"id\":\"did:example:1\",\"verificationMethod\":[$one],\"authentication\":[$same]}")?
+    assert twice.dereference_key("#a", [])?.public_key_multibase == .Some("z1")
+    let conflict = DidDocument.parse("{\"id\":\"did:example:1\",\"verificationMethod\":[$one],\"authentication\":[$other]}")?
+    assert (try conflict.dereference_key("#a", [.Authentication])) is .Err(.Invalid { .. })
+    assert (try conflict.dereference_verification_method("#a")) is .Err(.Invalid { .. })
+}
+
+test "a key that can't be read does not hide the others" {
+    let document = DidDocument.parse(HELD.replace(r##"["#a","keys/1"]"##, r##"["did:example:2#elsewhere","keys/1","#a"]"##))?
+    let key = did_key_public("did:key:z6MkmjY8GnV5i9YTDtPETC2uUAW6ejw3nk5mXF5yci5ab7th")?
+    assert document.find_method_by_public_key(key, [.Authentication])?.id == "did:example:1#a"
+    assert (try document.find_method_by_public_key(key, [.AssertionMethod])) is .Err(.NotFound { .. })
+}
+
+test "services are found by type, by class and in the order of DIDComm" {
+    provide { std.sys.Host } {
+        let document = DidDocument.from_value(fixture("credo/didExample123.json")?)?
+        let indy = document.services_of_type("IndyAgent")
+        assert indy.len() == 1 && indy[0].id == "did:example:123#service-2"
+        assert document.services_of_class(.IndyAgent).len() == 1 && document.services_of_class(.DidCommV1).len() == 1
+        // By priority: the IndyAgent service has 5, the other one 10.
+        let ordered = document.didcomm_services()
+        assert ordered.len() == 2 && ordered[0].id == "did:example:123#service-2" && ordered[1].id == "did:example:123#service-3"
+        assert ordered[0].routing_keys == .Some(["Q4zqM7aXqm7gDQkUVLng9h"]) && ordered[1].priority == 10.0
+    }
+}
+
+test "methods are found by type and purpose in the order of the relationship" {
+    provide { std.sys.Host } {
+        let document = DidDocument.from_value(fixture("credo/didExample123.json")?)?
+        let by_authentication = document.methods_by_type_and_purpose(["RsaVerificationKey2018"], [.Authentication])?
+        assert by_authentication[0].id == "did:example:123#key-1"
+        // The order of the types that are asked for is no preference.
+        let either = document.methods_by_type_and_purpose(["RsaVerificationKey2018", "Ed25519VerificationKey2018"], [.VerificationMethod])?
+        assert either[0].id == "did:example:123#key-1"
+        let embedded = DidDocument.parse(r##"{"id":"did:example:123","assertionMethod":[{"id":"did:example:123#inline-1","type":"RsaVerificationKey2018","controller":"did:example:123","publicKeyPem":"x"}]}"##)?
+        assert embedded.methods_by_type_and_purpose(["RsaVerificationKey2018"], [.AssertionMethod])?[0].id == "did:example:123#inline-1"
+        assert embedded.methods_by_type_and_purpose(["Multikey"], [.AssertionMethod])?.is_empty()
+    }
+}
+
+priv fn ids_of(document: DidDocument, types: [str], relationship: Relationship) -> Vec<str> fails { Fault } {
+    [m.id.clone() for m in document.methods_by_type_and_purpose(types, [relationship])?]
+}
+
+test "a type is looked for in the relationship that is asked for only" {
+    provide { std.sys.Host } {
+        let document = DidDocument.parse("""
+            {"id":"did:example:123","verificationMethod":[
+             {"id":"#ed","type":"Ed25519VerificationKey2018","controller":"did:example:123"},
+             {"id":"#multi","type":"Multikey","controller":"did:example:123"},
+             {"id":"#login","type":"Multikey","controller":"did:example:123"}],
+             "assertionMethod":["#ed","#multi"],"authentication":["#login"]}
+            """)?
+        assert ids_of(document, ["Ed25519VerificationKey2018"], .AssertionMethod)? == ["#ed"]
+        assert ids_of(document, ["Multikey"], .Authentication)? == ["#login"] && ids_of(document, ["Multikey"], .AssertionMethod)? == ["#multi"]
+        assert ids_of(document, ["Multikey", "Ed25519VerificationKey2018"], .AssertionMethod)? == ["#ed", "#multi"]
+        assert ids_of(document, ["JsonWebKey2020"], .AssertionMethod)?.is_empty()
+        assert document.methods_by_purpose([.VerificationMethod])?.len() == 3
+    }
+}
+
+test "DIDComm v2 services, new and legacy" {
+    provide { std.sys.Host } {
+        let document = DidDocument.from_value(fixture("credo/didExample123DidcommV2Service.json")?)?
+        let services = document.services()
+        assert services[0].class() == .DidCommV2 && services[1].class() == .LegacyDidCommV2 && services[2].class() == .DidCommV2
+        let one = services[0].v2_endpoints()?
+        assert one.len() == 1 && one[0].uri == "did:sov:Q4zqM7aXqm7gDQkUVLng9h" && one[0].routing_keys == .Some(["Q4zqM7aXqm7gDQkUVLng9h"])
+        assert services[2].v2_endpoints()?.len() == 1
+        assert services[1].endpoint.as_str() == .Some("https://agent.com/did-comm") && services[1].routing_keys == .Some(["DADEajsDSaksLng9h"])
+
+        let renewed = services[1].to_new_didcomm_v2()?
+        let wanted = parsed(r#"{"id":"did:example:123#service-2","type":"DIDCommMessaging","serviceEndpoint":{"uri":"https://agent.com/did-comm","routingKeys":["DADEajsDSaksLng9h"]}}"#)?
+        assert same(renewed.to_value())? == same(wanted)?
+    }
+}
+
+priv fn x25519_of(base58: str) -> clot.Platelet fails { std.Malformed, clot.Error } {
+    clot.Platelet.x25519(plasma.base58_decode(base58)?)?
+}
+
+test "the Ed25519 key that an X25519 key was made from is found" {
+    provide { std.sys.Host } {
+        let ed = r##"{"type":"Ed25519VerificationKey2018","controller":"did:sov:WJz9mHyW9BZksioQnRsrAo","id":"did:sov:WJz9mHyW9BZksioQnRsrAo#key-1","publicKeyBase58":"GyYtYWU1vjwd5PFJM4VSX5aUiSV3TyZMuLBJBTQvfdF8"}"##
+        let x = r##"{"type":"X25519KeyAgreementKey2019","controller":"did:sov:WJz9mHyW9BZksioQnRsrAo","id":"did:sov:WJz9mHyW9BZksioQnRsrAo#key-agreement-1","publicKeyBase58":"S3AQEEKkGYrrszT9D55ozVVX2XixYp8uynqVm4okbud"}"##
+        // Once with methods that the relationships name, once with methods inside of them.
+        let referenced = DidDocument.parse("""
+            {"id":"did:sov:WJz9mHyW9BZksioQnRsrAo","verificationMethod":[$ed,$x],
+             "authentication":["did:sov:WJz9mHyW9BZksioQnRsrAo#key-1"],
+             "keyAgreement":["did:sov:WJz9mHyW9BZksioQnRsrAo#key-agreement-1"]}
+            """)?
+        let embedded = DidDocument.parse("""
+            {"id":"did:sov:WJz9mHyW9BZksioQnRsrAo","authentication":[$ed],"assertionMethod":[$ed],"keyAgreement":[$x]}
+            """)?
+        for document in [referenced, embedded] {
+            let found = document.find_matching_ed25519_key(x25519_of("S3AQEEKkGYrrszT9D55ozVVX2XixYp8uynqVm4okbud")?)
+            let .Some(key) = found else { fail Fault.NotFound { why: "no matching key" } }
+            assert key.method.public_key_base58 == .Some("GyYtYWU1vjwd5PFJM4VSX5aUiSV3TyZMuLBJBTQvfdF8")
+            assert document.find_matching_ed25519_key(x25519_of("Fbv17ZbnUSbafsiUBJbdGeC62M8v8GEscVMMcE59mRPt")?).is_none()
+            // An Ed25519 key is no X25519 key, so nothing matches it.
+            let ed25519 = public_key_of(document.dereference_key("#key-1", [])?)?
+            assert document.find_matching_ed25519_key(ed25519).is_none()
+        }
+    }
+}

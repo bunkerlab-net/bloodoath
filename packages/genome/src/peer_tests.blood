@@ -1,0 +1,128 @@
+/// `did:peer`. The fixtures and cases are those of Credo's `methods/peer/__tests__`, the numalgo 2
+/// example is the one of the Peer DID Method Specification, and `testdata/peer4/` is from the reference
+/// implementation of numalgo 4 (`decentralized-identity/did-peer-4`).
+namespace genome
+
+priv const SPEC_NUMALGO2: str = "did:peer:2.Vz6Mkj3PUd1WjvaDhNZhhhXQdz5UnZXmS7ehtx8bsPpD47kKc.Ez6LSg8zQom395jKLrGiBNruB9MM6V8PWuf2FpEy4uRFiqQBR.SeyJ0IjoiZG0iLCJzIjp7InVyaSI6Imh0dHA6Ly9leGFtcGxlLmNvbS9kaWRjb21tIiwiYSI6WyJkaWRjb21tL3YyIl0sInIiOlsiZGlkOmV4YW1wbGU6MTIzNDU2Nzg5YWJjZGVmZ2hpI2tleS0xIl19fQ.SeyJ0IjoiZG0iLCJzIjp7InVyaSI6Imh0dHA6Ly9leGFtcGxlLmNvbS9hbm90aGVyIiwiYSI6WyJkaWRjb21tL3YyIl0sInIiOlsiZGlkOmV4YW1wbGU6MTIzNDU2Nzg5YWJjZGVmZ2hpI2tleS0yIl19fQ"
+
+test "which text is a did:peer, and of which number" {
+    let zero = "did:peer:0z6Mkk7yqnGF3YwTrLpqrW6PGsKci7dNqh1CjnvMbzrMerSeL"
+    let one = "did:peer:1zQmZMygzYqNwU6Uhmewx5Xepf2VLp5S4HLSwwgf2aiKZuwa"
+    let two = "did:peer:2.Ez6LSbysY2xFMRpGMhb7tFTLMpeuPRaqaWM1yECx2AtzE3KCc.Vz6MkqRYqQiSgvZQdnBytw86Qbs2ZWUkGv22od935YF4s8M7V.Vz6MkgoLTnTypo3tDRwCkZXSccTPHRLhF4ZnjhueYAFpEX6vg.SeyJ0IjoiZG0iLCJzIjoiaHR0cHM6Ly9leGFtcGxlLmNvbS9lbmRwb2ludCIsInIiOlsiZGlkOmV4YW1wbGU6c29tZW1lZGlhdG9yI3NvbWVrZXkiXSwiYSI6WyJkaWRjb21tL3YyIiwiZGlkY29tbS9haXAyO2Vudj1yZmM1ODciXX0"
+    let short_four = "did:peer:4zQmXU3HDFaMvdiuUh7eC2hUzFxZHgaKUJpiCAkSDfRE6qSn"
+    for good in [zero.clone(), one.clone(), two.clone(), short_four.clone(), SPEC_NUMALGO2] { assert is_valid_peer_did(good) }
+    assert peer_num_algo(zero) == .Some(0u8) && peer_num_algo(one) == .Some(1u8) && peer_num_algo(two) == .Some(2u8) && peer_num_algo(short_four) == .Some(4u8)
+    assert is_short_form_did_peer4(short_four) && !is_long_form_did_peer4(short_four)
+    for bad in [
+        "did:peer:2xEz6LSbysY2xFMRpGMhb7tFTLMpeuPRaqaWM1yECx2AtzE3KCc",
+        "did:peer:2.Ez6LSbysY2xFMRpGMhb7tFTLMpeuPRaqaWM1yECx2AtzE3KCc-SeyJ0IjoiZG0iLCJzIjoiaHR0cHM6Ly9leGFtcGxlLmNvbS9lbmRwb2ludCJ9",
+        "did:peer:5.Ez6LSbysY2xFMRpGMhb7tFTLMpeuPRaqaWM1yECx2AtzE3KCc",
+        "did:peer:", "did:peer:0", "did:peer:2", "did:peer:2.", "did:key:z6Mk",
+        "did:peer:4z2gxx5mnuv7Tuc5GxjJ3BgJ69g1ucM27iVW9xYSg9tbBjjGLKsWGSpEwqQPbCdCt4qs1aoB3HSM4eoUQALBvR52hCEq2quLwo5RzuZBjZZmuNf6FXvVCrRLQdMG52QJ285W5MUd3hK9QGCUoCNAHJprhtpvcJpoohcg5otvuHeZiffYDR",
+    ] {
+        assert !is_valid_peer_did(bad)
+    }
+    // Credo's case of a text that a regular expression with loose separators would retry for ever.
+    assert !is_valid_peer_did("did:peer:2${"1Azaaaaa".repeat(27)}0")
+}
+
+test "numalgo 0 is the did:key document under another name" {
+    provide { std.sys.Host } {
+        for name in ["didKeyEd25519", "didKeyX25519", "didKeyP256", "didKeyP384", "didKeyP521", "didKeyz6MksLe"] {
+            let of_key = std.sys.Fs.read_text("packages/genome/testdata/credo/$name.json")?
+            let wanted = parsed(of_key.replace("did:key:", "did:peer:0"))?
+            let did = text_at(wanted, "id")
+            assert same(peer0_document(did)?.to_value())? == same(wanted)?
+            assert peer0_did(did_key_public("did:key:${did[10..]}")?) == did
+        }
+        let wanted = fixture("credo/didPeer0z6MksLe.json")?
+        assert same(peer0_document(text_at(wanted, "id"))?.to_value())? == same(wanted)?
+    }
+    assert (try peer0_document("did:peer:0z6Mk")) is .Err(.Invalid { .. })
+}
+
+test "numalgo 1 is the hash of the document without its id" {
+    provide { std.sys.Host } {
+        // The two fixtures that Credo hashes. It skips `didPeer1zQmZ`, which another implementation hashed differently.
+        for name in ["didPeer1zQmR", "didPeer1zQmY"] {
+            let given = fixture("credo/$name.json")?
+            assert peer1_did(given) == text_at(given, "id")
+        }
+    }
+}
+
+test "numalgo 2 documents are those of Credo's fixtures" {
+    provide { std.sys.Host } {
+        for name in ["didPeer2Ez6L", "didPeer2Ez6LMoreServices", "didPeer2Ez6LMultipleServicesSingleToken", "didPeer2Ez6LSe3YyteKQAcaPy"] {
+            let wanted = fixture("credo/$name.json")?
+            let did = text_at(wanted, "id")
+            assert is_valid_peer_did(did)
+            let made = peer2_document(did)?.to_value()
+            // Credo adds the context of DID Core, which most of its fixtures leave out.
+            if wanted.get_view("@context").is_none() { remove_member(mut made, "@context") }
+            assert same(made)? == same(wanted)?
+        }
+        let given = fixture("credo/didPeer2Ez6L.json")?
+        assert peer2_did(DidDocument.from_value(given)?)? == text_at(given, "id")
+    }
+}
+
+test "the numalgo 2 example of the specification" {
+    provide { std.sys.Host } {
+        let document = peer2_document(SPEC_NUMALGO2)?
+        let authentication = document.methods_by_purpose([.Authentication])?
+        let agreement = document.methods_by_purpose([.KeyAgreement])?
+        assert authentication.len() == 1 && public_key_of(authentication[0])?.to_multikey() == "z6Mkj3PUd1WjvaDhNZhhhXQdz5UnZXmS7ehtx8bsPpD47kKc"
+        assert agreement.len() == 1 && public_key_of(agreement[0])?.to_multikey() == "z6LSg8zQom395jKLrGiBNruB9MM6V8PWuf2FpEy4uRFiqQBR"
+        assert authentication[0].id.ends_with("#key-1") && agreement[0].id.ends_with("#key-2")
+
+        let services = document.services()
+        assert services.len() == 2 && services[0].kind == DIDCOMM_MESSAGING && services[1].kind == DIDCOMM_MESSAGING
+        // The abbreviations are expanded inside of the endpoint too.
+        let first = services[0].v2_endpoints()?
+        assert first[0].uri == "http://example.com/didcomm" && first[0].accept == .Some(["didcomm/v2"])
+        assert first[0].routing_keys == .Some(["did:example:123456789abcdefghi#key-1"])
+        assert services[1].v2_endpoints()?[0].uri == "http://example.com/another"
+    }
+}
+
+test "a damaged numalgo 2 DID is refused" {
+    let key = "Vz6Mkj3PUd1WjvaDhNZhhhXQdz5UnZXmS7ehtx8bsPpD47kKc"
+    for service in ["x", "{}", "[1]", r#"{"s":"a"}"#, r#"{"t":"dm"}"#] {
+        let did = "did:peer:2.$key.S${std.enc.base64_str(service, .UrlNoPad)}"
+        assert (try peer2_document(did)) is .Err(.Invalid { .. })
+    }
+    for did in ["did:peer:2.$key.S!", "did:peer:2.Xz6Mkj3PUd1WjvaDhNZhhhXQdz5UnZXmS7ehtx8bsPpD47kKc", "did:peer:2.Vz6MkkkkkkkkkkkkQ", "did:peer:2.S"] {
+        assert (try peer2_document(did)) is .Err(.Invalid { .. })
+    }
+}
+
+test "numalgo 4 of the reference implementation and of Credo" {
+    provide { std.sys.Host } {
+        let vector = fixture("peer4/hello-world.json")?
+        let .Some(input) = vector.get_view("inputDocument") else { fail Fault.Invalid { why: "no input" } }
+        let (short, long) = encode_peer4(input.to_owned())?
+        assert short == text_at(vector, "shortForm") && long == text_at(vector, "longForm")
+
+        let wanted = fixture("credo/didPeer4zQmd8Cp.json")?
+        assert same(peer4_document(text_at(wanted, "id"))?.to_value())? == same(wanted)?
+
+        let given = fixture("credo/didPeer4zQmUJdJ.json")?
+        let .Some(names) = given.get_view("alsoKnownAs") else { fail Fault.Invalid { why: "no alsoKnownAs" } }
+        let (short_form, long_form) = peer4_dids(DidDocument.from_value(given)?)?
+        assert long_form == text_at(given, "id") && short_form == elements(names.to_owned())[0].as_str().unwrap_or("")
+
+        // The long form of Credo's out of band case.
+        let did = "did:peer:4zQmUgFc9wpM9XnHRwUMoe7Q2JNR3ohxGi3X7kZSULHUoshW:zqnSoyMuJhPmvnGSRJyrk4V9ENoEdPsCM5bEUsbjb4eT1GHC57x9bT3AqddWsUdCYvtzfkBBhoPrX9gX5ekVX7BNb4ekzP2qTSATWsJdfFSpTtHXzNaK4RUifSvmpjqueV9cqGgdJQtQwy8Nx2UWpLdFPeuDWxWVzkP28tPhDqAnU6b4bht8qRtNMyyf3mSij2Cq3ccJe6HnruCFCEbapB2wUmbBzJBEMyzEFJmM1ghXm21qWjyb5Bq819xXSmAHo2hY8E5e6V2etNSfpi37fVa5zQmqSMPjqAqejP2RM4poF5F4J9ZqitA9LyuEUFnrYjfuYCZGUa2geZfAHAQ9MShXxPkVyMfjgGE4VjfaUjFncxXCcNhoeULJ843s65J4derLxTB9G3V9Lbk5zrjQYNbMWRHH8DtcrCL73vPPV4CmM1FsRquvS6W3j4p8rENxzLKiekrxfn6oMRH32e6AgZokPQn177G5sjaBDyoj5ZRkNdosDEWdN6F8qYp3K5a2hwBeVLLzUm3WpLjty4QAJmNcbKLVwgEhDHWqfzqmnEB1LgBwV1YXsSsbX25gmpP1tKUTYV4k5yErhAemgDRCChBiRS4tk2pDSSwFCEhDZAp75nfUYgZkXDX1pA2bqLfv"
+        assert peer4_document(did)?.id() == did
+    }
+}
+
+test "a damaged numalgo 4 DID is refused" {
+    let (short, long) = encode_peer4(std.json.Value.from_i64(1)) catch { e => fail e }
+    assert short.len() == 57
+    // Not an object, the short form alone, another hash, and a changed document.
+    for did in [long, short, "did:peer:4zQmXU3HDFaMvdiuUh7eC2hUzFxZHgaKUJpiCAkSDfRE6qSn:z6Mk", "${long}1"] {
+        assert (try peer4_document(did)) is .Err(.Invalid { .. })
+    }
+}

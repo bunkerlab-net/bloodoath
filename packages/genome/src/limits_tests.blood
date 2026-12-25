@@ -1,0 +1,88 @@
+/// Huge and deeply nested documents, `did:jwk` and `did:peer`. Each is refused by a bound that is checked
+/// before the text is built into values. The bounds of logs and witness files are tested in `webvh`.
+namespace genome
+
+priv fn why_document(text: str) -> str {
+    try { let _ = DidDocument.parse(text)?; "" } catch {
+        Fault.Invalid { why } => why
+        Fault.NotFound { why } => why
+        Fault.Unsupported { why } => why
+    }
+}
+
+test "a huge or deeply nested document is refused" {
+    let base = r#"{"id":"did:example:1","x":"#
+    assert why_document("x".repeat(DOCUMENT_LIMITS.bytes + 1)) == "the JSON is too long"
+    assert why_document("$base${"[".repeat(1_000_000)}") == "the JSON is nested too deeply"
+    assert why_document("$base${"[".repeat(32)}${"]".repeat(32)}}") == "the JSON is nested too deeply"
+    assert why_document("$base${"[".repeat(31)}${"]".repeat(31)}}") == ""
+    assert why_document("$base[${"0,".repeat(DOCUMENT_LIMITS.values)}0]}") == "the JSON has too many values"
+    // Brackets inside of a text do not count.
+    assert why_document("$base\"${"[{,".repeat(30_000)}\"}") == ""
+}
+
+/// A document with this many keys, each of which `authentication` names.
+priv fn crowded(keys: u64) -> str {
+    let methods: Vec<str> = []
+    let references: Vec<str> = []
+    for i in 0..keys {
+        methods.push(r##"{"id":"k/N","type":"Multikey","controller":"did:example:1"}"##.replace("N", "$i"))
+        references.push(r#""k/N""#.replace("N", "$i"))
+    }
+    r#"{"id":"did:example:1","verificationMethod":[MM],"authentication":[RR]}"#.replace("MM", std.text.join(methods, ",")).replace("RR", std.text.join(references, ","))
+}
+
+test "a document with too many keys is refused, and the largest one is searched quickly" {
+    provide { std.sys.Host } {
+        assert why_document(crowded(501)) == "the DID document has too many keys and services"
+        let largest = try DidDocument.parse(crowded(500))
+        let .Ok(document) = largest else { assert false; return }
+        let timer = std.time.Timer.start()
+        let found = try document.methods_by_purpose([.Authentication])
+        assert found is .Ok(all) && all.len() == 500
+        assert timer.elapsed_ms() < 3_000
+    }
+}
+
+priv fn refused_jwk(did: str) -> bool {
+    try { let _ = did_jwk_document(did)?; false } catch { Fault.Invalid { .. } | Fault.NotFound { .. } | Fault.Unsupported { .. } => true }
+}
+
+test "a huge or deeply nested did:jwk is refused" {
+    assert refused_jwk("did:jwk:${"A".repeat(MAX_DID)}")
+    assert refused_jwk("did:jwk:${std.enc.base64_str("[".repeat(10_000), .UrlNoPad)}")
+    assert refused_jwk("did:jwk:${std.enc.base64_str("[${"0,".repeat(21_000)}0]", .UrlNoPad)}")
+}
+
+priv fn refused_peer(did: str) -> bool {
+    let number = peer_num_algo(did)
+    try {
+        if number == .Some(2u8) { let _ = peer2_document(did)? }
+        else if number == .Some(4u8) { let _ = peer4_document(did)? }
+        else { let _ = peer0_document(did)? }
+        false
+    } catch { Fault.Invalid { .. } | Fault.NotFound { .. } | Fault.Unsupported { .. } => true }
+}
+
+test "a huge or deeply nested did:peer is refused" {
+    let key = ".Vz6Mkj3PUd1WjvaDhNZhhhXQdz5UnZXmS7ehtx8bsPpD47kKc"
+    assert refused_peer("did:peer:0z${"6".repeat(100_000)}")
+    assert refused_peer("did:peer:2${key.repeat(2_000)}")
+    // Within the length of a DID, but with more keys or services than a document may have.
+    assert !refused_peer("did:peer:2${key.repeat(100)}") && refused_peer("did:peer:2${key.repeat(101)}")
+    let many = std.enc.base64_str("[${"{\"t\":\"a\",\"s\":\"b\"},".repeat(100)}{\"t\":\"a\",\"s\":\"b\"}]", .UrlNoPad)
+    assert refused_peer("did:peer:2$key.S$many")
+    let deep = std.enc.base64_str("[".repeat(10_000), .UrlNoPad)
+    assert refused_peer("did:peer:2$key.S$deep")
+
+    // Numalgo 4: a document that is nested too deeply fits into a DID and is refused when it is read.
+    let deep_four = std.json.Value.parse("""
+        {"a":${"[".repeat(40)}${"]".repeat(40)}}
+        """) catch { std.json.Bad { .. } => .Null }
+    let (_, long) = encode_peer4(deep_four) catch { Fault.Invalid { .. } | Fault.NotFound { .. } | Fault.Unsupported { .. } => ("", "") }
+    assert !long.is_empty() && refused_peer(long)
+    // A document that is too large to be a DID is not encoded at all.
+    let large = std.json.Value.parse("[${"0,".repeat(21_000)}0]") catch { std.json.Bad { .. } => .Null }
+    assert !large.is_null() && (try encode_peer4(large)) is .Err(.Invalid { .. })
+    assert refused_peer("did:peer:4zQmXU3HDFaMvdiuUh7eC2hUzFxZHgaKUJpiCAkSDfRE6qSn:z${"6".repeat(100_000)}")
+}

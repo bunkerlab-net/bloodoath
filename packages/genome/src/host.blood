@@ -1,0 +1,185 @@
+/// The files of the `did:webvh` that this database hosts. They are data in the records; an application
+/// serves them from here. A route in the root tenant says which tenant has the DID of a location, so that
+/// one location has one DID.
+namespace genome
+
+/// The metadata keys of a `did:webvh` record. The first two are Credo's.
+pub const WEBVH_LOG: str = "log"
+pub const WEBVH_UPDATE_KEYS: str = "_internal/webvhUpdateKeyKmsKeyIds"
+pub const WEBVH_WITNESS: str = "_internal/webvhWitness"
+
+priv const LOCATION: str = "location"
+
+/// Which tenant has the DID of a location. Credo has no such record.
+@derive(std.Json)
+pub struct HostedDidRecord { pub location: str, pub tenantId: str, pub did: str }
+
+impl marrow.record.Kept for HostedDidRecord {
+    fn kind() -> str { "HostedDidRecord" }
+    fn tags(x: Self) -> Vec<(str, str)> { [("did", x.did.clone()), ("tenantId", x.tenantId.clone())] }
+    fn uniques(x: Self) -> Vec<(str, str)> { [(LOCATION, x.location.clone())] }
+}
+
+/// A hosted DID and its owner.
+pub struct Hosted { pub tenant: plasma.Tenant, pub did: str }
+
+priv fn taken(location: str) -> Fault { Fault.Invalid { why: "A record with domain \"$location\" already exists." } }
+
+/// The DID that is published at `host[:port][/path]`, if its record is still there.
+pub fn hosted_at(location: str) -> Option<Hosted> needs { sql.Db } fails { sql.Error } {
+    let route = marrow.record.find_unique<HostedDidRecord>(plasma.Tenant.root(), LOCATION, location)?
+    let .Some(found) = route else { return .None }
+    let .Some(tenant) = plasma.Tenant.parse(found.body.tenantId) else { return .None }
+    if find_created_did(tenant, found.body.did)?.is_none() { return .None }
+    .Some(Hosted { tenant, did: found.body.did.clone() })
+}
+
+/// Reserves a location for a DID of this tenant. A route whose record is gone, as after the deletion of a
+/// tenant, is replaced.
+fn claim_location(tenant: plasma.Tenant, location: str, did: str, route_id: str) needs { sql.Db } fails { sql.Error } {
+    let root = plasma.Tenant.root()
+    if marrow.record.find_unique<HostedDidRecord>(root, LOCATION, location)? is .Some(old) {
+        if hosted_at(location)?.is_some() { fail sql.Error.UniqueViolation }
+        let _ = marrow.record.delete<HostedDidRecord>(root, old.id)?
+    }
+    let route = HostedDidRecord { location: location.clone(), tenantId: tenant.id(), did: did.clone() }
+    let _ = marrow.record.create<HostedDidRecord>(root, route_id.clone(), move route)?
+}
+
+/// Saves the record of a hosted DID and reserves its location, in one transaction. `false` if another DID
+/// has the location.
+fn store_hosted(tenant: plasma.Tenant, location: str, record: DidRecord) -> bool
+    needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, Fault }
+{
+    let route_id = plasma.new_id()?
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            provide { sql.InTx(tx.id()) } {
+                claim_location(tenant, location, record.did, route_id)?
+                let _ = save_did_record(tenant, record.clone())?
+            }
+        })?
+        true
+    } catch {
+        sql.Error.UniqueViolation => false
+        e => fail e
+    }
+}
+
+/// Removes the routes of a DID of this tenant.
+fn release_hosting(tenant: plasma.Tenant, did: str) needs { sql.Db } fails { sql.Error } {
+    let root = plasma.Tenant.root()
+    let routes = marrow.record.search<HostedDidRecord>(root, marrow.record.Query.tag("did", did), marrow.record.Page {})?
+    for route in routes {
+        if route.body.tenantId == tenant.id() { let _ = marrow.record.delete<HostedDidRecord>(root, route.id)? }
+    }
+}
+
+/// The location in the URL of `did.jsonl`, `did-witness.json` or `did.json`.
+priv fn location_of_url(url: str) -> Option<str> {
+    let parsed = std.url.parse(url) catch { std.Malformed { .. } => return .None }
+    let path = parsed.path.clone()
+    let end = path.rfind("/") catch { std.NotFound { .. } => return .None }
+    let name = path[end + 1..].clone()
+    if name != "did.jsonl" && name != "did-witness.json" && name != "did.json" { return .None }
+    let folder = path[0..end].clone()
+    if folder.ends_with("/.well-known") { folder = folder[0..folder.len() - 12].clone() }
+    let out = if parsed.port is .Some(port) { "${parsed.host}:$port" } else { parsed.host.clone() }
+    for segment in folder.split("/") {
+        if segment.is_empty() { continue }
+        let canonical = genome.webvh.path_segment(segment) catch { genome.webvh.Rejected { .. } => return .None }
+        out.push("/")
+        out.push(canonical)
+    }
+    .Some(out)
+}
+
+/// The DID whose file has this URL, such as `https://example.com/dids/alice/did.jsonl`. Only the host,
+/// the port and the path count.
+pub fn find_hosted(url: str) -> Option<Hosted> needs { sql.Db } fails { sql.Error } {
+    let .Some(location) = location_of_url(url) else { return .None }
+    hosted_at(location)?
+}
+
+priv fn hosted_record(tenant: plasma.Tenant, did: str) -> Option<DidRecord> needs { sql.Db } fails { sql.Error } {
+    let found = find_created_did(tenant, did)?
+    let .Some(stored) = found else { return .None }
+    .Some(stored.body.clone())
+}
+
+/// The entries of the log that a record holds.
+fn log_entries(record: DidRecord) -> Vec<std.json.Value> {
+    if record.metadata_value(WEBVH_LOG) is .Some(log) { elements(log) } else { [] }
+}
+
+/// The content of `did.jsonl`.
+pub fn hosted_log(tenant: plasma.Tenant, did: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let .Some(record) = hosted_record(tenant, did)? else { return .None }
+    let entries = log_entries(record)
+    if entries.is_empty() { .None } else { .Some(genome.webvh.log_text(entries)) }
+}
+
+/// The content of `did-witness.json`, if the DID has witness proofs.
+pub fn hosted_witness_file(tenant: plasma.Tenant, did: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let .Some(record) = hosted_record(tenant, did)? else { return .None }
+    if record.metadata_value(WEBVH_WITNESS) is .Some(file) { .Some(file.encode()) } else { .None }
+}
+
+/// The content of the parallel `did.json`. A deactivated DID has none.
+pub fn hosted_did_web(tenant: plasma.Tenant, did: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let .Some(record) = hosted_record(tenant, did)? else { return .None }
+    if record.document.is_none() { return .None }
+    let entries = log_entries(record)
+    if entries.is_empty() { return .None }
+    let .Some(state) = entries[entries.len() - 1].get_view("state") else { return .None }
+    let made = genome.webvh.did_web_document(state.to_owned()) catch { genome.webvh.Rejected { .. } => return .None }
+    .Some(made.encode())
+}
+
+/// Stores the witness proofs of a hosted DID, after checking that the log with them is valid. Publish
+/// them before the entry that they approve, as the specification says.
+pub fn set_witness_file(tenant: plasma.Tenant, did: str, file: str) needs { sql.Db, std.sys.Clock } fails { sql.Error, marrow.Conflict, Fault } {
+    let .Some(stored) = find_created_did(tenant, did)? else { fail Fault.NotFound { why: "DID not found" } }
+    let text = genome.webvh.log_text(log_entries(stored.body))
+    verify_webvh_log(text, .Some(file.clone()), did)?
+    stored.body.set_metadata(WEBVH_WITNESS, read_json(file, DOCUMENT_LIMITS)?)
+    update_did_record(tenant, mut stored)?
+}
+
+/// Checks a whole log, with its witness proofs, as a resolver does.
+fn verify_webvh_log(log: str, witnesses: Option<str>, did: str) -> genome.webvh.Resolved needs { std.sys.Clock } fails { Fault } {
+    try {
+        let reading = genome.webvh.read_log(log, .Some(did.clone()), genome.webvh.Selector {}, plasma.now_ms())?
+        reading.conclude(witnesses)?
+    } catch { genome.webvh.Rejected { why, .. } => fail Fault.Invalid { why } }
+}
+
+/// Stores a `did:webvh` whose log was made elsewhere, for instance with the functions of `genome.webvh`,
+/// and hosts it. `keys` are the keys of the DID in the key service, by verification method, and
+/// `update_keys` names the key service's key of each update key. The log is checked like any other.
+pub fn import_webvh(tenant: plasma.Tenant, log: str, witnesses: Option<str>, keys: Vec<DidDocumentKey>, update_keys: Vec<(str, plasma.KeyRef)>)
+    -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault }
+{
+    let entries: Vec<std.json.Value> = []
+    for line in log.trim().split("\n") { entries.push(read_json(line, DOCUMENT_LIMITS)?) }
+    if entries.is_empty() { fail Fault.Invalid { why: "the log has no entry" } }
+    let .Some(state) = entries[entries.len() - 1].get_view("state") else { fail Fault.Invalid { why: "an entry needs a state" } }
+    let did = member_text(state, "id") ?? fail Fault.Invalid { why: "DID document id is missing" }
+    let resolved = verify_webvh_log(log, witnesses, did)?
+    let location = try { genome.webvh.location_of(did)? } catch { genome.webvh.Rejected { why, .. } => fail Fault.Invalid { why } }
+    let record = DidRecord.new(did, .Created)?
+    if !resolved.meta.deactivated { record.document = .Some(DidDocument.from_value(state.to_owned())?) }
+    record.keys = keys.clone()
+    record.set_metadata(WEBVH_LOG, list_value(move entries))
+    let names = std.json.object()
+    for one in update_keys { names.push(one.0, text_value(one.1.text())) }
+    record.set_metadata(WEBVH_UPDATE_KEYS, names.finish())
+    if witnesses is .Some(file) { record.set_metadata(WEBVH_WITNESS, read_json(file, DOCUMENT_LIMITS)?) }
+    record.recipient_key_fingerprints = fingerprints(record.document)?
+    let stored = store_hosted(tenant, location.key(), record) catch {
+        std.os.Errno { .. } => fail no_random()
+        e => fail e
+    }
+    if !stored { fail taken(location.key()) }
+    did
+}

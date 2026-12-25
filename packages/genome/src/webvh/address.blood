@@ -1,0 +1,134 @@
+/// From a `did:webvh` to the URL of its log, with the steps of "The DID to HTTPS Transformation" of the
+/// specification. They are stricter than `didwebvh-ts`: the host is checked after it is decoded.
+namespace genome.webvh
+
+/// Where the files of a DID are.
+@derive(Eq, Show)
+pub struct Location {
+    pub scid: str,
+    /// ASCII, after IDNA.
+    pub host: str,
+    pub port: Option<u16>,
+    /// The parts of the path, percent-encoded.
+    pub path: Vec<str>,
+}
+
+priv fn refused(why: str) -> Rejected { Rejected { reason: .InvalidDid, why: why.clone() } }
+
+/// Decodes `%XX` once.
+priv fn percent_decode(text: str) -> str fails { Rejected } {
+    genome.percent_decode(text) ?? fail refused("the percent-encoding is broken, or the text is not UTF-8")
+}
+
+/// Percent-encodes all but the unreserved characters of RFC 3986.
+priv fn percent_encode(text: str) -> str {
+    let hex: [u8] = "0123456789ABCDEF"
+    let out: Vec<u8> = []
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let is_plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' || b == '~'
+        if is_plain { out.push(b) } else {
+            out.push('%')
+            out.push(hex[(b >> 4).to_u64()])
+            out.push(hex[(b & 15).to_u64()])
+        }
+    }
+    std.bytes.Bytes.from_vec(move out).into_str_lossy()
+}
+
+/// Whether URL parsers read the host as an IPv4 address: its last label is a number.
+priv fn is_numeric_host(host: str) -> bool {
+    let labels = host.split(".")
+    if labels.is_empty() { return false }
+    let last: [u8] = labels[labels.len() - 1]
+    if last.len == 0 { return false }
+    if last.len >= 2 && last[0] == '0' && (last[1] == 'x' || last[1] == 'X') { return true }
+    last[0..last.len].all({ b => b >= '0' && b <= '9' })
+}
+
+priv fn port_of(text: str) -> u16 fails { Rejected } {
+    let bytes: [u8] = text
+    if bytes.len == 0 || bytes.len > 5 || !bytes[0..bytes.len].all({ b => b >= '0' && b <= '9' }) { fail refused("Invalid port number") }
+    let port = std.num.parse_u64(text) catch { _ => fail refused("Invalid port number") }
+    if port == 0 || port > 65_535 { fail refused("Invalid port number") }
+    port.to_u16()
+}
+
+/// A decoded `host` or `host:port`, checked and in ASCII.
+priv fn host_and_port(decoded: str) -> (str, Option<u16>) fails { Rejected } {
+    if decoded.contains("%") { fail refused("the domain is encoded twice") }
+    let parts = decoded.split(":")
+    if parts.len() > 2 { fail refused("IP addresses are not allowed as hosts") }
+    let port: Option<u16> = if parts.len() == 2 { .Some(port_of(parts[1])?) } else { .None }
+    let name = parts[0].clone()
+    if name.is_empty() || name.ends_with(".") { fail refused("the domain is empty or ends with a dot") }
+    let options = std.url.IdnaOptions { verify_dns_length: true, use_std3_ascii_rules: true, check_hyphens: true }
+    let host = std.url.domain_to_ascii_with(name, options) catch { std.Malformed { .. } => fail refused("this is no domain name") }
+    if is_numeric_host(host) { fail refused("IP addresses are not allowed as hosts") }
+    (host, port)
+}
+
+/// Reads the domain of a new DID: `host`, `host:port` or `host%3Aport`.
+pub fn parse_domain(domain: str) -> (str, Option<u16>) fails { Rejected } {
+    host_and_port(percent_decode(domain)?)?
+}
+
+/// One part of the path of a DID, decoded, checked and encoded again.
+pub fn path_segment(segment: str) -> str fails { Rejected } {
+    let decoded = percent_decode(segment)?
+    if decoded.is_empty() || decoded == "." || decoded == ".." { fail refused("a part of the path is empty or a dot segment") }
+    if decoded.contains("/") || decoded.contains("\\") || std.bytes.of_str(decoded).contains(0u8) {
+        fail refused("a part of the path has a slash, a backslash or NUL")
+    }
+    if decoded.trim() != decoded { fail refused("a part of the path begins or ends with space") }
+    percent_encode(decoded)
+}
+
+/// The longest DID of this method.
+priv const MAX_WEBVH_DID: u64 = 4_096
+
+/// Reads `did:webvh:<SCID>:<domain>(:<path>)*`.
+pub fn location_of(did: str) -> Location fails { Rejected } {
+    if did.len() > MAX_WEBVH_DID { fail refused("the DID is too long") }
+    let .Some(parsed) = genome.parse_did(did) else { fail refused("$did is not a valid did:webvh identifier") }
+    if parsed.method != "webvh" || parsed.did != did { fail refused("$did is not a valid did:webvh identifier") }
+    let parts = parsed.id.split(":")
+    if parts.len() < 2 || parts[0].is_empty() { fail refused("$did is not a valid did:webvh identifier") }
+    let (host, port) = parse_domain(parts[1])?
+    let path: Vec<str> = []
+    for i in 2..parts.len() { path.push(path_segment(parts[i])?) }
+    Location { scid: parts[0].clone(), host, port, path }
+}
+
+/// `host` or `host:port`. The port of `https` is left out.
+pub fn Location.authority(l: Location) -> str {
+    if l.port is .Some(port) { if port != 443 { return "${l.host}:$port" } }
+    l.host.clone()
+}
+
+/// The host, the port and the path, which is where a log is published: `host[:port][/part]*`.
+pub fn Location.key(l: Location) -> str {
+    let out = l.authority()
+    for part in l.path { out.push("/"); out.push(part) }
+    out
+}
+
+/// `https://host[:port][/path]`, without a slash at the end.
+pub fn Location.base_url(l: Location) -> str { "https://${l.key()}" }
+
+priv fn Location.file_url(l: Location, name: str) -> str {
+    if l.path.is_empty() { "${l.base_url()}/.well-known/$name" } else { "${l.base_url()}/$name" }
+}
+
+pub fn Location.log_url(l: Location) -> str { l.file_url("did.jsonl") }
+
+pub fn Location.witness_url(l: Location) -> str { l.file_url("did-witness.json") }
+
+/// The URL of a resource below a DID, such as `did:webvh:..:example.com/resources/zQm..`, as Credo's
+/// `getBaseUrl`, which uses `http` for `localhost`.
+pub fn resource_url(did_url: str) -> str fails { Rejected } {
+    let slash = did_url.find("/") catch { std.NotFound { .. } => did_url.len() }
+    let location = location_of(did_url[0..slash].clone())?
+    let scheme = if location.host == "localhost" || location.host.ends_with(".localhost") { "http" } else { "https" }
+    "$scheme://${location.key()}${did_url[slash..]}"
+}

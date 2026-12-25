@@ -1,0 +1,251 @@
+/// The `did:webvh` test suite of the Decentralized Identity Foundation, from `testdata/webvh/`: every log
+/// that an implementation published, and every DID whose URL the suite states. See the README for the
+/// source and the results.
+namespace genome.webvh
+
+priv const DATA: str = "packages/genome/testdata/webvh"
+
+priv fn lines_of(name: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, genome.Fault } {
+    let out: Vec<std.json.Value> = []
+    for line in std.sys.Fs.read_text("$DATA/$name")?.lines() {
+        out.push(genome.read_json(line, genome.DOCUMENT_LIMITS)?)
+    }
+    out
+}
+
+priv fn text_of(v: std.json.Value, key: str) -> str { genome.member_text(v, key) ?? "" }
+
+priv fn flag_in(v: std.json.Value, key: str) -> Option<bool> {
+    if v.get_view(key) is .Some(found) { found.as_bool() } else { .None }
+}
+
+priv fn number_in(v: std.json.Value, key: str) -> u64 {
+    if v.get_view(key) is .Some(found) { found.as_u64() ?? 0 } else { 0 }
+}
+
+/// A document without what implementations write differently: empty lists, and services whose `id` is only
+/// the fragment.
+priv fn normalized(document: std.json.Value) -> str fails { genome.Fault } {
+    let id = text_of(document, "id")
+    let out = genome.empty_object()
+    for name in genome.member_names(document) {
+        let .Some(found) = document.get_view(name) else { continue }
+        let value = found.to_owned()
+        if value.is_array() && genome.elements(value).is_empty() { continue }
+        if name == "service" {
+            let services = genome.elements(value)
+            for i in 0..services.len() {
+                let service_id = text_of(services[i], "id")
+                if service_id.starts_with("#") { genome.put_member(mut services[i], "id", genome.text_value("$id$service_id")) }
+            }
+            genome.put_member(mut out, name, genome.list_value(move services))
+        } else {
+            genome.put_member(mut out, name, value)
+        }
+    }
+    genome.canonical(out)?
+}
+
+priv fn around(text: str, from: u64) -> str {
+    let to = if from + 160 < text.len() { from + 160 } else { text.len() }
+    std.bytes.Bytes.from_vec(std.bytes.of_str(text)[from..to].to_vec()).into_str_lossy()
+}
+
+/// What differs in the document from the expected result, or `None`.
+priv fn document_difference(resolved: Resolved, expected: std.json.Value) -> Option<str> fails { genome.Fault } {
+    let .Some(wanted) = expected.get_view("didDocument") else { return .Some("the expected file has no document") }
+    let wanted = wanted.to_owned()
+    if wanted.is_null() {
+        if resolved.document.is_some() { return .Some("there is a document where none is expected") }
+        return .None
+    }
+    let .Some(document) = resolved.document else { return .Some("there is no document") }
+    let (ours, theirs) = (normalized(document)?, normalized(wanted)?)
+    if ours == theirs { return .None }
+    let at: u64 = 0
+    while at < ours.len() && at < theirs.len() && ours.byte(at) == theirs.byte(at) { at += 1 }
+    let from = if at > 20 { at - 20 } else { 0 }
+    .Some("the document differs at $at: ${around(ours, from)} instead of ${around(theirs, from)}")
+}
+
+priv fn metadata_difference(resolved: Resolved, expected: std.json.Value) -> Option<str> {
+    let .Some(found) = expected.get_view("didDocumentMetadata") else { return .None }
+    let metadata = found.to_owned()
+    let meta = resolved.meta
+    if metadata.get_view("versionId").is_some() && text_of(metadata, "versionId") != meta.version_id { return .Some("versionId ${meta.version_id}") }
+    if metadata.get_view("scid").is_some() && text_of(metadata, "scid") != meta.scid { return .Some("scid ${meta.scid}") }
+    if metadata.get_view("versionTime").is_some() && parse_version_time(text_of(metadata, "versionTime")) != parse_version_time(meta.version_time) {
+        return .Some("versionTime ${meta.version_time}")
+    }
+    if flag_in(metadata, "deactivated") is .Some(flag) { if flag != meta.deactivated { return .Some("deactivated ${meta.deactivated}") } }
+    if flag_in(metadata, "portable") is .Some(flag) { if flag != meta.portable { return .Some("portable ${meta.portable}") } }
+    .None
+}
+
+priv fn differences(resolved: Resolved, expected: std.json.Value) -> Option<str> fails { genome.Fault } {
+    if document_difference(resolved, expected)? is .Some(why) { return .Some(why) }
+    metadata_difference(resolved, expected)
+}
+
+// The known differences. `didwebvh-ts` is what Credo uses, so where another implementation answers
+// differently, `didwebvh-ts` wins. Each difference is allowed for the listed cases only and only in the
+// listed way.
+
+/// The implicit `#files` service has no slash at the end (`rust`).
+priv const NO_SLASH: u8 = 1
+/// A deactivated DID keeps its document, although no version was asked for (all but `ts`).
+priv const KEPT_DOCUMENT: u8 = 2
+/// `versionNumber` is ignored and the answer is the last version (`python`). The specification and
+/// `didwebvh-ts` return the version that was asked for.
+priv const LAST_VERSION: u8 = 3
+
+/// Scenario, implementation, the version asked for (0 for none), and what differs.
+priv fn known_differences() -> Vec<(str, str, u64, u8)> {
+    let out: Vec<(str, str, u64, u8)> = []
+    for scenario in ["basic-create", "basic-update", "idn-alabel-create", "key-rotation", "multiple-update-keys", "portable",
+        "portable-move", "pre-rotation", "pre-rotation-consume", "services", "witness-threshold", "witness-update"] {
+        out.push((scenario.clone(), "rust", 0, NO_SLASH))
+    }
+    for version in [0u64, 1, 2] { out.push(("multi-update", "rust", version, NO_SLASH)) }
+    for implementation in ["dart", "java", "java-eecc", "python", "rust"] {
+        out.push(("deactivate", implementation.clone(), 0, KEPT_DOCUMENT))
+    }
+    for version in [1u64, 2] { out.push(("multi-update", "python", version, LAST_VERSION)) }
+    out
+}
+
+/// The document with the slash at the end of the `#files` endpoint taken away.
+priv fn without_slash(document: std.json.Value) -> std.json.Value {
+    let out = document.clone()
+    let services = if out.get_view("service") is .Some(found) { genome.elements(found.to_owned()) } else { [] }
+    for i in 0..services.len() {
+        if !text_of(services[i], "id").ends_with("#files") { continue }
+        let endpoint = text_of(services[i], "serviceEndpoint")
+        if endpoint.ends_with("/") {
+            genome.put_member(mut services[i], "serviceEndpoint", genome.text_value(endpoint[0..endpoint.len() - 1].clone()))
+        }
+    }
+    genome.put_member(mut out, "service", genome.list_value(move services))
+    out
+}
+
+/// One published log, as the manifest names it.
+priv struct Published { folder: str, log: str, witnesses: Option<str>, did: str }
+
+priv fn published(case: std.json.Value) -> Published needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, genome.Fault } {
+    let folder = "$DATA/suite/${text_of(case, "scenario")}/${text_of(case, "impl")}"
+    let log = std.sys.Fs.read_text("$folder/did.jsonl")?
+    let witnesses: Option<str> = .None
+    if flag_in(case, "witness") == .Some(true) { witnesses = .Some(std.sys.Fs.read_text("$folder/did-witness.json")?) }
+    let genesis = genome.read_json(log.trim().split("\n")[0].clone(), genome.DOCUMENT_LIMITS)?
+    let did = if genesis.get_view("state") is .Some(state) { text_of(state.to_owned(), "id") } else { "" }
+    Published { folder: folder.clone(), log, witnesses, did }
+}
+
+priv fn resolve_published(p: Published, version: u64) -> Resolved needs { std.sys.Clock } fails { Rejected } {
+    let selector = Selector {}
+    if version > 0 { selector.version_number = .Some(version) }
+    read_log(p.log, .Some(p.did.clone()), selector, plasma.now_ms())?.conclude(p.witnesses)?
+}
+
+/// `None` if the result differs from the expected one in exactly this way.
+priv fn differs_as_known(difference: u8, p: Published, version: u64, resolved: Resolved, expected: std.json.Value) -> Option<str>
+    needs { std.sys.Clock } fails { Rejected, genome.Fault }
+{
+    if differences(resolved, expected)?.is_none() { return .Some("the known difference is gone") }
+    if difference == NO_SLASH {
+        let .Some(document) = resolved.document else { return .Some("there is no document") }
+        return differences(Resolved { document: .Some(without_slash(document)), meta: resolved.meta.clone() }, expected)?
+    }
+    if difference == KEPT_DOCUMENT {
+        if resolved.document.is_some() || !resolved.meta.deactivated { return .Some("this is not a deactivated DID without a document") }
+        return metadata_difference(resolved, expected)
+    }
+    if !resolved.meta.version_id.starts_with("$version-") { return .Some("not the version that was asked for: ${resolved.meta.version_id}") }
+    differences(resolve_published(p, 0)?, expected)?
+}
+
+/// Resolves a published log as the case says. `None` is a pass, which for a known difference means that
+/// the result differs in the known way.
+priv fn run_log(case: std.json.Value, known: u8) -> Option<str>
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, genome.Fault }
+{
+    let p = published(case)?
+    let version = number_in(case, "version")
+    let expected_error = genome.member_text(case, "error")
+    try {
+        let resolved = resolve_published(p, version)?
+        if expected_error is .Some(code) {
+            if resolved.error is .Some(rejected) {
+                if rejected.reason.code() == code { .None } else { .Some("error ${rejected.reason.code()} instead of $code: ${rejected.why}") }
+            } else {
+                .Some("accepted, although $code is expected")
+            }
+        } else {
+            let text = std.sys.Fs.read_text("${p.folder}/${text_of(case, "expect")}")?
+            let expected = genome.read_json(text, genome.DOCUMENT_LIMITS)?
+            if known != 0 { differs_as_known(known, p, version, resolved, expected)? } else { differences(resolved, expected)? }
+        }
+    } catch {
+        Rejected { reason, why } => if expected_error == .Some(reason.code()) { .None }
+            else { .Some("refused with ${reason.code()}: $why") }
+        std.sys.IoError { path, .. } => .Some("cannot read $path")
+        std.Malformed { .. } => .Some("a file is not UTF-8")
+        e => .Some(e.why())
+    }
+}
+
+test "the published logs of the did:webvh test suite" {
+    provide { std.sys.Host } {
+        let known = known_differences()
+        let failed: u64 = 0
+        let passed: u64 = 0
+        let differed: u64 = 0
+        for case in lines_of("logs.jsonl")? {
+            let difference: u8 = 0
+            for entry in known {
+                if entry.0 == text_of(case, "scenario") && entry.1 == text_of(case, "impl") && entry.2 == number_in(case, "version") { difference = entry.3 }
+            }
+            if run_log(case, difference)? is .Some(why) {
+                failed += 1
+                std.sys.Stdio.eprintln("${text_of(case, "scenario")} ${text_of(case, "impl")}: $why")
+            } else if difference != 0 {
+                differed += 1
+            } else {
+                passed += 1
+            }
+        }
+        std.sys.Stdio.eprintln("did:webvh logs: $passed passed, $differed differ as listed, $failed failed")
+        // Every entry of the list was met, so no entry stands for a case that is not there.
+        assert failed == 0 && passed == 84 && differed == 22 && known.len() == 22
+    }
+}
+
+/// `None` is a pass.
+priv fn run_url(case: std.json.Value) -> Option<str> {
+    let did = text_of(case, "did")
+    let expected = genome.member_text(case, "url")
+    try {
+        let url = location_of(did)?.log_url()
+        if expected == .Some(url.clone()) { .None } else { .Some("the URL is $url") }
+    } catch {
+        Rejected { why, .. } => if expected.is_none() { .None } else { .Some("refused: $why") }
+    }
+}
+
+test "the DID to URL cases of the did:webvh test suite" {
+    provide { std.sys.Host } {
+        let passed: u64 = 0
+        let different: u64 = 0
+        for case in lines_of("urls.jsonl")? {
+            if run_url(case) is .Some(why) {
+                different += 1
+                std.sys.Stdio.eprintln("${text_of(case, "scenario")} ${text_of(case, "did")}: $why")
+            } else {
+                passed += 1
+            }
+        }
+        std.sys.Stdio.eprintln("did:webvh URLs: $passed passed, $different differ")
+        assert different == 0 && passed == 24
+    }
+}

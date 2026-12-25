@@ -1,0 +1,286 @@
+/// The DID records and the registrars of `key`, `jwk` and `peer`, on SQLite and on PostgreSQL. The cases are
+/// those of Credo's `DidsApi.test.ts`, `dids-registrar.test.ts` and `methods/*/__tests__/*Registrar.test.ts`.
+namespace genome
+
+priv fn options(method: str) -> CreateOptions { CreateOptions { method: .Some(method.clone()) } }
+
+priv fn with_key(method: str, shape: spleen.KeyShape) -> CreateOptions {
+    CreateOptions { method: .Some(method.clone()), create_key: .Some(NewKey { shape }) }
+}
+
+priv fn why_not(result: OperationResult) -> str { (result.did_state.reason ?? "").clone() }
+
+priv fn done(result: OperationResult) -> (str, DidDocument) fails { Fault } {
+    if result.did_state.state != .Finished { fail Fault.Invalid { why: why_not(result) } }
+    let document = result.did_state.did_document ?? fail Fault.Invalid { why: "no document" }
+    ((result.did_state.did ?? "").clone(), DidDocument.from_value(document.to_value())?)
+}
+
+/// A key of the tenant for `Sign` or for `SignAndAgree`, as an application makes it before it names it.
+priv fn new_key(tenant: plasma.Tenant, purpose: spleen.Purpose) -> (str, clot.Platelet) needs { spleen.Keys } fails { Fault } {
+    let (key, public) = spleen.Keys.create(tenant, .None, .Ed25519, purpose) catch { _ => fail Fault.Invalid { why: "no key" } }
+    let .Some(found) = public else { fail Fault.Invalid { why: "no public key" } }
+    (key.text(), found.clone())
+}
+
+priv fn keys_and_jwks() needs { Registrars, Resolvers, spleen.Keys, sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+    let tenant = plasma.Tenant.parse("00000000000000000000000000000001") ?? plasma.Tenant.root()
+    for method in ["key", "jwk"] {
+        // RSA is left out here because making such a key takes seconds in a test build.
+        for shape in [spleen.KeyShape.Ed25519, .P256, .P384, .P521, .Secp256k1, .X25519] {
+            let (did, document) = done(create(tenant, with_key(method, shape)))?
+            assert did.starts_with("did:$method:") && document.id() == did
+            let .Some(record) = find_created_did(tenant, did)? else { fail Fault.NotFound { why: "no record" } }
+            let keys = record.body.keys.clone()
+            assert keys.len() == 1 && keys[0].relative_id.starts_with("#") && record.body.tag("method").is_none()
+            // The record names the key of the method that a DID URL of the document means.
+            let found = resolve_verification_method_from_created_did(tenant, "$did${keys[0].relative_id}", [])?
+            assert found.key_ref.is_some()
+            let public = spleen.Keys.public(tenant, found.key_ref ?? fail Fault.NotFound { why: "no key" }) catch { _ => fail Fault.Invalid { why: "no key" } }
+            assert public.is_some()
+        }
+        // A key that exists already is named by its id.
+        let (key_id, public) = new_key(tenant, .Sign)?
+        let named = options(method)
+        named.key_id = .Some(key_id.clone())
+        let (did, document) = done(create(tenant, named))?
+        assert public_key_of(document.verification_methods()[0])?.equals(public)
+        assert did == if method == "key" { did_key_of(public) } else { did_jwk_of(public) }
+
+        assert why_not(create(tenant, options(method))).contains("Missing keyId or createKey")
+        let unknown_key = options(method)
+        unknown_key.key_id = .Some("t:nothing-here")
+        assert why_not(create(tenant, unknown_key)).contains("notFound: key with key id 't:nothing-here' not found")
+        // Another tenant has no such key.
+        let stranger = options(method)
+        stranger.key_id = .Some(key_id.clone())
+        assert why_not(create(plasma.Tenant.parse("00000000000000000000000000000002") ?? tenant, stranger)).contains("not found")
+
+        let changed = update(tenant, UpdateOptions { did: did.clone(), did_document: DidDocument.new(did) })?
+        assert changed.did_state.state == .Failed && why_not(changed) == "notSupported: cannot update did:$method did"
+        assert why_not(deactivate(tenant, DeactivateOptions { did: did.clone() })?) == "notSupported: cannot deactivate did:$method did"
+    }
+    assert get_created_dids(tenant, .Some("key"), .None)?.len() == 7 && get_created_dids(tenant, .None, .None)?.len() == 14
+
+    assert why_not(create(tenant, CreateOptions {})) == "Either did OR method must be specified"
+    assert why_not(create(tenant, CreateOptions { method: .Some("key"), did: .Some("did:key:x") })) == "Either did OR method must be specified"
+    assert why_not(create(tenant, options("sov"))) == "Unsupported did method: 'sov'"
+}
+
+/// A DIDComm document of a peer, as an out of band invitation gets one.
+priv fn own_document(key: clot.Platelet, key_id: str) -> (DidDocument, Vec<DidDocumentKey>) fails { Fault } {
+    create_peer_did_document_from_services([ResolvedDidCommService {
+        id: "#inline-0", service_endpoint: "https://example.com/didcomm", recipient_keys: [OwnKey { key: key.clone(), key_id: key_id.clone() }],
+    }])?
+}
+
+priv fn peers() needs { Registrars, Resolvers, spleen.Keys, sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+    let tenant = plasma.Tenant.parse("00000000000000000000000000000001") ?? plasma.Tenant.root()
+    let other = plasma.Tenant.parse("00000000000000000000000000000002") ?? plasma.Tenant.root()
+
+    let zero = with_key("peer", .Ed25519)
+    zero.num_algo = .Some(0u8)
+    let (did_zero, _) = done(create(tenant, zero))?
+    assert did_zero.starts_with("did:peer:0z6Mk")
+
+    for number in [1u8, 2, 4] {
+        let (key_id, public) = new_key(tenant, .SignAndAgree)?
+        let (document, keys) = own_document(public, key_id)?
+        let request = options("peer")
+        request.num_algo = .Some(number)
+        request.did_document = .Some(DidDocument.from_value(document.to_value())?)
+        // Without the keys, nothing could use the DID.
+        assert why_not(create(tenant, request)).contains("Missing required 'keys'")
+        request.keys = keys.clone()
+        let (did, made) = done(create(tenant, request))?
+        assert did.starts_with("did:peer:$number")
+
+        // It resolves to a document with the same key and service, for us and, except for numalgo 1, for anybody.
+        let ours = resolve_did_document(tenant, did)?
+        assert ours.id() == did && ours.recipient_keys()?[0].equals(public)
+        let theirs = resolve(other, did, ResolveOptions {})?
+        if number == 1 { assert theirs.metadata.error == .Some("notFound") }
+        else { assert theirs.did_document.is_some() && theirs.metadata.error.is_none() }
+
+        // A message for the key finds our DID.
+        let .Some(record) = find_created_did_by_recipient_key(tenant, public)? else { fail Fault.NotFound { why: "no record" } }
+        assert record.body.did == did && find_received_did_by_recipient_key(tenant, public)?.is_none()
+        assert find_all_dids_by_recipient_key(tenant, public)?.len() == 1 && find_created_did_by_recipient_key(other, public)?.is_none()
+        // One entry for the Ed25519 method and one for the X25519 method that is made from it.
+        assert resolve_created_did_document_with_keys(tenant, did)?.keys.len() == 2
+        assert made.services().len() == 1
+        // Numalgo 1 cannot be made from the DID again, so only it keeps its document.
+        assert record.body.document.is_some() == (number == 1)
+        if number == 4 {
+            // The short form names the same record.
+            let short = did[0..57].clone()
+            assert record.body.alternative_dids == [short.clone()]
+            let .Some(by_short) = find_created_did(tenant, short)? else { fail Fault.NotFound { why: "no record" } }
+            assert by_short.id == record.id && resolve_did_document(tenant, short)?.recipient_keys()?[0].equals(public)
+        }
+        assert why_not(update(tenant, UpdateOptions { did: did.clone(), did_document: DidDocument.new(did) })?) == "notImplemented: updating did:peer not implemented yet"
+    }
+    assert why_not(create(tenant, options("peer"))).contains("numAlgo")
+}
+
+priv fn kind_of(fault: Fault) -> str {
+    match fault { .Invalid { .. } => "invalid", .NotFound { .. } => "not found", .Unsupported { .. } => "unsupported" }
+}
+
+/// How an import fails, or "" if it works.
+priv fn import_refusal(tenant: plasma.Tenant, did: str, document: Option<DidDocument>, keys: Vec<DidDocumentKey>, overwrite: bool) -> str
+    needs { Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, marrow.Conflict }
+{
+    try {
+        import_did(tenant, did, document, keys, overwrite)?
+        ""
+    } catch {
+        Fault.Invalid { why } => kind_of(Fault.Invalid { why })
+        Fault.NotFound { why } => kind_of(Fault.NotFound { why })
+        Fault.Unsupported { why } => kind_of(Fault.Unsupported { why })
+        e => fail e
+    }
+}
+
+priv fn created_refusal(tenant: plasma.Tenant, did_url: str) -> str needs { Resolvers, sql.Db, std.sys.Clock } fails { sql.Error } {
+    try {
+        let _ = resolve_verification_method_from_created_did(tenant, did_url, [])?
+        ""
+    } catch {
+        Fault.Invalid { why } => kind_of(Fault.Invalid { why })
+        Fault.NotFound { why } => kind_of(Fault.NotFound { why })
+        Fault.Unsupported { why } => kind_of(Fault.Unsupported { why })
+        e => fail e
+    }
+}
+
+priv fn records() needs { Resolvers, sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { sql.Error, marrow.Conflict, Fault, std.sys.IoError, std.Malformed }
+{
+    let tenant = plasma.Tenant.parse("00000000000000000000000000000001") ?? plasma.Tenant.root()
+    let other = plasma.Tenant.parse("00000000000000000000000000000002") ?? plasma.Tenant.root()
+    let did = "did:peer:1zQmNk9AGrzCx91RSW9BmWAtLhFRjyDpo8ZmJxKFEPVKxJSw"
+
+    let received = store_received_did(tenant, did, .None, ["z6MkA"], ["did:example:other-name"])?
+    assert received.body.role == .Received
+    assert find_received_did(tenant, did)?.is_some() && find_created_did(tenant, did)?.is_none()
+    assert find_received_did(tenant, "did:example:other-name")?.is_some() && find_all_by_did(tenant, did)?.len() == 1
+    assert find_received_did(other, did)?.is_none() && find_did_record(other, received.id)?.is_none()
+    assert get_created_dids(tenant, .None, .None)?.is_empty()
+
+    // A change that started from an old version is refused.
+    let .Some(first) = find_did_record(tenant, received.id)? else { fail Fault.NotFound { why: "no record" } }
+    let .Some(second) = find_did_record(tenant, received.id)? else { fail Fault.NotFound { why: "no record" } }
+    first.body.set_tag("connectionId", "c1")
+    update_did_record(tenant, mut first)?
+    second.body.set_tag("connectionId", "c2")
+    let late: Option<()> = try update_did_record(tenant, mut second)
+    assert late.is_none()
+    assert find_did_records(tenant, marrow.record.Query.tag("connectionId", "c1"), marrow.record.Page {})?.len() == 1
+
+    assert !delete_did_record(other, received.id)? && delete_did_record(tenant, received.id)? && !delete_did_record(tenant, received.id)?
+
+    // Credo's `import`: the document is the given one or the resolved one, and a second time only with `overwrite`.
+    let imported = "did:key:z6MkmjY8GnV5i9YTDtPETC2uUAW6ejw3nk5mXF5yci5ab7th"
+    let keys: Vec<DidDocumentKey> = [DidDocumentKey { kms_key_id: "t:first", relative_id: "#z6MkmjY8GnV5i9YTDtPETC2uUAW6ejw3nk5mXF5yci5ab7th" }]
+    import_did(tenant, imported, .None, keys, false)?
+    assert get_created_dids(tenant, .Some("key"), .Some(imported.clone()))?.len() == 1
+    assert import_refusal(tenant, imported, .None, keys, false)? == "invalid"
+    let changed_keys: Vec<DidDocumentKey> = [DidDocumentKey { kms_key_id: "t:second", relative_id: keys[0].relative_id.clone() }]
+    import_did(tenant, imported, .None, changed_keys, true)?
+    assert resolve_created_did_document_with_keys(tenant, imported)?.keys[0].kms_key_id == "t:second"
+    assert get_created_dids(tenant, .None, .None)?.len() == 1
+    let method = resolve_verification_method_from_created_did(tenant, "$imported${keys[0].relative_id}", [.Authentication])?
+    assert method.method.kind == ED25519_2018
+
+    // A key that the document does not have, and a document of another DID, are refused.
+    let strange: Vec<DidDocumentKey> = [DidDocumentKey { kms_key_id: "t:first", relative_id: "#nothing" }]
+    assert import_refusal(tenant, imported, .None, strange, true)? == "not found"
+    assert import_refusal(tenant, "did:example:1", .Some(DidDocument.new("did:example:2")), [], false)? == "invalid"
+    assert created_refusal(other, imported)? == "not found"
+    assert created_refusal(tenant, "not a DID")? == "invalid"
+
+    // A document can be given to the import, and a stored document of another party is how its numalgo 1
+    // DID resolves.
+    let given = fixture("credo/didPeer1zQmY.json")?
+    let peer = text_at(given, "id")
+    let _ = store_received_did(tenant, peer, .Some(DidDocument.from_value(given)?), [], [])?
+    assert resolve_did_document(tenant, peer)?.services().len() == 1
+    assert (try peer2_document(peer)) is .Err(.Invalid { .. })
+    let with_document = DidDocument.new("did:example:imported")
+    import_did(tenant, "did:example:imported", .Some(with_document), [], false)?
+    assert resolve_created_did_document_with_keys(tenant, "did:example:imported")?.document.id() == "did:example:imported"
+}
+
+priv fn run_all() needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, Fault }
+{
+    provide { vial.Keys.Memory(), cannula.Cannula.Canned([]) } {
+        provide { Resolvers.Builtin(Config {}), Registrars.Builtin() } {
+            keys_and_jwks()?
+        }
+    }
+}
+
+priv fn run_peers() needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, Fault }
+{
+    provide { vial.Keys.Memory(), cannula.Cannula.Canned([]) } {
+        provide { Resolvers.Builtin(Config {}), Registrars.Builtin() } {
+            peers()?
+        }
+    }
+}
+
+priv fn run_records() needs { sql.Db, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, marrow.Conflict, Fault, std.sys.IoError, std.Malformed }
+{
+    provide { cannula.Cannula.Canned([]) } {
+        provide { Resolvers.Builtin(Config {}) } { records()? }
+    }
+}
+
+test "did:key and did:jwk are created and stored" {
+    provide { std.sys.Host } {
+        let path = vial.sqlite([m.up.clone() for m in marrow.migrations()])?
+        provide { sql.sqlite.Open(path, trusted: true) } { run_all()? }
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } {
+                let _ = marrow.migrate()?
+                run_all()?
+            }
+        }
+    }
+}
+
+test "did:peer of each number is created, resolved and found by its key" {
+    provide { std.sys.Host } {
+        let path = vial.sqlite([m.up.clone() for m in marrow.migrations()])?
+        provide { sql.sqlite.Open(path, trusted: true) } { run_peers()? }
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } {
+                let _ = marrow.migrate()?
+                run_peers()?
+            }
+        }
+    }
+}
+
+test "records are found, changed, imported and deleted" {
+    provide { std.sys.Host } {
+        let path = vial.sqlite([m.up.clone() for m in marrow.migrations()])?
+        provide { sql.sqlite.Open(path, trusted: true) } { run_records()? }
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } {
+                let _ = marrow.migrate()?
+                run_records()?
+            }
+        }
+    }
+}

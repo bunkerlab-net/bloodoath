@@ -1,0 +1,179 @@
+/// The services of a document, with the classes that Credo's `ServiceTransformer` chooses.
+namespace genome
+
+/// Which of Credo's service classes a service belongs to, by its `type` and the form of its endpoint.
+@derive(Copy, Eq, Show)
+pub enum ServiceClass {
+    IndyAgent,
+    DidCommV1,
+    /// `DIDCommMessaging` with an object or a list of objects as endpoint.
+    DidCommV2,
+    /// `DIDComm`, or `DIDCommMessaging` with a string as endpoint.
+    LegacyDidCommV2,
+    Other,
+}
+
+pub const INDY_AGENT: str = "IndyAgent"
+pub const DID_COMMUNICATION: str = "did-communication"
+pub const DIDCOMM_MESSAGING: str = "DIDCommMessaging"
+pub const DIDCOMM_LEGACY: str = "DIDComm"
+
+/// One service. Members that this type does not name stay in the document.
+@derive(std.Eq)
+pub struct Service {
+    pub id: str,
+    /// The `type`.
+    pub kind: str,
+    /// A string, an object, or an array of them.
+    pub endpoint: std.json.Value,
+    /// Of `IndyAgent` and `did-communication`: base58 keys for the first, key ids for the second.
+    pub recipient_keys: Vec<str> = [],
+    /// Of the DIDComm v1 services and of the legacy v2 service.
+    pub routing_keys: Option<Vec<str>> = .None,
+    pub accept: Option<Vec<str>> = .None,
+    /// Of the DIDComm v1 services. The lowest one is tried first.
+    pub priority: f64 = 0.0,
+}
+
+/// Where a DIDComm v2 service is reached.
+@derive(Eq)
+pub struct DidCommV2Endpoint { pub uri: str, pub routing_keys: Option<Vec<str>>, pub accept: Option<Vec<str>> }
+
+priv fn class_of(kind: str, endpoint: std.json.Value) -> ServiceClass {
+    if kind == INDY_AGENT { .IndyAgent }
+    else if kind == DID_COMMUNICATION { .DidCommV1 }
+    else if kind == DIDCOMM_LEGACY || (kind == DIDCOMM_MESSAGING && endpoint.is_str()) { .LegacyDidCommV2 }
+    else if kind == DIDCOMM_MESSAGING { .DidCommV2 }
+    else { .Other }
+}
+
+pub fn Service.class(s: Service) -> ServiceClass { class_of(s.kind, s.endpoint) }
+
+priv fn read_endpoint(v: std.json.Value) -> DidCommV2Endpoint fails { Fault } {
+    if !v.is_object() { fail Fault.Invalid { why: "a DIDComm v2 endpoint must be an object" } }
+    DidCommV2Endpoint {
+        uri: required_text(v, "uri")?,
+        routing_keys: optional_text_list(v, "routingKeys")?,
+        accept: optional_text_list(v, "accept")?,
+    }
+}
+
+priv fn check_endpoint(v: std.json.Value) fails { Fault } {
+    let is_fine = match v {
+        .Str { .. } | .Object { .. } => true
+        .List { items } => {
+            let all = true
+            for i in 0..items.len() { if !items.get(i).is_str() && !items.get(i).is_object() { all = false } }
+            all
+        }
+        _ => false
+    }
+    if !is_fine { fail Fault.Invalid { why: "serviceEndpoint must be a string, an object, or an array of them" } }
+}
+
+pub fn Service.from_value(v: std.json.Value) -> Service fails { Fault } {
+    if !v.is_object() { fail Fault.Invalid { why: "a service must be an object" } }
+    let .Some(endpoint) = v.get_view("serviceEndpoint") else { fail Fault.Invalid { why: "a service needs a serviceEndpoint" } }
+    check_endpoint(endpoint)?
+    let made = Service { id: required_text(v, "id")?, kind: required_text(v, "type")?, endpoint: endpoint.to_owned() }
+    let class = made.class()
+    if class is .IndyAgent | .DidCommV1 {
+        if !made.endpoint.is_str() { fail Fault.Invalid { why: "the serviceEndpoint of this service must be a string" } }
+        made.recipient_keys = optional_text_list(v, "recipientKeys")? ?? []
+        if made.recipient_keys.is_empty() { fail Fault.Invalid { why: "recipientKeys must not be empty" } }
+        made.routing_keys = optional_text_list(v, "routingKeys")?
+        if class is .DidCommV1 { made.accept = optional_text_list(v, "accept")? }
+        if v.get_view("priority") is .Some(found) {
+            if !found.is_null() { made.priority = found.as_f64() ?? fail Fault.Invalid { why: "priority must be a number" } }
+        }
+    } else if class is .LegacyDidCommV2 {
+        if !made.endpoint.is_str() { fail Fault.Invalid { why: "the serviceEndpoint of this service must be a string" } }
+        made.routing_keys = optional_text_list(v, "routingKeys")?
+        made.accept = optional_text_list(v, "accept")?
+    } else if class is .DidCommV2 {
+        if made.endpoint.is_array() { for one in elements(made.endpoint) { let _ = read_endpoint(one)? } } else { let _ = read_endpoint(made.endpoint)? }
+    }
+    made
+}
+
+priv fn number_value(x: f64) -> std.json.Value {
+    let text = plasma.js_number(x) catch { std.Malformed { .. } => "0" }
+    .Number { value: std.json.Number { text: text } }
+}
+
+/// The members in the order in which Credo writes them, which the DID of `did:peer` depends on.
+pub fn Service.to_value(s: Service) -> std.json.Value {
+    let class = s.class()
+    let out = std.json.object()
+    out.push("id", text_value(s.id))
+    out.push("serviceEndpoint", s.endpoint)
+    out.push("type", text_value(s.kind))
+    if class is .IndyAgent | .DidCommV1 {
+        out.push("priority", number_value(s.priority))
+        out.push("recipientKeys", texts_value(s.recipient_keys))
+    }
+    if s.routing_keys is .Some(keys) { out.push("routingKeys", texts_value(keys)) }
+    if s.accept is .Some(accept) { out.push("accept", texts_value(accept)) }
+    out.finish()
+}
+
+/// A service of any type whose endpoint is one URL.
+pub fn Service.new(id: str, kind: str, endpoint: str) -> Service {
+    Service { id: id.clone(), kind: kind.clone(), endpoint: text_value(endpoint) }
+}
+
+pub fn Service.didcomm_v1(id: str, endpoint: str, move recipient_keys: Vec<str>, move routing_keys: Option<Vec<str>>, move accept: Option<Vec<str>>, priority: f64) -> Service {
+    Service { id: id.clone(), kind: DID_COMMUNICATION, endpoint: text_value(endpoint), recipient_keys, routing_keys, accept, priority }
+}
+
+pub fn Service.indy_agent(id: str, endpoint: str, move recipient_keys: Vec<str>, move routing_keys: Option<Vec<str>>, priority: f64) -> Service {
+    Service { id: id.clone(), kind: INDY_AGENT, endpoint: text_value(endpoint), recipient_keys, routing_keys, priority }
+}
+
+priv fn endpoint_value(e: DidCommV2Endpoint) -> std.json.Value {
+    let out = std.json.object()
+    out.push("uri", text_value(e.uri))
+    if e.routing_keys is .Some(keys) { out.push("routingKeys", texts_value(keys)) }
+    if e.accept is .Some(accept) { out.push("accept", texts_value(accept)) }
+    out.finish()
+}
+
+/// A `DIDCommMessaging` service. One endpoint is written as an object, several as an array.
+pub fn Service.didcomm_v2(id: str, endpoints: Vec<DidCommV2Endpoint>) -> Service {
+    let endpoint = if endpoints.len() == 1 { endpoint_value(endpoints[0]) } else {
+        let all: Vec<std.json.Value> = []
+        for e in endpoints { all.push(endpoint_value(e)) }
+        list_value(move all)
+    }
+    Service { id: id.clone(), kind: DIDCOMM_MESSAGING, endpoint }
+}
+
+/// The endpoints of a DIDComm v2 service.
+pub fn Service.v2_endpoints(s: Service) -> Vec<DidCommV2Endpoint> fails { Fault } {
+    if !s.endpoint.is_array() { return [read_endpoint(s.endpoint)?] }
+    let out: Vec<DidCommV2Endpoint> = []
+    for one in elements(s.endpoint) { out.push(read_endpoint(one)?) }
+    out
+}
+
+/// The endpoint if it is a URL, or the URL of the first DIDComm v2 endpoint.
+pub fn Service.endpoint_uri(s: Service) -> Option<str> {
+    if s.endpoint.as_str() is .Some(uri) { return .Some(uri) }
+    if s.endpoint.is_array() {
+        let all = elements(s.endpoint)
+        if all.is_empty() { return .None }
+        return member_text(all[0], "uri")
+    }
+    member_text(s.endpoint, "uri")
+}
+
+/// The part of the endpoint before its first colon.
+pub fn Service.protocol_scheme(s: Service) -> Option<str> {
+    if s.endpoint_uri() is .Some(uri) { .Some(plasma.scheme_of(uri)) } else { .None }
+}
+
+/// The legacy service in the form of DIDComm v2, as Credo's `toNewDidCommV2`.
+pub fn Service.to_new_didcomm_v2(s: Service) -> Service fails { Fault } {
+    let uri = s.endpoint.as_str() ?? fail Fault.Invalid { why: "a legacy service has a string as endpoint" }
+    Service.didcomm_v2(s.id, [DidCommV2Endpoint { uri, routing_keys: s.routing_keys.clone(), accept: s.accept.clone() }])
+}

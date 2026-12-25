@@ -1,0 +1,248 @@
+/// The public keys of verification methods, verification methods for keys, and the documents that
+/// `did:key`, `did:jwk` and `did:peer` numalgo 0 make from a key. Credo's `domain/key-type` and
+/// `keyDidDocument.ts`.
+namespace genome
+
+pub const ED25519_2018: str = "Ed25519VerificationKey2018"
+pub const ED25519_2020: str = "Ed25519VerificationKey2020"
+pub const X25519_2019: str = "X25519KeyAgreementKey2019"
+pub const X25519_2020: str = "X25519KeyAgreementKey2020"
+pub const SECP256K1_2019: str = "EcdsaSecp256k1VerificationKey2019"
+pub const JSON_WEB_KEY_2020: str = "JsonWebKey2020"
+pub const JSON_WEB_KEY: str = "JsonWebKey"
+pub const MULTIKEY: str = "Multikey"
+
+pub const X25519_2019_CONTEXT: str = "https://w3id.org/security/suites/x25519-2019/v1"
+pub const ED25519_2018_CONTEXT: str = "https://w3id.org/security/suites/ed25519-2018/v1"
+pub const JWS_2020_CONTEXT: str = "https://w3id.org/security/suites/jws-2020/v1"
+
+priv fn bad_key(why: str) -> Fault { Fault.Invalid { why: why.clone() } }
+
+priv fn base58_key(m: VerificationMethod) -> Vec<u8> fails { Fault } {
+    let text = m.public_key_base58 ?? fail Fault.Invalid { why: "verification method is missing publicKeyBase58" }
+    plasma.base58_decode(text) catch { std.Malformed { .. } => fail bad_key("publicKeyBase58 is not base58") }
+}
+
+priv fn multibase_key(m: VerificationMethod) -> clot.Platelet fails { Fault } {
+    let text = m.public_key_multibase ?? fail Fault.Invalid { why: "verification method is missing publicKeyMultibase" }
+    clot.Platelet.from_multikey(text) catch { _ => fail bad_key("publicKeyMultibase is no key that can be read") }
+}
+
+priv fn jwk_key(m: VerificationMethod) -> clot.Platelet fails { Fault } {
+    let jwk = m.public_key_jwk ?? fail Fault.Invalid { why: "verification method is missing publicKeyJwk" }
+    let read = clot.Jwk.from_json(jwk.encode()) catch { _ => fail bad_key("publicKeyJwk is no public key that can be read") }
+    read.key.clone()
+}
+
+/// The key of a verification method, as Credo's `getPublicJwkFromVerificationMethod`. `JsonWebKey` and
+/// `X25519KeyAgreementKey2020`, which Credo refuses, are read too.
+pub fn public_key_of(m: VerificationMethod) -> clot.Platelet fails { Fault } {
+    let kind = m.kind
+    if kind == JSON_WEB_KEY_2020 || kind == JSON_WEB_KEY { return jwk_key(m)? }
+    if kind == MULTIKEY { return multibase_key(m)? }
+    if kind == ED25519_2018 {
+        return clot.Platelet.ed25519(base58_key(m)?) catch { _ => fail bad_key("this is no Ed25519 key") }
+    }
+    if kind == X25519_2019 {
+        return clot.Platelet.x25519(base58_key(m)?) catch { _ => fail bad_key("this is no X25519 key") }
+    }
+    if kind == SECP256K1_2019 {
+        return clot.Platelet.ec(.Secp256k1, base58_key(m)?) catch { _ => fail bad_key("this is no secp256k1 key") }
+    }
+    if kind == ED25519_2020 || kind == X25519_2020 {
+        let key = multibase_key(m)?
+        let wanted: clot.KeyKind = if kind == ED25519_2020 { .Ed25519 } else { .X25519 }
+        if key.kind() != wanted { fail bad_key("verification method $kind is for another kind of key") }
+        return key
+    }
+    fail Fault.Unsupported { why: "the verification method type $kind" }
+}
+
+priv fn method_of(id: str, kind: str, controller: str) -> VerificationMethod {
+    VerificationMethod { id: id.clone(), kind: kind.clone(), controller: controller.clone() }
+}
+
+priv fn base58_method(id: str, kind: str, controller: str, bytes: [u8]) -> VerificationMethod {
+    let made = method_of(id, kind, controller)
+    made.public_key_base58 = .Some(plasma.base58(bytes))
+    made
+}
+
+pub fn VerificationMethod.multikey(id: str, controller: str, key: clot.Platelet) -> VerificationMethod {
+    let made = method_of(id, MULTIKEY, controller)
+    made.public_key_multibase = .Some(key.to_multikey())
+    made
+}
+
+pub fn VerificationMethod.json_web_key_2020(id: str, controller: str, key: clot.Platelet) -> VerificationMethod fails { Fault } {
+    let made = method_of(id, JSON_WEB_KEY_2020, controller)
+    made.public_key_jwk = .Some(read_json(clot.Jwk { key: key.clone() }.to_json(), DOCUMENT_LIMITS)?)
+    made
+}
+
+priv fn raw_key(key: clot.Platelet, kind: clot.KeyKind) -> Vec<u8> fails { Fault } {
+    if key.kind() != kind { fail Fault.Invalid { why: "this verification method type is for another kind of key" } }
+    // A multikey is the number of the kind, in two bytes here, and then the key.
+    let bytes = plasma.multibase_decode(key.to_multikey()) catch { std.Malformed { .. } => fail bad_key("the key has no multikey") }
+    bytes[2..].to_vec()
+}
+
+pub fn VerificationMethod.ed25519_2018(id: str, controller: str, key: clot.Platelet) -> VerificationMethod fails { Fault } {
+    base58_method(id, ED25519_2018, controller, raw_key(key, .Ed25519)?)
+}
+
+pub fn VerificationMethod.ed25519_2020(id: str, controller: str, key: clot.Platelet) -> VerificationMethod fails { Fault } {
+    let _ = raw_key(key, .Ed25519)?
+    let made = method_of(id, ED25519_2020, controller)
+    made.public_key_multibase = .Some(key.to_multikey())
+    made
+}
+
+pub fn VerificationMethod.x25519_2019(id: str, controller: str, key: clot.Platelet) -> VerificationMethod fails { Fault } {
+    base58_method(id, X25519_2019, controller, raw_key(key, .X25519)?)
+}
+
+pub fn VerificationMethod.secp256k1_2019(id: str, controller: str, key: clot.Platelet) -> VerificationMethod fails { Fault } {
+    if key.kind() != (clot.KeyKind.Ec { curve: .Secp256k1 }) { fail bad_key("this verification method type is for secp256k1") }
+    // Credo writes the point in compressed form.
+    let point = key.compressed_point() ?? fail bad_key("the key has no point")
+    base58_method(id, SECP256K1_2019, controller, point)
+}
+
+/// The types of verification method that can hold this kind of key, as Credo's
+/// `getSupportedVerificationMethodTypesForPublicJwk`.
+pub fn verification_method_types_for(key: clot.Platelet) -> Vec<str> {
+    match key.kind() {
+        .Ed25519 => [ED25519_2018, ED25519_2020, JSON_WEB_KEY_2020, MULTIKEY]
+        .X25519 => [X25519_2019, JSON_WEB_KEY_2020, MULTIKEY]
+        .Ec { curve } => if curve is .Secp256k1 { [SECP256K1_2019, JSON_WEB_KEY_2020, MULTIKEY] } else { [JSON_WEB_KEY_2020] }
+        _ => []
+    }
+}
+
+/// The method that Credo makes for a key, with `did#fingerprint` as its id.
+pub fn verification_method_for(key: clot.Platelet, did: str) -> VerificationMethod fails { Fault } {
+    let id = "$did#${key.to_multikey()}"
+    match key.kind() {
+        .Ed25519 => VerificationMethod.ed25519_2018(id, did, key)?
+        .X25519 => VerificationMethod.x25519_2019(id, did, key)?
+        .Ec { .. } => VerificationMethod.json_web_key_2020(id, did, key)?
+        _ => fail Fault.Unsupported { why: "a verification method for this kind of key" }
+    }
+}
+
+priv fn add_signing_references(mut document: DidDocument, id: str) {
+    document.add_reference(.Authentication, id)
+    document.add_reference(.AssertionMethod, id)
+    document.add_reference(.CapabilityDelegation, id)
+    document.add_reference(.CapabilityInvocation, id)
+}
+
+priv fn jws_document(did: str, method: VerificationMethod, can_sign: bool, can_agree: bool) -> DidDocument {
+    let document = DidDocument.new(did)
+    document.add_context(JWS_2020_CONTEXT)
+    document.add_verification_method(method)
+    if can_sign {
+        document.add_reference(.Authentication, method.id)
+        document.add_reference(.AssertionMethod, method.id)
+        document.add_reference(.CapabilityDelegation, method.id)
+        document.add_reference(.CapabilityInvocation, method.id)
+    }
+    if can_agree { document.add_reference(.KeyAgreement, method.id) }
+    document
+}
+
+priv fn ed25519_document(did: str, key: clot.Platelet) -> DidDocument fails { Fault } {
+    let id = "$did#${key.to_multikey()}"
+    let method = VerificationMethod.ed25519_2018(id, did, key)?
+    let agreement = key.to_x25519() catch { _ => fail bad_key("this Ed25519 key has no X25519 form") }
+    let document = DidDocument.new(did)
+    document.add_context(ED25519_2018_CONTEXT)
+    document.add_context(X25519_2019_CONTEXT)
+    document.add_verification_method(method)
+    add_signing_references(mut document, id)
+    document.add_embedded(.KeyAgreement, VerificationMethod.x25519_2019("$did#${agreement.to_multikey()}", did, agreement)?)
+    document
+}
+
+/// The document that a key alone stands for, as Credo's `getDidDocumentForPublicJwk`. Credo has none for
+/// RSA, Ed448 and ML-DSA keys: they get a `JsonWebKey2020` that may only sign.
+pub fn key_did_document(did: str, key: clot.Platelet) -> DidDocument fails { Fault } {
+    match key.kind() {
+        .Ed25519 => ed25519_document(did, key)?
+        .X25519 => {
+            let document = DidDocument.new(did)
+            document.add_context(X25519_2019_CONTEXT)
+            document.add_embedded(.KeyAgreement, VerificationMethod.x25519_2019("$did#${key.to_multikey()}", did, key)?)
+            document
+        }
+        .Ec { .. } => jws_document(did, VerificationMethod.json_web_key_2020("$did#${key.to_multikey()}", did, key)?, true, true)
+        .Rsa { .. } | .Ed448 | .MlDsa { .. } => jws_document(did, VerificationMethod.json_web_key_2020("$did#${key.to_multikey()}", did, key)?, true, false)
+    }
+}
+
+// did:key
+
+/// The `did:key` of a public key.
+pub fn did_key_of(key: clot.Platelet) -> str { "did:key:${key.to_multikey()}" }
+
+/// The key of a `did:key`.
+pub fn did_key_public(did: str) -> clot.Platelet fails { Fault } {
+    let .Some(parsed) = parse_did(did) else { fail Fault.Invalid { why: "Error parsing did '$did'" } }
+    if parsed.method != "key" { fail Fault.Invalid { why: "this is no did:key" } }
+    clot.Platelet.from_multikey(parsed.id) catch { e => fail Fault.Invalid { why: "this is no key: $e" } }
+}
+
+pub fn did_key_document(did: str) -> DidDocument fails { Fault } {
+    let key = did_key_public(did)?
+    key_did_document(did_key_of(key), key)?
+}
+
+/// The base58 form of the Ed25519 key in a `did:key`, or `key` itself if it is no `did:key`.
+pub fn did_key_to_verkey(key: str) -> str fails { Fault } {
+    if !key.starts_with("did:key:") { return key.clone() }
+    plasma.base58(raw_key(did_key_public(key)?, .Ed25519)?)
+}
+
+/// The `did:key` of an Ed25519 key in base58, or `verkey` itself if it is a `did:key`.
+pub fn verkey_to_did_key(verkey: str) -> str fails { Fault } {
+    if verkey.starts_with("did:key:") { return verkey.clone() }
+    did_key_of(verkey_public(verkey)?)
+}
+
+/// An Ed25519 key in base58.
+pub fn verkey_public(verkey: str) -> clot.Platelet fails { Fault } {
+    let bytes = plasma.base58_decode(verkey) catch { std.Malformed { .. } => fail bad_key("this is no base58") }
+    clot.Platelet.ed25519(bytes) catch { _ => fail bad_key("this is no Ed25519 key") }
+}
+
+// did:jwk
+
+/// The members of a JWK that only the owner of the key may know.
+priv const PRIVATE_MEMBERS: [str; 9] = ["d", "p", "q", "dp", "dq", "qi", "oth", "k", "priv"]
+
+/// The `did:jwk` of a public key.
+pub fn did_jwk_of(key: clot.Platelet) -> str { "did:jwk:${std.enc.base64_str(clot.Jwk { key: key.clone() }.to_json(), .UrlNoPad)}" }
+
+/// The `use` of the JWK decides, if there is one.
+priv fn can_agree(key: clot.Platelet, usage: Option<str>) -> bool {
+    if usage == .Some("sig") { return false }
+    usage == .Some("enc") || key.kind() is .X25519 | .Ec { .. }
+}
+
+priv fn can_sign(key: clot.Platelet, usage: Option<str>) -> bool {
+    if usage == .Some("enc") { return false }
+    usage == .Some("sig") || !(key.kind() is .X25519)
+}
+
+/// The document of a `did:jwk`. A DID that holds a private key is refused, because everybody has that key.
+pub fn did_jwk_document(did: str) -> DidDocument fails { Fault } {
+    let .Some(parsed) = parse_did(did) else { fail Fault.Invalid { why: "Error parsing did '$did'" } }
+    if parsed.method != "jwk" { fail Fault.Invalid { why: "this is no did:jwk" } }
+    let bytes = std.enc.base64_decode_vec(parsed.id, .UrlNoPad) catch { std.Malformed { .. } => fail bad_key("the JWK is not base64url") }
+    let jwk = read_json(bytes, DOCUMENT_LIMITS)?
+    for name in PRIVATE_MEMBERS { if jwk.get_view(name).is_some() { fail bad_key("JWK contains private key material") } }
+    let read = clot.Jwk.from_json(bytes) catch { e => fail Fault.Invalid { why: "this is no public key: $e" } }
+    let method = VerificationMethod { id: "${parsed.did}#0", kind: JSON_WEB_KEY_2020, controller: parsed.did.clone(), public_key_jwk: .Some(jwk) }
+    jws_document(parsed.did, method, can_sign(read.key, read.usage), can_agree(read.key, read.usage))
+}

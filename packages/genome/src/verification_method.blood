@@ -1,0 +1,93 @@
+/// Verification methods and the relationships that a document gives them.
+namespace genome
+
+/// One key of a document. Members that this type does not name stay in the document.
+@derive(std.Eq)
+pub struct VerificationMethod {
+    pub id: str,
+    /// The `type`, such as `Multikey`.
+    pub kind: str,
+    pub controller: str,
+    pub public_key_base58: Option<str> = .None,
+    pub public_key_base64: Option<str> = .None,
+    pub public_key_jwk: Option<std.json.Value> = .None,
+    pub public_key_hex: Option<str> = .None,
+    pub public_key_multibase: Option<str> = .None,
+    pub public_key_pem: Option<str> = .None,
+    pub blockchain_account_id: Option<str> = .None,
+    pub ethereum_address: Option<str> = .None,
+}
+
+/// An entry of a relationship: the id of a verification method, or a method of its own.
+@derive(std.Eq)
+pub enum VerificationRef {
+    Reference(str),
+    Embedded(VerificationMethod),
+}
+
+/// What a key may do. `VerificationMethod` is the list of all keys of the document.
+@derive(Copy, Eq, Show)
+pub enum Relationship {
+    Authentication,
+    KeyAgreement,
+    AssertionMethod,
+    CapabilityInvocation,
+    CapabilityDelegation,
+    VerificationMethod,
+}
+
+/// The name in a document.
+pub fn Relationship.member(r: Relationship) -> str {
+    match r {
+        .Authentication => "authentication"
+        .KeyAgreement => "keyAgreement"
+        .AssertionMethod => "assertionMethod"
+        .CapabilityInvocation => "capabilityInvocation"
+        .CapabilityDelegation => "capabilityDelegation"
+        .VerificationMethod => "verificationMethod"
+    }
+}
+
+/// All of them, in the order in which Credo searches them.
+pub fn Relationship.all() -> Vec<Relationship> {
+    [.Authentication, .KeyAgreement, .AssertionMethod, .CapabilityInvocation, .CapabilityDelegation, .VerificationMethod]
+}
+
+pub fn VerificationMethod.from_value(v: std.json.Value) -> VerificationMethod fails { Fault } {
+    if !v.is_object() { fail Fault.Invalid { why: "a verification method must be an object" } }
+    let jwk: Option<std.json.Value> = .None
+    if v.get_view("publicKeyJwk") is .Some(found) { if !found.is_null() { jwk = .Some(found.to_owned()) } }
+    VerificationMethod {
+        id: required_text(v, "id")?,
+        kind: required_text(v, "type")?,
+        controller: required_text(v, "controller")?,
+        public_key_base58: optional_text(v, "publicKeyBase58")?,
+        public_key_base64: optional_text(v, "publicKeyBase64")?,
+        public_key_jwk: move jwk,
+        public_key_hex: optional_text(v, "publicKeyHex")?,
+        public_key_multibase: optional_text(v, "publicKeyMultibase")?,
+        public_key_pem: optional_text(v, "publicKeyPem")?,
+        blockchain_account_id: optional_text(v, "blockchainAccountId")?,
+        ethereum_address: optional_text(v, "ethereumAddress")?,
+    }
+}
+
+priv fn push_optional(mut out: std.json.ObjectBuilder, key: str, value: Option<str>) {
+    if value is .Some(text) { out.push(key, text_value(text)) }
+}
+
+pub fn VerificationMethod.to_value(m: VerificationMethod) -> std.json.Value {
+    let out = std.json.object()
+    out.push("id", text_value(m.id))
+    out.push("type", text_value(m.kind))
+    out.push("controller", text_value(m.controller))
+    push_optional(mut out, "publicKeyBase58", m.public_key_base58)
+    push_optional(mut out, "publicKeyBase64", m.public_key_base64)
+    if m.public_key_jwk is .Some(jwk) { out.push("publicKeyJwk", jwk) }
+    push_optional(mut out, "publicKeyHex", m.public_key_hex)
+    push_optional(mut out, "publicKeyMultibase", m.public_key_multibase)
+    push_optional(mut out, "publicKeyPem", m.public_key_pem)
+    push_optional(mut out, "blockchainAccountId", m.blockchain_account_id)
+    push_optional(mut out, "ethereumAddress", m.ethereum_address)
+    out.finish()
+}

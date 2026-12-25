@@ -1,0 +1,378 @@
+/// `did:peer` with numalgo 0, 1, 2 and 4, as Credo's `methods/peer`. Numalgo 1 and the short form of
+/// numalgo 4 name a document that must have been stored before.
+namespace genome
+
+/// The longest `did:peer:4` document that is read. Its base58 form has to fit into a DID.
+priv const MAX_PEER4_DOCUMENT: u64 = plasma.MAX_BASE58
+
+priv const MULTICODEC_JSON: u64 = 0x0200
+/// The most keys and services of a `did:peer:2`. Each one is added to the document, which is copied.
+priv const MAX_PEER2_ENTRIES: u64 = 100
+
+priv fn is_base58_character(b: u8) -> bool {
+    (b >= '1' && b <= '9') || (b >= 'a' && b <= 'k') || (b >= 'm' && b <= 'z') ||
+        (b >= 'A' && b <= 'H') || (b >= 'J' && b <= 'N') || (b >= 'P' && b <= 'Z')
+}
+
+/// Whether the text is `z` and between `least` and `most` base58 characters.
+priv fn is_multibase(text: [u8], least: u64, most: u64) -> bool {
+    text.len > least && text.len - 1 <= most && text[0] == 'z' && text[1..text.len].all({ b => is_base58_character(b) })
+}
+
+priv fn is_service_character(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '=' || b == '-' || b == '_'
+}
+
+/// Keys first, then services. Credo's expression refuses `-` and `_` in a service, which base64url has,
+/// so this accepts them.
+priv fn is_numalgo2(rest: str) -> bool {
+    if !rest.starts_with(".") { return false }
+    let has_key = false
+    let has_service = false
+    let tail = rest[1..].clone()
+    for segment in tail.split(".") {
+        let bytes: [u8] = segment
+        if bytes.len == 0 { return false }
+        if bytes[0] == 'S' {
+            if !has_key || !bytes[1..bytes.len].all({ b => is_service_character(b) }) { return false }
+            has_service = true
+        } else {
+            let purpose = bytes[0]
+            if has_service || !(purpose == 'A' || purpose == 'E' || purpose == 'V' || purpose == 'I' || purpose == 'D') { return false }
+            if !is_multibase(bytes[1..bytes.len], 5, 200) { return false }
+            has_key = true
+        }
+    }
+    has_key
+}
+
+pub fn is_short_form_did_peer4(did: str) -> bool {
+    did.starts_with("did:peer:4") && is_multibase(did[10..], 46, 46)
+}
+
+pub fn is_long_form_did_peer4(did: str) -> bool {
+    if !did.starts_with("did:peer:4") || did.len() < 10 + 47 + 1 { return false }
+    let bytes: [u8] = did
+    bytes[57] == ':' && is_multibase(bytes[10..57], 46, 46) && is_multibase(bytes[58..bytes.len], 6, MAX_DID)
+}
+
+pub fn is_valid_peer_did(did: str) -> bool {
+    if did.len() < 10 || did.len() > MAX_DID || !did.starts_with("did:peer:") { return false }
+    let bytes: [u8] = did
+    match bytes[9] {
+        '0' | '1' => is_multibase(bytes[10..bytes.len], 5, 200)
+        '2' => is_numalgo2(did[10..])
+        '4' => is_short_form_did_peer4(did) || is_long_form_did_peer4(did)
+        _ => false
+    }
+}
+
+/// The number behind `did:peer:`.
+pub fn peer_num_algo(did: str) -> Option<u8> {
+    let bytes: [u8] = did
+    if bytes.len < 10 || !did.starts_with("did:peer:") { return .None }
+    match bytes[9] { '0' => .Some(0), '1' => .Some(1), '2' => .Some(2), '4' => .Some(4), _ => .None }
+}
+
+/// Other forms under which a record of this DID can be found.
+pub fn alternative_dids_for_peer_did(did: str) -> Vec<str> {
+    if !is_long_form_did_peer4(did) { return [] }
+    [did[0..57].clone()]
+}
+
+priv fn bad_peer(why: str) -> Fault { Fault.Invalid { why: why.clone() } }
+
+priv fn hash_text(bytes: [u8]) -> str { plasma.multibase(plasma.multihash(bytes, .Sha256)) }
+
+// Numalgo 0
+
+pub fn peer0_did(key: clot.Platelet) -> str { "did:peer:0${key.to_multikey()}" }
+
+pub fn peer0_document(did: str) -> DidDocument fails { Fault } {
+    if !is_valid_peer_did(did) || peer_num_algo(did) != .Some(0u8) { fail bad_peer("Invalid peer did '$did'") }
+    let key = clot.Platelet.from_multikey(did[10..]) catch { e => fail Fault.Invalid { why: "this is no key: $e" } }
+    key_did_document(did, key)?
+}
+
+// Numalgo 1
+
+/// The DID of a document: the hash of its JSON without the id. It takes JSON, as Credo's
+/// `didDocumentJsonToNumAlgo1Did` does, because the hash is over the text as it came.
+pub fn peer1_did(document: std.json.Value) -> str {
+    let json = document.clone()
+    remove_member(mut json, "id")
+    "did:peer:1${hash_text(json.encode())}"
+}
+
+
+// Numalgo 2
+
+priv fn expand(text: str) -> str {
+    match text { "t" => "type", "dm" => DIDCOMM_MESSAGING, "s" => "serviceEndpoint", "r" => "routingKeys", "a" => "accept", _ => text.clone() }
+}
+
+priv fn abbreviate(text: str) -> str {
+    match text { "type" => "t", "DIDCommMessaging" => "dm", "serviceEndpoint" => "s", "routingKeys" => "r", "accept" => "a", _ => text.clone() }
+}
+
+/// Writes out the abbreviations in all names and texts, as Credo does.
+priv fn expanded(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Str { value } => .Str { value: expand(value) }
+        .Object { keys, values } => {
+            let out = std.json.object()
+            for i in 0..std.num.min(keys.len(), values.len()) { out.push(expand(keys.get(i)), expanded(values.get(i))) }
+            out.finish()
+        }
+        .List { items } => {
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { out.push(expanded(items.get(i))) }
+            .List { items: out }
+        }
+        other => other.clone()
+    }
+}
+
+/// A service of the DID, with its id.
+priv fn peer2_service(did: str, encoded: std.json.Value, index: u64) -> std.json.Value fails { Fault } {
+    if !encoded.is_object() { fail bad_peer("a service must be an object") }
+    let service = expanded(encoded)
+    // A legacy DIDComm v2 service that was encoded with the long names.
+    if member_text(encoded, "t") == .Some("dm") {
+        if member_text(encoded, "serviceEndpoint").is_some() { put_member(mut service, "type", text_value(DIDCOMM_LEGACY)) }
+    }
+    let kind = member_text(service, "type") ?? fail bad_peer("a service needs a type")
+    put_member(mut service, "id", text_value("$did#${std.text.lower(kind)}-$index"))
+    service
+}
+
+pub fn peer2_document(did: str) -> DidDocument fails { Fault } {
+    if !is_valid_peer_did(did) || peer_num_algo(did) != .Some(2u8) { fail bad_peer("Invalid peer did '$did'") }
+    let document = DidDocument.new(did)
+    let service_index: u64 = 0
+    let key_index: u64 = 1
+    let tail = did[11..].clone()
+    let entries = tail.split(".")
+    if entries.len() > MAX_PEER2_ENTRIES { fail bad_peer("a did:peer:2 with too many keys and services") }
+    for entry in entries {
+        let content = entry[1..].clone()
+        let purpose: [u8] = entry
+        if purpose[0] == 'S' {
+            let end = content.len()
+            while end > 0 && content.byte(end - 1) == '=' { end -= 1 }
+            let text = content[0..end]
+            let bytes = std.enc.base64_decode_vec(text, .UrlNoPad) catch { std.Malformed { .. } => fail bad_peer("a service is not base64url") }
+            let json = read_json(bytes, DOCUMENT_LIMITS)?
+            let all: Vec<std.json.Value> = if json.is_array() { elements(json) } else { [json.clone()] }
+            if service_index + all.len() > MAX_PEER2_ENTRIES { fail bad_peer("a did:peer:2 with too many keys and services") }
+            for one in all {
+                let service = peer2_service(did, one, service_index)?
+                service_index += 1
+                append_member(mut document.json, "service", service, unranked)
+            }
+        } else {
+            let relationship: Relationship = match purpose[0] {
+                'A' => .AssertionMethod
+                'E' => .KeyAgreement
+                'V' => .Authentication
+                'I' => .CapabilityInvocation
+                'D' => .CapabilityDelegation
+                _ => fail bad_peer("Unsupported peer did purpose")
+            }
+            let key = clot.Platelet.from_multikey(content) catch { e => fail Fault.Invalid { why: "this is no key: $e" } }
+            let method = verification_method_for(key, did)?
+            method.id = "$did#key-$key_index"
+            key_index += 1
+            document.add_embedded(relationship, method)
+        }
+    }
+    // Every service is checked as when a document is read.
+    DidDocument.from_value(document.to_value())?
+}
+
+/// The number of the id `...#key-7`.
+priv fn key_number(id: str) -> u64 fails { Fault } {
+    let why = "Ids for keys within DID Document for did:peer:2 creation must follow the pattern `#key-n`"
+    let hash = id.find("#") catch { _ => fail bad_peer(why) }
+    let fragment = id[hash + 1..].clone()
+    if !fragment.starts_with("key-") { fail bad_peer(why) }
+    std.num.parse_u64(fragment[4..]) catch { _ => fail bad_peer(why) }
+}
+
+/// The members that Credo's service classes have, in the order in which they are written. The order
+/// is part of the DID, so it has to be the same.
+priv fn declared_members(class: ServiceClass) -> Vec<str> {
+    match class {
+        .DidCommV1 | .IndyAgent => ["serviceEndpoint", "type", "priority"]
+        .DidCommV2 | .LegacyDidCommV2 => ["serviceEndpoint", "type"]
+        .Other => []
+    }
+}
+
+priv fn abbreviated_service(service: std.json.Value) -> std.json.Value fails { Fault } {
+    let declared = declared_members(Service.from_value(service)?.class())
+    let names: Vec<str> = declared.clone()
+    for name in member_names(service) { if name != "id" && !declared.contains(name) { names.push(name.clone()) } }
+    let out = std.json.object()
+    for name in names {
+        // Credo abbreviates the values of the service itself only, not what is inside of them.
+        if service.get_view(name) is .Some(found) {
+            let value = found.to_owned()
+            let written = if value.as_str() is .Some(text) { text_value(abbreviate(text)) } else { value }
+            out.push(abbreviate(name), written)
+        } else if name == "priority" {
+            out.push(abbreviate(name), std.json.Value.from_i64(0))
+        }
+    }
+    out.finish()
+}
+
+pub fn peer2_did(document: DidDocument) -> str fails { Fault } {
+    let order: [(str, Relationship); 5] = [("A", .AssertionMethod), ("E", .KeyAgreement), ("V", .Authentication), ("I", .CapabilityInvocation), ("D", .CapabilityDelegation)]
+    let keys: Vec<(u64, str)> = []
+    for i in 0..5u64 {
+        for method in document.methods_by_purpose([order[i].1])? {
+            keys.push((key_number(method.id)?, ".${order[i].0}${public_key_of(method)?.to_multikey()}"))
+        }
+    }
+    keys.sort_by({ a, b => a.0.cmp(b.0) })
+    let did = "did:peer:2"
+    for key in keys { did.push(key.1) }
+    let json = document.to_value()
+    if json.get_view("service") is .Some(services) {
+        for service in elements(services) {
+            did.push(".S")
+            did.push(std.enc.base64_str(abbreviated_service(service)?.encode(), .UrlNoPad))
+        }
+    }
+    did
+}
+
+// Numalgo 4
+
+/// The short and the long form of the DID of an input document.
+pub fn encode_peer4(input: std.json.Value) -> (str, str) fails { Fault } {
+    let bytes: Vec<u8> = []
+    plasma.push_varint(mut bytes, MULTICODEC_JSON)
+    bytes.push_bytes(input.encode())
+    if bytes.len() > MAX_PEER4_DOCUMENT * 7 / 10 { fail bad_peer("the document is too large for a did:peer:4") }
+    let encoded = plasma.multibase(bytes)
+    let short = "did:peer:4${hash_text(encoded)}"
+    let long = "$short:$encoded"
+    (short, long)
+}
+
+/// Removes the controller that is the document itself.
+priv fn without_own_controller(document: std.json.Value, id: str) -> std.json.Value {
+    let out = document.clone()
+    for name in ["verificationMethod", "authentication", "assertionMethod", "keyAgreement", "capabilityDelegation", "capabilityInvocation"] {
+        let .Some(found) = document.get_view(name) else { continue }
+        if !found.is_array() { continue }
+        let all = elements(found)
+        for i in 0..all.len() {
+            let controller = member_text(all[i], "controller")
+            if controller == .Some("#id") || controller == .Some(id.clone()) { remove_member(mut all[i], "controller") }
+        }
+        put_member(mut out, name, list_value(move all))
+    }
+    out
+}
+
+/// The short and the long form of the DID of a document, as Credo's `didDocumentToNumAlgo4Did`.
+pub fn peer4_dids(document: DidDocument) -> (str, str) fails { Fault } {
+    let input = without_own_controller(document.to_value(), document.id())
+    remove_member(mut input, "id")
+    remove_member(mut input, "alsoKnownAs")
+    encode_peer4(input)?
+}
+
+/// Sets `controller` where a method has none.
+priv fn with_controller(v: std.json.Value, did: str) -> std.json.Value {
+    let out = v.clone()
+    if out.is_object() && member_text(out, "controller").is_none() { put_member(mut out, "controller", text_value(did)) }
+    out
+}
+
+/// The document of the long form. Its hash is checked.
+pub fn peer4_document(did: str) -> DidDocument fails { Fault } {
+    let .Some(parsed) = parse_did(did) else { fail bad_peer("Error parsing did '$did'") }
+    if !is_long_form_did_peer4(parsed.did) { fail bad_peer("Invalid long form algo 4 did:peer: ${parsed.did}") }
+    let encoded = parsed.did[58..].clone()
+    if parsed.did[10..57] != hash_text(encoded) { fail bad_peer("Hash is invalid for did: $did") }
+    let data = plasma.multibase_decode(encoded) catch { std.Malformed { .. } => fail bad_peer("the document of the DID is not base58") }
+    let at: u64 = 0
+    let codec = plasma.read_varint(data, mut at) catch { std.Malformed { .. } => fail bad_peer("Not a JSON multicodec data") }
+    if codec != MULTICODEC_JSON { fail bad_peer("Not a JSON multicodec data") }
+    let json = read_json(data[at..], DOCUMENT_LIMITS)?
+    if !json.is_object() { fail bad_peer("the document of the DID is not an object") }
+    put_member(mut json, "id", text_value(parsed.did))
+    put_member(mut json, "alsoKnownAs", texts_value([parsed.did[0..57].clone()]))
+    for name in ["verificationMethod", "authentication", "assertionMethod", "keyAgreement", "capabilityDelegation", "capabilityInvocation"] {
+        let .Some(found) = json.get_view(name) else { continue }
+        if found.is_array() {
+            let all: Vec<std.json.Value> = []
+            for one in elements(found) { all.push(with_controller(one, parsed.did)) }
+            put_member(mut json, name, list_value(move all))
+        } else if found.is_object() {
+            let changed = with_controller(found, parsed.did)
+            put_member(mut json, name, changed)
+        }
+    }
+    DidDocument.from_value(json)?
+}
+
+// A DID for DIDComm v1 services
+
+/// An Ed25519 key that messages can be sent to, and the key service's name for it.
+pub struct OwnKey {
+    pub key: clot.Platelet,
+    /// The text form of a `plasma.KeyRef`.
+    pub key_id: str,
+}
+
+/// Credo's `ResolvedDidCommService`.
+pub struct ResolvedDidCommService {
+    pub id: str,
+    pub service_endpoint: str,
+    pub recipient_keys: Vec<OwnKey>,
+    pub routing_keys: Vec<clot.Platelet> = [],
+}
+
+/// The document and the keys for a `did:peer` of these services, as Credo's
+/// `createPeerDidDocumentFromServices`. Keys are numbered `#key-n`, which numalgo 2 needs.
+pub fn create_peer_did_document_from_services(services: [ResolvedDidCommService]) -> (DidDocument, Vec<DidDocumentKey>) fails { Fault } {
+    let document = DidDocument.new("")
+    let keys: Vec<DidDocumentKey> = []
+    let added: Vec<(str, str)> = []
+    let key_index: u64 = 1
+    let index: u64 = 0
+    for service in services {
+        let recipients: Vec<str> = []
+        for recipient in service.recipient_keys {
+            let fingerprint = recipient.key.to_multikey()
+            let known: Option<str> = .None
+            for one in added { if one.0 == fingerprint { known = .Some(one.1.clone()) } }
+            if known is .Some(id) {
+                recipients.push(id.clone())
+                continue
+            }
+            let agreement = recipient.key.to_x25519() catch { _ => fail bad_peer("a recipient key must be an Ed25519 key") }
+            let signing_id = "#key-$key_index"
+            let agreement_id = "#key-${key_index + 1}"
+            key_index += 2
+            // Both use the key of the key service: DIDComm v1 turns the Ed25519 key into the X25519 key.
+            keys.push(DidDocumentKey { kms_key_id: recipient.key_id.clone(), relative_id: signing_id.clone() })
+            keys.push(DidDocumentKey { kms_key_id: recipient.key_id.clone(), relative_id: agreement_id.clone() })
+            document.add_embedded(.Authentication, VerificationMethod.ed25519_2018(signing_id, "#id", recipient.key)?)
+            document.add_embedded(.KeyAgreement, VerificationMethod.x25519_2019(agreement_id, "#id", agreement)?)
+            added.push((fingerprint, signing_id.clone()))
+            recipients.push(signing_id)
+        }
+        let routing: Option<Vec<str>> = if service.routing_keys.is_empty() { .None } else {
+            .Some(["${did_key_of(k)}#${k.to_multikey()}" for k in service.routing_keys])
+        }
+        document.add_service(Service.didcomm_v1(service.id, service.service_endpoint, move recipients, move routing, .None, index.to_f64()))
+        index += 1
+    }
+    (document, keys)
+}

@@ -1,0 +1,642 @@
+/// Creating, updating and deactivating DIDs, as Credo's `DidRegistrarService` and registrars. The methods
+/// are behind the service [[Registrars]], so that a layer can add one, as with [[Resolvers]].
+///
+/// The functions never fail for a request that can't be done: the state of the result says why, with
+/// Credo's texts.
+namespace genome
+
+/// A key to make, which Credo calls `createKey`.
+@derive(Copy)
+pub struct NewKey {
+    pub shape: spleen.KeyShape,
+    /// What the key is for. Without it, X25519 keys agree and the others sign. A DIDComm v1 key is
+    /// `SignAndAgree`.
+    pub purpose: Option<spleen.Purpose> = .None,
+}
+
+/// What `create` gets. Which fields count depends on the method, as with Credo's options.
+pub struct CreateOptions {
+    /// Exactly one of `method` and `did` is set.
+    pub method: Option<str> = .None,
+    pub did: Option<str> = .None,
+    pub did_document: Option<DidDocument> = .None,
+    /// `key`, `jwk` and `peer` numalgo 0: a new key, or the text of the `plasma.KeyRef` of an old one.
+    pub create_key: Option<NewKey> = .None,
+    pub key_id: Option<str> = .None,
+    /// `peer`: 0, 1, 2 or 4.
+    pub num_algo: Option<u8> = .None,
+    /// `peer` 1, 2 and 4: the keys of the document.
+    pub keys: Vec<DidDocumentKey> = [],
+    /// `webvh`: `host` or `host:port`, and the path where the DID is published.
+    pub domain: Option<str> = .None,
+    pub path: Option<str> = .None,
+    /// Options of methods that a layer adds.
+    pub options: std.json.Value = std.json.Value.Null,
+}
+
+pub struct UpdateOptions {
+    pub did: str,
+    /// The new document. Members that are left out of it stay as in the old one.
+    pub did_document: DidDocument,
+    /// Credo's `didDocumentOperation`, for methods that a layer adds. `webvh` takes the whole document.
+    pub did_document_operation: Option<str> = .None,
+    pub options: std.json.Value = std.json.Value.Null,
+}
+
+pub struct DeactivateOptions {
+    pub did: str,
+    pub options: std.json.Value = std.json.Value.Null,
+}
+
+@derive(Copy, Eq, Show)
+pub enum OperationState { Finished, Failed, Wait, Action }
+
+pub fn OperationState.text(s: OperationState) -> str {
+    match s { .Finished => "finished", .Failed => "failed", .Wait => "wait", .Action => "action" }
+}
+
+/// `didState`.
+pub struct DidState {
+    pub state: OperationState,
+    pub did: Option<str> = .None,
+    pub did_document: Option<DidDocument> = .None,
+    pub reason: Option<str> = .None,
+    pub action: Option<str> = .None,
+}
+
+pub struct OperationResult {
+    pub did_state: DidState,
+    pub did_registration_metadata: std.json.Value,
+    pub did_document_metadata: std.json.Value,
+    pub job_id: Option<str> = .None,
+}
+
+/// The layer needs the database, so a server provides it in each worker.
+pub service Registrars {
+    fn handles(method: str) -> bool
+    fn methods() -> Vec<str>
+    fn create(tenant: plasma.Tenant, method: str, options: CreateOptions) -> OperationResult
+    fn update(tenant: plasma.Tenant, method: str, options: UpdateOptions) -> OperationResult
+    fn deactivate(tenant: plasma.Tenant, method: str, options: DeactivateOptions) -> OperationResult
+}
+
+priv const REGISTRAR_METHODS: [str; 4] = ["key", "peer", "jwk", "webvh"]
+
+/// Credo's registrars for `key`, `peer` and `jwk`, and the one of its `webvh` module.
+pub layer Registrars.Builtin(): Registrars needs { spleen.Keys, sql.Db, std.sys.Clock, std.sys.Random } {
+    fn handles(method: str) -> bool { REGISTRAR_METHODS.to_vec().contains(method) }
+    fn methods() -> Vec<str> { REGISTRAR_METHODS.to_vec() }
+    fn create(tenant: plasma.Tenant, method: str, options: CreateOptions) -> OperationResult { create_builtin(tenant, method, options) }
+    fn update(tenant: plasma.Tenant, method: str, options: UpdateOptions) -> OperationResult { update_builtin(tenant, method, options) }
+    fn deactivate(tenant: plasma.Tenant, method: str, options: DeactivateOptions) -> OperationResult { deactivate_builtin(tenant, method, options) }
+}
+
+/// A result that is finished.
+pub fn OperationResult.finished(did: str, move document: DidDocument) -> OperationResult {
+    OperationResult {
+        did_state: DidState { state: .Finished, did: .Some(did.clone()), did_document: .Some(document) },
+        did_registration_metadata: empty_object(),
+        did_document_metadata: empty_object(),
+    }
+}
+
+/// A result that failed, with the DID if it is known.
+pub fn OperationResult.failed(did: Option<str>, reason: str) -> OperationResult {
+    OperationResult {
+        did_state: DidState { state: .Failed, did: did.clone(), reason: .Some(reason.clone()) },
+        did_registration_metadata: empty_object(),
+        did_document_metadata: empty_object(),
+    }
+}
+
+/// The result with Credo's names, as JSON.
+pub fn OperationResult.to_value(r: OperationResult) -> std.json.Value {
+    let state = std.json.object()
+    state.push("state", text_value(r.did_state.state.text()))
+    if r.did_state.did is .Some(did) { state.push("did", text_value(did)) }
+    if r.did_state.did_document is .Some(document) { state.push("didDocument", document.to_value()) }
+    if r.did_state.reason is .Some(reason) { state.push("reason", text_value(reason)) }
+    if r.did_state.action is .Some(action) { state.push("action", text_value(action)) }
+    let out = std.json.object()
+    if r.job_id is .Some(job) { out.push("jobId", text_value(job)) }
+    out.push("didState", state.finish())
+    out.push("didRegistrationMetadata", r.did_registration_metadata)
+    out.push("didDocumentMetadata", r.did_document_metadata)
+    out.finish()
+}
+
+priv fn method_of_did(did: str) -> Option<str> {
+    if parse_did(did) is .Some(parsed) { .Some(parsed.method.clone()) } else { .None }
+}
+
+/// Creates a DID and its record.
+pub fn create(tenant: plasma.Tenant, options: CreateOptions) -> OperationResult needs { Registrars } {
+    if (options.did.is_none() && options.method.is_none()) || (options.did.is_some() && options.method.is_some()) {
+        return OperationResult.failed(options.did, "Either did OR method must be specified")
+    }
+    let method: Option<str> = options.method.clone()
+    if options.did is .Some(did) { method = method_of_did(did) }
+    let .Some(name) = method else {
+        return OperationResult.failed(options.did, "Could not extract method from did ${options.did ?? ""}")
+    }
+    if !Registrars.handles(name) { return OperationResult.failed(options.did, "Unsupported did method: '$name'") }
+    Registrars.create(tenant, name, options)
+}
+
+/// Updates a DID that we created. The cached document is forgotten.
+pub fn update(tenant: plasma.Tenant, options: UpdateOptions) -> OperationResult
+    needs { Registrars, Resolvers, sql.Db } fails { sql.Error }
+{
+    let .Some(method) = method_of_did(options.did) else {
+        return OperationResult.failed(.Some(options.did.clone()), "Could not extract method from did ${options.did}")
+    }
+    if !Registrars.handles(method) { return OperationResult.failed(.Some(options.did.clone()), "Unsupported did method: '$method'") }
+    invalidate_cache(tenant, options.did)?
+    let result = Registrars.update(tenant, method, options)
+    // Again, in case somebody resolved the old state in between.
+    invalidate_cache(tenant, options.did)?
+    result
+}
+
+pub fn deactivate(tenant: plasma.Tenant, options: DeactivateOptions) -> OperationResult
+    needs { Registrars, Resolvers, sql.Db } fails { sql.Error }
+{
+    let .Some(method) = method_of_did(options.did) else {
+        return OperationResult.failed(.Some(options.did.clone()), "Could not extract method from did ${options.did}")
+    }
+    if !Registrars.handles(method) { return OperationResult.failed(.Some(options.did.clone()), "Unsupported did method: '$method'") }
+    invalidate_cache(tenant, options.did)?
+    let result = Registrars.deactivate(tenant, method, options)
+    invalidate_cache(tenant, options.did)?
+    result
+}
+
+/// Why an operation stopped.
+priv struct Stop { reason: str }
+
+priv fn stop(reason: str) -> Stop { Stop { reason: reason.clone() } }
+
+priv fn unknown(why: str) -> Stop { Stop { reason: "unknownError: $why" } }
+
+priv fn key_problem(e: spleen.Fault) -> Stop { Stop { reason: "unknownError: the key service: $e" } }
+
+priv fn storage_problem(e: sql.Error) -> Stop { Stop { reason: "unknownError: storage: $e" } }
+
+// Keys
+
+priv struct Held { id: str, public: clot.Platelet }
+
+/// The key that the options name, or a new one.
+priv fn obtain_key(tenant: plasma.Tenant, options: CreateOptions, method: str) -> Held needs { spleen.Keys } fails { Stop } {
+    try {
+        if options.create_key is .Some(wanted) {
+            let purpose: spleen.Purpose = wanted.purpose ?? if wanted.shape is .X25519 { .Agree } else { .Sign }
+            let (key, public) = spleen.Keys.create(tenant, .None, wanted.shape, purpose)?
+            let .Some(found) = public else { fail stop("unknownError: a shared key has no public key") }
+            return Held { id: key.text(), public: found.clone() }
+        }
+        let .Some(key_id) = options.key_id else {
+            if method == "jwk" { fail stop("Missing keyId or createKey") }
+            fail unknown("Missing keyId or createKey")
+        }
+        let missing = "notFound: key with key id '$key_id' not found"
+        let key = plasma.KeyRef.parse(key_id) ?? fail stop(missing)
+        let public = try spleen.Keys.public(tenant, key)
+        match public {
+            .Ok(found) => {
+                let .Some(one) = found else { fail stop("notFound: key with key id '$key_id' uses unsupported kty 'oct' for did:$method") }
+                Held { id: key_id.clone(), public: one.clone() }
+            }
+            .Err(e) => if e is .NotFound { fail stop(missing) } else { fail key_problem(e) }
+        }
+    } catch {
+        Stop { reason } => fail Stop { reason }
+        e => fail key_problem(e)
+    }
+}
+
+// Creating
+
+priv fn create_builtin(tenant: plasma.Tenant, method: str, options: CreateOptions) -> OperationResult
+    needs { spleen.Keys, sql.Db, std.sys.Clock, std.sys.Random }
+{
+    try {
+        if method == "key" || method == "jwk" { create_from_key(tenant, method, options)? }
+        else if method == "peer" { create_peer(tenant, options)? }
+        else if method == "webvh" { create_webvh(tenant, options)? }
+        else { OperationResult.failed(options.did, "Unsupported did method: '$method'") }
+    } catch {
+        Stop { reason } => OperationResult.failed(options.did, reason)
+    }
+}
+
+/// Saves a record of ours, and turns failures into the reason of a result.
+priv fn save_created(tenant: plasma.Tenant, move record: DidRecord) needs { sql.Db } fails { Stop } {
+    try { let _ = save_did_record(tenant, move record)? } catch {
+        Fault.Invalid { why } => fail unknown(why)
+        Fault.NotFound { why } => fail unknown(why)
+        Fault.Unsupported { why } => fail unknown(why)
+        e => fail storage_problem(e)
+    }
+}
+
+priv fn new_record(did: str) -> DidRecord needs { std.sys.Random } fails { Stop } {
+    DidRecord.new(did, .Created) catch { e => fail unknown(e.why()) }
+}
+
+priv fn create_from_key(tenant: plasma.Tenant, method: str, options: CreateOptions) -> OperationResult
+    needs { spleen.Keys, sql.Db, std.sys.Random } fails { Stop }
+{
+    let held = obtain_key(tenant, options, method)?
+    let is_jwk = method == "jwk"
+    let did = if is_jwk { did_jwk_of(held.public) } else { did_key_of(held.public) }
+    let document = try { if is_jwk { did_jwk_document(did)? } else { did_key_document(did)? } } catch { e => fail unknown(e.why()) }
+    let record = new_record(did)?
+    let relative = if is_jwk { "#0" } else { "#${held.public.to_multikey()}" }
+    record.keys.push(DidDocumentKey { kms_key_id: held.id.clone(), relative_id: relative })
+    save_created(tenant, move record)?
+    OperationResult.finished(did, move document)
+}
+
+priv fn create_peer(tenant: plasma.Tenant, options: CreateOptions) -> OperationResult
+    needs { spleen.Keys, sql.Db, std.sys.Random } fails { Stop }
+{
+    let number = options.num_algo ?? 255
+    if number == 0 {
+        let held = obtain_key(tenant, options, "key")?
+        let did = peer0_did(held.public)
+        let document = peer0_document(did) catch { e => fail unknown(e.why()) }
+        let record = new_record(did)?
+        record.keys.push(DidDocumentKey { kms_key_id: held.id.clone(), relative_id: "#${held.public.to_multikey()}" })
+        save_created(tenant, move record)?
+        return OperationResult.finished(did, move document)
+    }
+    if number != 1 && number != 2 && number != 4 { fail stop("Missing or incorrect numAlgo provided") }
+    let .Some(input) = options.did_document else { fail unknown("a did:peer of this numAlgo needs a didDocument") }
+    let did = ""
+    let short: Vec<str> = []
+    let document = DidDocument.from_value(input.to_value()) catch { e => fail unknown(e.why()) }
+    try {
+        if number == 1 {
+            did = peer1_did(input.to_value())
+        } else if number == 2 {
+            did = peer2_did(input)?
+        } else {
+            let (one, long) = peer4_dids(input)?
+            did = long.clone()
+            short.push(one.clone())
+            document.set_also_known_as(short)
+        }
+    } catch { e => fail unknown(e.why()) }
+    document.set_id(did)
+    if options.keys.is_empty() {
+        fail stop("Missing required 'keys' linking did document verification method id to the kms key id. Provide at least one key in the create options")
+    }
+    let record = new_record(did)?
+    record.keys = options.keys.clone()
+    record.recipient_key_fingerprints = [k.to_multikey() for k in document.recipient_keys() catch { e => fail unknown(e.why()) }]
+    record.alternative_dids = short.clone()
+    if number == 1 { record.document = .Some(DidDocument.from_value(document.to_value()) catch { e => fail unknown(e.why()) }) }
+    save_created(tenant, move record)?
+    OperationResult.finished(did, move document)
+}
+
+// did:webvh
+
+priv fn refused(e: genome.webvh.Rejected) -> Stop { Stop { reason: e.why.clone() } }
+
+/// The DIDs of this tenant that are published at a domain, by Credo's `domain` tag.
+priv fn records_of_domain(tenant: plasma.Tenant, domain: str) -> Vec<marrow.record.Record<DidRecord>> needs { sql.Db } fails { sql.Error } {
+    let query = marrow.record.Query.All([marrow.record.Query.tag("role", "created"), marrow.record.Query.tag("method", "webvh"), marrow.record.Query.tag("domain", domain)])
+    find_did_records(tenant, query, marrow.record.Page {})?
+}
+
+priv fn webvh_document(domain: str, host: str, port: Option<u16>, path: [str], signer: genome.webvh.Signer) -> std.json.Value {
+    let component = if port is .Some(number) { "$host%3A$number" } else { host.clone() }
+    let template = "did:webvh:{SCID}:$component"
+    for part in path { template.push(":"); template.push(part) }
+    // `didwebvh-ts` names the key after the last 8 characters of its multikey.
+    let fragment = "#${signer.multikey[signer.multikey.len() - 8..]}"
+    let id = "$template$fragment"
+    let method = std.json.object()
+    method.push("id", text_value(id))
+    method.push("type", text_value(MULTIKEY))
+    method.push("controller", text_value(template))
+    method.push("publicKeyMultibase", text_value(signer.multikey))
+    let out = std.json.object()
+    out.push("@context", texts_value(genome.webvh.WEBVH_CONTEXTS))
+    out.push("id", text_value(template))
+    out.push("controller", text_value(template))
+    out.push("verificationMethod", list_value([method.finish()]))
+    out.push("authentication", texts_value([id]))
+    out.push("assertionMethod", texts_value([fragment]))
+    out.push("keyAgreement", texts_value([]))
+    out.push("capabilityDelegation", texts_value([]))
+    out.push("capabilityInvocation", texts_value([]))
+    out.finish()
+}
+
+priv fn create_webvh(tenant: plasma.Tenant, options: CreateOptions) -> OperationResult
+    needs { spleen.Keys, sql.Db, std.sys.Clock, std.sys.Random } fails { Stop }
+{
+    let .Some(domain) = options.domain else { fail stop("a did:webvh needs a domain") }
+    let parts: Vec<str> = []
+    if options.path is .Some(path) {
+        let trimmed = if path.starts_with("/") { path[1..].clone() } else { path.clone() }
+        if trimmed.ends_with("/") { trimmed = trimmed[0..trimmed.len() - 1].clone() }
+        parts = trimmed.split("/")
+    }
+    let domain_key = domain.clone()
+    for part in parts { domain_key.push(":"); domain_key.push(part) }
+    let exists = records_of_domain(tenant, domain_key) catch { e => fail storage_problem(e) }
+    if !exists.is_empty() { fail stop("A record with domain \"$domain\" already exists.") }
+    let (host, port) = genome.webvh.parse_domain(domain) catch { e => fail refused(e) }
+    let segments: Vec<str> = []
+    for part in parts { segments.push(genome.webvh.path_segment(part) catch { e => fail refused(e) }) }
+
+    let key = try {
+        let (made, _) = spleen.Keys.create(tenant, .None, .Ed25519, .Sign)?
+        made
+    } catch { e => fail key_problem(e) }
+    // A key that no DID uses is deleted.
+    errdefer discard_key(tenant, key)
+    publish_webvh(tenant, key, domain, domain_key, host, port, segments)?
+}
+
+priv fn discard_key(tenant: plasma.Tenant, key: plasma.KeyRef) needs { spleen.Keys } {
+    let _ = spleen.Keys.delete(tenant, key) ?? false
+}
+
+priv fn publish_webvh(tenant: plasma.Tenant, key: plasma.KeyRef, domain: str, domain_key: str, host: str, port: Option<u16>, path: [str])
+    -> OperationResult needs { spleen.Keys, sql.Db, std.sys.Clock, std.sys.Random } fails { Stop }
+{
+    let signer = genome.webvh.Signer.of(tenant, key) catch { e => fail key_problem(e) }
+    let state = webvh_document(domain, host, port, path, signer)
+    let entry = try {
+        genome.webvh.create_entry(tenant, signer, genome.webvh.Genesis { state, update_keys: [signer.multikey.clone()] }, plasma.now_ms())?
+    } catch {
+        genome.webvh.Rejected { why, .. } => fail stop(why)
+        e => fail key_problem(e)
+    }
+    let .Some(made) = entry.get_view("state") else { fail unknown("the entry has no state") }
+    let did = member_text(made.to_owned(), "id") ?? fail unknown("the entry has no id")
+    let entries: Vec<std.json.Value> = [entry.clone()]
+    let _ = checked_log(entries, .None, did)?
+    let document = DidDocument.from_value(made.to_owned()) catch { e => fail unknown(e.why()) }
+    let location = genome.webvh.location_of(did) catch { e => fail refused(e) }
+
+    let record = new_record(did)?
+    record.document = .Some(DidDocument.from_value(document.to_value()) catch { e => fail unknown(e.why()) })
+    let fragment = "#${signer.multikey[signer.multikey.len() - 8..]}"
+    record.keys.push(DidDocumentKey { kms_key_id: key.text(), relative_id: fragment })
+    record.set_metadata(WEBVH_LOG, list_value(move entries))
+    let names = std.json.object()
+    names.push(signer.multikey, text_value(key.text()))
+    record.set_metadata(WEBVH_UPDATE_KEYS, names.finish())
+    record.set_tag("domain", domain_key)
+    let stored = try { store_hosted(tenant, location.key(), record)? } catch {
+        std.os.Errno { .. } => fail unknown("the system gave no random bytes")
+        Fault.Invalid { why } => fail unknown(why)
+        Fault.NotFound { why } => fail unknown(why)
+        Fault.Unsupported { why } => fail unknown(why)
+        e => fail storage_problem(e)
+    }
+    if !stored { fail stop("A record with domain \"$domain\" already exists.") }
+    OperationResult.finished(did, move document)
+}
+
+/// Reads a log as a resolver does, so that nothing is stored or published that a resolver would refuse.
+priv fn checked_log(entries: [std.json.Value], witnesses: Option<str>, did: str) -> genome.webvh.Resolved needs { std.sys.Clock } fails { Stop } {
+    try {
+        let reading = genome.webvh.read_log(genome.webvh.log_text(entries), .Some(did.clone()), genome.webvh.Selector {}, plasma.now_ms())?
+        reading.conclude(witnesses)?
+    } catch { genome.webvh.Rejected { why, .. } => fail stop(why) }
+}
+
+/// A `did:webvh` of ours, with its checked log.
+priv struct Own {
+    record: marrow.record.Record<DidRecord>,
+    entries: Vec<std.json.Value>,
+    meta: genome.webvh.Meta,
+    state: std.json.Value,
+}
+
+priv fn load_own(tenant: plasma.Tenant, did: str) -> Own needs { sql.Db, std.sys.Clock } fails { Stop } {
+    let query = marrow.record.Query.All([marrow.record.Query.tag("role", "created"), marrow.record.Query.tag("method", "webvh"), marrow.record.Query.tag("did", did)])
+    let found = find_did_records(tenant, query, marrow.record.Page {}) catch { e => fail storage_problem(e) }
+    let record = found.pop() catch { std.NotFound { .. } => fail stop("DID not found") }
+    let entries: Vec<std.json.Value> = []
+    if record.body.metadata_value(WEBVH_LOG) is .Some(log) { entries = elements(log) }
+    if entries.is_empty() { fail stop("The log registry must be created before it can be edited.") }
+    let witnesses: Option<str> = .None
+    if record.body.metadata_value(WEBVH_WITNESS) is .Some(file) { witnesses = .Some(file.encode()) }
+    let resolved = checked_log(entries, witnesses, did)?
+    let .Some(state) = entries[entries.len() - 1].get_view("state") else { fail stop("The log registry must be created before it can be edited.") }
+    Own { record, meta: resolved.meta.clone(), state: state.to_owned(), entries }
+}
+
+/// The signer for the next entry: the first update key whose key in the key service is known.
+priv fn update_signer(tenant: plasma.Tenant, own: Own) -> genome.webvh.Signer needs { spleen.Keys } fails { Stop } {
+    let record = own.record.body
+    let names = record.metadata_value(WEBVH_UPDATE_KEYS)
+    for multikey in own.meta.update_keys {
+        let key_id: Option<str> = .None
+        if record.document is .Some(document) {
+            for method in document.verification_methods() {
+                if method.public_key_multibase == .Some(multikey.clone()) { key_id = kms_key_id_for(document.id(), method, record.keys) }
+            }
+        }
+        if key_id.is_none() { if names is .Some(all) { key_id = member_text(all, multikey) } }
+        let .Some(text) = key_id else { continue }
+        let .Some(key) = plasma.KeyRef.parse(text) else { continue }
+        let signer = genome.webvh.Signer.of(tenant, key) catch { e => fail key_problem(e) }
+        if signer.multikey == multikey { return signer }
+    }
+    fail stop("The key ID must be present before the log can be edited.")
+}
+
+/// What Credo's registrar can't do to a log, because it would need keys or proofs that it doesn't have.
+priv fn check_editable(meta: genome.webvh.Meta) fails { Stop } {
+    if meta.deactivated { fail stop("Cannot update deactivated DID") }
+    if meta.prerotation() { fail stop("updateKeys must be provided while pre-rotation is active") }
+    if meta.witness.is_active() { fail stop("the DID has witnesses, whose proofs this registrar can't collect") }
+}
+
+/// The ids of the entries of a relationship, or `None` if the document doesn't have it.
+priv fn reference_ids(document: std.json.Value, name: str) -> Option<Vec<str>> {
+    let .Some(found) = document.get_view(name) else { return .None }
+    let out: Vec<str> = []
+    for entry in elements(found.to_owned()) {
+        if entry.as_str() is .Some(id) { out.push(id) }
+        else if member_text(entry, "id") is .Some(id) { out.push(id) }
+    }
+    .Some(out)
+}
+
+/// The ids of the methods with this `purpose`. A method without one is for authentication, as in
+/// `didwebvh-ts`.
+priv fn ids_for(methods: [std.json.Value], purpose: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for method in methods {
+        if (member_text(method, "purpose") ?? "authentication") != purpose { continue }
+        if member_text(method, "id") is .Some(id) { out.push(id) }
+    }
+    out
+}
+
+/// The next document, as Credo and `didwebvh-ts` build it from the input and the last one. The one
+/// difference: the id stays the DID. `didwebvh-ts` makes another `controller` of the input the id too,
+/// which gives a document that does not resolve where the log is published.
+priv fn next_state(own: Own, input: std.json.Value, did: str) -> std.json.Value fails { Stop } {
+    let last = own.state
+    let methods = if input.get_view("verificationMethod") is .Some(found) { elements(found.to_owned()) }
+        else if last.get_view("verificationMethod") is .Some(found) { elements(found.to_owned()) }
+        else { [] }
+    let ids: Vec<str> = []
+    let has_multikey = false
+    for i in 0..methods.len() {
+        if member_text(methods[i], "publicKeyMultibase") is .Some(multikey) {
+            has_multikey = true
+            if member_text(methods[i], "id").is_none() {
+                let tail = if multikey.len() > 8 { multikey[multikey.len() - 8..].clone() } else { multikey.clone() }
+                put_member(mut methods[i], "id", text_value("$did#$tail"))
+            }
+        }
+        if member_text(methods[i], "controller").is_none() { put_member(mut methods[i], "controller", text_value(did)) }
+        if member_text(methods[i], "id") is .Some(id) { ids.push(id) }
+    }
+    if !has_multikey { fail stop("At least one verification method with publicKeyMultibase must be provided.") }
+
+    let state = last.clone()
+    if input.get_view("@context") is .Some(context) { put_member(mut state, "@context", context.to_owned()) }
+    put_member(mut state, "id", text_value(did))
+    let controller = text_value(did)
+    if input.get_view("controller") is .Some(found) {
+        let owned = found.to_owned()
+        if owned.is_str() { controller = owned }
+        else if !elements(owned).is_empty() { controller = elements(owned)[0].clone() }
+    }
+    put_member(mut state, "controller", controller)
+
+    // `assertionMethod` is kept, without the references to keys that the update removes.
+    let assertion = reference_ids(input, "assertionMethod")
+    if assertion.is_none() {
+        if reference_ids(last, "assertionMethod") is .Some(old) {
+            let kept: Vec<str> = []
+            for reference in old {
+                let wanted = relative_id(did, reference)
+                if ids.any({ id => relative_id(did, id) == wanted }) { kept.push(reference.clone()) }
+            }
+            assertion = .Some(kept)
+        }
+    }
+    put_member(mut state, "verificationMethod", list_value(methods.clone()))
+    put_member(mut state, "authentication", texts_value(reference_ids(input, "authentication") ?? ids_for(methods, "authentication")))
+    put_member(mut state, "assertionMethod", texts_value(assertion ?? ids_for(methods, "assertionMethod")))
+    put_member(mut state, "keyAgreement", texts_value(reference_ids(input, "keyAgreement") ?? ids_for(methods, "keyAgreement")))
+    // What the input says about these two is not read: `didwebvh-ts` takes them from the purposes.
+    put_member(mut state, "capabilityDelegation", texts_value(ids_for(methods, "capabilityDelegation")))
+    put_member(mut state, "capabilityInvocation", texts_value(ids_for(methods, "capabilityInvocation")))
+    if input.get_view("service") is .Some(services) { put_member(mut state, "service", services.to_owned()) }
+    if input.get_view("alsoKnownAs") is .Some(names) { put_member(mut state, "alsoKnownAs", names.to_owned()) }
+    state
+}
+
+/// Signs the next entry, checks the log with it, and stores it.
+priv fn append_entry(tenant: plasma.Tenant, own: Own, change: genome.webvh.Change, did: str) -> DidDocument
+    needs { spleen.Keys, sql.Db, std.sys.Clock } fails { Stop }
+{
+    let signer = update_signer(tenant, own)?
+    let is_deactivation = change.deactivated
+    let state = change.state.clone()
+    let entry = try {
+        genome.webvh.next_entry(tenant, signer, own.meta, change, own.entries.len() + 1, plasma.now_ms())?
+    } catch {
+        genome.webvh.Rejected { why, .. } => fail stop(why)
+        e => fail key_problem(e)
+    }
+    let entries = own.entries.clone()
+    entries.push(entry)
+    let witnesses: Option<str> = .None
+    if own.record.body.metadata_value(WEBVH_WITNESS) is .Some(file) { witnesses = .Some(file.encode()) }
+    let _ = checked_log(entries, witnesses, did)?
+    let document = DidDocument.from_value(state) catch { e => fail unknown(e.why()) }
+
+    let record = own.record.body.clone()
+    record.set_metadata(WEBVH_LOG, list_value(move entries))
+    record.document = .None
+    if !is_deactivation { record.document = .Some(DidDocument.from_value(document.to_value()) catch { e => fail unknown(e.why()) }) }
+    let changed = marrow.record.Record<DidRecord> {
+        id: own.record.id.clone(), body: record.clone(), version: own.record.version,
+        created_at: own.record.created_at, updated_at: own.record.updated_at,
+    }
+    try { update_did_record(tenant, mut changed)? } catch {
+        marrow.Conflict { .. } => fail stop("the DID was changed at the same time, try again")
+        Fault.Invalid { why } => fail unknown(why)
+        Fault.NotFound { why } => fail unknown(why)
+        Fault.Unsupported { why } => fail unknown(why)
+        e => fail storage_problem(e)
+    }
+    document
+}
+
+priv fn update_webvh(tenant: plasma.Tenant, options: UpdateOptions) -> OperationResult
+    needs { spleen.Keys, sql.Db, std.sys.Clock } fails { Stop }
+{
+    let own = load_own(tenant, options.did)?
+    check_editable(own.meta)?
+    let state = next_state(own, options.did_document.to_value(), options.did)?
+    // Credo signs as the first method with a multikey, so an update that puts another key first fails.
+    let signer = update_signer(tenant, own)?
+    let first: Option<str> = .None
+    if state.get_view("verificationMethod") is .Some(methods) {
+        for method in elements(methods.to_owned()) {
+            if member_text(method, "publicKeyMultibase") is .Some(multikey) {
+                first = .Some(multikey)
+                break
+            }
+        }
+    }
+    if first != .Some(signer.multikey.clone()) { fail stop("the first verification method with a publicKeyMultibase is not an update key") }
+    // The update keys are named again only if the last entry named them, as `didwebvh-ts` does.
+    let named: Option<Vec<str>> = .None
+    if own.entries[own.entries.len() - 1].get_view("parameters") is .Some(parameters) {
+        if parameters.to_owned().get_view("updateKeys").is_some() { named = .Some(own.meta.update_keys.clone()) }
+    }
+    let change = genome.webvh.Change {
+        state,
+        update_keys: named,
+        witness: .Some(genome.webvh.Witness.none()),
+        watchers: .Some(own.meta.watchers.clone()),
+    }
+    let document = append_entry(tenant, own, change, options.did)?
+    OperationResult.finished(options.did, move document)
+}
+
+/// Deactivates, as `didwebvh-ts` does, and takes all update keys away, as the specification advises.
+priv fn deactivate_webvh(tenant: plasma.Tenant, did: str) -> OperationResult
+    needs { spleen.Keys, sql.Db, std.sys.Clock } fails { Stop }
+{
+    let own = load_own(tenant, did)?
+    if own.meta.deactivated { fail stop("DID already deactivated") }
+    check_editable(own.meta)?
+    let change = genome.webvh.Change { state: own.state.clone(), update_keys: .Some([]), deactivated: true }
+    let document = append_entry(tenant, own, change, did)?
+    OperationResult.finished(did, move document)
+}
+
+priv fn update_builtin(tenant: plasma.Tenant, method: str, options: UpdateOptions) -> OperationResult
+    needs { spleen.Keys, sql.Db, std.sys.Clock }
+{
+    if method == "peer" { return OperationResult.failed(.Some(options.did.clone()), "notImplemented: updating did:peer not implemented yet") }
+    if method != "webvh" { return OperationResult.failed(.Some(options.did.clone()), "notSupported: cannot update did:$method did") }
+    try { update_webvh(tenant, options)? } catch { Stop { reason } => OperationResult.failed(.Some(options.did.clone()), reason) }
+}
+
+priv fn deactivate_builtin(tenant: plasma.Tenant, method: str, options: DeactivateOptions) -> OperationResult
+    needs { spleen.Keys, sql.Db, std.sys.Clock }
+{
+    if method == "peer" { return OperationResult.failed(.Some(options.did.clone()), "notImplemented: deactivating did:peer not implemented yet") }
+    if method != "webvh" { return OperationResult.failed(.Some(options.did.clone()), "notSupported: cannot deactivate did:$method did") }
+    try { deactivate_webvh(tenant, options.did)? } catch { Stop { reason } => OperationResult.failed(.Some(options.did.clone()), reason) }
+}

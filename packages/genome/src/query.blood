@@ -1,0 +1,212 @@
+/// Finding keys and services in a document, as Credo's `DidDocument` does. Ids are compared as a whole, as
+/// Credo 0.8 does and 0.7.5 does not.
+namespace genome
+
+priv fn unknown_key(key_id: str) -> Fault { Fault.NotFound { why: "Unable to locate verification method with id '$key_id'" } }
+
+/// The method with this id, in the list `verificationMethod` or inside of a relationship. Two different
+/// methods with this id are refused, because nobody can say which one counts.
+pub fn DidDocument.find_verification_method(d: DidDocument, key_id: str) -> Option<VerificationMethod> fails { Fault } {
+    let id = d.id()
+    let wanted = relative_id(id, key_id)
+    let found: Option<VerificationMethod> = .None
+    for relationship in Relationship.all() {
+        let .Some(list) = d.json.get_view(relationship.member()) else { continue }
+        let .List { items } = list else { continue }
+        for i in 0..items.len() {
+            let .Some(name) = member_text(items.get(i), "id") else { continue }
+            if relative_id(id, name) != wanted { continue }
+            let method = VerificationMethod.from_value(items.get(i))?
+            if found is .Some(first) {
+                if first != method { fail Fault.Invalid { why: "the DID document has different verification methods with the id '$key_id'" } }
+            } else {
+                found = .Some(method)
+            }
+        }
+    }
+    found
+}
+
+/// As [[DidDocument.find_verification_method]], but a missing method is a failure.
+pub fn DidDocument.dereference_verification_method(d: DidDocument, key_id: str) -> VerificationMethod fails { Fault } {
+    d.find_verification_method(key_id)? ?? fail unknown_key(key_id)
+}
+
+/// The method with this id, if one of the relationships has it. An empty list means all of them.
+pub fn DidDocument.dereference_key(d: DidDocument, key_id: str, allowed: [Relationship]) -> VerificationMethod fails { Fault } {
+    let id = d.id()
+    let wanted = relative_id(id, key_id)
+    let searched = if allowed.len == 0 { Relationship.all() } else { allowed.to_vec() }
+    for relationship in searched {
+        let .Some(list) = d.json.get_view(relationship.member()) else { continue }
+        let .List { items } = list else { continue }
+        for i in 0..items.len() {
+            let name = items.get(i).as_str() ?? member_text(items.get(i), "id") ?? continue
+            if relative_id(id, name) == wanted { return d.dereference_verification_method(key_id)? }
+        }
+    }
+    let names = std.text.join([r.member() for r in searched], ",")
+    fail Fault.NotFound { why: "Unable to locate verification method with id '$key_id' in purposes $names" }
+}
+
+fn DidDocument.relationship_or_methods(d: DidDocument, relationship: Relationship) -> Vec<VerificationRef> {
+    if relationship is .VerificationMethod {
+        [VerificationRef.Embedded(m.clone()) for m in d.verification_methods()]
+    } else {
+        d.relationship(relationship)
+    }
+}
+
+/// Whether the method has this key. A key that can't be read is another key.
+priv fn has_key(method: VerificationMethod, key: clot.Platelet) -> bool {
+    let read = try public_key_of(method)
+    if read is .Ok(found) { found.equals(key) } else { false }
+}
+
+/// The methods of the relationships, in the order of their entries.
+pub fn DidDocument.methods_by_purpose(d: DidDocument, allowed: [Relationship]) -> Vec<VerificationMethod> fails { Fault } {
+    let out: Vec<VerificationMethod> = []
+    for relationship in allowed {
+        for entry in d.relationship_or_methods(relationship) {
+            match entry {
+                .Reference(id) => out.push(d.dereference_verification_method(id)?)
+                .Embedded(method) => out.push(method.clone())
+            }
+        }
+    }
+    out
+}
+
+pub fn DidDocument.methods_by_type_and_purpose(d: DidDocument, types: [str], allowed: [Relationship]) -> Vec<VerificationMethod> fails { Fault } {
+    let out: Vec<VerificationMethod> = []
+    for method in d.methods_by_purpose(allowed)? {
+        if types.any({ t => t == method.kind }) { out.push(method.clone()) }
+    }
+    out
+}
+
+/// The first method of the relationships that has this public key. An empty list means all of them. Methods whose
+/// key can't be read, and references to methods that the document doesn't have, are passed over.
+pub fn DidDocument.find_method_by_public_key(d: DidDocument, key: clot.Platelet, allowed: [Relationship]) -> VerificationMethod fails { Fault } {
+    let searched = if allowed.len == 0 { Relationship.all() } else { allowed.to_vec() }
+    for relationship in searched {
+        for entry in d.relationship_or_methods(relationship) {
+            let method = match entry {
+                .Reference(id) => d.find_verification_method(id)? ?? continue
+                .Embedded(method) => method.clone()
+            }
+            if has_key(method, key) { return method }
+        }
+    }
+    let names = std.text.join([r.member() for r in searched], ",")
+    fail Fault.NotFound { why: "Unable to locate verification method with this public key in purposes $names" }
+}
+
+pub fn DidDocument.services_of_type(d: DidDocument, kind: str) -> Vec<Service> {
+    let out: Vec<Service> = []
+    for service in d.services() { if service.kind == kind { out.push(service.clone()) } }
+    out
+}
+
+pub fn DidDocument.services_of_class(d: DidDocument, class: ServiceClass) -> Vec<Service> {
+    let out: Vec<Service> = []
+    for service in d.services() { if service.class() == class { out.push(service.clone()) } }
+    out
+}
+
+/// The DIDComm v1 services, the lowest priority first.
+pub fn DidDocument.didcomm_services(d: DidDocument) -> Vec<Service> {
+    let out: Vec<Service> = []
+    for service in d.services() { if service.kind == INDY_AGENT || service.kind == DID_COMMUNICATION { out.push(service.clone()) } }
+    out.sort_by({ a, b => if a.priority < b.priority { .Less } else if a.priority > b.priority { .Greater } else { .Equal } })
+    out
+}
+
+/// A key that a DIDComm message can be encrypted to.
+pub struct RecipientKey {
+    pub method: VerificationMethod,
+    pub key: clot.Platelet,
+}
+
+priv fn has_method(all: [RecipientKey], id: str) -> bool {
+    for one in all { if one.method.id == id { return true } }
+    false
+}
+
+/// The method of an `IndyAgent` service, which names the key itself.
+priv fn method_with_key(d: DidDocument, key: clot.Platelet) -> VerificationMethod fails { Fault } {
+    let all = d.verification_methods()
+    for entry in d.relationship(.Authentication) {
+        match entry {
+            .Reference(id) => all.push(d.dereference_verification_method(id)?)
+            .Embedded(method) => all.push(method.clone())
+        }
+    }
+    for method in all { if has_key(method, key) { return method.clone() } }
+    fail Fault.NotFound { why: "Could not find verification method for IndyAgentService recipient key" }
+}
+
+priv fn raw_recipient_keys(d: DidDocument) -> Vec<RecipientKey> fails { Fault } {
+    let out: Vec<RecipientKey> = []
+    for service in d.didcomm_services() {
+        if service.kind == INDY_AGENT {
+            for verkey in service.recipient_keys {
+                let key = verkey_public(verkey)?
+                let method = method_with_key(d, key)?
+                if !has_method(out, method.id) { out.push(RecipientKey { method, key }) }
+            }
+        } else {
+            for reference in service.recipient_keys {
+                let method = d.dereference_key(reference, [.Authentication, .KeyAgreement])?
+                if has_method(out, method.id) { continue }
+                let key = public_key_of(method)?
+                if !(key.kind() is .Ed25519 | .X25519) {
+                    fail Fault.Invalid { why: "Expected either an Ed25519 or an X25519 key for a DidCommV1Service recipient key" }
+                }
+                out.push(RecipientKey { method, key })
+            }
+        }
+    }
+    out
+}
+
+/// The keys of the DIDComm v1 services with their methods. With `map_x25519_to_ed25519`, an X25519 key
+/// is replaced by the Ed25519 key that the document has for it.
+pub fn DidDocument.recipient_keys_with_methods(d: DidDocument, map_x25519_to_ed25519: bool) -> Vec<RecipientKey> fails { Fault } {
+    let found = raw_recipient_keys(d)?
+    if !map_x25519_to_ed25519 { return found }
+    let out: Vec<RecipientKey> = []
+    for one in found {
+        if one.key.kind() is .Ed25519 {
+            out.push(RecipientKey { method: one.method.clone(), key: one.key.clone() })
+            continue
+        }
+        let matched = d.find_matching_ed25519_key(one.key)
+            ?? fail Fault.NotFound { why: "Unable to find matching Ed25519 key for X25519 verification method with id ${one.method.id}" }
+        out.push(matched)
+    }
+    out
+}
+
+/// The recipient keys of the DIDComm v1 services, each one once, as Credo's `recipientKeys`.
+pub fn DidDocument.recipient_keys(d: DidDocument) -> Vec<clot.Platelet> fails { Fault } {
+    let out: Vec<clot.Platelet> = []
+    for one in d.recipient_keys_with_methods(false)? { if !out.any({ k => k.equals(one.key) }) { out.push(one.key.clone()) } }
+    out
+}
+
+/// The Ed25519 key of the document whose X25519 form is `x25519`, as Credo's `findMatchingEd25519Key`.
+pub fn DidDocument.find_matching_ed25519_key(d: DidDocument, x25519: clot.Platelet) -> Option<RecipientKey> {
+    let methods = d.verification_methods()
+    for relationship in [Relationship.Authentication, .KeyAgreement] {
+        for entry in d.relationship(relationship) { if entry is .Embedded(method) { methods.push(method.clone()) } }
+    }
+    for method in methods {
+        let read = try public_key_of(method)
+        let .Ok(key) = read else { continue }
+        if !(key.kind() is .Ed25519) { continue }
+        let turned = try key.to_x25519()
+        if turned is .Ok(found) { if found.equals(x25519) { return .Some(RecipientKey { method: method.clone(), key: key.clone() }) } }
+    }
+    .None
+}

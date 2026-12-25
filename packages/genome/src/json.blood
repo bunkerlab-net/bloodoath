@@ -1,0 +1,217 @@
+/// JSON from outside, read within limits, and small helpers for `std.json.Value`.
+namespace genome
+
+/// Bounds on a JSON text. They are checked before anything is built, so a text that is refused costs no
+/// more memory than its own length.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    pub bytes: u64,
+    /// An upper bound of the values: each `{`, `[` and `,` outside of a string counts one.
+    pub values: u64,
+    pub depth: u64,
+}
+
+/// A DID document, a JWK or a service.
+pub const DOCUMENT_LIMITS: Limits = Limits { bytes: 1_048_576, values: 20_000, depth: 32 }
+
+/// Refuses a text that is too long, too large or too deep, without building anything.
+pub fn check_limits(bytes: [u8], limits: Limits) fails { Fault } {
+    if bytes.len > limits.bytes { fail Fault.Invalid { why: "the JSON is too long" } }
+    let values: u64 = 1
+    let depth: u64 = 0
+    let is_text = false
+    let is_escape = false
+    for b in bytes {
+        if is_text {
+            if is_escape { is_escape = false } else if b == '\\' { is_escape = true } else if b == '"' { is_text = false }
+        } else if b == '"' {
+            is_text = true
+        } else if b == '{' || b == '[' {
+            depth += 1
+            values += 1
+            if depth > limits.depth { fail Fault.Invalid { why: "the JSON is nested too deeply" } }
+        } else if b == '}' || b == ']' {
+            if depth > 0 { depth -= 1 }
+        } else if b == ',' {
+            values += 1
+        }
+        if values > limits.values { fail Fault.Invalid { why: "the JSON has too many values" } }
+    }
+}
+
+/// Reads one JSON value within `limits`. An object with a name twice is refused, because two readers
+/// could take different values from it.
+pub fn read_json(bytes: [u8], limits: Limits) -> std.json.Value fails { Fault } {
+    check_limits(bytes, limits)?
+    let value = std.json.Value.parse_bytes(bytes) catch { _ => fail Fault.Invalid { why: "this is no JSON" } }
+    if has_duplicate_names(value) { fail Fault.Invalid { why: "an object has a name twice" } }
+    value
+}
+
+priv fn has_duplicate_names(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, values } => {
+            let names: Vec<str> = Vec.with_capacity(keys.len())
+            for i in 0..keys.len() { names.push(keys.get(i).clone()) }
+            names.sort()
+            for i in 1..names.len() { if names[i] == names[i - 1] { return true } }
+            for i in 0..values.len() { if has_duplicate_names(values.get(i)) { return true } }
+            false
+        }
+        .List { items } => {
+            for i in 0..items.len() { if has_duplicate_names(items.get(i)) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+// Building values.
+
+pub fn text_value(text: str) -> std.json.Value { .Str { value: text.clone() } }
+
+pub fn bool_value(value: bool) -> std.json.Value { .Bool { value } }
+
+pub fn texts_value(texts: [str]) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for text in texts { items.push(text_value(text)) }
+    .List { items: items }
+}
+
+pub fn list_value(move values: Vec<std.json.Value>) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for value in move values { items.push(value) }
+    .List { items: items }
+}
+
+pub fn empty_object() -> std.json.Value { .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() } }
+
+// Reading values.
+
+/// The text of a member.
+pub fn member_text(v: std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(found) { found.as_str() } else { .None }
+}
+
+/// The members of an object, in their order.
+pub fn member_names(v: std.json.Value) -> Vec<str> {
+    let names: Vec<str> = []
+    if v is .Object { keys, .. } { for i in 0..keys.len() { names.push(keys.get(i).clone()) } }
+    names
+}
+
+/// The elements of an array, or nothing for any other value.
+pub fn elements(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v is .List { items } { for i in 0..items.len() { out.push(items.get(i).clone()) } }
+    out
+}
+
+/// A member that is a text, when the member may be absent or `null`.
+fn optional_text(v: std.json.Value, key: str) -> Option<str> fails { Fault } {
+    let .Some(found) = v.get_view(key) else { return .None }
+    if found.is_null() { return .None }
+    .Some(found.as_str() ?? fail Fault.Invalid { why: "$key must be a string" })
+}
+
+fn required_text(v: std.json.Value, key: str) -> str fails { Fault } {
+    optional_text(v, key)? ?? fail Fault.Invalid { why: "$key must be a string" }
+}
+
+/// The texts of an array of texts.
+fn text_list(v: std.json.Value, what: str) -> Vec<str> fails { Fault } {
+    let .List { items } = v else { fail Fault.Invalid { why: "$what must be an array of strings" } }
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    for i in 0..items.len() { out.push(items.get(i).as_str() ?? fail Fault.Invalid { why: "$what must be an array of strings" }) }
+    out
+}
+
+fn optional_text_list(v: std.json.Value, key: str) -> Option<Vec<str>> fails { Fault } {
+    let .Some(found) = v.get_view(key) else { return .None }
+    if found.is_null() { return .None }
+    .Some(text_list(found, key)?)
+}
+
+/// A string, or an array of strings, as `@context` and `controller` may be.
+fn one_or_many(v: std.json.Value, what: str) -> Vec<str> fails { Fault } {
+    if v.as_str() is .Some(one) { return [one] }
+    text_list(v, what)?
+}
+
+// Changing objects. Each returns a new object, because a value can't be changed where it is.
+
+/// Sets a member. A new member goes before the first one that `rank` puts after it.
+pub fn set_member(mut object: std.json.Value, key: str, value: std.json.Value, rank: fn(str) -> u64) {
+    let out = std.json.object()
+    let is_placed = false
+    if object is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let name = keys.get(i).clone()
+            if name == key {
+                if !is_placed { out.push(key, value) }
+                is_placed = true
+                continue
+            }
+            if !is_placed && object.get_view(key).is_none() && rank(name) > rank(key) {
+                out.push(key, value)
+                is_placed = true
+            }
+            out.push(name, values.get(i).clone())
+        }
+    }
+    if !is_placed { out.push(key, value) }
+    object = out.finish()
+}
+
+/// Keeps the order in which the members were added.
+pub fn unranked(_name: str) -> u64 { 0 }
+
+pub fn put_member(mut object: std.json.Value, key: str, value: std.json.Value) { set_member(mut object, key, value, unranked) }
+
+pub fn remove_member(mut object: std.json.Value, key: str) {
+    let out = std.json.object()
+    if object is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) != key { out.push(keys.get(i).clone(), values.get(i).clone()) }
+        }
+    }
+    object = out.finish()
+}
+
+/// Appends to the array that a member holds, and makes the array if there is none.
+pub fn append_member(mut object: std.json.Value, key: str, value: std.json.Value, rank: fn(str) -> u64) {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    if object.get_view(key) is .Some(found) {
+        if found is .List { items: old } { for i in 0..old.len() { items.push(old.get(i).clone()) } }
+    }
+    items.push(value.clone())
+    set_member(mut object, key, .List { items: items }, rank)
+}
+
+/// Replaces `from` by `to` in every name and every string, as a replacement of text in the whole JSON
+/// would. The depth of the value is bounded by its reader.
+pub fn replace_text(v: std.json.Value, from: str, to: str) -> std.json.Value {
+    match v {
+        .Str { value } => .Str { value: value.replace(from, to) }
+        .Object { keys, values } => {
+            let names: buf<str> = std.buf.new<str>()
+            let members: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..std.num.min(keys.len(), values.len()) {
+                names.push(keys.get(i).replace(from, to))
+                members.push(replace_text(values.get(i), from, to))
+            }
+            .Object { keys: names, values: members }
+        }
+        .List { items } => {
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { out.push(replace_text(items.get(i), from, to)) }
+            .List { items: out }
+        }
+        other => other.clone()
+    }
+}
+
+/// The canonical text of a value (RFC 8785).
+pub fn canonical(v: std.json.Value) -> str fails { Fault } {
+    plasma.jcs_text(v.encode()) catch { std.Malformed { .. } => fail Fault.Invalid { why: "the JSON has no canonical form" } }
+}

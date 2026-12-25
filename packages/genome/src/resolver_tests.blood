@@ -1,0 +1,148 @@
+/// The resolver: its errors, its cache with Credo's options, `did:web` over `cannula`, and a method that an
+/// application adds with a layer. The cases are those of Credo's `dids-resolver.test.ts` and
+/// `DidsApi.test.ts`.
+namespace genome
+
+priv const WEB_DID: str = "did:web:example.com:users:alice"
+priv const WEB_URL: str = "https://example.com/users/alice/did.json"
+
+priv fn web_document(id: str) -> str { """
+    {"@context":["https://www.w3.org/ns/did/v1"],"id":"$id","publicKey":[{"id":"$id#k","type":"Multikey","controller":"$id","publicKeyMultibase":"z6MkmjY8GnV5i9YTDtPETC2uUAW6ejw3nk5mXF5yci5ab7th"}],"authentication":["$id#k"]}
+    """ }
+
+priv fn tenant(digit: str) -> plasma.Tenant { plasma.Tenant.parse("0000000000000000000000000000000$digit") ?? plasma.Tenant.root() }
+
+/// The replies are: the document, a 404, another document, no JSON, the document of another DID, no answer,
+/// the document and the document again.
+priv fn web_replies() -> Vec<cannula.Reply> {
+    [
+        answered(200, web_document(WEB_DID)), answered(404, ""), answered(200, web_document(WEB_DID)), answered(200, "<html>"),
+        answered(200, web_document("did:web:other.example")), .Fail(.Unreachable { host: "example.com", why: "down" }),
+        answered(200, web_document(WEB_DID)), answered(200, web_document(WEB_DID)),
+    ]
+}
+
+priv fn calls_made() -> u64 needs { cannula.Recorded } { cannula.Recorded.calls().len() }
+
+priv fn web_cases() needs { Resolvers, cannula.Recorded, sql.Db, std.sys.Clock } fails { sql.Error } {
+    let first = resolve(tenant("1"), WEB_DID, ResolveOptions {})?
+    assert first.metadata.error.is_none() && first.metadata.served_from_cache == .Some(false) && first.metadata.resolution_time.is_some()
+    assert first.metadata.content_type == .Some("application/did+ld+json")
+    let calls = cannula.Recorded.calls()
+    assert calls.len() == 1 && calls[0].url == WEB_URL && !calls[0].administrator
+    // The deprecated `publicKey` is read as `verificationMethod`.
+    let .Some(document) = first.did_document else { fail sql.Error.NotFound }
+    assert document.verification_methods().len() == 1
+
+    // The cache serves it, also to another tenant and for a DID URL, without a request.
+    let again = resolve(tenant("2"), "$WEB_DID#k", ResolveOptions {})?
+    assert again.metadata.served_from_cache == .Some(true) && again.did_document.is_some() && calls_made() == 1
+
+    let missing = resolve(tenant("1"), WEB_DID, ResolveOptions { use_cache: false })?
+    assert missing.metadata.error == .Some("notFound") && missing.did_document.is_none() && calls_made() == 2
+    assert (missing.metadata.message ?? "").contains("resolver_error: Unable to resolve did")
+    // A failure is not kept: the cached document of before is still there.
+    assert resolve(tenant("1"), WEB_DID, ResolveOptions {})?.did_document.is_some() && calls_made() == 2
+
+    // `persist_in_cache: false` reads and does not write. `invalidate_cache` forgets.
+    invalidate_cache(tenant("1"), WEB_DID)?
+    let passing = resolve(tenant("1"), WEB_DID, ResolveOptions { persist_in_cache: false })?
+    assert passing.did_document.is_some() && passing.metadata.served_from_cache == .Some(false) && calls_made() == 3
+    let not_json = resolve(tenant("1"), WEB_DID, ResolveOptions {})?
+    assert not_json.metadata.error == .Some("notFound") && calls_made() == 4
+    let impostor = resolve(tenant("1"), WEB_DID, ResolveOptions {})?
+    // As in Credo's resolver service, a document of another DID is not handed out.
+    assert impostor.metadata.error == .Some("invalidDidDocument") && impostor.did_document.is_none() && calls_made() == 5
+    let down = resolve(tenant("1"), WEB_DID, ResolveOptions {})?
+    assert down.metadata.error == .Some("notFound") && down.did_document.is_none() && calls_made() == 6
+
+    // A lifetime of nothing is over at once, so the next call asks again.
+    assert resolve(tenant("1"), WEB_DID, ResolveOptions { cache_duration_seconds: 0 })?.did_document.is_some()
+    let fresh = resolve(tenant("1"), WEB_DID, ResolveOptions {})?
+    assert fresh.metadata.served_from_cache == .Some(false) && calls_made() == 8
+
+    for (did, error) in [("not a DID", "invalidDid"), ("did:sov:abc", "unsupportedDidMethod"), ("did:key:abc", "notFound"), ("did:peer:5abc", "notFound"), ("did:web:example.com:%2E%2E:x", "notFound")] {
+        let refused = resolve(tenant("1"), did, ResolveOptions {})?
+        assert refused.metadata.error == .Some(error.clone()) && refused.did_document.is_none()
+    }
+    assert calls_made() == 8
+    // The methods without requests are not cached.
+    let key = "did:key:z6MkmjY8GnV5i9YTDtPETC2uUAW6ejw3nk5mXF5yci5ab7th"
+    for _ in 0..2u64 { assert resolve(tenant("1"), key, ResolveOptions {})?.metadata.served_from_cache == .Some(false) }
+
+    // Credo's shape.
+    let shape = resolve(tenant("1"), "did:sov:abc", ResolveOptions {})?.to_value()
+    assert shape.get_view("didResolutionMetadata").is_some() && shape.get_view("didDocument").is_some() && shape.get_view("didDocumentMetadata").is_some()
+}
+
+priv fn run_web() needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    provide { cannula.Cannula.Canned(web_replies()) } {
+        provide { Resolvers.Builtin(Config {}) } { web_cases()? }
+    }
+}
+
+test "did:web is fetched, cached as the options say, and refused when it is wrong" {
+    provide { std.sys.Host } {
+        let path = vial.sqlite([m.up.clone() for m in marrow.migrations()])?
+        provide { sql.sqlite.Open(path, trusted: true) } { run_web()? }
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } {
+                let _ = marrow.migrate()?
+                run_web()?
+            }
+        }
+    }
+}
+
+test "the URL of a did:web" {
+    provide { std.sys.Host } {
+        assert did_web_url("did:web:example.com")? == "https://example.com/.well-known/did.json"
+        assert did_web_url("did:web:example.com%3A8443")? == "https://example.com:8443/.well-known/did.json"
+        assert did_web_url(WEB_DID)? == WEB_URL
+        // Nothing decoded may change what the URL means.
+        for bad in ["did:web:a%2Fb", "did:web:a%3F", "did:web:user%40example.com", "did:web:example.com:%2E%2E", "did:web:a%23b", "did:web:a%20b", "did:web:%ff"] {
+            assert (try did_web_url(bad)) is .Err(.Invalid { .. })
+        }
+    }
+}
+
+/// An application's method, over the built-in ones, as the ledgers that Oath leaves out would be added.
+priv layer Resolvers.Example: Resolvers needs { Resolvers } {
+    fn describe(method: str) -> Option<Resolver> {
+        if method == "example" { return .Some(Resolver { allows_caching: true, allows_local_record: false, is_public: false }) }
+        Resolvers.describe(method)
+    }
+    fn methods() -> Vec<str> {
+        let all = Resolvers.methods()
+        all.push("example")
+        all
+    }
+    fn resolve(tenant: plasma.Tenant, did: Did, options: ResolveOptions) -> Resolution fails { sql.Error } {
+        if did.method != "example" { return Resolvers.resolve(tenant, did, options)? }
+        Resolution { did_document: .Some(DidDocument.new(did.did)), did_document_metadata: empty_object() }
+    }
+}
+
+priv fn wrapped() needs { Resolvers, sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+    assert Resolvers.methods().contains("example") && Resolvers.methods().contains("web")
+    assert resolve_did_document(tenant("1"), "did:example:1")?.id() == "did:example:1"
+    assert resolve_did_document(tenant("1"), "did:key:z6MkmjY8GnV5i9YTDtPETC2uUAW6ejw3nk5mXF5yci5ab7th")?.verification_methods().len() == 1
+    // A method that is not public is cached for its tenant only.
+    assert resolve(tenant("1"), "did:example:1", ResolveOptions {})?.metadata.served_from_cache == .Some(true)
+    assert resolve(tenant("2"), "did:example:1", ResolveOptions {})?.metadata.served_from_cache == .Some(false)
+    let none: Option<DidDocument> = try resolve_did_document(tenant("1"), "did:example")
+    assert none.is_none()
+}
+
+test "a layer adds a method" {
+    provide { std.sys.Host } {
+        let path = vial.sqlite([m.up.clone() for m in marrow.migrations()])?
+        provide { sql.sqlite.Open(path, trusted: true), cannula.Cannula.Canned([]) } {
+            provide { Resolvers.Builtin(Config {}) } {
+                provide { Resolvers.Example } { wrapped()? }
+            }
+        }
+    }
+}

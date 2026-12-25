@@ -1,0 +1,200 @@
+/// The rest of `did:webvh`: domains with ports, witnesses of a hosted DID, a log that was made elsewhere,
+/// and resources. The cases are those of Credo's `webvh/src/dids/__tests__`.
+namespace genome
+
+priv fn domains() needs { Registrars, sql.Db } fails { sql.Error, Fault } {
+    let tenant = plasma.Tenant.root()
+    let first = create(tenant, CreateOptions { method: .Some("webvh"), domain: .Some("id.test-suite.app:80"), path: .Some("credo/01") })
+    let did = first.did_state.did ?? ""
+    assert did.ends_with(":id.test-suite.app%3A80:credo:01")
+    let .Some(document) = first.did_state.did_document else { fail Fault.Invalid { why: reason_of(first) } }
+    assert document.context() == ["https://www.w3.org/ns/did/v1", "https://w3id.org/security/multikey/v1"]
+    assert document.id() == did && document.controller() == [did.clone()]
+    let method = document.verification_methods()[0].clone()
+    assert method.controller == did && document.relationship(.Authentication)[0] == VerificationRef.Reference(method.id.clone())
+    // The record names the key by the fragment that the document has.
+    let .Some(record) = find_created_did(tenant, did)? else { fail Fault.NotFound { why: "no record" } }
+    assert method.id.ends_with(record.body.keys[0].relative_id)
+
+    let second = create(tenant, CreateOptions { method: .Some("webvh"), domain: .Some("id.test-suite.app:88"), path: .Some("/credo/02/") })
+    assert (second.did_state.did ?? "").ends_with("%3A88:credo:02")
+    let third = create(tenant, CreateOptions { method: .Some("webvh"), domain: .Some("alice.example:8443") })
+    assert (third.did_state.did ?? "").contains("alice.example%3A8443")
+    assert find_hosted("https://alice.example:8443/.well-known/did.jsonl")?.is_some()
+    for domain in ["", "127.0.0.1", "exa mple.com", "example.com/path", "a:b:c"] {
+        assert create(tenant, CreateOptions { method: .Some("webvh"), domain: .Some(domain.clone()) }).did_state.state == .Failed
+    }
+    assert create(tenant, CreateOptions { method: .Some("webvh"), domain: .Some("example.com"), path: .Some("a/../b") }).did_state.state == .Failed
+    assert create(tenant, CreateOptions { method: .Some("webvh") }).did_state.state == .Failed
+}
+
+/// The proofs of one witness for each version of a log.
+priv fn proofs_for(tenant: plasma.Tenant, witness: genome.webvh.Signer, versions: [std.json.Value]) -> str
+    needs { spleen.Keys, std.sys.Clock } fails { spleen.Fault, genome.webvh.Rejected }
+{
+    let all: Vec<std.json.Value> = []
+    for entry in versions {
+        let version = member_text(entry, "versionId") ?? ""
+        let set = std.json.object()
+        set.push("versionId", text_value(version))
+        set.push("proof", list_value([genome.webvh.sign_witness_proof(tenant, witness, version, plasma.now_ms())?]))
+        all.push(set.finish())
+    }
+    list_value(move all).encode()
+}
+
+priv fn signer(tenant: plasma.Tenant) -> genome.webvh.Signer needs { spleen.Keys } fails { spleen.Fault } {
+    let (key, _) = spleen.Keys.create(tenant, .None, .Ed25519, .Sign)?
+    genome.webvh.Signer.of(tenant, key)?
+}
+
+priv fn imported() needs { Resolvers, spleen.Keys, sql.Db, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, marrow.Conflict, Fault, spleen.Fault, genome.webvh.Rejected }
+{
+    let owner = plasma.Tenant.parse("00000000000000000000000000000001") ?? plasma.Tenant.root()
+    let other = plasma.Tenant.parse("00000000000000000000000000000002") ?? plasma.Tenant.root()
+    let update = signer(owner)?
+    let witness = signer(owner)?
+    let state = read_json(r#"{"@context":["https://www.w3.org/ns/did/v1"],"id":"did:webvh:{SCID}:example.com:witnessed"}"#, DOCUMENT_LIMITS)?
+    let genesis = genome.webvh.Genesis {
+        state, update_keys: [update.multikey.clone()],
+        witness: genome.webvh.Witness { threshold: 1, witnesses: ["did:key:${witness.multikey}"] },
+    }
+    let entry = genome.webvh.create_entry(owner, update, genesis, plasma.now_ms() - 10_000)?
+    let log = genome.webvh.log_text([entry.clone()])
+    let proofs = proofs_for(owner, witness, [entry.clone()])?
+
+    // Without the proofs that the log needs, nothing is stored.
+    assert import_failure(owner, log, .None)? == "invalid"
+    let did = import_webvh(owner, log, .Some(proofs.clone()), [], [])?
+    assert did.ends_with(":example.com:witnessed")
+    assert hosted_log(owner, did)? == .Some(log.clone())
+    assert read_json(hosted_witness_file(owner, did)? ?? "", DOCUMENT_LIMITS)?.encode() == read_json(proofs, DOCUMENT_LIMITS)?.encode()
+    let read = resolve(other, did, ResolveOptions { use_cache: false })?
+    assert read.metadata.error.is_none() && read.did_document.is_some()
+    // The location is taken.
+    assert import_failure(other, log, .Some(proofs.clone()))? == "invalid"
+
+    // A new witness file is checked before it replaces the old one.
+    let impostor = proofs_for(owner, signer(owner)?, [entry.clone()])?
+    let refused: Option<()> = try set_witness_file(owner, did, impostor)
+    assert refused.is_none()
+    let renewed = proofs_for(owner, witness, [entry.clone()])?
+    set_witness_file(owner, did, renewed)?
+    assert resolve(other, did, ResolveOptions { use_cache: false })?.did_document.is_some()
+}
+
+priv fn import_failure(tenant: plasma.Tenant, log: str, witnesses: Option<str>) -> str needs { sql.Db, std.sys.Clock, std.sys.Random }
+    fails { sql.Error }
+{
+    try { let _ = import_webvh(tenant, log, witnesses, [], [])?; "" } catch {
+        Fault.Invalid { .. } => "invalid"
+        Fault.NotFound { .. } => "not found"
+        Fault.Unsupported { .. } => "unsupported"
+        e => fail e
+    }
+}
+
+/// What an update does with `assertionMethod` when the input does not name it.
+priv fn assertions() needs { Registrars, Resolvers, sql.Db } fails { sql.Error, Fault } {
+    let tenant = plasma.Tenant.root()
+    let made = create(tenant, CreateOptions { method: .Some("webvh"), domain: .Some("id.boundary-test.app") })
+    let did = made.did_state.did ?? ""
+    let .Some(first) = made.did_state.did_document else { fail Fault.Invalid { why: reason_of(made) } }
+    let update_method = first.verification_methods()[0].clone()
+    let before = first.relationship(.AssertionMethod)
+    assert before.len() == 1
+
+    let services = DidDocument.from_value(first.to_value())?
+    services.remove("assertionMethod")
+    services.set_services([Service.new("#test", "TestService", "https://example.com")])
+    let kept = update(tenant, UpdateOptions { did: did.clone(), did_document: services })?
+    let .Some(second) = kept.did_state.did_document else { fail Fault.Invalid { why: reason_of(kept) } }
+    assert second.relationship(.AssertionMethod) == before
+
+    // A second key is added, and both make assertions.
+    let extra = parsed("""
+        {"id":"$did#extrakey1","type":"Multikey","controller":"$did","publicKeyMultibase":"z6MkukEa8GPVCEPy7EzRSbeHPXD1vsuPy3eD13CkDKQsoCGS"}
+        """)?
+    let two = DidDocument.from_value(second.to_value())?
+    two.add_verification_method(VerificationMethod.from_value(extra)?)
+    two.add_reference(.AssertionMethod, "$did#extrakey1")
+    let added = update(tenant, UpdateOptions { did: did.clone(), did_document: two })?
+    let .Some(third) = added.did_state.did_document else { fail Fault.Invalid { why: reason_of(added) } }
+    assert third.relationship(.AssertionMethod).len() == 2
+
+    // Taking it away takes its reference too.
+    let one = DidDocument.from_value(third.to_value())?
+    one.remove("verificationMethod")
+    one.remove("assertionMethod")
+    one.add_verification_method(update_method)
+    let removed = update(tenant, UpdateOptions { did: did.clone(), did_document: one })?
+    let .Some(fourth) = removed.did_state.did_document else { fail Fault.Invalid { why: reason_of(removed) } }
+    assert fourth.relationship(.AssertionMethod) == before
+}
+
+priv fn run_domains() needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
+    provide { vial.Keys.Memory(), cannula.Cannula.Canned([]) } {
+        provide { Resolvers.Builtin(Config {}), Registrars.Builtin() } {
+            domains()?
+            assertions()?
+        }
+    }
+}
+
+priv fn run_imported() needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, marrow.Conflict, Fault, spleen.Fault, genome.webvh.Rejected }
+{
+    provide { vial.Keys.Memory(), cannula.Cannula.Canned([]) } {
+        provide { Resolvers.Builtin(Config { public_url: .Some("https://example.com") }) } { imported()? }
+    }
+}
+
+test "domains and ports of a did:webvh" {
+    provide { std.sys.Host } {
+        let path = vial.sqlite([m.up.clone() for m in marrow.migrations()])?
+        provide { sql.sqlite.Open(path, trusted: true) } { run_domains()? }
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } {
+                let _ = marrow.migrate()?
+                run_domains()?
+            }
+        }
+    }
+}
+
+test "a witnessed did:webvh that was made elsewhere is hosted" {
+    provide { std.sys.Host } {
+        let path = vial.sqlite([m.up.clone() for m in marrow.migrations()])?
+        provide { sql.sqlite.Open(path, trusted: true) } { run_imported()? }
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } {
+                let _ = marrow.migrate()?
+                run_imported()?
+            }
+        }
+    }
+}
+
+priv fn resources() needs { cannula.Cannula, cannula.Recorded } fails { genome.webvh.Rejected } {
+    let did = "did:webvh:QmVG236sqSgkoi1iAXVZWGv6G6YgoQu6RujhogD4eeyoiY:identifier.me:demo:001"
+    let found = resolve_resource("$did/resources/zQmZ572t4RDpsH6G1kZFwpZQFJ7Wm7AB5X7oAq1BFX45SWj")?
+    assert found.content == "{}" && found.content_type == "application/json"
+    assert cannula.Recorded.calls()[0].url == "https://identifier.me/demo/001/resources/zQmZ572t4RDpsH6G1kZFwpZQFJ7Wm7AB5X7oAq1BFX45SWj"
+    assert (try resolve_resource("$did/resources/gone")) is .Err(_)
+}
+
+test "resources of a did:webvh" {
+    let base = "did:webvh:QmVG236sqSgkoi1iAXVZWGv6G6YgoQu6RujhogD4eeyoiY:identifier.me:demo:001"
+    assert genome.webvh.resource_url("$base/resources/zQmWsSADenC9oCxEbdKvi9KUJVJTbgZ8X75fZR5bzey1goo")?
+        == "https://identifier.me/demo/001/resources/zQmWsSADenC9oCxEbdKvi9KUJVJTbgZ8X75fZR5bzey1goo"
+    assert genome.webvh.resource_url(base)? == "https://identifier.me/demo/001"
+    for invalid in ["invalid:did", "did:web:example.com/a", "did:webvh:nocid", "did:webvh:"] {
+        assert (try genome.webvh.resource_url(invalid)) is .Err(_)
+    }
+    provide { std.sys.Host, cannula.Cannula.Canned([answered(200, "{}"), answered(404, "")]) } { resources()? }
+}

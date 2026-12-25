@@ -1,0 +1,130 @@
+/// `did:key` and `did:jwk`. The documents are Credo's fixtures, and the cases are those of its
+/// `DidKey.test.ts`, `DidJwk.test.ts`, `keyDidDocument.test.ts` and `key-type/__tests__`.
+namespace genome
+
+test "the document of each did:key is the one that Credo makes" {
+    provide { std.sys.Host } {
+        for name in ["didKeyEd25519", "didKeyX25519", "didKeyP256", "didKeyP384", "didKeyP521", "didKeyK256", "didKeyz6MksLe"] {
+            let wanted = fixture("credo/$name.json")?
+            let did = text_at(wanted, "id")
+            let made = did_key_document(did)?
+            // Credo gives a secp256k1 key `keyAgreement` too, which its fixture does not have.
+            if name == "didKeyK256" {
+                let ours = made.to_value()
+                assert made.relationship(.KeyAgreement).len() == 1
+                remove_member(mut ours, "keyAgreement")
+                assert same(ours)? == same(wanted)?
+            } else {
+                assert same(made.to_value())? == same(wanted)?
+            }
+            assert did_key_of(did_key_public(did)?) == did
+        }
+    }
+}
+
+test "a did:key that names no key is refused" {
+    for bad in ["did:key:", "did:key:z", "did:key:abc", "did:key:z6Mk", "did:key:zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", "did:key:0", "did:web:a"] {
+        assert (try did_key_document(bad)) is .Err(.Invalid { .. })
+    }
+    assert (try did_key_document("did:key:z${"6".repeat(100_000)}")) is .Err(.Invalid { .. })
+}
+
+test "did:key also takes the kinds of key that Credo has none for" {
+    // Made up key bytes, which only have to be encoded, and the first Ed448 public key of RFC 8032.
+    let modulus = [0xc3u8; 256]
+    let rsa = clot.Platelet.rsa(modulus, [1u8, 0, 1])?
+    let point = std.enc.hex_decode_vec("5fd7449b59b461fd2ce787ec616ad46a1da1342485a70e1f8a0ea75d80e96778edf124769b46c7061bd6783df1e50f6cd1fa1abeafe8256180")?
+    let ed448 = clot.Platelet.ed448(point)?
+    let ml_dsa = clot.Platelet.ml_dsa(.Dsa44, [7u8; 1312])?
+    for key in [rsa, ed448, ml_dsa] {
+        let did = did_key_of(key)
+        let document = did_key_document(did)?
+        assert document.id() == did && public_key_of(document.verification_methods()[0])?.equals(key)
+        assert document.relationship(.Authentication).len() == 1 && document.relationship(.KeyAgreement).is_empty()
+    }
+}
+
+priv fn method(kind: str, member: str, value: str) -> VerificationMethod fails { Fault } {
+    VerificationMethod.from_value(parsed("""
+        {"id":"did:example:123","type":"$kind","controller":"did:example:123","$member":"$value"}
+        """)?)?
+}
+
+test "the key of a verification method of each type" {
+    // The fingerprints and keys are those of Credo's key type tests.
+    let ed = "z6MkmjY8GnV5i9YTDtPETC2uUAW6ejw3nk5mXF5yci5ab7th"
+    let x = "z6LShLeXRTzevtwcfehaGEzCMyL3bNsAeKCwcqwJxyCo63yE"
+    provide { std.sys.Host } {
+        let ed_document = fixture("credo/didKeyEd25519.json")?
+        let .Some(methods) = ed_document.get_view("verificationMethod") else { fail Fault.Invalid { why: "no method" } }
+        let first = VerificationMethod.from_value(elements(methods.to_owned())[0].clone())?
+        assert public_key_of(first)?.to_multikey() == text_at(ed_document, "id")[8..].clone()
+
+        let of_2020 = method("Ed25519VerificationKey2020", "publicKeyMultibase", "z6MkkBWg1AnNxxWiq77gJDeHsLhGN6JV9Y3d6WiTifUs1sZi")?
+        assert public_key_of(of_2020)?.equals(clot.Platelet.ed25519(plasma.base58_decode("6jFdQvXwdR2FicGycegT2F9GYX2djeoGQVoXtPWr6enL")?)?)
+
+        let key = did_key_public("did:key:$ed")?
+        for kind in verification_method_types_for(key) {
+            let made = if kind == ED25519_2018 { VerificationMethod.ed25519_2018("#a", "did:example:1", key)? }
+                else if kind == ED25519_2020 { VerificationMethod.ed25519_2020("#a", "did:example:1", key)? }
+                else if kind == JSON_WEB_KEY_2020 { VerificationMethod.json_web_key_2020("#a", "did:example:1", key)? }
+                else { VerificationMethod.multikey("#a", "did:example:1", key) }
+            assert public_key_of(made)?.equals(key)
+            // It reads what it wrote.
+            assert VerificationMethod.from_value(made.to_value())? == made
+        }
+        assert verification_method_types_for(key) == [ED25519_2018, ED25519_2020, JSON_WEB_KEY_2020, MULTIKEY]
+        assert verification_method_types_for(did_key_public("did:key:$x")?) == [X25519_2019, JSON_WEB_KEY_2020, MULTIKEY]
+
+        assert (try public_key_of(method("SomeRandomType", "publicKeyBase58", "abc")?)) is .Err(.Unsupported { .. })
+        for bad in [
+            method("Ed25519VerificationKey2018", "publicKeyMultibase", ed)?,
+            method("Ed25519VerificationKey2018", "publicKeyBase58", "0OIl")?,
+            method("Ed25519VerificationKey2018", "publicKeyBase58", "abc")?,
+            method("Ed25519VerificationKey2020", "publicKeyMultibase", x)?,
+            method("Multikey", "publicKeyMultibase", "z6Mk")?,
+            method("JsonWebKey2020", "publicKeyBase58", "abc")?,
+            method("EcdsaSecp256k1VerificationKey2019", "publicKeyBase58", "abc")?,
+        ] {
+            assert (try public_key_of(bad)) is .Err(.Invalid { .. })
+        }
+    }
+}
+
+test "the document of a did:jwk is the one that Credo makes" {
+    provide { std.sys.Host } {
+        for name in ["didJwkP256", "didJwkX25519"] {
+            let wanted = fixture("credo/$name.json")?
+            let did = text_at(wanted, "id")
+            assert same(did_jwk_document(did)?.to_value())? == same(wanted)?
+        }
+        let key = did_key_public("did:key:z6MkmjY8GnV5i9YTDtPETC2uUAW6ejw3nk5mXF5yci5ab7th")?
+        let did = did_jwk_of(key)
+        let document = did_jwk_document(did)?
+        assert document.id() == did && public_key_of(document.verification_methods()[0])?.equals(key)
+        assert document.verification_methods()[0].id == "$did#0"
+    }
+}
+
+test "a damaged did:jwk is refused, and one with a private key" {
+    // Not base64url, not JSON, no object, no key, and a private key.
+    let private = r#"{"kty":"OKP","crv":"Ed25519","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo","d":"nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDus8AXyuYA"}"#
+    for json in ["x", "[]", "{}", r#"{"kty":"OKP","crv":"Ed25519"}"#, r#"{"kty":"oct","k":"AAAA"}"#, private] {
+        let did = "did:jwk:${std.enc.base64_str(json, .UrlNoPad)}"
+        assert (try did_jwk_document(did)) is .Err(.Invalid { .. })
+    }
+    for bad in ["did:jwk:", "did:jwk:!!!", "did:jwk:a"] {
+        assert (try did_jwk_document(bad)) is .Err(.Invalid { .. })
+    }
+}
+
+test "the use of a did:jwk decides what its key may do" {
+    let key = r#"{"kty":"EC","crv":"P-256","x":"Q18oHS1KK8Lu1qh7wkpOe6H39ydsm8H_3W4ntYY42b4","y":"zF-vLyHCwUNlVjf8xC4vgZzZ6mJFEACXe-A4jOU3YJI""#
+    for case in [("}", true, true), (r#","use":"sig"}"#, true, false), (r#","use":"enc"}"#, false, true)] {
+        let document = did_jwk_document("did:jwk:${std.enc.base64_str("$key${case.0}", .UrlNoPad)}")?
+        for relationship in [Relationship.Authentication, .AssertionMethod, .CapabilityInvocation, .CapabilityDelegation] {
+            assert document.relationship(relationship).is_empty() != case.1
+        }
+        assert document.relationship(.KeyAgreement).is_empty() != case.2
+    }
+}

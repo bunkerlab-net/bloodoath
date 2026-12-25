@@ -1,0 +1,605 @@
+/// Reading a `did:webvh` log with every check of the specification, version 1.0, and of `didwebvh-ts`
+/// 2.8.0. Entries are read one at a time, so the memory in use stays near the size of one entry.
+namespace genome.webvh
+
+pub const METHOD_1_0: str = "did:webvh:1.0"
+pub const SCID_PLACEHOLDER: str = "{SCID}"
+
+/// The longest `did.jsonl` that is read. It is also the limit of an answer of `cannula`.
+pub const MAX_LOG_BYTES: u64 = 2_097_152
+/// The longest `did-witness.json` that is read.
+pub const MAX_WITNESS_BYTES: u64 = 1_048_576
+/// How far ahead of the clock of the reader the time of an entry may be.
+pub const MAX_SKEW_MS: i64 = 300_000
+/// The most entries of a log. A line costs memory before it is read, however short it is.
+pub const MAX_ENTRIES: u64 = 10_000
+
+priv const ENTRY_LIMITS: genome.Limits = genome.Limits { bytes: MAX_LOG_BYTES, values: 20_000, depth: 32 }
+priv const WITNESS_LIMITS: genome.Limits = genome.Limits { bytes: MAX_WITNESS_BYTES, values: 40_000, depth: 8 }
+priv const MAX_PROOFS: u64 = 32
+priv const MAX_KEYS: u64 = 100
+priv const MAX_TTL: u64 = 2_147_483_648
+
+/// What kind of rule a log breaks. The names are the errors of the did:webvh test suite. Credo only tells
+/// `notFound` from `invalidDid`.
+@derive(Copy, Eq, Show)
+pub enum Reason { InvalidDid, InvalidProof, InvalidParameters, NotFound }
+
+pub fn Reason.code(r: Reason) -> str {
+    match r { .InvalidDid => "invalidDid", .InvalidProof => "invalidProof", .InvalidParameters => "invalidParameters", .NotFound => "notFound" }
+}
+
+@derive(Eq, Show)
+pub struct Rejected { pub reason: Reason, pub why: str }
+
+priv fn invalid(why: str) -> Rejected { Rejected { reason: .InvalidDid, why: why.clone() } }
+priv fn bad_proof(why: str) -> Rejected { Rejected { reason: .InvalidProof, why: why.clone() } }
+priv fn bad_parameter(why: str) -> Rejected { Rejected { reason: .InvalidParameters, why: why.clone() } }
+
+/// Who has to approve entries. No witnesses means that nobody has to.
+@derive(Eq, Show)
+pub struct Witness {
+    pub threshold: u64,
+    /// `did:key` DIDs of Ed25519 keys.
+    pub witnesses: Vec<str>,
+}
+
+pub fn Witness.none() -> Witness { Witness { threshold: 0, witnesses: [] } }
+
+pub fn Witness.is_active(w: Witness) -> bool { !w.witnesses.is_empty() }
+
+pub fn Witness.to_value(w: Witness) -> std.json.Value {
+    let out = std.json.object()
+    if w.is_active() {
+        out.push("threshold", std.json.Value.from_u64(w.threshold))
+        let all: Vec<std.json.Value> = []
+        for id in w.witnesses {
+            let one = std.json.object()
+            one.push("id", genome.text_value(id))
+            all.push(one.finish())
+        }
+        out.push("witnesses", genome.list_value(move all))
+    }
+    out.finish()
+}
+
+/// The parameters in force after an entry, and the facts about it.
+@derive(Eq)
+pub struct Meta {
+    pub version_id: str,
+    pub version_time: str,
+    pub created: str,
+    pub updated: str,
+    pub method: str,
+    pub scid: str,
+    pub portable: bool,
+    pub deactivated: bool,
+    pub update_keys: Vec<str>,
+    pub next_key_hashes: Vec<str>,
+    pub witness: Witness,
+    pub watchers: Vec<str>,
+    pub ttl: u64,
+}
+
+/// Whether the next entry has to take its keys from `next_key_hashes`.
+pub fn Meta.prerotation(m: Meta) -> bool { !m.next_key_hashes.is_empty() }
+
+/// Which version to return: the query parameters of a DID URL.
+pub struct Selector {
+    pub version_number: Option<u64> = .None,
+    pub version_id: Option<str> = .None,
+    pub version_time: Option<str> = .None,
+}
+
+priv fn Selector.is_set(s: Selector) -> bool {
+    s.version_number.is_some() || s.version_id.is_some() || s.version_time.is_some()
+}
+
+/// One version of the document.
+pub struct Version { pub number: u64, pub document: std.json.Value, pub meta: Meta }
+
+/// A log whose entries were checked, before the witnesses.
+pub struct Reading {
+    /// The version that the selector asked for, or the last one.
+    pub selected: Option<Version>,
+    /// The parameters after the last entry that was accepted.
+    pub latest: Meta,
+    /// With a selector, an entry after the selected one may be refused and the version still returned.
+    pub failure: Option<Rejected> = .None,
+    /// The entries that witnesses have to approve, with the witnesses in force for each.
+    priv requirements: Vec<(u64, Witness)>,
+    priv version_ids: Vec<str>,
+    priv has_selector: bool,
+}
+
+/// The answer of a resolution.
+pub struct Resolved {
+    /// `.None` for a deactivated DID, and for a version that the log does not have.
+    pub document: Option<std.json.Value>,
+    pub meta: Meta,
+    pub error: Option<Rejected> = .None,
+}
+
+// Parameters
+
+priv struct Patch {
+    method: Option<str> = .None,
+    scid: Option<str> = .None,
+    update_keys: Option<Vec<str>> = .None,
+    next_key_hashes: Option<Vec<str>> = .None,
+    witness: Option<Witness> = .None,
+    watchers: Option<Vec<str>> = .None,
+    portable: Option<bool> = .None,
+    deactivated: Option<bool> = .None,
+    ttl: Option<u64> = .None,
+}
+
+/// An array of strings, or `null` for none, which early implementations wrote.
+priv fn texts_of(v: std.json.Value, name: str) -> Vec<str> fails { Rejected } {
+    if v.is_null() { return [] }
+    let why = "the parameter $name must be an array of strings"
+    let .List { items } = v else { fail bad_parameter(why) }
+    if items.len() > MAX_KEYS { fail bad_parameter("the parameter $name has too many entries") }
+    let out: Vec<str> = []
+    for i in 0..items.len() { out.push(items.get(i).as_str() ?? fail bad_parameter(why)) }
+    out
+}
+
+priv fn flag_of(v: std.json.Value, name: str) -> bool fails { Rejected } {
+    if v.is_null() { return false }
+    v.as_bool() ?? fail bad_parameter("the parameter $name must be a boolean")
+}
+
+/// The Ed25519 key of a multikey.
+priv fn ed25519_key(multikey: str) -> Option<clot.Platelet> {
+    let read = try clot.Platelet.from_multikey(multikey)
+    let .Ok(key) = read else { return .None }
+    if key.kind() is .Ed25519 { .Some(key.clone()) } else { .None }
+}
+
+/// The multikey of a `did:key` URL. A fragment must be the same as the DID.
+priv fn did_key_body(url: str) -> Option<str> {
+    if !url.starts_with("did:key:") { return .None }
+    let body = url[8..].clone()
+    let parts = body.split("#")
+    if parts.len() > 2 || parts[0].is_empty() || parts[0].contains("/") || parts[0].contains("?") { return .None }
+    if parts.len() == 2 && parts[1] != parts[0] { return .None }
+    .Some(parts[0].clone())
+}
+
+priv fn witness_of(v: std.json.Value) -> Witness fails { Rejected } {
+    if v.is_null() { return Witness.none() }
+    if !v.is_object() { fail bad_parameter("witness must be an object") }
+    let names = genome.member_names(v)
+    if names.is_empty() { return Witness.none() }
+    for name in names { if name != "threshold" && name != "witnesses" { fail bad_parameter("witness has an unknown member") } }
+    let .Some(list) = v.get_view("witnesses") else { fail bad_parameter("Witness list cannot be empty") }
+    let .List { items } = list else { fail bad_parameter("Witness list cannot be empty") }
+    if items.len() == 0 { fail bad_parameter("Witness list cannot be empty") }
+    if items.len() > MAX_KEYS { fail bad_parameter("there are too many witnesses") }
+    let ids: Vec<str> = []
+    for i in 0..items.len() {
+        let id = genome.member_text(items.get(i), "id") ?? fail bad_parameter("Witness DIDs must be did:key format")
+        let body = did_key_body(id) ?? fail bad_parameter("Witness DIDs must be did:key format")
+        if id.contains("#") { fail bad_parameter("Witness DIDs must be did:key format") }
+        if ed25519_key(body).is_none() { fail bad_parameter("Witness DID key type must be Ed25519: $id") }
+        if ids.contains(id) { fail bad_parameter("Duplicate witness id: $id") }
+        ids.push(id)
+    }
+    let threshold: Option<u64> = if v.get_view("threshold") is .Some(found) { found.as_u64() } else { .None }
+    let why = "Witness threshold must be between 1 and the number of witnesses"
+    let .Some(needed) = threshold else { fail bad_parameter(why) }
+    if needed < 1 || needed > ids.len() { fail bad_parameter(why) }
+    Witness { threshold: needed, witnesses: ids }
+}
+
+priv fn read_parameters(v: std.json.Value) -> Patch fails { Rejected } {
+    let patch = Patch {}
+    for name in genome.member_names(v) {
+        let .Some(found) = v.get_view(name) else { continue }
+        match name {
+            "method" => patch.method = .Some(found.as_str() ?? fail invalid("method must be a string"))
+            "scid" => patch.scid = .Some(found.as_str() ?? fail bad_parameter("scid must be a string"))
+            "updateKeys" => patch.update_keys = .Some(texts_of(found, name)?)
+            "nextKeyHashes" => patch.next_key_hashes = .Some(texts_of(found, name)?)
+            "witness" => patch.witness = .Some(witness_of(found)?)
+            "watchers" => patch.watchers = .Some(texts_of(found, name)?)
+            "portable" => patch.portable = .Some(flag_of(found, name)?)
+            "deactivated" => patch.deactivated = .Some(flag_of(found, name)?)
+            "ttl" => {
+                let ttl: u64 = if found.is_null() { 3_600 } else { found.as_u64() ?? fail bad_parameter("ttl must be an unsigned integer") }
+                if ttl > MAX_TTL { fail bad_parameter("ttl is too large") }
+                patch.ttl = .Some(ttl)
+            }
+            _ => fail bad_parameter("unknown parameter $name")
+        }
+    }
+    patch
+}
+
+// Hashes and proofs
+
+priv fn sha256_multihash(bytes: [u8]) -> str { plasma.base58(plasma.multihash(bytes, .Sha256)) }
+
+priv fn canonical(v: std.json.Value) -> str fails { Rejected } {
+    genome.canonical(v) catch { _ => fail invalid("the entry has no canonical form") }
+}
+
+/// `base58btc(multihash(JCS(value)))`, the SCID and the entry hashes.
+pub fn value_hash(v: std.json.Value) -> str fails { Rejected } { sha256_multihash(canonical(v)?) }
+
+/// The commitment to a key in `nextKeyHashes`.
+pub fn next_key_hash(multikey: str) -> str { sha256_multihash(multikey) }
+
+/// What a `eddsa-jcs-2022` proof signs: the hashes of the proof without its value and of the document.
+pub fn signing_input(proof: std.json.Value, document: std.json.Value) -> Vec<u8> fails { Rejected } {
+    let options = proof.clone()
+    genome.remove_member(mut options, "proofValue")
+    let out: Vec<u8> = []
+    out.push_bytes(std.crypto.sha256(canonical(options)?))
+    out.push_bytes(std.crypto.sha256(canonical(document)?))
+    out
+}
+
+/// The multikey that a proof names, after the checks that need no calculation.
+priv fn proof_signer(proof: std.json.Value) -> str fails { Rejected } {
+    if !proof.is_object() { fail bad_proof("a proof must be an object") }
+    if genome.member_text(proof, "type") != .Some("DataIntegrityProof") { fail bad_proof("Unknown proof type") }
+    if genome.member_text(proof, "cryptosuite") != .Some("eddsa-jcs-2022") { fail bad_proof("Unknown cryptosuite") }
+    if genome.member_text(proof, "proofPurpose") != .Some("assertionMethod") { fail bad_proof("Invalid proof purpose") }
+    let method = genome.member_text(proof, "verificationMethod") ?? fail bad_proof("a proof needs a verificationMethod")
+    did_key_body(method) ?? fail bad_proof("Unsupported verification method: it must be a did:key whose fragment is the DID")
+}
+
+priv fn check_signature(proof: std.json.Value, document: std.json.Value, signer: str) fails { Rejected } {
+    let key = ed25519_key(signer) ?? fail bad_proof("the key of a proof must be Ed25519")
+    let value = genome.member_text(proof, "proofValue") ?? fail bad_proof("a proof needs a proofValue")
+    let signature = plasma.multibase_decode(value) catch { std.Malformed { .. } => fail bad_proof("proofValue is not base58") }
+    let input = signing_input(proof, document)?
+    key.verify(.EdDSA, input, signature) catch { _ => fail bad_proof("the proof failed verification") }
+}
+
+/// Every proof of an entry must be valid and made by a key that may update the DID.
+priv fn check_proofs(proofs: std.json.Value, entry: std.json.Value, keys: [str]) fails { Rejected } {
+    let all: Vec<std.json.Value> = if proofs.is_array() { genome.elements(proofs) } else { [proofs.clone()] }
+    if all.is_empty() { fail bad_proof("Missing proof in DID log entry") }
+    if all.len() > MAX_PROOFS { fail bad_proof("an entry has too many proofs") }
+    for proof in all {
+        let signer = proof_signer(proof)?
+        if !keys.any({ k => k == signer }) { fail bad_proof("Key $signer is not authorized to update.") }
+        check_signature(proof, entry, signer)?
+    }
+}
+
+// Entries
+
+priv struct Entry {
+    /// The whole entry without its proof.
+    body: std.json.Value,
+    proof: std.json.Value,
+    version_id: str,
+    entry_hash: str,
+    version_time: str,
+    time_ms: i64,
+    parameters: std.json.Value,
+    state: std.json.Value,
+    state_id: str,
+}
+
+/// The number and the hash of `<number>-<hash>`.
+priv fn split_version_id(version_id: str, number: u64) -> str fails { Rejected } {
+    let parts = version_id.split("-")
+    if parts.len() != 2 { fail invalid("versionId '$version_id' must contain exactly one '-' separator") }
+    if parts[0] != "$number" { fail invalid("version '${parts[0]}' in log doesn't match expected '$number'.") }
+    if parts[1].is_empty() { fail invalid("versionId '$version_id' must have a non-empty hash component") }
+    parts[1].clone()
+}
+
+priv fn read_entry(line: str, number: u64) -> Entry fails { Rejected } {
+    let value = genome.read_json(line, ENTRY_LIMITS) catch { e => fail invalid("entry $number: ${e.why()}") }
+    let version_id = genome.member_text(value, "versionId") ?? fail invalid("an entry needs a versionId")
+    let entry_hash = split_version_id(version_id, number)?
+    let version_time = genome.member_text(value, "versionTime") ?? fail invalid("version '$number' is missing versionTime")
+    let time_ms = parse_version_time(version_time) ?? fail invalid("version '$number' versionTime must be a valid UTC ISO8601 timestamp")
+    let .Some(parameters) = value.get_view("parameters") else { fail invalid("an entry needs parameters") }
+    if !parameters.is_object() { fail invalid("parameters must be an object") }
+    let .Some(state) = value.get_view("state") else { fail invalid("an entry needs a state") }
+    if !state.is_object() { fail invalid("state must be an object") }
+    let state_id = genome.member_text(state, "id") ?? fail invalid("DID document id is missing")
+    let .Some(proof) = value.get_view("proof") else { fail bad_proof("Missing proof in DID log entry") }
+    let body = value.clone()
+    genome.remove_member(mut body, "proof")
+    Entry { version_id, entry_hash, version_time, time_ms, parameters: parameters.to_owned(), state: state.to_owned(), state_id, proof: proof.to_owned(), body }
+}
+
+/// What holds after the entries that were read so far.
+priv struct Chain {
+    meta: Meta,
+    /// The number of entries.
+    length: u64 = 0,
+    time_ms: i64 = 0,
+    /// Where the DID is published.
+    place: str = "",
+    state_id: str = "",
+}
+
+/// The SCID and the hash of the first entry, and its proofs.
+priv fn open_chain(entry: Entry, patch: Patch) -> Chain fails { Rejected } {
+    let method = patch.method.clone() ?? fail invalid("the first entry needs a method")
+    if method != METHOD_1_0 { fail invalid("'$method' is not a supported method version.") }
+    let scid = patch.scid.clone() ?? fail bad_parameter("the first entry needs a scid")
+    let update_keys = patch.update_keys.clone() ?? fail bad_parameter("the first entry needs updateKeys")
+    if update_keys.is_empty() { fail bad_parameter("the first entry needs an update key") }
+
+    // The entry before the SCID was known: the SCID written as the placeholder.
+    let draft = genome.replace_text(entry.body, scid, SCID_PLACEHOLDER)
+    genome.put_member(mut draft, "versionId", genome.text_value(SCID_PLACEHOLDER))
+    genome.put_member(mut draft, "versionTime", genome.text_value(entry.version_time))
+    let derived = value_hash(draft)?
+    if derived != scid { fail invalid("SCID '$scid' not derived from logEntryHash '$derived'") }
+    let chained = entry.body.clone()
+    genome.put_member(mut chained, "versionId", genome.text_value(scid))
+    if value_hash(chained)? != entry.entry_hash { fail invalid("Hash chain broken at '${entry.version_id}'") }
+    check_proofs(entry.proof, entry.body, update_keys)?
+
+    let location = location_of(entry.state_id)?
+    if location.scid != scid { fail invalid("SCID in state.id '${location.scid}' does not match SCID in log '$scid'") }
+    let meta = Meta {
+        version_id: entry.version_id.clone(),
+        version_time: entry.version_time.clone(),
+        created: entry.version_time.clone(),
+        updated: entry.version_time.clone(),
+        method,
+        scid,
+        portable: patch.portable ?? false,
+        deactivated: patch.deactivated ?? false,
+        update_keys,
+        next_key_hashes: patch.next_key_hashes.clone() ?? [],
+        witness: patch.witness.clone() ?? Witness.none(),
+        watchers: patch.watchers.clone() ?? [],
+        ttl: patch.ttl ?? 3_600,
+    }
+    Chain { meta, length: 1, time_ms: entry.time_ms, place: location.key(), state_id: entry.state_id.clone() }
+}
+
+/// Checks an entry that follows the chain, and applies it.
+priv fn extend_chain(mut chain: Chain, entry: Entry, patch: Patch) fails { Rejected } {
+    let number = chain.length + 1
+    if chain.meta.deactivated { fail invalid("version '$number' follows the deactivation of the DID") }
+    if patch.method is .Some(method) { if method != chain.meta.method { fail invalid("version '$number' has unsupported or downgraded method '$method'") } }
+    if patch.scid.is_some() { fail bad_parameter("version '$number' must not contain SCID parameter") }
+    if patch.portable == .Some(true) && !chain.meta.portable { fail bad_parameter("version '$number' cannot set portable: true") }
+    let was_prerotating = chain.meta.prerotation()
+    if was_prerotating {
+        let keys = patch.update_keys.clone() ?? fail bad_parameter("updateKeys must be provided while pre-rotation is active")
+        if patch.next_key_hashes.is_none() { fail bad_parameter("nextKeyHashes must be provided while pre-rotation is active") }
+        for key in keys {
+            let commitment = next_key_hash(key)
+            if !chain.meta.next_key_hashes.contains(commitment) { fail bad_parameter("Invalid update key $commitment. Not found in nextKeyHashes") }
+        }
+    }
+
+    // The hash covers the entry with the versionId of the entry before it.
+    let chained = entry.body.clone()
+    genome.put_member(mut chained, "versionId", genome.text_value(chain.meta.version_id))
+    if value_hash(chained)? != entry.entry_hash { fail invalid("Hash chain broken at '${entry.version_id}'") }
+    // With pre-rotation the new keys sign, without it the keys that were there before.
+    let signers = if was_prerotating { patch.update_keys.clone() ?? [] } else { chain.meta.update_keys.clone() }
+    check_proofs(entry.proof, entry.body, signers)?
+
+    let location = location_of(entry.state_id)?
+    if location.scid != chain.meta.scid { fail invalid("SCID in state.id '${location.scid}' does not match SCID in log '${chain.meta.scid}'") }
+    let portable = if patch.portable == .Some(false) { false } else { chain.meta.portable }
+    let place = location.key()
+    if place != chain.place {
+        if !portable { fail invalid("Cannot move DID: portability is disabled") }
+        let aliases = entry.state.get_view("alsoKnownAs")
+        let names = if aliases is .Some(found) { genome.elements(found.to_owned()) } else { [] }
+        let old = genome.text_value(chain.state_id)
+        if !names.any({ n => n == old }) { fail invalid("a moved DID must name its old DID in alsoKnownAs") }
+    }
+
+    chain.meta.portable = portable
+    chain.meta.version_id = entry.version_id.clone()
+    chain.meta.version_time = entry.version_time.clone()
+    chain.meta.updated = entry.version_time.clone()
+    if patch.update_keys is .Some(keys) { chain.meta.update_keys = keys.clone() }
+    if patch.next_key_hashes is .Some(hashes) { chain.meta.next_key_hashes = hashes.clone() }
+    if patch.witness is .Some(witness) { chain.meta.witness = witness.clone() }
+    if patch.watchers is .Some(watchers) { chain.meta.watchers = watchers.clone() }
+    if patch.ttl is .Some(ttl) { chain.meta.ttl = ttl }
+    if patch.deactivated == .Some(true) { chain.meta.deactivated = true }
+    chain.length = number
+    chain.time_ms = entry.time_ms
+    chain.place = place
+    chain.state_id = entry.state_id.clone()
+}
+
+// Reading a log
+
+/// The document with the services `#files` and `#whois`, which a did:webvh has without naming them.
+priv fn with_implicit_services(state: std.json.Value) -> std.json.Value fails { Rejected } {
+    let did = genome.member_text(state, "id") ?? fail invalid("DID document id is missing")
+    let base = location_of(did)?.base_url()
+    let out = state.clone()
+    let services = if out.get_view("service") is .Some(found) { genome.elements(found.to_owned()) } else { [] }
+    let has_files = false
+    let has_whois = false
+    for service in services {
+        let id = genome.member_text(service, "id") ?? ""
+        if id == "#files" || id == "$did#files" { has_files = true }
+        if id == "#whois" || id == "$did#whois" { has_whois = true }
+    }
+    if !has_files {
+        let files = std.json.object()
+        files.push("id", genome.text_value("#files"))
+        files.push("type", genome.text_value("relativeRef"))
+        files.push("serviceEndpoint", genome.text_value("$base/"))
+        services.push(files.finish())
+    }
+    if !has_whois {
+        let whois = std.json.object()
+        whois.push("@context", genome.text_value("https://identity.foundation/linked-vp/contexts/v1"))
+        whois.push("id", genome.text_value("#whois"))
+        whois.push("type", genome.text_value("LinkedVerifiablePresentation"))
+        whois.push("serviceEndpoint", genome.text_value("$base/whois.vp"))
+        services.push(whois.finish())
+    }
+    genome.put_member(mut out, "service", genome.list_value(move services))
+    out
+}
+
+priv fn is_wanted(selector: Selector, meta: Meta, number: u64, time_ms: i64) -> bool {
+    if selector.version_number is .Some(wanted) { return wanted == number }
+    if selector.version_id is .Some(wanted) { return wanted == meta.version_id }
+    false
+}
+
+priv fn keep(entry: Entry, meta: Meta, number: u64) -> Version fails { Rejected } {
+    Version { number, document: with_implicit_services(entry.state)?, meta: meta.clone() }
+}
+
+/// Reads and checks the lines of a log, all but the witness proofs. `did` is the DID that is being
+/// resolved: the SCID of the log must be its SCID, and one entry must have it as its document's id.
+/// `now_ms` is the clock of the reader.
+///
+/// Without a selector, any entry that is refused refuses the log.
+pub fn read_log(log: str, did: Option<str>, selector: Selector, now_ms: i64) -> Reading fails { Rejected } {
+    if log.len() > MAX_LOG_BYTES { fail invalid("the log is too long") }
+    let scid: Option<str> = .None
+    if did is .Some(wanted) { scid = .Some(location_of(wanted)?.scid) }
+    let selected_time: Option<i64> = .None
+    if selector.version_time is .Some(text) {
+        selected_time = .Some(parse_version_time(text) ?? fail invalid("versionTime must be a valid UTC ISO8601 timestamp"))
+    }
+    let has_selector = selector.is_set()
+    let text = log.trim()
+    let newlines: u64 = 0
+    for i in 0..text.len() { if text.byte(i) == '\n' { newlines += 1 } }
+    if newlines >= MAX_ENTRIES { fail invalid("the log has too many entries") }
+    let lines = text.split("\n")
+    let chain: Vec<Chain> = []
+    let selected: Option<Version> = .None
+    let failure: Option<Rejected> = .None
+    let requirements: Vec<(u64, Witness)> = []
+    let version_ids: Vec<str> = []
+    let is_named = false
+    for i in 0..lines.len() {
+        let number = i + 1
+        try {
+            let entry = read_entry(lines[i].trim(), number)?
+            if entry.time_ms > now_ms + MAX_SKEW_MS { fail invalid("versionTime for version '$number' must not be more than 5 minutes in the future") }
+            let patch = read_parameters(entry.parameters)?
+            let previous = Witness.none()
+            // The chain is in a list of at most one, so that it can change in place and keeps the last
+            // good state when an entry is refused.
+            if chain.is_empty() {
+                chain.push(open_chain(entry, patch)?)
+            } else {
+                if entry.time_ms <= chain[0].time_ms { fail invalid("versionTime for version '$number' must be greater than previous entry time") }
+                previous = chain[0].meta.witness.clone()
+                extend_chain(mut chain[0], entry, patch)?
+            }
+            if scid is .Some(wanted) { if chain[0].meta.scid != wanted { fail invalid("SCID in DID '$wanted' does not match SCID in log '${chain[0].meta.scid}'") } }
+            // A new list of witnesses counts from the next entry on, unless there was none before.
+            if previous.is_active() {
+                requirements.push((number, previous))
+            } else if patch.witness.is_some() && chain[0].meta.witness.is_active() {
+                requirements.push((number, chain[0].meta.witness.clone()))
+            }
+            version_ids.push(chain[0].meta.version_id.clone())
+            if did is .Some(wanted) { if wanted == entry.state_id { is_named = true } }
+            let is_last = number == lines.len()
+            let is_at_time = if selected_time is .Some(t) { entry.time_ms <= t } else { false }
+            if is_at_time || is_wanted(selector, chain[0].meta, number, entry.time_ms) || (!has_selector && is_last) {
+                selected = .Some(keep(entry, chain[0].meta, number)?)
+            }
+        } catch {
+            Rejected { reason, why } => {
+                let found = Rejected { reason, why }
+                if !has_selector || selected.is_none() { fail found }
+                failure = .Some(found)
+                break
+            }
+        }
+    }
+    if chain.is_empty() { fail invalid("Log identity binding check failed: no entries to process") }
+    if did is .Some(wanted) {
+        if !is_named { fail invalid("Requested DID '$wanted' does not match state.id in any valid log version") }
+    }
+    Reading { selected, latest: chain[0].meta.clone(), failure, requirements, version_ids, has_selector }
+}
+
+pub fn Reading.needs_witnesses(r: Reading) -> bool { !r.requirements.is_empty() }
+
+/// The highest version that each witness approved with a valid proof.
+priv fn approvals(file: str, version_ids: [str], wanted: [str]) -> Vec<(str, u64)> fails { Rejected } {
+    let json = genome.read_json(file, WITNESS_LIMITS) catch { e => fail invalid("did-witness.json: ${e.why()}") }
+    if !json.is_array() { fail invalid("did-witness.json must be an array") }
+    let best: Vec<(str, u64)> = []
+    for set in genome.elements(json) {
+        let .Some(version_id) = genome.member_text(set, "versionId") else { continue }
+        // Proofs for entries that the log does not have are ignored.
+        let number: u64 = 0
+        for i in 0..version_ids.len { if version_ids[i] == version_id { number = i + 1 } }
+        if number == 0 { continue }
+        let .Some(list) = set.get_view("proof") else { continue }
+        let signed = std.json.object()
+        signed.push("versionId", genome.text_value(version_id))
+        let document = signed.finish()
+        for proof in genome.elements(list.to_owned()) {
+            // A proof that fails is left out, as long as enough others count.
+            try {
+                let signer = proof_signer(proof)?
+                let witness = "did:key:$signer"
+                if !wanted.any({ w => w == witness }) { continue }
+                let at: Option<u64> = .None
+                for i in 0..best.len() { if best[i].0 == witness { at = .Some(i) } }
+                if at is .Some(i) { if best[i].1 >= number { continue } }
+                if genome.member_text(proof, "verificationMethod") != .Some("$witness#$signer") { continue }
+                check_signature(proof, document, signer)?
+                if at is .Some(i) { best[i].1 = number } else { best.push((witness, number)) }
+            } catch { Rejected { .. } => continue }
+        }
+    }
+    best
+}
+
+/// Whether every entry up to `limit` that needs witnesses has enough of them.
+priv fn check_witnesses(r: Reading, file: str, limit: u64) fails { Rejected } {
+    let wanted: Vec<str> = []
+    for requirement in r.requirements { for id in requirement.1.witnesses { if !wanted.contains(id) { wanted.push(id.clone()) } } }
+    let approved = approvals(file, r.version_ids, wanted)?
+    for requirement in r.requirements {
+        if requirement.0 > limit { continue }
+        let count: u64 = 0
+        // A proof for a later entry approves the earlier ones too.
+        for one in approved { if one.1 >= requirement.0 && requirement.1.witnesses.contains(one.0) { count += 1 } }
+        if count < requirement.1.threshold {
+            fail invalid("Witness threshold not met for version ${requirement.0}: got $count, need ${requirement.1.threshold}")
+        }
+    }
+}
+
+/// Checks the witnesses and gives the answer. `witnesses` is the content of `did-witness.json`, which is
+/// only needed if [[Reading.needs_witnesses]].
+pub fn Reading.conclude(r: Reading, witnesses: Option<str>) -> Resolved fails { Rejected } {
+    let error = r.failure.clone()
+    if r.needs_witnesses() {
+        // A version that was asked for needs the witnesses up to it only.
+        let limit: u64 = if r.has_selector && r.selected.is_some() { if r.selected is .Some(v) { v.number } else { 0 } } else { std.u64.MAX }
+        let file = witnesses ?? "[]"
+        try { check_witnesses(r, file, limit)? } catch {
+            Rejected { reason, why } => {
+                let found = Rejected { reason, why }
+                if !r.has_selector { fail found }
+                error = .Some(found)
+            }
+        }
+    }
+    let .Some(version) = r.selected else {
+        return Resolved { document: .None, meta: r.latest.clone(), error: .Some(Rejected { reason: .NotFound, why: "the requested DID version was not found" }) }
+    }
+    let document: Option<std.json.Value> = if version.meta.deactivated && !r.has_selector { .None } else { .Some(version.document.clone()) }
+    Resolved { document, meta: version.meta.clone(), error }
+}

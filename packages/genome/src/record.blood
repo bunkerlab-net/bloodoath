@@ -1,0 +1,279 @@
+/// `DidRecord` and the queries of Credo's `DidRepository`.
+namespace genome
+
+/// Which key of the key service belongs to which verification method.
+@derive(std.Eq)
+pub struct DidDocumentKey {
+    /// The text form of a `plasma.KeyRef`, which Credo calls `kmsKeyId`.
+    pub kms_key_id: str,
+    /// Such as `#key-1`. Credo's `didDocumentRelativeKeyId`.
+    pub relative_id: str,
+}
+
+/// Whether the DID is ours, or somebody sent it to us.
+@derive(Copy, Eq, Show)
+pub enum DidRole { Created, Received }
+
+pub fn DidRole.text(r: DidRole) -> str { match r { .Created => "created", .Received => "received" } }
+
+/// The name of the record type, as in Credo.
+pub const DID_RECORD_KIND: str = "DidRecord"
+
+pub struct DidRecord {
+    pub id: str,
+    pub did: str,
+    pub role: DidRole,
+    /// Stored for the DIDs whose document can't be made from the DID again.
+    pub document: Option<DidDocument> = .None,
+    pub keys: Vec<DidDocumentKey> = [],
+    /// What a method keeps with a record, such as the log of a `did:webvh`.
+    pub metadata: Vec<(str, std.json.Value)> = [],
+    /// Tags of the application or of a method. The other tags come from the fields.
+    pub tags: Vec<(str, str)> = [],
+    /// Fingerprints of the keys that messages can be addressed to. They are taken from the document, if
+    /// there is one, when the record is stored.
+    pub recipient_key_fingerprints: Vec<str> = [],
+    /// Other forms of the DID by which the record is found, such as the short form of a `did:peer:4`.
+    /// Set it only when both directions of the relationship were checked.
+    pub alternative_dids: Vec<str> = [],
+}
+
+/// A new record with a random id.
+pub fn DidRecord.new(did: str, role: DidRole) -> DidRecord needs { std.sys.Random } fails { Fault } {
+    let id = plasma.new_id() catch { std.os.Errno { .. } => fail Fault.Invalid { why: "the system gave no random bytes" } }
+    DidRecord { id, did: did.clone(), role }
+}
+
+pub fn DidRecord.metadata_value(r: DidRecord, key: str) -> Option<std.json.Value> {
+    for entry in r.metadata { if entry.0 == key { return .Some(entry.1.clone()) } }
+    .None
+}
+
+pub fn DidRecord.set_metadata(mut r: DidRecord, key: str, move value: std.json.Value) {
+    r.metadata.retain({ entry => entry.0 != key })
+    r.metadata.push((key.clone(), value))
+}
+
+pub fn DidRecord.tag(r: DidRecord, name: str) -> Option<str> {
+    for entry in r.tags { if entry.0 == name { return .Some(entry.1.clone()) } }
+    .None
+}
+
+pub fn DidRecord.set_tag(mut r: DidRecord, name: str, value: str) {
+    r.tags.retain({ entry => entry.0 != name })
+    r.tags.push((name.clone(), value.clone()))
+}
+
+/// The key service's name of the key of a method in the document of `did`. The whole ids must be the same.
+pub fn kms_key_id_for(did: str, method: VerificationMethod, keys: [DidDocumentKey]) -> Option<str> {
+    let wanted = relative_id(did, method.id)
+    for key in keys { if relative_id(did, key.relative_id) == wanted { return .Some(key.kms_key_id.clone()) } }
+    .None
+}
+
+priv const LEGACY_DID: str = "_internal/legacyDid"
+
+priv fn record_tags(r: DidRecord) -> Vec<(str, str)> {
+    let tags = r.tags.clone()
+    tags.push(("role", r.role.text()))
+    tags.push(("did", r.did.clone()))
+    if parse_did(r.did) is .Some(parsed) {
+        tags.push(("method", parsed.method.clone()))
+        tags.push(("methodSpecificIdentifier", parsed.id.clone()))
+    }
+    if r.metadata_value(LEGACY_DID) is .Some(legacy) {
+        if member_text(legacy, "unqualifiedDid") is .Some(did) { tags.push(("legacyUnqualifiedDid", did)) }
+    }
+    for fingerprint in r.recipient_key_fingerprints { tags.push(("recipientKeyFingerprints", fingerprint.clone())) }
+    for did in r.alternative_dids { tags.push(("alternativeDids", did.clone())) }
+    tags
+}
+
+impl marrow.record.Kept for DidRecord {
+    fn kind() -> str { DID_RECORD_KIND }
+    fn tags(x: Self) -> Vec<(str, str)> { record_tags(x) }
+    fn uniques(_x: Self) -> Vec<(str, str)> { [] }
+}
+
+/// The body of a record, with Credo's names.
+priv fn record_value(r: DidRecord) -> std.json.Value {
+    let out = std.json.object()
+    out.push("id", text_value(r.id))
+    out.push("did", text_value(r.did))
+    out.push("role", text_value(r.role.text()))
+    if r.document is .Some(document) { out.push("didDocument", document.to_value()) }
+    let keys: Vec<std.json.Value> = []
+    for key in r.keys {
+        let entry = std.json.object()
+        entry.push("kmsKeyId", text_value(key.kms_key_id))
+        entry.push("didDocumentRelativeKeyId", text_value(key.relative_id))
+        keys.push(entry.finish())
+    }
+    out.push("keys", list_value(move keys))
+    let metadata = std.json.object()
+    for entry in r.metadata { metadata.push(entry.0, entry.1) }
+    out.push("metadata", metadata.finish())
+    let tags = std.json.object()
+    for entry in r.tags { tags.push(entry.0, text_value(entry.1)) }
+    out.push("_tags", tags.finish())
+    out.push("recipientKeyFingerprints", texts_value(r.recipient_key_fingerprints))
+    out.push("alternativeDids", texts_value(r.alternative_dids))
+    out.finish()
+}
+
+priv fn record_of(v: std.json.Value) -> DidRecord fails { Fault } {
+    let role_text = required_text(v, "role")?
+    let role: DidRole = if role_text == "created" { .Created } else if role_text == "received" { .Received } else {
+        fail Fault.Invalid { why: "a DID record has another role" }
+    }
+    let record = DidRecord { id: required_text(v, "id")?, did: required_text(v, "did")?, role }
+    if v.get_view("didDocument") is .Some(found) { record.document = .Some(DidDocument.from_value(found.to_owned())?) }
+    if v.get_view("keys") is .Some(found) {
+        for entry in elements(found.to_owned()) {
+            record.keys.push(DidDocumentKey { kms_key_id: required_text(entry, "kmsKeyId")?, relative_id: required_text(entry, "didDocumentRelativeKeyId")? })
+        }
+    }
+    if v.get_view("metadata") is .Some(found) {
+        let owned = found.to_owned()
+        for name in member_names(owned) {
+            if owned.get_view(name) is .Some(value) { record.metadata.push((name.clone(), value.to_owned())) }
+        }
+    }
+    if v.get_view("_tags") is .Some(found) {
+        let owned = found.to_owned()
+        for name in member_names(owned) {
+            if member_text(owned, name) is .Some(value) { record.tags.push((name.clone(), value)) }
+        }
+    }
+    record.recipient_key_fingerprints = optional_text_list(v, "recipientKeyFingerprints")? ?? []
+    record.alternative_dids = optional_text_list(v, "alternativeDids")? ?? []
+    record
+}
+
+impl std.Json for DidRecord {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(record_value(x), mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> DidRecord fails { std.json.Bad } {
+        let value: std.json.Value = std.Json.from_json(bytes, mut at)?
+        record_of(value) catch { _ => fail std.json.Bad { at, field: .None, expected: "a DID record", found: .Other } }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> DidRecord fails { std.json.Bad } {
+        let value: std.json.Value = std.Json.from_json_at(bytes, mut at, depth)?
+        record_of(value) catch { _ => fail std.json.Bad { at, field: .None, expected: "a DID record", found: .Other } }
+    }
+    fn absent() -> DidRecord fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "a DID record", found: .Missing }
+    }
+}
+
+/// The fingerprints of the recipient keys of a document. It fails if the document names recipient keys
+/// that it doesn't have, as Credo does.
+fn fingerprints(document: Option<DidDocument>) -> Vec<str> fails { Fault } {
+    let .Some(found) = document else { return [] }
+    [k.to_multikey() for k in found.recipient_keys()?]
+}
+
+/// Stores a new record.
+pub fn save_did_record(tenant: plasma.Tenant, move record: DidRecord) -> marrow.record.Record<DidRecord>
+    needs { sql.Db } fails { sql.Error, Fault }
+{
+    if record.document.is_some() { record.recipient_key_fingerprints = fingerprints(record.document)? }
+    let id = record.id.clone()
+    marrow.record.create<DidRecord>(tenant, id, move record)?
+}
+
+/// Stores a record that was read and changed. Fails with `marrow.Conflict` if somebody else was faster.
+pub fn update_did_record(tenant: plasma.Tenant, mut stored: marrow.record.Record<DidRecord>)
+    needs { sql.Db } fails { sql.Error, marrow.Conflict, Fault }
+{
+    if stored.body.document.is_some() { stored.body.recipient_key_fingerprints = fingerprints(stored.body.document)? }
+    marrow.record.save<DidRecord>(tenant, mut stored)?
+}
+
+pub fn find_did_record(tenant: plasma.Tenant, id: str) -> Option<marrow.record.Record<DidRecord>> needs { sql.Db } fails { sql.Error } {
+    marrow.record.find<DidRecord>(tenant, id)?
+}
+
+/// Whether there was such a record. The route of a hosted `did:webvh` goes with it.
+pub fn delete_did_record(tenant: plasma.Tenant, id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let found = marrow.record.find<DidRecord>(tenant, id)?
+    let deleted = marrow.record.delete<DidRecord>(tenant, id)?
+    if found is .Some(stored) { if stored.body.role is .Created { release_hosting(tenant, stored.body.did)? } }
+    deleted
+}
+
+/// Credo's `findAllByQuery` for DIDs.
+pub fn find_did_records(tenant: plasma.Tenant, query: marrow.record.Query, page: marrow.record.Page) -> Vec<marrow.record.Record<DidRecord>>
+    needs { sql.Db } fails { sql.Error }
+{
+    marrow.record.search<DidRecord>(tenant, query, page)?
+}
+
+priv fn tag(name: str, value: str) -> marrow.record.Query { marrow.record.Query.tag(name, value) }
+
+/// The records whose DID or alternative DID this is.
+priv fn by_did(did: str) -> marrow.record.Query { .Any([tag("alternativeDids", did), tag("did", did)]) }
+
+priv fn with_role(move query: marrow.record.Query, role: DidRole) -> marrow.record.Query { .All([query, tag("role", role.text())]) }
+
+/// The only record with this key. Fails with `UniqueViolation` if there are several.
+pub fn find_received_did_by_recipient_key(tenant: plasma.Tenant, key: clot.Platelet) -> Option<marrow.record.Record<DidRecord>>
+    needs { sql.Db } fails { sql.Error }
+{
+    marrow.record.find_one<DidRecord>(tenant, with_role(tag("recipientKeyFingerprints", key.to_multikey()), .Received))?
+}
+
+pub fn find_created_did_by_recipient_key(tenant: plasma.Tenant, key: clot.Platelet) -> Option<marrow.record.Record<DidRecord>>
+    needs { sql.Db } fails { sql.Error }
+{
+    marrow.record.find_one<DidRecord>(tenant, with_role(tag("recipientKeyFingerprints", key.to_multikey()), .Created))?
+}
+
+pub fn find_all_dids_by_recipient_key(tenant: plasma.Tenant, key: clot.Platelet) -> Vec<marrow.record.Record<DidRecord>>
+    needs { sql.Db } fails { sql.Error }
+{
+    find_did_records(tenant, tag("recipientKeyFingerprints", key.to_multikey()), marrow.record.Page {})?
+}
+
+pub fn find_all_by_did(tenant: plasma.Tenant, did: str) -> Vec<marrow.record.Record<DidRecord>> needs { sql.Db } fails { sql.Error } {
+    find_did_records(tenant, by_did(did), marrow.record.Page {})?
+}
+
+pub fn find_received_did(tenant: plasma.Tenant, did: str) -> Option<marrow.record.Record<DidRecord>> needs { sql.Db } fails { sql.Error } {
+    marrow.record.find_one<DidRecord>(tenant, with_role(by_did(did), .Received))?
+}
+
+pub fn find_created_did(tenant: plasma.Tenant, did: str) -> Option<marrow.record.Record<DidRecord>> needs { sql.Db } fails { sql.Error } {
+    marrow.record.find_one<DidRecord>(tenant, with_role(by_did(did), .Created))?
+}
+
+/// The DIDs that we made or imported, the newest first.
+pub fn get_created_dids(tenant: plasma.Tenant, method: Option<str>, did: Option<str>) -> Vec<marrow.record.Record<DidRecord>>
+    needs { sql.Db } fails { sql.Error }
+{
+    let all: Vec<marrow.record.Query> = [tag("role", "created")]
+    if method is .Some(name) { all.push(tag("method", name)) }
+    if did is .Some(wanted) { all.push(by_did(wanted)) }
+    find_did_records(tenant, .All(all), marrow.record.Page {})?
+}
+
+/// Stores a DID that somebody sent us, as Credo's `storeReceivedDid`.
+pub fn store_received_did(tenant: plasma.Tenant, did: str, document: Option<DidDocument>, recipient_key_fingerprints: Vec<str>, alternative_dids: Vec<str>)
+    -> marrow.record.Record<DidRecord> needs { sql.Db, std.sys.Random } fails { sql.Error, Fault }
+{
+    let record = DidRecord.new(did, .Received)?
+    record.document = document.clone()
+    record.recipient_key_fingerprints = recipient_key_fingerprints.clone()
+    record.alternative_dids = alternative_dids.clone()
+    save_did_record(tenant, move record)?
+}
+
+/// Stores a DID that is ours, as Credo's `storeCreatedDid`.
+pub fn store_created_did(tenant: plasma.Tenant, did: str, document: Option<DidDocument>, keys: Vec<DidDocumentKey>, alternative_dids: Vec<str>)
+    -> marrow.record.Record<DidRecord> needs { sql.Db, std.sys.Random } fails { sql.Error, Fault }
+{
+    let record = DidRecord.new(did, .Created)?
+    record.document = document.clone()
+    record.keys = keys.clone()
+    record.alternative_dids = alternative_dids.clone()
+    save_did_record(tenant, move record)?
+}

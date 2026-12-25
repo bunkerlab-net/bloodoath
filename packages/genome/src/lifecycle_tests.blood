@@ -1,0 +1,188 @@
+/// A `did:webvh` from its creation to its end, through the public functions, on SQLite and on PostgreSQL:
+/// hosting, resolving, updating, reading an older version and deactivating.
+namespace genome
+
+priv const ORIGIN: str = "https://example.com"
+
+priv fn answered(status: u16, body: str) -> cannula.Reply {
+    .Answer(cannula.Response { status, headers: http.ClientHeaders.new(), body: std.bytes.of_str(body) })
+}
+
+priv fn services_of(result: Resolution) -> Vec<str> {
+    let .Some(document) = result.did_document else { return [] }
+    [s.id.clone() for s in document.services()]
+}
+
+priv fn reason_of(result: OperationResult) -> str { (result.did_state.reason ?? "").clone() }
+
+/// The document of the version `number` of a log, as a resolver with that selector reads it.
+priv fn version(log: str, did: str, number: u64) -> DidDocument needs { std.sys.Clock } fails { genome.webvh.Rejected, Fault } {
+    let selector = genome.webvh.Selector { version_number: .Some(number) }
+    let resolved = genome.webvh.read_log(log, .Some(did.clone()), selector, plasma.now_ms())?.conclude(.None)?
+    let .Some(state) = resolved.document else { fail Fault.NotFound { why: "no such version" } }
+    DidDocument.from_value(state)?
+}
+
+priv fn lifecycle() needs { Resolvers, Registrars, spleen.Keys, cannula.Recorded, sql.Db, std.sys.Clock }
+    fails { sql.Error, Fault, genome.webvh.Rejected }
+{
+    let owner = plasma.Tenant.parse("00000000000000000000000000000001") ?? plasma.Tenant.root()
+    let other = plasma.Tenant.parse("00000000000000000000000000000002") ?? plasma.Tenant.root()
+
+    let options = CreateOptions { method: .Some("webvh"), domain: .Some("example.com"), path: .Some("/dids/alice/") }
+    let made = create(owner, options)
+    assert made.did_state.state == .Finished
+    let did = made.did_state.did ?? ""
+    assert did.starts_with("did:webvh:Qm") && did.ends_with(":example.com:dids:alice")
+    let records = get_created_dids(owner, .Some("webvh"), .None)?
+    assert records.len() == 1 && records[0].body.did == did && records[0].body.tag("domain") == .Some("example.com:dids:alice")
+    assert records[0].body.keys.len() == 1 && get_created_dids(other, .Some("webvh"), .None)?.is_empty()
+    // One DID for a location, for this tenant and for any other.
+    assert reason_of(create(owner, options)).contains("already exists")
+    assert reason_of(create(other, options)).contains("already exists")
+
+    // What an application serves.
+    let .Some(log) = hosted_log(owner, did)? else { fail Fault.NotFound { why: "no log" } }
+    assert log.trim().split("\n").len() == 1 && hosted_log(other, did)?.is_none()
+    assert hosted_witness_file(owner, did)?.is_none()
+    let web = DidDocument.parse(hosted_did_web(owner, did)? ?? "")?
+    assert web.id() == "did:web:example.com:dids:alice" && web.also_known_as().contains(did)
+    for url in ["$ORIGIN/dids/alice/did.jsonl", "http://example.com/dids/alice/did.json", "$ORIGIN:443/dids/alice/did-witness.json"] {
+        let .Some(hosted) = find_hosted(url)? else { fail Fault.NotFound { why: "not found by URL" } }
+        assert hosted.did == did && hosted.tenant.id() == owner.id()
+    }
+    for url in ["$ORIGIN/dids/bob/did.jsonl", "$ORIGIN/dids/alice/other", "https://elsewhere.example/dids/alice/did.jsonl", "not a URL"] {
+        assert find_hosted(url)?.is_none()
+    }
+
+    // The owner reads the record. Another tenant reads the log from the database, because the URL is ours.
+    let own = resolve(owner, did, ResolveOptions {})?
+    assert own.metadata.served_from_did_record == .Some(true) && own.metadata.served_from_cache == .Some(false)
+    let theirs = resolve(other, did, ResolveOptions { use_cache: false, persist_in_cache: false })?
+    assert theirs.metadata.error.is_none() && theirs.did_document.is_some() && services_of(theirs) == ["#files", "#whois"]
+    assert cannula.Recorded.calls().is_empty()
+
+    // Update: a service is added.
+    let .Some(document) = own.did_document else { fail Fault.NotFound { why: "no document" } }
+    let changed = DidDocument.from_value(document.to_value())?
+    changed.set_services([Service.new("$did#inbox", "Inbox", "$ORIGIN/inbox")])
+    let updated = update(owner, UpdateOptions { did: did.clone(), did_document: changed })?
+    assert updated.did_state.state == .Finished
+    let .Some(new_log) = hosted_log(owner, did)? else { fail Fault.NotFound { why: "no log" } }
+    assert new_log.trim().split("\n").len() == 2 && new_log.starts_with(log.trim())
+    let after = resolve(other, did, ResolveOptions { use_cache: false })?
+    assert services_of(after).contains("$did#inbox")
+    let .Some(updated_document) = after.did_document else { fail Fault.NotFound { why: "no document" } }
+    assert updated_document.id() == did && updated_document.controller() == [did.clone()]
+    assert updated_document.relationship(.AssertionMethod).len() == 1 && updated_document.relationship(.Authentication).len() == 1
+
+    // The version before is still in the log.
+    assert version(new_log, did, 1)?.services().len() == 2
+    assert version(new_log, did, 2)?.services().len() == 3
+
+    // Without a new method, the update key stays the signer. Another first key can't sign, as in Credo.
+    let (stranger_key, stranger) = spleen.Keys.create(owner, .None, .Ed25519, .Sign) catch { _ => fail Fault.Invalid { why: "no key" } }
+    let foreign = DidDocument.from_value(updated_document.to_value())?
+    foreign.remove("verificationMethod")
+    let .Some(public) = stranger else { fail Fault.Invalid { why: "no public key" } }
+    foreign.add_verification_method(VerificationMethod.multikey("$did#other", did, public))
+    let refused = update(owner, UpdateOptions { did: did.clone(), did_document: foreign })?
+    assert refused.did_state.state == .Failed && reason_of(refused).contains("not an update key")
+    let _ = spleen.Keys.delete(owner, stranger_key) catch { _ => fail Fault.Invalid { why: "no key" } }
+
+    // Only the owner can change or end it.
+    let intruder = update(other, UpdateOptions { did: did.clone(), did_document: updated_document })?
+    assert intruder.did_state.state == .Failed && reason_of(intruder).contains("not found")
+
+    // Deactivation. The cached document goes with it.
+    let _ = resolve(other, did, ResolveOptions {})?
+    let ended = deactivate(owner, DeactivateOptions { did: did.clone() })?
+    assert ended.did_state.state == .Finished
+    for tenant in [owner.clone(), other.clone()] {
+        let gone = resolve(tenant, did, ResolveOptions {})?
+        assert gone.did_document.is_none() && gone.metadata.error == .Some("invalidDid")
+        assert flag_at(gone.did_document_metadata, "deactivated") == .Some(true)
+    }
+    assert hosted_did_web(owner, did)?.is_none()
+    let .Some(final_log) = hosted_log(owner, did)? else { fail Fault.NotFound { why: "no log" } }
+    assert final_log.trim().split("\n").len() == 3 && version(final_log, did, 2)?.id() == did
+    assert reason_of(deactivate(owner, DeactivateOptions { did: did.clone() })?).contains("already deactivated")
+    assert reason_of(update(owner, UpdateOptions { did: did.clone(), did_document: DidDocument.new(did) })?).contains("deactivated")
+
+    // Deleting the record frees the location.
+    let .Some(stored) = find_created_did(owner, did)? else { fail Fault.NotFound { why: "no record" } }
+    assert delete_did_record(owner, stored.id)?
+    assert find_hosted("$ORIGIN/dids/alice/did.jsonl")?.is_none()
+    assert create(other, options).did_state.state == .Finished
+}
+
+priv fn flag_at(v: std.json.Value, key: str) -> Option<bool> {
+    if v.get_view(key) is .Some(found) { found.as_bool() } else { .None }
+}
+
+priv fn run_lifecycle() needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, Fault, genome.webvh.Rejected }
+{
+    provide { vial.Keys.Memory(), cannula.Cannula.Canned([]) } {
+        provide { Resolvers.Builtin(Config { public_url: .Some(ORIGIN) }), Registrars.Builtin() } { lifecycle()? }
+    }
+}
+
+test "a did:webvh is created, hosted, updated and deactivated" {
+    provide { std.sys.Host } {
+        let path = vial.sqlite([m.up.clone() for m in marrow.migrations()])?
+        provide { sql.sqlite.Open(path, trusted: true) } { run_lifecycle()? }
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } {
+                let _ = marrow.migrate()?
+                run_lifecycle()?
+            }
+        }
+    }
+}
+
+/// A DID of somebody else is fetched: the log, and for a DID with witnesses their file too.
+priv fn fetched(log: str, did: str) needs { Resolvers, cannula.Recorded, sql.Db, std.sys.Clock } fails { sql.Error } {
+    let tenant = plasma.Tenant.root()
+    let first = resolve(tenant, did, ResolveOptions {})?
+    assert first.metadata.error.is_none() && first.did_document.is_some()
+    // Public methods share one cache, so another tenant needs no request.
+    let again = resolve(plasma.Tenant.parse("00000000000000000000000000000002") ?? tenant, did, ResolveOptions {})?
+    assert again.metadata.served_from_cache == .Some(true) && again.did_document.is_some()
+    let calls = cannula.Recorded.calls()
+    assert calls.len() == 1 && calls[0].url == "$ORIGIN/.well-known/did.jsonl" && !calls[0].administrator
+    let missing = resolve(tenant, did, ResolveOptions { use_cache: false })?
+    assert missing.metadata.error == .Some("notFound") && missing.did_document.is_none()
+    let broken = resolve(tenant, did, ResolveOptions { use_cache: false })?
+    assert broken.metadata.error == .Some("invalidDid")
+}
+
+priv fn published_log() -> str needs { sql.Db, spleen.Keys, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, Fault }
+{
+    let tenant = plasma.Tenant.root()
+    provide { Registrars.Builtin() } {
+        let made = create(tenant, CreateOptions { method: .Some("webvh"), domain: .Some("example.com") })
+        let did = made.did_state.did ?? ""
+        hosted_log(tenant, did)? ?? fail Fault.NotFound { why: reason_of(made) }
+    }
+}
+
+test "a did:webvh of somebody else is fetched over HTTPS and cached" {
+    provide { std.sys.Host } {
+        let path = vial.sqlite([m.up.clone() for m in marrow.migrations()])?
+        provide { sql.sqlite.Open(path, trusted: true), vial.Keys.Memory() } {
+            // Make a log, then forget that it is ours.
+            let log = published_log()?
+            let entry = read_json(log.trim(), DOCUMENT_LIMITS)?
+            let .Some(state) = entry.get_view("state") else { fail Fault.Invalid { why: "no state" } }
+            let did = member_text(state.to_owned(), "id") ?? ""
+            for record in get_created_dids(plasma.Tenant.root(), .None, .None)? { let _ = delete_did_record(plasma.Tenant.root(), record.id)? }
+            provide { cannula.Cannula.Canned([answered(200, log), answered(404, ""), answered(200, "{}")]) } {
+                provide { Resolvers.Builtin(Config {}) } { fetched(log, did)? }
+            }
+        }
+    }
+}

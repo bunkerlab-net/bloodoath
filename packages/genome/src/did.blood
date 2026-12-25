@@ -1,0 +1,161 @@
+/// DIDs and DID URLs, with the rules of `did-resolver` 4.1.0, which Credo's `parseDid` uses.
+namespace genome
+
+/// A DID URL, taken apart.
+@derive(Eq, Show)
+pub struct Did {
+    /// The DID without path, parameters, query and fragment.
+    pub did: str,
+    pub method: str,
+    /// The method-specific identifier, as it is written.
+    pub id: str,
+    /// The whole text.
+    pub did_url: str,
+    /// `;name=value` parameters, in their order.
+    pub params: Vec<(str, str)>,
+    pub path: Option<str>,
+    pub query: Option<str>,
+    pub fragment: Option<str>,
+}
+
+/// A `did:peer:4` carries its whole document, so a DID can be long. Longer text is refused.
+pub const MAX_DID: u64 = 65_536
+
+priv fn is_id_character(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
+}
+
+priv fn is_hex_character(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') }
+
+priv fn is_param_character(b: u8) -> bool { is_id_character(b) || b == ':' || b == '%' }
+
+priv fn hex_value(b: u8) -> u8 {
+    if b <= '9' { b - '0' } else if b >= 'a' { b - 'a' + 10 } else { b - 'A' + 10 }
+}
+
+/// Decodes `%XX` once. `.None` for a broken encoding, or if the result is not UTF-8.
+pub fn percent_decode(text: str) -> Option<str> {
+    let from: [u8] = text
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < from.len {
+        if from[i] != '%' {
+            out.push(from[i])
+            i += 1
+            continue
+        }
+        if i + 2 >= from.len || !is_hex_character(from[i + 1]) || !is_hex_character(from[i + 2]) { return .None }
+        out.push(hex_value(from[i + 1]) * 16 + hex_value(from[i + 2]))
+        i += 3
+    }
+    let decoded = std.text.from_utf8_slice(out.view_of()) catch { std.Malformed { .. } => return .None }
+    .Some(decoded)
+}
+
+/// Reads a DID URL. `.None` if it is none.
+pub fn parse_did(text: str) -> Option<Did> {
+    let bytes: [u8] = text
+    if bytes.len > MAX_DID || !text.starts_with("did:") { return .None }
+    let at: u64 = 4
+    while at < bytes.len && ((bytes[at] >= 'a' && bytes[at] <= 'z') || (bytes[at] >= '0' && bytes[at] <= '9')) { at += 1 }
+    if at == 4 || at >= bytes.len || bytes[at] != ':' { return .None }
+    let method = text[4..at].clone()
+    at += 1
+    let id_start = at
+    // The identifier is made of `:`-separated parts, and the last one is not empty.
+    let part: u64 = 0
+    while at < bytes.len {
+        let b = bytes[at]
+        if is_id_character(b) {
+            at += 1
+        } else if b == '%' && at + 2 < bytes.len && is_hex_character(bytes[at + 1]) && is_hex_character(bytes[at + 2]) {
+            at += 3
+        } else if b == ':' {
+            at += 1
+            part = at
+            continue
+        } else {
+            break
+        }
+        part = 0
+    }
+    if at == id_start || (part != 0 && part == at) { return .None }
+    let id = text[id_start..at].clone()
+    let did = text[0..at].clone()
+    let params: Vec<(str, str)> = []
+    while at < bytes.len && bytes[at] == ';' {
+        at += 1
+        let name = at
+        while at < bytes.len && is_param_character(bytes[at]) { at += 1 }
+        if at == name || at >= bytes.len || bytes[at] != '=' { return .None }
+        let value = at + 1
+        at = value
+        while at < bytes.len && is_param_character(bytes[at]) { at += 1 }
+        params.push((text[name..value - 1].clone(), text[value..at].clone()))
+    }
+    let path: Option<str> = .None
+    if at < bytes.len && bytes[at] == '/' {
+        let start = at
+        while at < bytes.len && bytes[at] != '#' && bytes[at] != '?' { at += 1 }
+        path = .Some(text[start..at].clone())
+    }
+    let query: Option<str> = .None
+    if at < bytes.len && bytes[at] == '?' {
+        let start = at + 1
+        while at < bytes.len && bytes[at] != '#' { at += 1 }
+        query = .Some(text[start..at].clone())
+    }
+    let fragment: Option<str> = .None
+    if at < bytes.len && bytes[at] == '#' {
+        let rest = text[at + 1..].clone()
+        if rest.contains("\n") || rest.contains("\r") { return .None }
+        fragment = .Some(rest)
+        at = bytes.len
+    }
+    if at != bytes.len { return .None }
+    .Some(Did { did, method, id, did_url: text.clone(), params, path, query, fragment })
+}
+
+/// Whether the text starts with a scheme, such as `did:`.
+priv fn has_scheme(text: [u8]) -> bool {
+    for i in 0..text.len {
+        let b = text[i]
+        let is_letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        if b == ':' { return i > 0 }
+        if !(is_letter || (i > 0 && ((b >= '0' && b <= '9') || b == '+' || b == '.' || b == '-'))) { return false }
+    }
+    false
+}
+
+/// Resolves `.` and `..` in a path that starts with `/` (RFC 3986, section 5.2.4).
+priv fn without_dot_segments(path: str) -> str {
+    let segments = path[1..].clone().split("/")
+    let kept: Vec<str> = []
+    for i in 0..segments.len() {
+        let segment = segments[i]
+        if segment != "." && segment != ".." {
+            kept.push(segment.clone())
+            continue
+        }
+        if segment == ".." && !kept.is_empty() { let _ = kept.pop() ?? "" }
+        if i + 1 == segments.len() { kept.push("") }
+    }
+    "/${std.text.join(kept, "/")}"
+}
+
+/// The part of a DID URL after `did`, for comparing the ids in the document of `did`. A relative id is resolved
+/// first, so `keys/1` and `did:example:1/keys/1` are both `/keys/1`. The URL of another DID stays whole.
+pub fn relative_id(did: str, reference: str) -> str {
+    if reference.starts_with(did) {
+        let rest = reference[did.len()..].clone()
+        if rest.is_empty() || rest.starts_with("/") || rest.starts_with("?") || rest.starts_with("#") { return rest }
+    }
+    if reference.is_empty() || reference.starts_with("#") || reference.starts_with("?") || reference.starts_with("//") || has_scheme(reference) {
+        return reference.clone()
+    }
+    let bytes: [u8] = reference
+    let end: u64 = 0
+    while end < bytes.len && bytes[end] != '?' && bytes[end] != '#' { end += 1 }
+    let path = if bytes[0] == '/' { reference[0..end].clone() } else { "/${reference[0..end]}" }
+    "${without_dot_segments(path)}${reference[end..]}"
+}

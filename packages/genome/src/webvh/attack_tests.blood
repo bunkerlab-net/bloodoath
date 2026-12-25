@@ -1,0 +1,210 @@
+/// What a resolver must refuse: a changed entry, a wrong key, a missing witness, a version that goes back
+/// and a time in the future. Each attack starts from a log that is accepted, so that the refusal is for
+/// the change and for nothing else. The last tests give it input that is huge or nested deeply.
+namespace genome.webvh
+
+priv const NOW: i64 = 1_790_000_000_000
+priv const ATTACKED: plasma.Tenant = plasma.Tenant.root()
+
+priv fn new_signer() -> Signer needs { spleen.Keys } fails { spleen.Fault } {
+    let (key, _) = spleen.Keys.create(ATTACKED, .None, .Ed25519, .Sign)?
+    Signer.of(ATTACKED, key)?
+}
+
+priv fn template_state() -> std.json.Value fails { genome.Fault } {
+    genome.read_json("""
+        {"@context":["https://www.w3.org/ns/did/v1"],"id":"did:webvh:{SCID}:example.com"}
+        """, genome.DOCUMENT_LIMITS)?
+}
+
+/// A log of two entries made with `signer`, the second a day after the first and before `NOW`.
+priv struct Log { did: str, first: std.json.Value, second: std.json.Value }
+
+priv fn make_log(signer: Signer, witness: Witness) -> Log needs { spleen.Keys } fails { spleen.Fault, Rejected, genome.Fault } {
+    let genesis = Genesis { state: template_state()?, update_keys: [signer.multikey.clone()], witness: witness.clone() }
+    let first = create_entry(ATTACKED, signer, genesis, NOW - 172_800_000)?
+    let .Some(state) = first.get_view("state") else { fail invalid("no state") }
+    let did = genome.member_text(state.to_owned(), "id") ?? fail invalid("no id")
+    let meta = read_log(log_text([first.clone()]), .Some(did.clone()), Selector {}, NOW)?.latest.clone()
+    let second = next_entry(ATTACKED, signer, meta, Change { state: state.to_owned() }, 2, NOW - 86_400_000)?
+    Log { did, first: first.clone(), second }
+}
+
+/// Reads entries as a resolver does. "" if they are accepted, else the error code.
+priv fn verdict(entries: [std.json.Value], did: str, witnesses: Option<str>) -> str {
+    try {
+        let resolved = read_log(log_text(entries), .Some(did.clone()), Selector {}, NOW)?.conclude(witnesses)?
+        if resolved.error is .Some(rejected) { rejected.reason.code() } else { "" }
+    } catch { Rejected { reason, .. } => reason.code() }
+}
+
+/// An entry with one member of an object in it replaced, everything else as it was, the proof included.
+priv fn altered(entry: std.json.Value, object: str, member: str, value: std.json.Value) -> std.json.Value {
+    let out = entry.clone()
+    let inner = if entry.get_view(object) is .Some(found) { found.to_owned() } else { genome.empty_object() }
+    genome.put_member(mut inner, member, value)
+    genome.put_member(mut out, object, inner)
+    out
+}
+
+priv fn changed_entry() needs { spleen.Keys } fails { spleen.Fault, Rejected, genome.Fault } {
+    let log = make_log(new_signer()?, Witness.none())?
+    assert verdict([log.first.clone(), log.second.clone()], log.did, .None) == ""
+    let alias = genome.texts_value(["did:web:attacker.example"])
+    // The document of either entry, and a parameter.
+    assert verdict([altered(log.first, "state", "alsoKnownAs", alias), log.second.clone()], log.did, .None) == "invalidDid"
+    assert verdict([log.first.clone(), altered(log.second, "state", "alsoKnownAs", alias)], log.did, .None) == "invalidDid"
+    let watchers = genome.texts_value(["https://attacker.example"])
+    assert verdict([log.first.clone(), altered(log.second, "parameters", "watchers", watchers)], log.did, .None) == "invalidDid"
+    // The time, which the hash covers too.
+    let later = log.second.clone()
+    genome.put_member(mut later, "versionTime", genome.text_value(format_version_time(NOW - 1_000)))
+    assert verdict([log.first.clone(), later], log.did, .None) == "invalidDid"
+}
+
+priv fn wrong_key() needs { spleen.Keys } fails { spleen.Fault, Rejected, genome.Fault } {
+    let owner = new_signer()?
+    let thief = new_signer()?
+    let log = make_log(owner, Witness.none())?
+    let entries: Vec<std.json.Value> = [log.first.clone(), log.second.clone()]
+    let meta = read_log(log_text(entries), .Some(log.did.clone()), Selector {}, NOW)?.latest.clone()
+    let .Some(state) = log.second.get_view("state") else { fail invalid("no state") }
+    // A well formed entry that names the thief as the next update key, signed by the thief.
+    let takeover = Change { state: state.to_owned(), update_keys: .Some([thief.multikey.clone()]) }
+    let forged = next_entry(ATTACKED, thief, meta, takeover, 3, NOW)?
+    assert verdict([log.first.clone(), log.second.clone(), forged], log.did, .None) == "invalidProof"
+    let honest = next_entry(ATTACKED, owner, meta, takeover, 3, NOW)?
+    assert verdict([log.first.clone(), log.second.clone(), honest.clone()], log.did, .None) == ""
+    // The proof of another entry does not count.
+    let .Some(other_proof) = log.second.get_view("proof") else { fail invalid("no proof") }
+    let swapped = honest.clone()
+    genome.put_member(mut swapped, "proof", other_proof.to_owned())
+    assert verdict([log.first.clone(), log.second.clone(), swapped], log.did, .None) == "invalidProof"
+    let unsigned = honest.clone()
+    genome.remove_member(mut unsigned, "proof")
+    assert verdict([log.first.clone(), log.second.clone(), unsigned], log.did, .None) != ""
+}
+
+priv fn version_of(entry: std.json.Value) -> str { genome.member_text(entry, "versionId") ?? "" }
+
+priv fn witness_file(sets: [(str, Vec<std.json.Value>)]) -> str {
+    let all: Vec<std.json.Value> = []
+    for set in sets {
+        let one = std.json.object()
+        one.push("versionId", genome.text_value(set.0))
+        one.push("proof", genome.list_value(set.1.clone()))
+        all.push(one.finish())
+    }
+    genome.list_value(move all).encode()
+}
+
+priv fn missing_witness() needs { spleen.Keys } fails { spleen.Fault, Rejected, genome.Fault } {
+    let one = new_signer()?
+    let two = new_signer()?
+    let outsider = new_signer()?
+    let witness = Witness { threshold: 2, witnesses: ["did:key:${one.multikey}", "did:key:${two.multikey}"] }
+    let log = make_log(new_signer()?, witness)?
+    let entries: Vec<std.json.Value> = [log.first.clone(), log.second.clone()]
+    let version = version_of(log.second)
+    let by_one = sign_witness_proof(ATTACKED, one, version, NOW)?
+    let by_two = sign_witness_proof(ATTACKED, two, version, NOW)?
+    let complete = witness_file([(version.clone(), [by_one.clone(), by_two.clone()])])
+    assert verdict(entries, log.did, .Some(complete)) == ""
+    // No file, an empty one, one witness only, one witness twice, and a stranger in place of the second.
+    assert verdict(entries, log.did, .None) == "invalidDid"
+    assert verdict(entries, log.did, .Some("[]")) == "invalidDid"
+    assert verdict(entries, log.did, .Some(witness_file([(version.clone(), [by_one.clone()])]))) == "invalidDid"
+    assert verdict(entries, log.did, .Some(witness_file([(version.clone(), [by_one.clone(), by_one.clone()])]))) == "invalidDid"
+    let by_outsider = sign_witness_proof(ATTACKED, outsider, version, NOW)?
+    assert verdict(entries, log.did, .Some(witness_file([(version.clone(), [by_one.clone(), by_outsider])]))) == "invalidDid"
+    // A proof for the first version does not approve the second.
+    let early = version_of(log.first)
+    let old = witness_file([(early.clone(), [sign_witness_proof(ATTACKED, one, early, NOW)?, sign_witness_proof(ATTACKED, two, early, NOW)?])])
+    assert verdict(entries, log.did, .Some(old)) == "invalidDid"
+}
+
+priv fn rolled_back_version() needs { spleen.Keys } fails { spleen.Fault, Rejected, genome.Fault } {
+    let signer = new_signer()?
+    let log = make_log(signer, Witness.none())?
+    let meta = read_log(log_text([log.first.clone(), log.second.clone()]), .Some(log.did.clone()), Selector {}, NOW)?.latest.clone()
+    let .Some(state) = log.second.get_view("state") else { fail invalid("no state") }
+    let change = Change { state: state.to_owned() }
+    let third = next_entry(ATTACKED, signer, meta, change, 3, NOW)?
+    assert verdict([log.first.clone(), log.second.clone(), third.clone()], log.did, .None) == ""
+    // Versions out of order, left out, or appended again.
+    assert verdict([log.second.clone(), log.first.clone()], log.did, .None) == "invalidDid"
+    assert verdict([log.first.clone(), third], log.did, .None) == "invalidDid"
+    assert verdict([log.first.clone(), log.second.clone(), log.first.clone()], log.did, .None) == "invalidDid"
+    // The owner's own signature does not make a number that was used before valid.
+    let again = next_entry(ATTACKED, signer, meta, change, 2, NOW)?
+    assert verdict([log.first.clone(), log.second.clone(), again], log.did, .None) == "invalidDid"
+    // Nor a time before the last one.
+    let back = Meta { updated: format_version_time(NOW - 200_000_000), ..meta.clone() }
+    let earlier = next_entry(ATTACKED, signer, back, change, 3, NOW - 100_000_000)?
+    assert verdict([log.first.clone(), log.second.clone(), earlier], log.did, .None) == "invalidDid"
+}
+
+priv fn future_time() needs { spleen.Keys } fails { spleen.Fault, Rejected, genome.Fault } {
+    let signer = new_signer()?
+    let log = make_log(signer, Witness.none())?
+    let meta = read_log(log_text([log.first.clone(), log.second.clone()]), .Some(log.did.clone()), Selector {}, NOW)?.latest.clone()
+    let .Some(state) = log.second.get_view("state") else { fail invalid("no state") }
+    let change = Change { state: state.to_owned() }
+    // Five minutes of clock difference are allowed, and no more.
+    let soon = next_entry(ATTACKED, signer, meta, change, 3, NOW + MAX_SKEW_MS)?
+    assert verdict([log.first.clone(), log.second.clone(), soon], log.did, .None) == ""
+    let later = next_entry(ATTACKED, signer, meta, change, 3, NOW + MAX_SKEW_MS + 1_000)?
+    assert verdict([log.first.clone(), log.second.clone(), later], log.did, .None) == "invalidDid"
+}
+
+test "a changed entry is refused" {
+    provide { std.sys.Host } { provide { vial.Keys.Memory() } { changed_entry()? } }
+}
+
+test "an entry that another key signed is refused" {
+    provide { std.sys.Host } { provide { vial.Keys.Memory() } { wrong_key()? } }
+}
+
+test "a log without enough witness proofs is refused" {
+    provide { std.sys.Host } { provide { vial.Keys.Memory() } { missing_witness()? } }
+}
+
+test "a version that goes back is refused" {
+    provide { std.sys.Host } { provide { vial.Keys.Memory() } { rolled_back_version()? } }
+}
+
+test "an entry from the future is refused" {
+    provide { std.sys.Host } { provide { vial.Keys.Memory() } { future_time()? } }
+}
+
+/// The reason why a text is refused as a log, or "".
+priv fn refusal(log: str, witnesses: Option<str>) -> str {
+    try {
+        let _ = read_log(log, .None, Selector {}, NOW)?.conclude(witnesses)?
+        ""
+    } catch { Rejected { why, .. } => why.clone() }
+}
+
+test "a huge or deeply nested log is refused before it is built" {
+    assert refusal("x".repeat(MAX_LOG_BYTES + 1), .None) == "the log is too long"
+    // Far more lines than a log of this size can have entries.
+    assert refusal("{}\n".repeat(MAX_ENTRIES + 1), .None) == "the log has too many entries"
+    assert refusal("[".repeat(1_000_000), .None).contains("nested too deeply")
+    assert refusal("""
+        {"a":${"[".repeat(100)}${"]".repeat(100)}}
+        """, .None).contains("nested too deeply")
+    assert refusal("[${"0,".repeat(100_000)}0]", .None).contains("too many values")
+}
+
+priv fn huge_witness_file() needs { spleen.Keys } fails { spleen.Fault, Rejected, genome.Fault } {
+    let one = new_signer()?
+    let log = make_log(new_signer()?, Witness { threshold: 1, witnesses: ["did:key:${one.multikey}"] })?
+    let text = log_text([log.first.clone(), log.second.clone()])
+    assert refusal(text, .Some("x".repeat(MAX_WITNESS_BYTES + 1))).contains("too long")
+    assert refusal(text, .Some("[".repeat(500_000))).contains("nested too deeply")
+    assert refusal(text, .Some("[${"0,".repeat(100_000)}0]")).contains("too many values")
+}
+
+test "a huge or deeply nested witness file is refused" {
+    provide { std.sys.Host } { provide { vial.Keys.Memory() } { huge_witness_file()? } }
+}

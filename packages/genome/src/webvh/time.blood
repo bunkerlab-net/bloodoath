@@ -1,0 +1,54 @@
+/// The `versionTime` of a log entry: UTC ISO 8601 with `Z` or `+00:00`.
+namespace genome.webvh
+
+priv fn number(bytes: [u8], from: u64, to: u64) -> Option<u64> {
+    let value: u64 = 0
+    for i in from..to {
+        if bytes[i] < '0' || bytes[i] > '9' { return .None }
+        value = value * 10 + (bytes[i] - '0').to_u64()
+    }
+    .Some(value)
+}
+
+priv fn days_in(month: u64, year: u64) -> u64 {
+    match month {
+        2 => if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 29 } else { 28 }
+        4 | 6 | 9 | 11 => 30
+        _ => 31
+    }
+}
+
+/// Whether the text is `YYYY-MM-DDTHH:MM:SS`, up to three digits of a second, and UTC.
+priv fn is_utc_time(text: str) -> bool {
+    let bytes: [u8] = text
+    if bytes.len < 20 || bytes.len > 29 { return false }
+    if bytes[4] != '-' || bytes[7] != '-' || bytes[10] != 'T' || bytes[13] != ':' || bytes[16] != ':' { return false }
+    let .Some(year) = number(bytes, 0, 4) else { return false }
+    let .Some(month) = number(bytes, 5, 7) else { return false }
+    let .Some(day) = number(bytes, 8, 10) else { return false }
+    let .Some(hour) = number(bytes, 11, 13) else { return false }
+    let .Some(minute) = number(bytes, 14, 16) else { return false }
+    let .Some(second) = number(bytes, 17, 19) else { return false }
+    if month < 1 || month > 12 || day < 1 || day > days_in(month, year) || hour > 23 || minute > 59 || second > 59 { return false }
+    let at: u64 = 19
+    if bytes[at] == '.' {
+        at += 1
+        let digits = at
+        while at < bytes.len && bytes[at] >= '0' && bytes[at] <= '9' { at += 1 }
+        if at == digits || at - digits > 3 { return false }
+    }
+    let zone = text[at..].clone()
+    zone == "Z" || zone == "+00:00"
+}
+
+/// Milliseconds since 1970. `.None` if the text is no UTC time.
+pub fn parse_version_time(text: str) -> Option<i64> {
+    if !is_utc_time(text) { return .None }
+    let read = std.time.parse_rfc3339(text) catch { std.Malformed { .. } => return .None }
+    .Some(read.ns / 1_000_000)
+}
+
+/// A time without a part of a second, as `didwebvh-ts` writes it.
+pub fn format_version_time(ms: i64) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns: ms / 1_000 * 1_000_000_000 })
+}

@@ -1,0 +1,398 @@
+/// Resolving DIDs, as Credo's `DidResolverService`. The methods are behind the service [[Resolvers]], so
+/// that a layer can add one:
+///
+///     layer Resolvers.Indy(): Resolvers needs { Resolvers } {
+///         fn describe(method: str) -> Option<Resolver> {
+///             if method == "indy" { .Some(Resolver { .. }) } else { Resolvers.describe(method) }
+///         }
+///         ...
+///     }
+///
+///     provide { genome.Resolvers.Builtin(config), my.Resolvers.Indy } { genome.resolve(tenant, did, options) }
+namespace genome
+
+pub struct Config {
+    /// The URL under which the application serves this library. A `did:webvh` of this host and port is
+    /// read from the database, without a request to ourselves.
+    pub public_url: Option<str> = .None,
+    /// The methods whose DIDs are the same for every tenant, so that they share the cache, as in Credo.
+    pub public_did_methods: Vec<str> = ["web", "indy", "sov", "cheqd", "hedera", "webvh"],
+}
+
+/// Credo's `DidResolutionOptions`, with its defaults.
+@derive(Copy)
+pub struct ResolveOptions {
+    pub use_cache: bool = true,
+    pub cache_duration_seconds: u64 = 300,
+    pub persist_in_cache: bool = true,
+    /// Take the document of a DID that we created from its record.
+    pub use_local_created_did_record: bool = true,
+}
+
+/// `didResolutionMetadata`.
+pub struct ResolutionMetadata {
+    pub content_type: Option<str> = .None,
+    /// `invalidDid`, `notFound`, `unsupportedDidMethod` or `invalidDidDocument`.
+    pub error: Option<str> = .None,
+    pub message: Option<str> = .None,
+    pub served_from_cache: Option<bool> = .None,
+    pub served_from_did_record: Option<bool> = .None,
+    /// When the resolver answered, in milliseconds since 1970.
+    pub resolution_time: Option<i64> = .None,
+}
+
+pub struct Resolution {
+    pub did_document: Option<DidDocument> = .None,
+    /// `didDocumentMetadata`, a JSON object.
+    pub did_document_metadata: std.json.Value,
+    pub metadata: ResolutionMetadata = ResolutionMetadata {},
+}
+
+/// What the resolver of a method does.
+@derive(Copy, Eq)
+pub struct Resolver {
+    pub allows_caching: bool,
+    pub allows_local_record: bool,
+    /// Whether all tenants share the cached documents.
+    pub is_public: bool,
+}
+
+/// The layer needs the database, so a server provides it in each worker.
+pub service Resolvers {
+    /// `None` if there is no resolver for the method.
+    fn describe(method: str) -> Option<Resolver>
+    fn methods() -> Vec<str>
+    /// Resolves a DID of a method that [[Resolvers.describe]] knows. The cache and the local records are
+    /// looked at before.
+    fn resolve(tenant: plasma.Tenant, did: Did, options: ResolveOptions) -> Resolution fails { sql.Error }
+}
+
+priv const BUILTIN_METHODS: [str; 5] = ["web", "key", "peer", "jwk", "webvh"]
+
+priv fn builtin(config: Config, method: str) -> Option<Resolver> {
+    if !BUILTIN_METHODS.to_vec().contains(method) { return .None }
+    let is_fetched = method == "web" || method == "webvh"
+    .Some(Resolver { allows_caching: is_fetched, allows_local_record: is_fetched, is_public: config.public_did_methods.contains(method) })
+}
+
+/// Credo's resolvers for `key`, `jwk`, `peer` and `web`, and the one of its `webvh` module.
+pub layer Resolvers.Builtin(config: Config): Resolvers needs { cannula.Cannula, sql.Db, std.sys.Clock } {
+    fn describe(method: str) -> Option<Resolver> { builtin(config, method) }
+    fn methods() -> Vec<str> { BUILTIN_METHODS.to_vec() }
+    fn resolve(tenant: plasma.Tenant, did: Did, options: ResolveOptions) -> Resolution fails { sql.Error } {
+        resolve_builtin(config, tenant, did, options)?
+    }
+}
+
+priv fn failed(error: str, message: str) -> Resolution {
+    Resolution { did_document_metadata: empty_object(), metadata: ResolutionMetadata { error: .Some(error.clone()), message: .Some(message.clone()) } }
+}
+
+priv fn unresolved(error: str, did: str, why: str) -> Resolution {
+    failed(error, "resolver_error: Unable to resolve did '$did': $why")
+}
+
+priv fn found(move document: DidDocument, content_type: Option<str>) -> Resolution {
+    Resolution { did_document: .Some(document), did_document_metadata: empty_object(), metadata: ResolutionMetadata { content_type: content_type.clone() } }
+}
+
+priv const LD_JSON: str = "application/did+ld+json"
+
+priv fn resolve_builtin(config: Config, tenant: plasma.Tenant, did: Did, options: ResolveOptions) -> Resolution
+    needs { cannula.Cannula, sql.Db, std.sys.Clock } fails { sql.Error }
+{
+    let method = did.method
+    if method == "web" { return resolve_web(did) }
+    if method == "webvh" { return resolve_webvh(config, tenant, did, options)? }
+    try {
+        let document = if method == "key" { did_key_document(did.did)? }
+            else if method == "jwk" { did_jwk_document(did.did)? }
+            else if method == "peer" { resolve_peer(tenant, did.did)? }
+            else { fail Fault.Unsupported { why: "the DID method $method is not supported" } }
+        found(move document, .Some(LD_JSON))
+    } catch {
+        Fault.Invalid { why } => unresolved("notFound", did.did, why)
+        Fault.NotFound { why } => unresolved("notFound", did.did, why)
+        Fault.Unsupported { why } => unresolved("notFound", did.did, why)
+        e => fail e
+    }
+}
+
+priv fn resolve_peer(tenant: plasma.Tenant, did: str) -> DidDocument needs { sql.Db } fails { Fault, sql.Error } {
+    if !is_valid_peer_did(did) { fail Fault.Invalid { why: "did $did is not a valid peer did" } }
+    let number = peer_num_algo(did) ?? fail Fault.Invalid { why: "Invalid peer did numAlgo" }
+    if number == 0 { return peer0_document(did)? }
+    if number == 2 { return peer2_document(did)? }
+    if number == 4 && is_long_form_did_peer4(did) { return peer4_document(did)? }
+    // Numalgo 1 and the short form of numalgo 4 name a document that was stored before. There may be a
+    // record of ours and one of the other party, which say the same.
+    let records = find_all_by_did(tenant, did)?
+    if records.is_empty() { fail Fault.NotFound { why: "No did record found for peer did $did." } }
+    if number == 4 { return peer4_document(records[0].body.did)? }
+    let document = records[0].body.document.clone() ?? fail Fault.NotFound { why: "Found did record for method 1 peer did ($did), but no did document." }
+    document
+}
+
+// did:web
+
+/// The URL of the document of a `did:web`, as `web-did-resolver` 2.0.32 builds it. Unlike it, the decoded
+/// parts may not change the meaning of the URL.
+pub fn did_web_url(did: str) -> str fails { Fault } {
+    let .Some(parsed) = parse_did(did) else { fail Fault.Invalid { why: "Error parsing did '$did'" } }
+    let parts: Vec<str> = []
+    for part in parsed.id.split(":") {
+        let decoded = percent_decode(part) ?? fail Fault.Invalid { why: "the percent-encoding of the DID is broken" }
+        if decoded.is_empty() || decoded == "." || decoded == ".." || decoded.contains("/") || decoded.contains("\\") ||
+            decoded.contains("?") || decoded.contains("#") || decoded.contains("@") || decoded.contains(" ") {
+            fail Fault.Invalid { why: "the DID has a part that can't be in a URL" }
+        }
+        parts.push(decoded)
+    }
+    if parts.len() == 1 { return "https://${parts[0]}/.well-known/did.json" }
+    "https://${std.text.join(parts, "/")}/did.json"
+}
+
+priv fn resolve_web(did: Did) -> Resolution needs { cannula.Cannula } {
+    let problem = "DID must resolve to a valid https URL containing a JSON document"
+    try {
+        let url = did_web_url(did.did)?
+        let answer = cannula.Cannula.send(cannula.Request.get(url).at_most(DOCUMENT_LIMITS.bytes))?
+        if answer.status >= 400 { return unresolved("notFound", did.did, "$problem: Bad response ${answer.status}") }
+        let json = read_json(answer.body.view_of(), DOCUMENT_LIMITS)?
+        // The deprecated `publicKey` property.
+        if json.get_view("verificationMethod").is_none() {
+            if json.get_view("publicKey") is .Some(keys) {
+                let owned = keys.to_owned()
+                put_member(mut json, "verificationMethod", owned)
+            }
+        }
+        let content_type = if json.get_view("@context").is_some() { LD_JSON } else { "application/did+json" }
+        let document = DidDocument.from_value(json)?
+        if document.id() != did.did {
+            let out = unresolved("notFound", did.did, "DID document id does not match requested did")
+            out.did_document = .Some(document)
+            return out
+        }
+        found(move document, .Some(content_type))
+    } catch {
+        Fault.Invalid { why } => unresolved("notFound", did.did, "$problem: $why")
+        Fault.NotFound { why } => unresolved("notFound", did.did, "$problem: $why")
+        Fault.Unsupported { why } => unresolved("notFound", did.did, "$problem: $why")
+        e => unresolved("notFound", did.did, "$problem: $e")
+    }
+}
+
+// did:webvh
+
+/// The log and the witness file of a DID that is hosted in this database.
+priv struct Stored { log: str, witnesses: Option<str> }
+
+priv fn stored_files(tenant: plasma.Tenant, did: str) -> Option<Stored> needs { sql.Db } fails { sql.Error } {
+    let .Some(log) = hosted_log(tenant, did)? else { return .None }
+    .Some(Stored { log, witnesses: hosted_witness_file(tenant, did)? })
+}
+
+/// The log of a DID that is ours: of this tenant, or published under our own URL.
+priv fn local_files(config: Config, tenant: plasma.Tenant, did: str, location: genome.webvh.Location) -> Option<Stored>
+    needs { sql.Db } fails { sql.Error }
+{
+    if stored_files(tenant, did)? is .Some(own) { return .Some(Stored { log: own.log.clone(), witnesses: own.witnesses.clone() }) }
+    let .Some(public_url) = config.public_url else { return .None }
+    let ours = std.url.parse(public_url) catch { std.Malformed { .. } => return .None }
+    let authority = if ours.port is .Some(port) { "${ours.host}:$port" } else { ours.host.clone() }
+    if authority != location.authority() { return .None }
+    let .Some(hosted) = hosted_at(location.key())? else { return .None }
+    if hosted.did != did { return .None }
+    stored_files(hosted.tenant, did)?
+}
+
+priv fn rejected(did: str, problem: genome.webvh.Rejected) -> Resolution {
+    let error = if problem.reason is .NotFound { "notFound" } else { "invalidDid" }
+    unresolved(error, did, problem.why)
+}
+
+/// The body of an answer as text, or `None` if the server has no such file.
+priv fn fetch_file(url: str, limit: u64) -> Option<str> needs { cannula.Cannula } fails { genome.webvh.Rejected } {
+    let answer = cannula.Cannula.send(cannula.Request.get(url).at_most(limit)) catch {
+        e => fail genome.webvh.Rejected { reason: .InvalidDid, why: "the log could not be fetched: $e" }
+    }
+    if answer.status == 404 { return .None }
+    if !answer.is_ok() { fail genome.webvh.Rejected { reason: .InvalidDid, why: "HTTP error! status: ${answer.status}" } }
+    let text = answer.text() catch { std.Malformed { .. } => fail genome.webvh.Rejected { reason: .InvalidDid, why: "the file is not UTF-8" } }
+    .Some(text)
+}
+
+priv fn resolve_webvh(config: Config, tenant: plasma.Tenant, did: Did, options: ResolveOptions) -> Resolution
+    needs { cannula.Cannula, sql.Db, std.sys.Clock } fails { sql.Error }
+{
+    try {
+        let location = genome.webvh.location_of(did.did)?
+        let local: Option<Stored> = .None
+        if options.use_local_created_did_record { local = local_files(config, tenant, did.did, location)? }
+        let log = if local is .Some(files) { files.log.clone() } else {
+            fetch_file(location.log_url(), genome.webvh.MAX_LOG_BYTES)?
+                ?? fail genome.webvh.Rejected { reason: .NotFound, why: "DID log not found for ${did.did}" }
+        }
+        if log.trim().is_empty() { fail genome.webvh.Rejected { reason: .NotFound, why: "DID log not found for ${did.did}" } }
+        let reading = genome.webvh.read_log(log, .Some(did.did.clone()), genome.webvh.Selector {}, plasma.now_ms())?
+        let witnesses: Option<str> = .None
+        if reading.needs_witnesses() {
+            witnesses = if local is .Some(files) { files.witnesses.clone() } else { fetch_file(location.witness_url(), genome.webvh.MAX_WITNESS_BYTES)? }
+        }
+        let resolved = reading.conclude(witnesses)?
+        let .Some(state) = resolved.document else {
+            let out = unresolved("invalidDid", did.did, "no did document returned")
+            if resolved.meta.deactivated {
+                let metadata = empty_object()
+                put_member(mut metadata, "deactivated", bool_value(true))
+                out.did_document_metadata = metadata
+            }
+            return out
+        }
+        found(DidDocument.from_value(state)?, .None)
+    } catch {
+        genome.webvh.Rejected { reason, why } => rejected(did.did, genome.webvh.Rejected { reason, why })
+        Fault.Invalid { why } => unresolved("notFound", did.did, why)
+        Fault.NotFound { why } => unresolved("notFound", did.did, why)
+        Fault.Unsupported { why } => unresolved("notFound", did.did, why)
+        e => fail e
+    }
+}
+
+/// A file that a `did:webvh` DID URL with a path names, such as an attested resource.
+pub struct Resource { pub content_type: str, pub content: str }
+
+/// Fetches the file of a DID URL, as `resolveResource` of Credo's webvh resolver does. The content is not
+/// checked: whoever asks for a resource knows what proof it must have.
+pub fn resolve_resource(did_url: str) -> Resource needs { cannula.Cannula } fails { genome.webvh.Rejected } {
+    let url = genome.webvh.resource_url(did_url)?
+    let answer = cannula.Cannula.send(cannula.Request.get(url)) catch {
+        e => fail genome.webvh.Rejected { reason: .NotFound, why: "the resource could not be fetched: $e" }
+    }
+    if !answer.is_ok() { fail genome.webvh.Rejected { reason: .NotFound, why: "HTTP error! status: ${answer.status}" } }
+    let text = answer.text() catch { std.Malformed { .. } => fail genome.webvh.Rejected { reason: .NotFound, why: "the resource is not UTF-8" } }
+    Resource { content_type: (answer.header("content-type") ?? "application/json").clone(), content: text }
+}
+
+// The cache and the records
+
+priv fn push_text(mut out: std.json.ObjectBuilder, key: str, value: Option<str>) {
+    if value is .Some(text) { out.push(key, text_value(text)) }
+}
+
+priv fn push_flag(mut out: std.json.ObjectBuilder, key: str, value: Option<bool>) {
+    if value is .Some(flag) { out.push(key, bool_value(flag)) }
+}
+
+/// The result with Credo's names, as JSON.
+pub fn Resolution.to_value(r: Resolution) -> std.json.Value {
+    let metadata = std.json.object()
+    push_text(mut metadata, "contentType", r.metadata.content_type)
+    push_text(mut metadata, "error", r.metadata.error)
+    push_text(mut metadata, "message", r.metadata.message)
+    push_flag(mut metadata, "servedFromCache", r.metadata.served_from_cache)
+    push_flag(mut metadata, "servedFromDidRecord", r.metadata.served_from_did_record)
+    if r.metadata.resolution_time is .Some(time) { metadata.push("resolutionTime", std.json.Value.from_i64(time)) }
+    let out = std.json.object()
+    out.push("didResolutionMetadata", metadata.finish())
+    out.push("didDocument", if r.did_document is .Some(document) { document.to_value() } else { .Null })
+    out.push("didDocumentMetadata", r.did_document_metadata)
+    out.finish()
+}
+
+/// Reads what [[Resolution.to_value]] wrote. `None` if the cache holds something else.
+priv fn resolution_of(text: str) -> Option<Resolution> {
+    let v = read_json(text, DOCUMENT_LIMITS) catch { Fault.Invalid { .. } | Fault.NotFound { .. } | Fault.Unsupported { .. } => return .None }
+    let .Some(found_document) = v.get_view("didDocument") else { return .None }
+    let .Some(metadata) = v.get_view("didResolutionMetadata") else { return .None }
+    let .Some(document_metadata) = v.get_view("didDocumentMetadata") else { return .None }
+    let document = DidDocument.from_value(found_document.to_owned()) catch { Fault.Invalid { .. } | Fault.NotFound { .. } | Fault.Unsupported { .. } => return .None }
+    let held = metadata.to_owned()
+    .Some(Resolution {
+        did_document: .Some(document),
+        did_document_metadata: document_metadata.to_owned(),
+        metadata: ResolutionMetadata {
+            content_type: member_text(held, "contentType"),
+            resolution_time: if held.get_view("resolutionTime") is .Some(time) { time.as_i64() } else { .None },
+        },
+    })
+}
+
+/// A document of another DID is refused. A `did:peer:4` may be asked for in its short form.
+priv fn ensure_id_matches(did: str, move result: Resolution) -> Resolution {
+    let .Some(document) = result.did_document else { return result }
+    let id = document.id()
+    if id == did || alternative_dids_for_peer_did(id).contains(did) { return result }
+    let out = failed("invalidDidDocument", "DID document id '$id' does not match the resolved did '$did'")
+    out.metadata.resolution_time = result.metadata.resolution_time
+    out.metadata.served_from_cache = result.metadata.served_from_cache
+    out
+}
+
+priv fn cache_place(tenant: plasma.Tenant, is_public: bool) -> (plasma.Tenant, str) {
+    if is_public { (plasma.Tenant.root(), "did:global") } else { (tenant.clone(), "did:context") }
+}
+
+priv fn cache_key(did: str) -> str { "did:resolver:$did" }
+
+/// Resolves a DID or a DID URL. A DID that can't be resolved is not a failure: the result says why.
+pub fn resolve(tenant: plasma.Tenant, did_url: str, options: ResolveOptions) -> Resolution
+    needs { Resolvers, sql.Db, std.sys.Clock } fails { sql.Error }
+{
+    let .Some(parsed) = parse_did(did_url) else {
+        return Resolution { did_document_metadata: empty_object(), metadata: ResolutionMetadata { error: .Some("invalidDid") } }
+    }
+    let .Some(resolver) = Resolvers.describe(parsed.method) else {
+        return failed("unsupportedDidMethod", "No did resolver registered for did method ${parsed.method}")
+    }
+    let (owner, scope) = cache_place(tenant, resolver.is_public)
+    if resolver.allows_caching && options.use_cache {
+        if marrow.cache.get(owner, scope, cache_key(parsed.did))? is .Some(text) {
+            if resolution_of(text) is .Some(cached) {
+                let out = resolution_of(text) ?? failed("notFound", "")
+                out.metadata.served_from_cache = .Some(true)
+                return ensure_id_matches(parsed.did, move out)
+            }
+        }
+    }
+    if resolver.allows_local_record && options.use_local_created_did_record {
+        let records = get_created_dids(tenant, .None, .Some(parsed.did.clone()))?
+        if !records.is_empty() {
+            if records[0].body.document is .Some(document) {
+                return ensure_id_matches(parsed.did, Resolution {
+                    did_document: .Some(DidDocument.from_value(document.to_value()) catch { Fault.Invalid { .. } | Fault.NotFound { .. } | Fault.Unsupported { .. } => fail sql.Error.Decode }),
+                    did_document_metadata: empty_object(),
+                    metadata: ResolutionMetadata { served_from_cache: .Some(false), served_from_did_record: .Some(true) },
+                })
+            }
+        }
+    }
+    let result = ensure_id_matches(parsed.did, Resolvers.resolve(tenant, parsed, options)?)
+    result.metadata.resolution_time = .Some(plasma.now_ms())
+    if result.metadata.served_from_cache.is_none() { result.metadata.served_from_cache = .Some(false) }
+    // A DID that could not be resolved is not kept, so that its owner can repair it.
+    if result.did_document.is_some() && result.metadata.error.is_none() && resolver.allows_caching && options.persist_in_cache {
+        let lifetime = std.num.min(options.cache_duration_seconds, 31_536_000).to_i64() * 1_000
+        marrow.cache.set(owner, scope, cache_key(parsed.did), result.to_value().encode(), lifetime)?
+    }
+    result
+}
+
+/// The document, or why there is none.
+pub fn resolve_did_document(tenant: plasma.Tenant, did_url: str) -> DidDocument
+    needs { Resolvers, sql.Db, std.sys.Clock } fails { sql.Error, Fault }
+{
+    let result = resolve(tenant, did_url, ResolveOptions {})?
+    let .Some(document) = result.did_document else {
+        fail Fault.NotFound { why: "Unable to resolve did document for did '$did_url': ${result.metadata.error ?? ""} ${result.metadata.message ?? ""}" }
+    }
+    DidDocument.from_value(document.to_value())?
+}
+
+/// Forgets the cached document of a DID, as Credo does before an update.
+pub fn invalidate_cache(tenant: plasma.Tenant, did: str) needs { Resolvers, sql.Db } fails { sql.Error } {
+    let .Some(parsed) = parse_did(did) else { return }
+    let is_public = if Resolvers.describe(parsed.method) is .Some(resolver) { resolver.is_public } else { false }
+    let (owner, scope) = cache_place(tenant, is_public)
+    marrow.cache.remove(owner, scope, cache_key(parsed.did))?
+}
