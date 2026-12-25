@@ -1,0 +1,61 @@
+// In a Cargo project with anoncreds-clsignatures=0.3.2, amcl=0.2.0 and serde_json=1: cargo run --release -- record (or verify file.json).
+use anoncreds_clsignatures::*;
+use amcl::bn254::{ecp::ECP,ecp2::ECP2,pair::{ate,fexp}};
+use serde_json::{json,from_value,Value};
+use std::{env,fs};
+#[derive(Debug)]
+enum Failure { Cl(Error), Json(serde_json::Error), Io(std::io::Error) }
+impl From<Error> for Failure { fn from(e: Error) -> Self { Self::Cl(e) } }
+impl From<serde_json::Error> for Failure { fn from(e: serde_json::Error) -> Self { Self::Json(e) } }
+impl From<std::io::Error> for Failure { fn from(e: std::io::Error) -> Self { Self::Io(e) } }
+fn main() -> Result<(), Failure> {
+    let mut args = env::args().skip(1);
+    let mode = args.next().unwrap();
+    let mut sb=Issuer::new_credential_schema_builder()?;
+    let mut vals=Issuer::new_credential_values_builder()?;
+    for (attr,value) in [("age","26"),("level","4")] {sb.add_attr(attr)?;vals.add_dec_known(attr,value)?;}
+    let s=sb.finalize()?;let values=vals.finalize()?;
+    let mut nb=NonCredentialSchemaBuilder::new()?;nb.add_attr("master_secret")?;let ns=nb.finalize()?;
+    let mut rb=Verifier::new_sub_proof_request_builder()?;
+    rb.add_predicate("age","GE",18)?;rb.add_revealed_attr("level")?;
+    let request=rb.finalize()?;
+    if mode=="verify" {
+        let j:Value=serde_json::from_slice(&fs::read(args.next().unwrap())?)?;
+        let pk=from_value(j["pk"].clone())?;let kp=from_value(j["kp"].clone())?;
+        let mut b=Prover::new_credential_values_builder()?;let link=Prover::new_link_secret()?;
+        b.add_value_hidden("master_secret",link.as_ref())?;
+        Prover::blind_credential_secrets(&pk,&kp,&b.finalize()?,&new_nonce()?)?;
+        let mut v=Verifier::new_proof_verifier()?;v.add_common_attribute("master_secret")?;
+        let r:Option<RevocationRegistry>=from_value(j["registry"].clone())?;
+        let z:Option<RevocationKeyPublic>=from_value(j["z"].clone())?;
+        v.add_sub_proof_request(&request,&s,&ns,&pk,z.as_ref(),r.as_ref())?;
+        assert!(v.verify(&from_value(j["proof"].clone())?,&from_value(j["nonce"].clone())?)?);
+        println!("accepted Blood key correctness and predicate proof (revocation: {})",r.is_some());
+        return Ok(())
+    }
+    let g=ECP::generator();let h=ECP2::generator();let mut gt=fexp(&ate(&h,&g));gt.reduce();
+    let mut bytes=[0;384];gt.tobytes(&mut bytes);
+    fs::write("pair.bin",bytes)?;
+    let (pk,sk,kp)=Issuer::new_credential_def(&s,&ns,true)?;
+    let (z,gamma,mut registry,mut tails)=Issuer::new_revocation_registry_def(&pk,4,true)?;
+    let mut file=vec![0,2];while let Some(t)=tails.try_next()? {file.extend(t.to_bytes()?);}
+    fs::write("tails.bin",file)?;
+    let link=Prover::new_link_secret()?;let mut b=Prover::new_credential_values_builder()?;
+    b.add_value_hidden("master_secret",link.as_ref())?;let hidden=b.finalize()?;
+    let offer=new_nonce()?;let issuance=new_nonce()?;
+    let (blind,factors,bp)=Prover::blind_credential_secrets(&pk,&kp,&hidden,&offer)?;
+    let (mut sig,sp,witness,_)=Issuer::sign_credential_with_revoc("holder",&blind,&bp,&offer,&issuance,&values,&pk,&sk,2,4,true,&mut registry,&gamma)?;
+    let issued=json!(sig);let all=values.merge(&hidden)?;
+    Prover::process_credential_signature(&mut sig,&all,&sp,&factors,&pk,&issuance,Some(&z),Some(&registry),Some(&witness))?;
+    let nonce=new_nonce()?;
+    let build=|rev:bool| -> Result<Proof,Error> {
+        let mut p=Prover::new_proof_builder()?;p.add_common_attribute("master_secret")?;
+        p.add_sub_proof_request(&request,&s,&ns,&sig,&all,&pk,rev.then_some(&registry),rev.then_some(&witness))?;
+        p.finalize(&nonce)
+    };
+    let proof=build(true)?;let primary=build(false)?;
+    let mut revoked=registry.clone();let delta=Issuer::revoke_credential(&mut revoked,4,2,&pk,&gamma)?;
+    let j=json!({"pk":pk,"sk":sk,"kp":kp,"link":link,"offer":offer,"issuance":issuance,"blind":blind,"factors":factors,"bp":bp,"issued":issued,"sig":sig,"sp":sp,"nonce":nonce,"primary":primary,"proof":proof,"z":z,"gamma":gamma,"registry":registry,"witness":witness,"revoked":revoked,"delta":delta});
+    fs::write("credential.json",serde_json::to_string(&j)?+"\n")?;
+    println!("recorded CL credential, primary and non-revocation proofs, tails and pairing");Ok(())
+}

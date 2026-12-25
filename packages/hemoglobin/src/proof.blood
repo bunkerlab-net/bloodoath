@@ -1,0 +1,130 @@
+namespace hemoglobin
+
+struct Transcript { tau: std.bytes.Bytes, commitments: Vec<Vec<u8>> }
+fn Transcript.new() -> Transcript { Transcript { tau: std.bytes.Bytes.new(), commitments: [] } }
+fn Transcript.commit(mut t: Transcript, number: Int) {
+    let b = std.bytes.Bytes.new()
+    number.append(mut b)
+    t.commitments.push(std.bytes.Bytes.into_vec(move b))
+}
+fn Transcript.challenge(mut t: Transcript, nonce: str) -> Int fails { Error } {
+    for c in t.commitments { t.tau.push_bytes(c) }
+    natural(nonce, 80)?.append(mut t.tau)
+    digest(t.tau)
+}
+priv fn validate_statement(s: Statement, k: Primary) fails { Error } {
+    let attrs = names(s.schema, s.non_credential)?
+    if attrs.len() != k.bases.len() || s.registry.is_some() != s.accumulator_key.is_some() { fail .Invalid }
+    for name in attrs { if !k.bases.contains(name) { fail .Invalid } }
+    if s.request.predicates.len() > 125 || s.request.revealed_attrs.len() > s.schema.attrs.len() { fail .Invalid }
+    let seen = Set.new<str>()
+    for name in s.request.revealed_attrs {
+        if !s.schema.attrs.contains(name) || !seen.insert(name.clone()) { fail .Invalid }
+    }
+    for p in s.request.predicates {
+        if !s.schema.attrs.contains(p.attr_name) || seen.contains(p.attr_name) { fail .Invalid }
+        let _ = p.bound()?
+    }
+}
+
+// A challenge covers all subproofs, including the non-revocation tau
+// values. Rebuild c_list as well, rather than trusting an opaque list.
+pub fn verify(statements: [Statement], common: [str], proof: Proof, nonce: str) fails { Error } {
+    if statements.len == 0 || statements.len > 64 || statements.len != proof.proofs.len() || common.len > 250 { fail .Invalid }
+    let c = natural(proof.aggregated_proof.c_hash, 256)?
+    if c.bits() == 0 { fail .Rejected }
+    let transcript = Transcript.new()
+    for i in 0..statements.len {
+        let s = statements[i]
+        let p = proof.proofs[i]
+        let k = Primary.parse(s.key.p_key)?
+        validate_statement(s, k)?
+        let eq = p.primary_proof.eq_proof
+        for name in common {
+            let response = field(eq.m, name)?
+            if response != field(proof.proofs[0].primary_proof.eq_proof.m, name)? { fail .Rejected }
+        }
+        if p.non_revoc_proof is .Some(nr) {
+            verify_non_revocation(s, nr, reduce_scalar(natural(eq.m2, 2433)?), reduce_scalar(c), mut transcript)?
+        } else if s.registry.is_some() { fail .Rejected }
+        verify_equality(k, s.request, eq, c, mut transcript)?
+        let ps = p.primary_proof.ge_proofs
+        if ps.len() != s.request.predicates.len() { fail .Rejected }
+        let used = Vec.filled<bool>(ps.len(), false)
+        for item in ps {
+            let found = for j in 0..ps.len() {
+                let expected = s.request.predicates[j]
+                if !used[j] && expected.same(item.predicate) { used[j] = true; break true }
+            } else { false }
+            if !found || field(eq.m, item.predicate.attr_name)? != item.mj { fail .Rejected }
+            verify_predicate(k, item, c, mut transcript)?
+        }
+    }
+    let list = proof.aggregated_proof.c_list
+    if list.len() != transcript.commitments.len() { fail .Rejected }
+    for j in 0..list.len() {
+        if !std.crypto.ct_eq(list[j], transcript.commitments[j]) { fail .Rejected }
+    }
+    if !transcript.challenge(nonce)?.eq(c) { fail .Rejected }
+}
+
+priv fn verify_equality(k: Primary, req: Request, eq: Equality, c: Int, mut t: Transcript) fails { Error } {
+    let r = k.ring
+    let a = r.residue(eq.a_prime)?
+    if eq.revealed_attrs.len() != req.revealed_attrs.len() || eq.m.len() + eq.revealed_attrs.len() != k.bases.len() { fail .Rejected }
+    t.commit(r.leave(a))
+    let target = r.power(a, bit_at(596), 597)
+    let tau = r.power(a, natural(eq.e, 457)?, 457)
+    tau = r.product(tau, r.exp(k.s, decimal(eq.v)?, 3061)?)
+    tau = r.product(tau, r.power(k.context, natural(eq.m2, 2433)?, 2433))
+    for name in k.bases.keys_view() {
+        let base = lookup(k.bases, name)?
+        if req.revealed_attrs.contains(name) {
+            target = r.product(target, r.exp(base, attribute(field(eq.revealed_attrs, name)?)?, 256)?)
+        } else {
+            tau = r.product(tau, r.exp(base, decimal(field(eq.m, name)?)?, 593)?)
+        }
+    }
+    let adjust = r.power(r.product(target, r.inverse(k.z)?), c, 256)
+    r.leave(r.product(tau, adjust)).append(mut t.tau)
+}
+
+fn Predicate.same(a: Predicate, b: Predicate) -> bool {
+    a.attr_name == b.attr_name && a.p_type == b.p_type && a.value == b.value
+}
+fn Predicate.less(p: Predicate) -> bool { p.p_type == "LE" || p.p_type == "LT" }
+fn Predicate.bound(p: Predicate) -> i64 fails { Error } {
+    let n = p.value.to_i64()
+    if p.p_type == "LT" { return n - 1 }
+    if p.p_type == "GT" { return n + 1 }
+    if p.p_type != "GE" && p.p_type != "LE" { fail .Invalid }
+    n
+}
+priv fn factor_name(i: u64) -> str { if i == 4 { "DELTA" } else { "$i" } }
+priv fn corrected(r: Ring, tau: Int, base: Int, c: Int) -> Int fails { Error } {
+    r.leave(r.product(tau, r.power(r.inverse(base)?, c, 256)))
+}
+priv fn verify_predicate(k: Primary, p: Inequality, c: Int, mut t: Transcript) fails { Error } {
+    if p.u.len() != 4 || p.r.len() != 5 || p.t.len() != 5 { fail .Invalid }
+    let r = k.ring
+    let q = r.exp(k.s, decimal(p.alpha)?, 2788)?
+    for i: u64 in 0..4 {
+        let name = factor_name(i)
+        let base = r.residue(field(p.t, name)?)?
+        let u = natural(field(p.u, name)?, 593)?
+        let v = natural(field(p.r, name)?, 2385)?
+        t.commit(r.leave(base))
+        corrected(r, k.commitment(u, 593, v, 2385)?, base, c)?.append(mut t.tau)
+        q = r.product(q, r.power(base, u, 593))
+    }
+    let delta = r.residue(field(p.t, "DELTA")?)?
+    t.commit(r.leave(delta))
+    let v = natural(field(p.r, "DELTA")?, 2385)?
+    v.neg = p.predicate.less()
+    let sign = if v.neg { r.inverse(delta)? } else { delta }
+    let bound = p.predicate.bound()?
+    let target = r.product(r.exp(k.z, decimal("$bound")?, 33)?, sign)
+    let tau = k.commitment(decimal(p.mj)?, 593, v, 2385)?
+    corrected(r, tau, target, c)?.append(mut t.tau)
+    corrected(r, q, delta, c)?.append(mut t.tau)
+}

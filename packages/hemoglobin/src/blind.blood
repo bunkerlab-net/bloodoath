@@ -1,0 +1,99 @@
+namespace hemoglobin
+
+// The holder proves knowledge of the opening of U without sending the
+// link secret. The signer sees only the names of hidden attributes.
+pub fn blind(key: PublicKey, proof: KeyProof, values: Values, offer: str) -> (Blinded, Factors, BlindProof)
+    needs { std.sys.Random } fails { Error } {
+    let k = Primary.parse(key.p_key)?
+    check_bases(k, proof)?
+    let nonce = natural(offer, 80)?
+    let v = random_bits(2128)?
+    let vt = random_bits(673)?
+    defer v.wipe(); defer vt.wipe()
+    let r = k.ring
+    let u = r.power(k.s, v, 2128)
+    let t = r.power(k.s, vt, 673)
+    let hidden = values.hidden.keys()
+    hidden.sort()
+    let masks = Map.new<str, Int>()
+    defer clear_numbers(mut masks)
+    for name in hidden {
+        let base = lookup(k.bases, name)?
+        let mask = random_bits(593)?
+        defer mask.wipe()
+        u = r.product(u, r.exp(base, lookup(values.hidden, name)?, 256)?)
+        t = r.product(t, r.power(base, mask, 593))
+        masks.insert(name.clone(), mask)
+    }
+    let b = std.bytes.Bytes.new()
+    let commitments = Map.new<str, str>()
+    let openings = Map.new<str, Int>()
+    defer clear_numbers(mut openings)
+    let names = values.committed.keys()
+    names.sort()
+    for name in names {
+        if !k.bases.contains(name) { fail .Invalid }
+        let mask = random_bits(593)?
+        let opening = random_bits(593)?
+        defer mask.wipe(); defer opening.wipe()
+        let x = r.leave(k.commitment(lookup(values.committed, name)?, 256, lookup(values.openings, name)?, 2128)?)
+        r.leave(k.commitment(mask, 593, opening, 593)?).append(mut b)
+        x.append(mut b)
+        commitments.insert(name.clone(), x.text())
+        masks.insert(name.clone(), mask)
+        openings.insert(name.clone(), opening)
+    }
+    r.leave(u).append(mut b); r.leave(t).append(mut b); nonce.append(mut b)
+    let c = digest(b)
+    let responses = Map.new<str, str>()
+    let r_caps = Map.new<str, str>()
+    for name in names {
+        responses.insert(name.clone(), lookup(masks, name)?.plus(c.times(lookup(values.committed, name)?)).text())
+        r_caps.insert(name.clone(), lookup(openings, name)?.plus(c.times(lookup(values.openings, name)?)).text())
+    }
+    for name in hidden {
+        responses.insert(name.clone(), lookup(masks, name)?.plus(c.times(lookup(values.hidden, name)?)).text())
+    }
+    let vr = scalar(0)
+    defer vr.wipe()
+    let ur: Option<str> = .None
+    if key.r_key is .Some(rev) {
+        vr = random_scalar()?
+        ur = .Some(g1(rev.h2)?.mul(vr).text())
+    }
+    let blinded = Blinded { u: r.leave(u).text(), ur: move ur, hidden_attributes: move hidden, committed_attributes: move commitments }
+    let answer = BlindProof { c: c.text(), v_dash_cap: vt.plus(c.times(v)).text(), m_caps: move responses, r_caps: move r_caps }
+    (move blinded, Factors { v, vr, revocable: key.r_key.is_some() }, move answer)
+}
+
+priv fn check_blind(k: Primary, b: Blinded, proof: BlindProof, offer: str) -> Int fails { Error } {
+    let c = natural(proof.c, 256)?
+    let r = k.ring
+    let u = r.residue(b.u)?
+    let v = natural(proof.v_dash_cap, 2385)?
+    let t = r.product(r.power(r.inverse(u)?, c, 256), r.power(k.s, v, 2385))
+    let count = b.committed_attributes.len()
+    if count > k.bases.len() || b.hidden_attributes.len() > k.bases.len() || proof.r_caps.len() != count ||
+        proof.m_caps.len() != b.hidden_attributes.len() + count { fail .Invalid }
+    let used = Set.new<str>()
+    for name in b.hidden_attributes {
+        if !used.insert(name.clone()) { fail .Invalid }
+        let base = lookup(k.bases, name)?
+        let response = decimal(field(proof.m_caps, name)?)?
+        t = r.product(t, r.exp(base, response, 594)?)
+    }
+    let transcript = std.bytes.Bytes.new()
+    let names = b.committed_attributes.keys()
+    names.sort()
+    for name in names {
+        if !k.bases.contains(name) || !used.insert(name.clone()) { fail .Invalid }
+        let value = r.residue(field(b.committed_attributes, name)?)?
+        let response = k.commitment(decimal(field(proof.m_caps, name)?)?, 594, natural(field(proof.r_caps, name)?, 2385)?, 2385)?
+        corrected(r, response, value, c)?.append(mut transcript)
+        r.leave(value).append(mut transcript)
+    }
+    r.leave(u).append(mut transcript); r.leave(t).append(mut transcript)
+    natural(offer, 80)?.append(mut transcript)
+    verify_challenge(transcript, c)?
+    u
+}

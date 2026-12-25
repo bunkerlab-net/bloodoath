@@ -1,0 +1,45 @@
+namespace hemoglobin
+
+@tag("slow")
+test "issue on demand and prove with a fresh accumulator" {
+    provide { std.sys.Host } {
+        let j = fixture()?
+        let data = recorded("sk")?
+        defer data.wipe()
+        let sk = PrivateKey.decode(data)?
+        let pk = move j.pk
+        let kp = move j.kp
+        defer sk.wipe()
+        let .Some(rk) = pk.r_key else { fail Error.Invalid }
+        let (z, gamma, reg) = registry(rk, 4, false)?
+        defer gamma.wipe()
+        let link = LinkSecret.new()?
+        defer link.wipe()
+        let known = Values.new()
+        defer known.wipe()
+        known.known("age", "26")?; known.known("level", "4")?
+        let values = Values.new()
+        defer values.wipe()
+        values.link("master_secret", link)?
+        let offer = nonce()?
+        let issuance = nonce()?
+        let (b, f, bp) = blind(pk, kp, values, offer)?
+        defer f.wipe()
+        let issued = issue_revocable(pk, sk, "holder", b, bp, offer, issuance, known, 2, 4, false, reg, gamma)?
+        let .Some(delta) = issued.delta else { fail Error.Invalid }
+        let registry = Registry { accum: delta.accum.clone() }
+        values.known("age", "26")?; values.known("level", "4")?
+        let credential = process(pk, move issued, f, issuance, values, .Some(Registry { accum: registry.accum.clone() }), .Some(RegistryKey { z: z.z.clone() }))?
+        let s = statement(move pk, request(18, "GE"))
+        s.registry = .Some(move registry); s.accumulator_key = .Some(move z)
+        let challenge = nonce()?
+        let builder = Prover.new(["master_secret"])?
+        builder.add(s, credential, values) catch { e => { builder.wipe(); fail e } }
+
+        let proof = Prover.finish(move builder, challenge)?
+        let items: [Statement; 1] = [move s]
+        verify(items, ["master_secret"], proof, challenge)?
+        items[0].request = request(27, "GE")
+        assert (try verify(items, ["master_secret"], proof, challenge)).is_err()
+    }
+}

@@ -1,0 +1,94 @@
+namespace hemoglobin
+
+// Each AMCL FP is written as an excess bound followed by a hexadecimal
+// Montgomery residue in radix 2^(5*56). Emit normalized residues.
+priv const FROM_AMCL: F = F { w: [0x60af27630000000b, 0xd9eaaeb78500000b, 0x35532d4d38004, 0x158047a7c4dfc341] }
+priv const TO_AMCL: F = F { w: [0x335370472f2a970b, 0x18d51cc3e364e870, 0x3099f015493c192c, 0x16bbf8167be627c4] }
+
+fn F.hex(x: F) -> str {
+    let a = x.mul(TO_AMCL).plain()
+    words_hex(a.w)
+}
+priv fn words_hex(w: [u64; 4]) -> str {
+    let b = std.bytes.Bytes.with_capacity(64)
+    for j: u64 in 0..4 { b.push_hex(w[3 - j], 16, .Upper) }
+    b.to_str() ?? ""
+}
+fn Scalar.hex(x: Scalar) -> str { words_hex(x.w) }
+priv fn hex_number(s: str) -> Int fails { Error } {
+    if s.is_empty() || s.len() > 70 { fail .Invalid }
+    let n = Int {}
+    for i in 0..s.len() {
+        let .Some(v) = std.enc.hex_nibble(s.byte(s.len() - 1 - i)) else { fail .Invalid }
+        n.w[i / 16] = n.w[i / 16] | (v.to_u64() << (4 * (i % 16)))
+    }
+    n
+}
+priv fn read_scalar(s: str) -> Scalar fails { Error } {
+    let v = hex_number(s)?
+    defer v.wipe()
+    if !v.less(Scalar { w: ORDER }.integer()) { fail .Invalid }
+    Scalar { w: [v.w[0], v.w[1], v.w[2], v.w[3]] }
+}
+priv fn components(s: str, count: u64) -> [F; 12] fails { Error } {
+    if s.len() > 1024 { fail .Invalid }
+    let fields = s.split(" ")
+    if fields.len() != 2 * count { fail .Invalid }
+    let out: [F; 12] = [F {}; 12]
+    for i in 0..count {
+        let bound: Option<u64> = try std.num.parse_u64(fields[i * 2])
+        if (bound ?? 0) == 0 { fail .Invalid }
+        let n = hex_number(fields[i * 2 + 1])?
+        let v = F {}
+        for j: u64 in 0..280 {
+            let bit = 279 - j
+            v = v.double()
+            if (n.w[bit / 64] >> (bit % 64)) & 1 == 1 { v = v.add(ONE) }
+        }
+        out[i] = v.mul(FROM_AMCL)
+    }
+    out
+}
+fn F2.text(x: F2) -> str { "1 ${x.a.hex()} 1 ${x.b.hex()}" }
+fn G1.text(a: G1) -> str {
+    let p = a.affine()
+    "1 ${p.x.hex()} 1 ${p.y.hex()} 1 ${p.z.hex()}"
+}
+fn G2.text(a: G2) -> str {
+    let p = a.affine()
+    "${p.x.text()} ${p.y.text()} ${p.z.text()}"
+}
+fn GT.text(x: GT) -> str {
+    "${x.a.a.text()} ${x.a.b.text()} ${x.b.a.text()} ${x.b.b.text()} ${x.c.a.text()} ${x.c.b.text()}"
+}
+priv fn g1(s: str) -> G1 fails { Error } {
+    let f = components(s, 3)?
+    let a = G1 { x: f[0], y: f[1], z: f[2] }
+    if !a.valid() { fail .Invalid }
+    a
+}
+priv fn point2(s: str) -> G2 fails { Error } {
+    let f = components(s, 6)?
+    let a = G2 { x: F2 { a: f[0], b: f[1] }, y: F2 { a: f[2], b: f[3] }, z: F2 { a: f[4], b: f[5] } }
+    if a.infinity() && a.x.eq(F2 {}) && !a.y.eq(F2 {}) { return G2 {} }
+    checked_twist(a)?
+}
+priv fn checked_twist(a: G2) -> G2 fails { Error } {
+    if !a.valid() || !a.mul(Scalar { w: ORDER }).infinity() { fail .Invalid }
+    a
+}
+priv fn g2(s: str) -> G2 fails { Error } {
+    let a = point2(s)?
+    if a.infinity() { fail .Invalid }
+    a
+}
+priv fn gt(s: str) -> GT fails { Error } {
+    let f = components(s, 12)?
+    let a = GT {
+        a: F4 { a: F2 { a: f[0], b: f[1] }, b: F2 { a: f[2], b: f[3] } },
+        b: F4 { a: F2 { a: f[4], b: f[5] }, b: F2 { a: f[6], b: f[7] } },
+        c: F4 { a: F2 { a: f[8], b: f[9] }, b: F2 { a: f[10], b: f[11] } },
+    }
+    if a.eq(ID) || !a.pow(Scalar { w: ORDER }).eq(ID) { fail .Invalid }
+    a
+}

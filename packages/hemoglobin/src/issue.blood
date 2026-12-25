@@ -1,0 +1,118 @@
+namespace hemoglobin
+
+priv fn little_hash(s: str) -> Int {
+    let hash = std.crypto.sha256(s)
+    let x = Int {}
+    for i: u64 in 0..32 { x.w[i / 8] = x.w[i / 8] | (hash[i].to_u64() << (8 * (i % 8))) }
+    x
+}
+priv fn context(holder: str, index: i64) -> Int {
+    let b = std.bytes.Bytes.new()
+    little_hash(holder).append(mut b); little_hash("$index").append(mut b)
+    digest(b)
+}
+priv fn signature_challenge(r: Ring, q: Int, a: Int, t: Int, issuance: str) -> Int fails { Error } {
+    let b = std.bytes.Bytes.new()
+    r.leave(q).append(mut b); r.leave(a).append(mut b); r.leave(t).append(mut b)
+    natural(issuance, 80)?.append(mut b)
+    digest(b)
+}
+
+priv fn sign_primary(key: PublicKey, secret: PrivateKey, holder: str, index: i64, b: Blinded, bp: BlindProof,
+    offer: str, issuance: str, values: Values) -> Issued needs { std.sys.Random } fails { Error } {
+    let k = Primary.parse(key.p_key)?
+    let r = k.ring
+    if !full_prime(secret.p).times(full_prime(secret.q)).eq(r.n) { fail .Invalid }
+    let u = check_blind(k, b, bp, offer)?
+    if !values.hidden.is_empty() || values.known.len() + b.hidden_attributes.len() != k.bases.len() { fail .Invalid }
+    for attr in b.hidden_attributes { if values.known.contains(attr) { fail .Invalid } }
+    let m2 = context(holder, index)
+    let v = random_bits(2723)?.plus(bit_at(2723))
+    let e = signature_prime()?
+    let order = secret.p.times(secret.q)
+    defer order.wipe()
+    let subgroup = Ring.new(order)?
+    defer subgroup.wipe()
+    // Invert in the two secret rings with fixed-width powers. Euler's
+    // totients are known to the issuer and never leave this operation.
+    let phi = secret.p.minus(small(1)).times(secret.q.minus(small(1)))
+    defer phi.wipe()
+    let d = subgroup.power(subgroup.enter(e), phi.minus(small(1)), 2048)
+    defer d.wipe()
+    if !subgroup.product(subgroup.enter(e), d).eq(subgroup.one) { fail .Invalid }
+    let rx = k.rx(m2, v, values, u)?
+    let inv = r.power(rx, order.times(small(4)).minus(small(1)), 2050)
+    if !r.product(rx, inv).eq(r.one) { fail .Invalid }
+    let q = r.product(k.z, inv)
+    let a = r.power(q, subgroup.leave(d), 2048)
+    if !r.power(a, e, 597).eq(q) { fail .Rejected }
+    let mask = below(order)?
+    defer mask.wipe()
+    let c = signature_challenge(r, q, a, r.power(q, mask, 2048), issuance)?
+    let se = subgroup.sub(mask, subgroup.product(c, d))
+    let sig = PrimarySignature { m_2: m2.text(), a: r.leave(a).text(), e: e.text(), v: v.text() }
+    Issued { signature: Signature { p_credential: move sig, r_credential: .None }, proof: SignatureProof { c: c.text(), se: se.text() } }
+}
+
+pub fn issue(key: PublicKey, secret: PrivateKey, holder: str, b: Blinded, bp: BlindProof,
+    offer: str, issuance: str, known: Values) -> Issued needs { std.sys.Random } fails { Error } {
+    sign_primary(key, secret, holder, -1, b, bp, offer, issuance, known)?
+}
+
+priv fn signature_exponent(s: str) -> Int fails { Error } {
+    let e = natural(s, 597)?
+    let low = bit_at(596)
+    if e.less(low) || !e.less(low.plus(bit_at(119))) || e.w[0] & 1 == 0 { fail .Invalid }
+    e
+}
+
+// Check the unblinded signature equation against every value, including
+// those the issuer did not see. Return Q in Montgomery form.
+priv fn check_primary(k: Primary, sig: PrimarySignature, values: Values) -> Int fails { Error } {
+    if values.known.len() + values.hidden.len() != k.bases.len() { fail .Invalid }
+    let r = k.ring
+    let e = signature_exponent(sig.e)?
+    let q = r.power(r.residue(sig.a)?, e, 597)
+    let rx = k.rx(natural(sig.m_2, 256)?, natural(sig.v, 2725)?, values, r.one)?
+    if !r.product(q, rx).eq(k.z) { fail .Rejected }
+    q
+}
+
+pub fn check_signature(key: PublicKey, sig: Signature, values: Values) fails { Error } {
+    let k = Primary.parse(key.p_key)?
+    let _ = check_primary(k, sig.p_credential, values)?
+}
+
+pub fn process(key: PublicKey, move issued: Issued, factors: Factors, issuance: str, values: Values,
+    registry: Option<Registry>, z: Option<RegistryKey>) -> Credential needs { std.sys.Random } fails { Error } {
+    let k = Primary.parse(key.p_key)?
+    let r = k.ring
+    let Issued { signature, proof, witness, .. } = move issued
+    let Signature { p_credential, r_credential } = move signature
+    let e = signature_exponent(p_credential.e)?
+    if !probable(e, 64)? { fail .Rejected }
+    p_credential.v = natural(p_credential.v, 2724)?.plus(factors.v).text()
+    let q = check_primary(k, p_credential, values)?
+    let a = r.residue(p_credential.a)?
+    let c = natural(proof.c, 256)?
+    let degree = c.plus(e.times(natural(proof.se, 2048)?))
+    let t = r.power(a, degree, 2646)
+    if !signature_challenge(r, q, a, t, issuance)?.eq(c) { fail .Rejected }
+    let rev: Option<RevocationSignature> = match move r_credential {
+        .None => {
+            if registry.is_some() || z.is_some() || witness.is_some() { fail .Rejected }
+            Option<RevocationSignature>.None
+        }
+        .Some(sig) => {
+            let .Some(rk) = key.r_key else { fail .Invalid }
+            let .Some(reg) = registry else { fail .Invalid }
+            let .Some(acc) = z else { fail .Invalid }
+            let .Some(w) = witness else { fail .Invalid }
+            if !factors.revocable { fail .Invalid }
+            sig.vr_prime_prime = read_scalar(sig.vr_prime_prime)?.add(factors.vr).hex()
+            check_witness(Rev.parse(rk)?, sig, natural(p_credential.m_2, 256)?, reg, acc, w)?
+            .Some(move sig)
+        }
+    }
+    Credential { signature: Signature { p_credential: move p_credential, r_credential: move rev }, witness: move witness }
+}

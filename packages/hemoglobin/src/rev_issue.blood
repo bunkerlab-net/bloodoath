@@ -1,0 +1,45 @@
+namespace hemoglobin
+
+pub fn issue_revocable(key: PublicKey, secret: PrivateKey, holder: str, b: Blinded, bp: BlindProof,
+    offer: str, issuance: str, known: Values, index: u32, max: u32, by_default: bool,
+    reg: Registry, gamma: RegistrySecret) -> Issued needs { std.sys.Random } fails { Error } {
+    valid_index(max, index)?
+    let .Some(rk) = key.r_key else { fail .Invalid }
+    let .Some(ur) = b.ur else { fail .Invalid }
+    if !secret.revocable { fail .Invalid }
+    let k = Rev.parse(rk)?
+    let issued = sign_primary(key, secret, holder, index.to_i64(), b, bp, offer, issuance, known)?
+    let m2 = reduce_scalar(natural(issued.signature.p_credential.m_2, 256)?)
+    let vr = random_scalar()?
+    let c = random_scalar()?
+    let power = gamma.gamma.pow(scalar(index.to_u64()))
+    defer power.wipe()
+    let gi = k.g.mul(power)
+    let sigma = k.h0.add(k.h1.mul(m2)).add(g1(ur)?).add(gi).add(k.h2.mul(vr)).mul(secret.x.add(c).inv())
+    let si = k.g_dash.mul(secret.sk.add(power).inv())
+    if sigma.infinity() || si.infinity() { fail .Rejected }
+    let ws = WitnessSignature { sigma_i: si.text(), u_i: k.u.mul(power).text(), g_i: gi.text() }
+    issued.signature.r_credential = .Some(RevocationSignature {
+        sigma: sigma.text(), c: c.hex(), vr_prime_prime: vr.hex(), witness_signature: move ws,
+        g_i: gi.text(), i: index, m2: m2.hex(),
+    })
+    let previous = point2(reg.accum)?
+    let t = k.g_dash.mul(gamma.gamma.pow(scalar((max + 1 - index).to_u64())))
+    if by_default { previous = previous.sub(t) } else {
+        issued.delta = .Some(Delta { prevAccum: .Some(reg.accum.clone()), accum: previous.add(t).text(), issued: [index] })
+    }
+    issued.witness = .Some(Witness { omega: previous.mul(power).text() })
+    issued
+}
+
+priv fn check_witness(k: Rev, s: RevocationSignature, context: Int, reg: Registry, z: RegistryKey, w: Witness) fails { Error } {
+    let gi = g1(s.g_i)?
+    let ws = s.witness_signature
+    if !gi.eq(g1(ws.g_i)?) || !reduce_scalar(context).integer().eq(read_scalar(s.m2)?.integer()) { fail .Rejected }
+    if !pair2(gi, point2(reg.accum)?, k.g.neg(), point2(w.omega)?).eq(gt(z.z)?) { fail .Rejected }
+    if !pair2(k.pk.add(gi), g2(ws.sigma_i)?, k.g.neg(), k.g_dash).eq(ID) { fail .Rejected }
+    if !pair2(gi, k.u, k.g.neg(), g2(ws.u_i)?).eq(ID) { fail .Rejected }
+    let lhs = k.y.add(k.h_cap.mul(read_scalar(s.c)?))
+    let rhs = k.h0.add(k.h1.mul(reduce_scalar(context))).add(k.h2.mul(read_scalar(s.vr_prime_prime)?)).add(gi)
+    if !pair2(g1(s.sigma)?, lhs, rhs.neg(), k.h_cap).eq(ID) { fail .Rejected }
+}

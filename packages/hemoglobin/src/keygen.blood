@@ -1,0 +1,96 @@
+namespace hemoglobin
+
+priv fn full_prime(x: Int) -> Int { x.plus(x).plus(small(1)) }
+priv fn generator(r: Ring, p: Int, q: Int) -> Int needs { std.sys.Random } fails { Error } {
+    for _: u64 in 0..128 {
+        let x = below(r.n)?
+        defer x.wipe()
+        let a = r.enter(x)
+        defer a.wipe()
+        let s = r.product(a, a)
+        if r.power(s, p, 1024).eq(r.one) || r.power(s, q, 1024).eq(r.one) { continue }
+        if r.power(s, p.times(q), 2048).eq(r.one) { return s }
+    }
+    fail .Random
+}
+
+pub fn key_pair(schema: Schema, other: NonCredentialSchema, revocable: bool) -> (PublicKey, PrivateKey, KeyProof)
+    needs { std.sys.Random } fails { Error } {
+    let attrs = names(schema, other)?
+    let p = prime_half()?
+    defer p.wipe()
+    let q = prime_half()?
+    defer q.wipe()
+    if p.eq(q) { fail .Random }
+    let x = scalar(0)
+    let sk = scalar(0)
+    defer x.wipe(); defer sk.wipe()
+    let rev: Option<RevocationKey> = .None
+    if revocable {
+        x = random_scalar()?; sk = random_scalar()?
+        rev = .Some(revocation_key(x, sk)?)
+    }
+    let (primary, proof) = generate_primary(attrs, p, q)?
+    (PublicKey { p_key: move primary, r_key: move rev }, PrivateKey { p, q, x, sk, revocable }, move proof)
+}
+
+priv fn generate_primary(attrs: Vec<str>, p: Int, q: Int) -> (PrimaryKey, KeyProof)
+    needs { std.sys.Random } fails { Error } {
+    let n = full_prime(p).times(full_prime(q))
+    let ring = Ring.new(n)?
+    let s = generator(ring, p, q)?
+    let limit = p.times(q).minus(small(3))
+    defer limit.wipe()
+    let context = below(limit)?.plus(small(1))
+    defer context.wipe()
+    let rctxt = ring.leave(ring.power(s, context, 2048)).text()
+    let secrets = Vec.new<Int>()
+    let masks = Vec.new<Int>()
+    defer {
+        wipe_ints(mut secrets)
+        wipe_ints(mut masks)
+    }
+    let bases = Map.new<str, str>()
+    let transcript = std.bytes.Bytes.new()
+    let z = Int {}
+    for i in 0..attrs.len() + 1 {
+        secrets.push(below(limit)?.plus(small(1)))
+        let b = ring.leave(ring.power(s, secrets[i], 2048))
+        b.append(mut transcript)
+        if i == 0 { z = b } else { bases.insert(attrs[i - 1].clone(), b.text()) }
+    }
+    for i in 0..secrets.len() {
+        masks.push(below(limit)?.plus(small(1)))
+        ring.leave(ring.power(s, masks[i], 2048)).append(mut transcript)
+    }
+    let c = digest(transcript)
+    let xr = Vec.new<Vec<str>>()
+    for i in 0..attrs.len() { xr.push([attrs[i].clone(), masks[i + 1].plus(c.times(secrets[i + 1])).text()]) }
+    let proof = KeyProof { c: c.text(), xz_cap: masks[0].plus(c.times(secrets[0])).text(), xr_cap: move xr }
+    (PrimaryKey { n: n.text(), s: ring.leave(s).text(), r: move bases, rctxt, z: z.text() }, move proof)
+}
+
+pub fn check_key(key: PublicKey, proof: KeyProof) fails { Error } {
+    let k = Primary.parse(key.p_key)?
+    check_bases(k, proof)?
+    if key.r_key is .Some(r) { let _ = Rev.parse(r)? }
+}
+priv fn check_bases(k: Primary, proof: KeyProof) fails { Error } {
+    let r = k.ring
+    let c = natural(proof.c, 256)?
+    if proof.xr_cap.len() != k.bases.len() { fail .Rejected }
+    let b = std.bytes.Bytes.new()
+    let used = Set.new<str>()
+    r.leave(k.z).append(mut b)
+    for entry in proof.xr_cap {
+        if entry.len() != 2 || !used.insert(entry[0].clone()) { fail .Invalid }
+        r.leave(lookup(k.bases, entry[0])?).append(mut b)
+    }
+    for i in 0..proof.xr_cap.len() + 1 {
+        let base = if i == 0 { k.z } else { lookup(k.bases, proof.xr_cap[i - 1][0])? }
+        let response = if i == 0 { natural(proof.xz_cap, 2305)? } else { natural(proof.xr_cap[i - 1][1], 2305)? }
+        let t = r.product(r.power(k.s, response, 2305), r.power(r.inverse(base)?, c, 256))
+        r.leave(t).append(mut b)
+    }
+    verify_challenge(b, c)?
+}

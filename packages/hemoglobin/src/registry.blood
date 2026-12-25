@@ -1,0 +1,105 @@
+namespace hemoglobin
+
+priv const MAX_REGISTRY: u32 = 100000
+priv fn valid_index(max: u32, i: u32) fails { Error } {
+    if i == 0 || i > max || max > MAX_REGISTRY { fail .Invalid }
+}
+priv fn validate_indices(max: u32, issued: Vec<u32>, revoked: Vec<u32>) fails { Error } {
+    if issued.len() > max.to_u64() || revoked.len() > max.to_u64() { fail .Invalid }
+    let seen = Set.new<u32>()
+    for i in issued { valid_index(max, i)?; if !seen.insert(i) { fail .Invalid } }
+    for i in revoked { valid_index(max, i)?; if !seen.insert(i) { fail .Invalid } }
+}
+
+pub fn registry(key: RevocationKey, max: u32, by_default: bool) -> (RegistryKey, RegistrySecret, Registry)
+    needs { std.sys.Random } fails { Error } {
+    valid_index(max, 1)?
+    let gamma = random_scalar()?
+    defer gamma.wipe()
+    let g = g1(key.g)?
+    let h = g2(key.g_dash)?
+    let power = gamma
+    let sum = scalar(0)
+    defer power.wipe(); defer sum.wipe()
+    for _ in 0..max.to_u64() { sum = sum.add(power); power = power.mul(gamma) }
+    let z = pair(g.mul(power), h)
+    let accum = if by_default { h.mul(sum) } else { G2 {} }
+    (RegistryKey { z: z.text() }, RegistrySecret { gamma }, Registry { accum: accum.text() })
+}
+
+pub fn update(reg: Registry, key: RevocationKey, secret: RegistrySecret, max: u32,
+    issued: Vec<u32>, revoked: Vec<u32>) -> Delta fails { Error } {
+    valid_index(max, 1)?
+    validate_indices(max, issued, revoked)?
+    let change = scalar(0)
+    defer change.wipe()
+    for i in issued { change = change.add(secret.gamma.pow(scalar((max + 1 - i).to_u64()))) }
+    for i in revoked { change = change.sub(secret.gamma.pow(scalar((max + 1 - i).to_u64()))) }
+    let accum = point2(reg.accum)?.add(g2(key.g_dash)?.mul(change))
+    Delta { prevAccum: .Some(reg.accum.clone()), accum: accum.text(), issued: issued.clone(), revoked: revoked.clone() }
+}
+
+pub fn merge(a: Delta, b: Delta) -> Delta fails { Error } {
+    let .Some(prev) = b.prevAccum else { fail .Invalid }
+    if !point2(a.accum)?.eq(point2(prev)?) { fail .Rejected }
+    validate_indices(MAX_REGISTRY, a.issued, a.revoked)?
+    validate_indices(MAX_REGISTRY, b.issued, b.revoked)?
+    let added = Set.new<u32>()
+    let removed = Set.new<u32>()
+    for i in a.issued { let _ = added.insert(i) }
+    for i in a.revoked { let _ = removed.insert(i) }
+    for i in b.issued { if !removed.remove(i) { let _ = added.insert(i) } }
+    for i in b.revoked { if !added.remove(i) { let _ = removed.insert(i) } }
+    Delta { prevAccum: a.prevAccum.clone(), accum: b.accum.clone(), issued: added.items_view().to_vec(), revoked: removed.items_view().to_vec() }
+}
+
+// The n+1 power must never be published. Rust writes the generator in
+// that slot so that all other indices remain direct file offsets.
+pub fn tails(key: RevocationKey, secret: RegistrySecret, max: u32) -> Vec<u8> fails { Error } {
+    valid_index(max, 1)?
+    let count = 2 * max.to_u64() + 1
+    let out = std.bytes.Bytes.with_capacity(2 + 128 * count)
+    out.push_byte(0); out.push_byte(2)
+    let g = g2(key.g_dash)?
+    let t = g
+    for i in 0..count {
+        if i == max.to_u64() + 1 { g.bytes(mut out) } else { t.bytes(mut out) }
+        if i + 1 < count { t = t.mul(secret.gamma) }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+priv fn tail(file: [u8], i: u64) -> G2 fails { Error } {
+    let at = 2 + 128 * i
+    let f: [F; 4] = [F {}; 4]
+    for j: u64 in 0..4 {
+        let start = at + 32 * j
+        let n = from_bytes(file[start..start + 32])
+        let raw = F { w: [n.w[0], n.w[1], n.w[2], n.w[3]] }
+        f[j] = raw.mul(RR)
+        if !f[j].plain().eq(raw) { fail .Invalid }
+    }
+    checked_twist(G2 { x: F2 { a: f[0], b: f[1] }, y: F2 { a: f[2], b: f[3] }, z: UNIT })?
+}
+priv fn check_file(max: u32, index: u32, file: [u8], delta: Delta) fails { Error } {
+    valid_index(max, index)?
+    if file.len != 2 + 128 * (2 * max.to_u64() + 1) || file[0] != 0 || file[1] != 2 { fail .Invalid }
+    validate_indices(max, delta.issued, delta.revoked)?
+}
+pub fn witness(index: u32, max: u32, by_default: bool, delta: Delta, file: [u8]) -> Witness fails { Error } {
+    check_file(max, index, file, delta)?
+    let active = Vec.filled<bool>(max.to_u64() + 1, by_default)
+    for i in delta.issued { active[i.to_u64()] = true }
+    for i in delta.revoked { active[i.to_u64()] = false }
+    let omega = G2 {}
+    for j in 1..max.to_u64() + 1 {
+        if j != index.to_u64() && active[j] { omega = omega.add(tail(file, max.to_u64() + 1 - j + index.to_u64())?) }
+    }
+    Witness { omega: omega.text() }
+}
+pub fn update_witness(w: Witness, index: u32, max: u32, delta: Delta, file: [u8]) -> Witness fails { Error } {
+    check_file(max, index, file, delta)?
+    let omega = point2(w.omega)?
+    for j in delta.issued { if j != index { omega = omega.add(tail(file, (max + 1 - j + index).to_u64())?) } }
+    for j in delta.revoked { if j != index { omega = omega.sub(tail(file, (max + 1 - j + index).to_u64())?) } }
+    Witness { omega: omega.text() }
+}

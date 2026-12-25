@@ -1,0 +1,35 @@
+namespace hemoglobin
+
+priv fn request(age: i32, kind: str) -> Request {
+    Request { revealed_attrs: ["level"], predicates: [Predicate { attr_name: "age", p_type: kind.clone(), value: age }] }
+}
+priv fn statement(move pk: PublicKey, move req: Request) -> Statement {
+    Statement {
+        schema: Schema { attrs: ["age", "level"] },
+        non_credential: NonCredentialSchema { attrs: ["master_secret"] },
+        key: move pk, request: move req,
+    }
+}
+
+@tag("slow")
+test "Rust primary proof binds the predicate response and revealed value" {
+    let j = provide { std.sys.Host } { fixture()? }
+    let s = statement(move j.pk, request(18, "GE"))
+    let items: [Statement; 1] = [move s]
+    verify(items, ["master_secret"], j.primary, j.nonce)?
+    j.primary.proofs[0].primary_proof.eq_proof.revealed_attrs.insert("level", "5")
+    assert (try verify(items, ["master_secret"], j.primary, j.nonce)).is_err()
+}
+
+@tag("slow")
+test "Rust non-revocation proof is refused against the revoked accumulator" {
+    let j = provide { std.sys.Host } { fixture()? }
+    let s = statement(move j.pk, request(18, "GE"))
+    s.registry = .Some(move j.registry)
+    s.accumulator_key = .Some(move j.z)
+    let items: [Statement; 1] = [move s]
+    verify(items, ["master_secret"], j.proof, j.nonce)?
+    assert (try verify(items, ["master_secret"], j.primary, j.nonce)).is_err()
+    items[0].registry = .Some(move j.revoked)
+    assert (try verify(items, ["master_secret"], j.proof, j.nonce)).is_err()
+}

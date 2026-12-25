@@ -1,0 +1,125 @@
+namespace hemoglobin
+
+struct SecretValue { name: str, value: Int, mask: Int }
+struct Pending {
+    a: Int, e: Int, v: Int, m2: Int, et: Int, vt: Int, m2t: Int,
+    hidden: Vec<SecretValue> = [], revealed: Map<str, str>,
+    predicates: Vec<PendingPredicate> = [], rev: Option<PendingRev> = .None,
+}
+fn Pending.wipe(mut p: Pending) {
+    p.e.wipe(); p.v.wipe(); p.m2.wipe(); p.et.wipe(); p.vt.wipe(); p.m2t.wipe()
+    for v in mut p.hidden { v.value.wipe(); v.mask.wipe() }
+    for predicate in mut p.predicates { predicate.wipe() }
+    let option = std.mem.replace(mut p.rev, .None)
+    if move option is .Some(r) { r.wipe() }
+}
+
+// Consuming the builder prevents reuse of a blinding mask for a second
+// challenge. On an abandoned presentation the caller must call wipe.
+pub linear struct Prover { common: Map<str, Int>, pending: Vec<Pending>, transcript: Transcript }
+
+pub fn Prover.new(common: [str]) -> Prover needs { std.sys.Random } fails { Error } {
+    if common.len > 250 { fail .Invalid }
+    let masks = Map.new<str, Int>()
+    errdefer clear_numbers(mut masks)
+    for name in common {
+        if masks.contains(name) { fail .Invalid }
+        masks.insert(name.clone(), random_bits(592)?)
+    }
+    Prover { common: move masks, pending: [], transcript: Transcript.new() }
+}
+pub fn Prover.wipe(move p: Prover) {
+    let Prover { common, pending, .. } = move p
+    clear_numbers(mut common)
+    wipe_pending(mut pending)
+}
+
+pub fn Prover.add(mut prover: Prover, s: Statement, credential: Credential, values: Values)
+    needs { std.sys.Random } fails { Error } {
+    if prover.pending.len() >= 64 { fail .Invalid }
+    let k = Primary.parse(s.key.p_key)?
+    validate_statement(s, k)?
+    let sig = credential.signature.p_credential
+    let _ = check_primary(k, sig, values)?
+    let r = k.ring
+    let randomizer = random_bits(2128)?
+    defer randomizer.wipe()
+    let a = r.product(r.residue(sig.a)?, r.power(k.s, randomizer, 2128))
+    let e = signature_exponent(sig.e)?
+    let p = Pending {
+        a: r.leave(a), e: e.minus(bit_at(596)), v: natural(sig.v, 2725)?.minus(e.times(randomizer)),
+        m2: natural(sig.m_2, 256)?, et: random_bits(456)?, vt: random_bits(3060)?, m2t: random_bits(2432)?,
+        revealed: Map.new<str, str>(),
+    }
+    errdefer p.wipe()
+    let t = Transcript.new()
+    if s.registry.is_some() { p.rev = .Some(prepare_rev(s, credential, p.m2t, mut t)?) }
+    t.commit(p.a)
+    let tau = r.product(r.power(a, p.et, 456), r.power(k.s, p.vt, 3060))
+    tau = r.product(tau, r.power(k.context, p.m2t, 2432))
+    for name in prover.common.keys_view() {
+        if !k.bases.contains(name) || s.request.revealed_attrs.contains(name) { fail .Invalid }
+        if !prover.pending.is_empty() {
+            for prior in prover.pending[0].hidden {
+                if prior.name == name && !prior.value.eq(values.value(name)?) { fail .Rejected }
+            }
+        }
+    }
+    for name in k.bases.keys_view() {
+        let value = values.value(name)?
+        defer value.wipe()
+        if s.request.revealed_attrs.contains(name) {
+            p.revealed.insert(name.clone(), value.text())
+        } else {
+            let mask = if prover.common.contains(name) { lookup(prover.common, name)? } else { random_bits(592)? }
+            defer mask.wipe()
+            tau = r.product(tau, r.power(lookup(k.bases, name)?, mask, 592))
+            p.hidden.push(SecretValue { name: name.clone(), value, mask })
+        }
+    }
+    r.leave(tau).append(mut t.tau)
+    for spec in s.request.predicates {
+        for v in p.hidden {
+            if v.name == spec.attr_name {
+                p.predicates.push(prepare_predicate(k, spec, v.value, v.mask, mut t)?)
+                break
+            }
+        }
+    }
+    prover.pending.push(move p)
+    prover.transcript.tau.push_bytes(t.tau.view_of())
+    prover.transcript.commitments.append_move(move t.commitments)
+}
+
+fn Pending.respond(p: Pending, c: Int) -> SubProof fails { Error } {
+    let m = Map.new<str, str>()
+    for v in p.hidden { m.insert(v.name.clone(), v.mask.plus(c.times(v.value)).text()) }
+    let predicates = Vec.new<Inequality>()
+    for item in p.predicates {
+        let response = field(m, item.predicate.attr_name)?.to_owned()
+        predicates.push(item.respond(c, response))
+    }
+    let equality = Equality {
+        revealed_attrs: p.revealed.clone(), a_prime: p.a.text(), e: p.et.plus(c.times(p.e)).text(),
+        v: p.vt.plus(c.times(p.v)).text(), m: move m, m2: p.m2t.plus(c.times(p.m2)).text(),
+    }
+    let rev: Option<NonRevocation> = .None
+    if p.rev is .Some(n) {
+        let points = n.c
+        let list = Commitments { e: points.e.clone(), d: points.d.clone(), a: points.a.clone(), g: points.g.clone(),
+            w: points.w.clone(), s: points.s.clone(), u: points.u.clone() }
+        rev = .Some(NonRevocation { c_list: move list, x_list: n.masks.respond(n.x, reduce_scalar(c)) })
+    }
+    SubProof { primary_proof: PrimaryProof { eq_proof: move equality, ge_proofs: move predicates }, non_revoc_proof: move rev }
+}
+
+pub fn Prover.finish(move prover: Prover, nonce: str) -> Proof fails { Error } {
+    let Prover { common, pending, transcript } = move prover
+    clear_numbers(mut common)
+    defer wipe_pending(mut pending)
+    if pending.is_empty() { fail .Invalid }
+    let c = transcript.challenge(nonce)?
+    let proofs = Vec.new<SubProof>()
+    for p in pending { proofs.push(p.respond(c)?) }
+    Proof { proofs: move proofs, aggregated_proof: Aggregate { c_hash: c.text(), c_list: move transcript.commitments } }
+}

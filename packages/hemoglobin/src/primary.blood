@@ -1,0 +1,76 @@
+namespace hemoglobin
+
+pub fn nonce() -> str needs { std.sys.Random } fails { Error } { random_bits(80)?.text() }
+pub fn hash_attribute(value: str) -> str { from_bytes(std.crypto.sha256(value)).text() }
+priv fn digest(b: std.bytes.Bytes) -> Int { from_bytes(std.crypto.sha256(b.view_of())) }
+priv fn natural(s: str, width: u64) -> Int fails { Error } {
+    let n = decimal(s)?
+    if n.neg || n.bits() > width { fail .Invalid }
+    n
+}
+priv fn attribute(s: str) -> Int fails { Error } {
+    let n = decimal(s)?
+    if n.bits() > 256 { fail .Invalid }
+    n
+}
+priv fn lookup(m: Map<str, Int>, name: str) -> Int fails { Error } {
+    let .Some(x) = m.get_view(name) else { fail .Invalid }
+    x
+}
+priv fn field(m: Map<str, str>, name: str) -> view str fails { Error } {
+    let .Some(s) = m.get_view(name) else { fail .Invalid }
+    s
+}
+priv fn names(s: Schema, other: NonCredentialSchema) -> Vec<str> fails { Error } {
+    if s.attrs.is_empty() || s.attrs.len() > 125 || other.attrs.len() > 125 { fail .Invalid }
+    let v = other.attrs.clone()
+    v.append_cloned(s.attrs)
+    v.sort()
+    for i in 0..v.len() {
+        if v[i].is_empty() || v[i].len() > 1024 || (i > 0 && v[i - 1] == v[i]) { fail .Invalid }
+    }
+    v
+}
+
+// All residues in a parsed primary key remain in Montgomery form.
+struct Primary { ring: Ring, s: Int, z: Int, context: Int, bases: Map<str, Int> }
+fn Ring.residue(r: Ring, s: str) -> Int fails { Error } {
+    let x = natural(s, 2050)?
+    if x.bits() == 0 || !x.less(r.n) { fail .Invalid }
+    r.enter(x)
+}
+fn Ring.exp(r: Ring, a: Int, e: Int, bits: u64) -> Int fails { Error } {
+    if e.bits() > bits { fail .Invalid }
+    let base = if e.neg { r.inverse(a)? } else { a }
+    r.power(base, e, bits)
+}
+fn Primary.parse(k: PrimaryKey) -> Primary fails { Error } {
+    let n = natural(k.n, 2050)?
+    if n.bits() < 2047 || k.r.is_empty() || k.r.len() > 250 { fail .Invalid }
+    let ring = Ring.new(n)?
+    let bases = Map.new<str, Int>()
+    for name in k.r.keys_view() { bases.insert(name.clone(), ring.residue(field(k.r, name)?)?) }
+    let s = ring.residue(k.s)?
+    let z = ring.residue(k.z)?
+    let context = ring.residue(k.rctxt)?
+    if s.eq(ring.one) || z.eq(ring.one) || context.eq(ring.one) { fail .Invalid }
+    Primary { ring: move ring, s, z, context, bases: move bases }
+}
+fn Primary.commitment(k: Primary, m: Int, m_bits: u64, v: Int, v_bits: u64) -> Int fails { Error } {
+    k.ring.product(k.ring.exp(k.z, m, m_bits)?, k.ring.exp(k.s, v, v_bits)?)
+}
+fn Primary.rx(k: Primary, m2: Int, v: Int, values: Values, u: Int) -> Int fails { Error } {
+    let r = k.ring
+    let a = r.product(r.power(k.s, v, 2725), r.power(k.context, m2, 256))
+    a = r.product(a, u)
+    for name in values.known.keys_view() {
+        a = r.product(a, r.exp(lookup(k.bases, name)?, lookup(values.known, name)?, 256)?)
+    }
+    for name in values.hidden.keys_view() {
+        a = r.product(a, r.exp(lookup(k.bases, name)?, lookup(values.hidden, name)?, 256)?)
+    }
+    a
+}
+priv fn verify_challenge(b: std.bytes.Bytes, c: Int) fails { Error } {
+    if !digest(b).eq(c) { fail .Rejected }
+}

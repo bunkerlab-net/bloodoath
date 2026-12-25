@@ -1,0 +1,63 @@
+namespace hemoglobin
+
+// Only public test vectors are read here. No application secrets.
+priv fn recorded(name: str) -> std.crypto.Secret<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let bytes = std.sys.Fs.read("packages/hemoglobin/testdata/credential.json")?
+    let cursor = std.json.Cursor.new(bytes).field(name)?
+    let value = cursor.decode<std.json.Value>()?
+    secret_json(value)
+}
+priv fn recorded_values() -> Values needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, Error } {
+    let data = recorded("link")?
+    defer data.wipe()
+    let link = LinkSecret.decode(data)?
+    defer link.wipe()
+    let values = Values.new()
+    errdefer values.wipe()
+    values.link("master_secret", link)?
+    values.known("age", "26")?
+    values.known("level", "4")?
+    move values
+}
+
+@tag("slow")
+test "process Rust blinded signature and check every value and witness" {
+    provide { std.sys.Host } {
+        let j = fixture()?
+        let data = recorded("factors")?
+        defer data.wipe()
+        let factors = Factors.decode(data)?
+        defer factors.wipe()
+        let v = recorded_values()?
+        defer v.wipe()
+        let k = Primary.parse(j.pk.p_key)?
+        let _ = check_blind(k, j.blind, j.bp, j.offer)?
+        let issued = Issued { signature: move j.issued, proof: move j.sp, witness: .Some(move j.witness) }
+        let credential = process(j.pk, move issued, factors, j.issuance, v, .Some(move j.registry), .Some(move j.z))?
+        assert credential.signature.p_credential.v == j.sig.p_credential.v
+        v.known("age", "27")?
+        assert (try check_signature(j.pk, credential.signature, v)).is_err()
+    }
+}
+
+test "tails omit n+1, recreate Rust witness, and update after revocation" {
+    provide { std.sys.Host } {
+        let j = fixture()?
+        let data = recorded("gamma")?
+        defer data.wipe()
+        let secret = RegistrySecret.decode(data)?
+        defer secret.wipe()
+        let .Some(key) = j.pk.r_key else { fail Error.Invalid }
+        let file = tails(key, secret, 4)?
+        assert std.crypto.ct_eq(file, std.sys.Fs.read("packages/hemoglobin/testdata/tails.bin")?)
+        let start = Delta { accum: j.registry.accum.clone() }
+        let w = witness(2, 4, true, start, file)?
+        assert point2(w.omega)?.eq(point2(j.witness.omega)?)
+        let d = update(j.registry, key, secret, 4, [], [2])?
+        assert point2(d.accum)?.eq(point2(j.revoked.accum)?)
+        let other = witness(1, 4, true, start, file)?
+        let changed = update_witness(other, 1, 4, j.delta, file)?
+        assert point2(changed.omega)?.eq(point2(witness(1, 4, true, d, file)?.omega)?)
+        assert (try update_witness(other, 1, 4, d, file.view_of()[0..128])).is_err()
+    }
+}

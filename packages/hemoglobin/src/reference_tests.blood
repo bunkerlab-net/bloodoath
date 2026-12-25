@@ -1,0 +1,22 @@
+namespace hemoglobin
+
+@derive(std.Json)
+struct Fixture {
+    pk: PublicKey, kp: KeyProof, blind: Blinded, bp: BlindProof,
+    offer: str, issuance: str, issued: Signature, sig: Signature, sp: SignatureProof,
+    registry: Registry, z: RegistryKey, witness: Witness, revoked: Registry, delta: Delta,
+    nonce: str, primary: Proof, proof: Proof,
+}
+
+priv fn fixture() -> Fixture needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let bytes = std.sys.Fs.read("packages/hemoglobin/testdata/credential.json")?
+    std.json.decode_bytes<Fixture>(bytes)?
+
+}
+
+test "Rust issuer key proof binds every base in xr_cap order" {
+    let j = provide { std.sys.Host } { fixture()? }
+    check_key(j.pk, j.kp)?
+    j.kp.xz_cap = "1"
+    assert (try check_key(j.pk, j.kp)).is_err()
+}

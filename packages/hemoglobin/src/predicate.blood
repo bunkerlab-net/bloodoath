@@ -1,0 +1,113 @@
+namespace hemoglobin
+
+// Predicate values on the wire are signed 32-bit integers. Compute
+// strict bounds and differences at twice that width.
+priv fn distance(p: Predicate, value: Int) -> u64 fails { Error } {
+    if value.bits() > 32 { fail .Invalid }
+    let n = if value.neg { -value.w[0].to_i64() } else { value.w[0].to_i64() }
+    if n < -2147483648 || n > 2147483647 { fail .Invalid }
+    let bound = p.bound()?
+    let delta = if p.less() { bound - n } else { n - bound }
+    if delta < 0 { fail .Rejected }
+    delta.to_u64()
+}
+priv fn root(n: u64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = 65536
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if mid * mid > n { hi = mid } else { lo = mid }
+    }
+    lo
+}
+// Legendre's theorem leaves a sum of three squares unless the number
+// is 4^a(8b+7). Strip powers of four first. This bounds both searches
+// by the square root of a 32-bit value, even at the endpoints.
+priv fn squares(n: u64) -> [u64; 4] fails { Error } {
+    if n == 0 { return [0; 4] }
+    let m = n
+    let scale: u64 = 1
+    while m % 4 == 0 { m /= 4; scale *= 2 }
+    let a = root(m)
+    while a > 0 {
+        let rest = m - a * a
+        if rest == 0 { return [a * scale, 0, 0, 0] }
+        let reduced = rest
+        while reduced % 4 == 0 { reduced /= 4 }
+        if reduced % 8 != 7 { break }
+        a -= 1
+    }
+    let rest = m - a * a
+    let b = root(rest)
+    loop {
+        let left = rest - b * b
+        let c = root(left)
+        let d: u64 = 0
+        while d <= c {
+            let sum = c * c + d * d
+            if sum == left { return [a * scale, b * scale, c * scale, d * scale] }
+            if sum < left { d += 1 } else { c -= 1 }
+        }
+        if b == 0 { fail .Invalid }
+        b -= 1
+    }
+}
+
+struct PendingPredicate {
+    predicate: Predicate,
+    u: [u64; 4], r: [Int; 5] = [Int {}; 5], t: [Int; 5] = [Int {}; 5],
+    ut: [Int; 4] = [Int {}; 4], rt: [Int; 5] = [Int {}; 5], alpha: Int,
+}
+fn PendingPredicate.wipe(mut p: PendingPredicate) {
+    std.mem.volatile_zero_slice(mut p.u)
+    for i: u64 in 0..4 { p.ut[i].wipe() }
+    for i: u64 in 0..5 { p.r[i].wipe(); p.rt[i].wipe() }
+    p.alpha.wipe()
+}
+priv fn prepare_predicate(k: Primary, spec: Predicate, value: Int, mj: Int, mut transcript: Transcript) -> PendingPredicate
+    needs { std.sys.Random } fails { Error } {
+    let delta = distance(spec, value)?
+    let p = PendingPredicate {
+        predicate: Predicate { attr_name: spec.attr_name.clone(), p_type: spec.p_type.clone(), value: spec.value },
+        u: squares(delta)?, alpha: random_bits(2787)?,
+    }
+    errdefer p.wipe()
+    let ring = k.ring
+    let q = ring.power(k.s, p.alpha, 2787)
+    for i: u64 in 0..5 {
+        p.r[i] = random_bits(2128)?
+        p.rt[i] = random_bits(672)?
+        let n = if i == 4 { delta } else { p.u[i] }
+        let base = k.commitment(small(n), 32, p.r[i], 2128)?
+        p.t[i] = ring.leave(base)
+        transcript.commit(p.t[i])
+        if i < 4 {
+            p.ut[i] = random_bits(592)?
+            ring.leave(k.commitment(p.ut[i], 592, p.rt[i], 672)?).append(mut transcript.tau)
+            q = ring.product(q, ring.power(base, p.ut[i], 592))
+        }
+    }
+    let v = p.rt[4]
+    v.neg = spec.less()
+    ring.leave(k.commitment(mj, 592, v, 672)?).append(mut transcript.tau)
+    ring.leave(q).append(mut transcript.tau)
+    p
+}
+fn PendingPredicate.respond(p: PendingPredicate, c: Int, mj: str) -> Inequality {
+    let u = Map.new<str, str>()
+    let r = Map.new<str, str>()
+    let t = Map.new<str, str>()
+    let diff = p.r[4]
+    defer diff.wipe()
+    for i: u64 in 0..5 {
+        r.insert(factor_name(i), p.rt[i].plus(c.times(p.r[i])).text())
+        t.insert(factor_name(i), p.t[i].text())
+        if i < 4 {
+            let n = small(p.u[i])
+            u.insert(factor_name(i), p.ut[i].plus(c.times(n)).text())
+            diff = diff.minus(n.times(p.r[i]))
+        }
+    }
+    let predicate = Predicate { attr_name: p.predicate.attr_name.clone(), p_type: p.predicate.p_type.clone(), value: p.predicate.value }
+    Inequality { u: move u, r: move r, mj: mj.clone(), alpha: p.alpha.plus(c.times(diff)).text(), t: move t, predicate: move predicate }
+}

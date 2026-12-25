@@ -1,0 +1,74 @@
+namespace hemoglobin
+
+@tag("slow")
+test "ten attributes and a predicate with a fresh primary signature" {
+    provide { std.sys.Host } {
+        let data = recorded("sk")?
+        defer data.wipe()
+        let sk = PrivateKey.decode(data)?
+        defer sk.wipe()
+        let schema = Schema { attrs: ["age", "level", "a", "b", "c", "d", "e", "f", "g", "h"] }
+        let other = NonCredentialSchema { attrs: ["master_secret"] }
+        let (primary, kp) = generate_primary(names(schema, other)?, sk.p, sk.q)?
+        let pk = PublicKey { p_key: move primary, r_key: .None }
+        let known = Values.new()
+        defer known.wipe()
+        let v = Values.new()
+        defer v.wipe()
+        let link = LinkSecret.new()?
+        defer link.wipe()
+        v.link("master_secret", link)?
+        let offer = nonce()?
+        let issuance = nonce()?
+        let (b, f, bp) = blind(pk, kp, v, offer)?
+        defer f.wipe()
+        for attr in schema.attrs {
+            let text = if attr == "age" { "26" } else { "-5" }
+            known.known(attr, text)?
+            v.known(attr, text)?
+        }
+        let issued = issue(pk, sk, "holder", b, bp, offer, issuance, known)?
+        let credential = process(pk, move issued, f, issuance, v, .None, .None)?
+        let s = Statement { schema: move schema, non_credential: move other, key: move pk, request: request(27, "LT") }
+        let challenge = nonce()?
+        let p = Prover.new(["master_secret"])?
+        p.add(s, credential, v) catch { e => { p.wipe(); fail e } }
+        let proof = Prover.finish(move p, challenge)?
+        let items: [Statement; 1] = [move s]
+        verify(items, ["master_secret"], proof, challenge)?
+        assert field(proof.proofs[0].primary_proof.eq_proof.revealed_attrs, "level")? == "-5"
+    }
+}
+
+@tag("slow")
+test "common link secret spans two credentials and both directions of inequality" {
+    provide { std.sys.Host } {
+        let j = fixture()?
+        let k = fixture()?
+        let v = recorded_values()?
+        defer v.wipe()
+        let first = statement(move j.pk, request(26, "LE"))
+        let second = statement(move k.pk, request(25, "GT"))
+        let credentials = Credential { signature: move j.sig }
+        let p = Prover.new(["master_secret"])?
+        p.add(first, credentials, v) catch { e => { p.wipe(); fail e } }
+        p.add(second, credentials, v) catch { e => { p.wipe(); fail e } }
+        let proof = Prover.finish(move p, j.nonce)?
+        let items: [Statement; 2] = [move first, move second]
+        verify(items, ["master_secret"], proof, j.nonce)?
+        assert (try verify(items, ["age"], proof, j.nonce)).is_err()
+    }
+}
+
+test "four squares at strict predicate endpoints" {
+    let p = Predicate { attr_name: "height", p_type: "GT", value: -2147483648 }
+    assert distance(p, small(2147483647))? == 4294967294
+    for n in [0u64, 1, 7, 28, 65536, 2147483647, 4294967294, 4294967295] {
+        let roots = squares(n)?
+        let sum: u64 = 0
+        for x in roots { sum += x * x }
+        assert sum == n
+    }
+    p.p_type = "LT"
+    assert (try distance(p, decimal("-2147483648")?)).is_err()
+}

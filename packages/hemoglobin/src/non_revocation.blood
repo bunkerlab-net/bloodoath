@@ -1,0 +1,197 @@
+namespace hemoglobin
+
+// The modern CL proof binds m2 to the primary equality response. It
+// must not appear as an independent response in x_list.
+struct Masks {
+    rho: Scalar = Scalar {},
+    r: Scalar = Scalar {},
+    r_prime: Scalar = Scalar {},
+    r_prime_prime: Scalar = Scalar {},
+    r_prime_prime_prime: Scalar = Scalar {},
+    o: Scalar = Scalar {},
+    o_prime: Scalar = Scalar {},
+    m: Scalar = Scalar {},
+    m_prime: Scalar = Scalar {},
+    t: Scalar = Scalar {},
+    t_prime: Scalar = Scalar {},
+    s: Scalar = Scalar {},
+    c: Scalar = Scalar {},
+}
+fn Masks.wipe(mut x: Masks) {
+    x.rho.wipe()
+    x.r.wipe()
+    x.r_prime.wipe()
+    x.r_prime_prime.wipe()
+    x.r_prime_prime_prime.wipe()
+    x.o.wipe()
+    x.o_prime.wipe()
+    x.m.wipe()
+    x.m_prime.wipe()
+    x.t.wipe()
+    x.t_prime.wipe()
+    x.s.wipe()
+    x.c.wipe()
+}
+fn Masks.random() -> Masks needs { std.sys.Random } fails { Error } {
+    let x = Masks {}
+    errdefer x.wipe()
+    x.rho = random_scalar()?
+    x.r = random_scalar()?
+    x.r_prime = random_scalar()?
+    x.r_prime_prime = random_scalar()?
+    x.r_prime_prime_prime = random_scalar()?
+    x.o = random_scalar()?
+    x.o_prime = random_scalar()?
+    x.m = random_scalar()?
+    x.m_prime = random_scalar()?
+    x.t = random_scalar()?
+    x.t_prime = random_scalar()?
+    x.s = random_scalar()?
+    x.c = random_scalar()?
+    x
+}
+fn Masks.parse(m: Map<str, str>) -> Masks fails { Error } {
+    if m.len() != 13 { fail .Invalid }
+    Masks {
+        rho: read_scalar(field(m, "rho")?)?,
+        r: read_scalar(field(m, "r")?)?,
+        r_prime: read_scalar(field(m, "r_prime")?)?,
+        r_prime_prime: read_scalar(field(m, "r_prime_prime")?)?,
+        r_prime_prime_prime: read_scalar(field(m, "r_prime_prime_prime")?)?,
+        o: read_scalar(field(m, "o")?)?,
+        o_prime: read_scalar(field(m, "o_prime")?)?,
+        m: read_scalar(field(m, "m")?)?,
+        m_prime: read_scalar(field(m, "m_prime")?)?,
+        t: read_scalar(field(m, "t")?)?,
+        t_prime: read_scalar(field(m, "t_prime")?)?,
+        s: read_scalar(field(m, "s")?)?,
+        c: read_scalar(field(m, "c")?)?,
+    }
+}
+fn Masks.respond(a: Masks, b: Masks, challenge: Scalar) -> Map<str, str> {
+    let m = Map.new<str, str>()
+    m.insert("rho", a.rho.add(b.rho.mul(challenge)).hex())
+    m.insert("r", a.r.add(b.r.mul(challenge)).hex())
+    m.insert("r_prime", a.r_prime.add(b.r_prime.mul(challenge)).hex())
+    m.insert("r_prime_prime", a.r_prime_prime.add(b.r_prime_prime.mul(challenge)).hex())
+    m.insert("r_prime_prime_prime", a.r_prime_prime_prime.add(b.r_prime_prime_prime.mul(challenge)).hex())
+    m.insert("o", a.o.add(b.o.mul(challenge)).hex())
+    m.insert("o_prime", a.o_prime.add(b.o_prime.mul(challenge)).hex())
+    m.insert("m", a.m.add(b.m.mul(challenge)).hex())
+    m.insert("m_prime", a.m_prime.add(b.m_prime.mul(challenge)).hex())
+    m.insert("t", a.t.add(b.t.mul(challenge)).hex())
+    m.insert("t_prime", a.t_prime.add(b.t_prime.mul(challenge)).hex())
+    m.insert("s", a.s.add(b.s.mul(challenge)).hex())
+    m.insert("c", a.c.add(b.c.mul(challenge)).hex())
+    m
+}
+
+struct Points { e: G1, d: G1, a: G1, g: G1, w: G2, s: G2, u: G2 }
+fn Points.parse(c: Commitments) -> Points fails { Error } {
+    Points {
+        e: g1(c.e)?,
+        d: g1(c.d)?,
+        a: g1(c.a)?,
+        g: g1(c.g)?,
+        w: g2(c.w)?,
+        s: g2(c.s)?,
+        u: g2(c.u)?,
+    }
+}
+fn Points.encode(p: Points) -> Commitments {
+    Commitments {
+        e: p.e.text(),
+        d: p.d.text(),
+        a: p.a.text(),
+        g: p.g.text(),
+        w: p.w.text(),
+        s: p.s.text(),
+        u: p.u.text(),
+    }
+}
+fn Points.commit(p: Points, mut t: Transcript) {
+    for point in [p.e, p.d, p.a, p.g] {
+        let b = std.bytes.Bytes.with_capacity(128)
+        point.bytes(mut b)
+        t.commitments.push(std.bytes.Bytes.into_vec(move b))
+    }
+    for point in [p.w, p.s, p.u] {
+        let b = std.bytes.Bytes.with_capacity(128)
+        point.bytes(mut b)
+        t.commitments.push(std.bytes.Bytes.into_vec(move b))
+    }
+}
+
+struct Tau { t1: G1, t2: G1, t3: GT, t4: GT, t5: G1, t6: G1, t7: GT, t8: GT }
+fn Tau.append(a: Tau, mut t: Transcript) {
+    a.t1.bytes(mut t.tau); a.t2.bytes(mut t.tau); a.t3.bytes(mut t.tau); a.t4.bytes(mut t.tau)
+    a.t5.bytes(mut t.tau); a.t6.bytes(mut t.tau); a.t7.bytes(mut t.tau); a.t8.bytes(mut t.tau)
+}
+priv fn rev_tau(k: Rev, acc: G2, x: Masks, p: Points, m2: Scalar) -> Tau {
+    let hr = k.htilde.mul(x.r)
+    let l = p.a.mul(x.c).add(k.htilde.mul(x.r.sub(x.m))).sub(k.h1.mul(m2)).sub(k.h2.mul(x.s))
+    let j = k.pk.add(p.g).mul(x.r_prime_prime).sub(k.htilde.mul(x.m_prime))
+    Tau {
+        t1: k.h.mul(x.rho).add(k.htilde.mul(x.o)),
+        t2: p.e.mul(x.c).sub(k.h.mul(x.m)).sub(k.htilde.mul(x.t)),
+        t3: pair2(l, k.h_cap, k.htilde.mul(x.rho).neg(), k.y),
+        t4: pair2(hr, acc, k.g.mul(x.r_prime).neg(), k.h_cap),
+        t5: k.g.mul(x.r).add(k.htilde.mul(x.o_prime)),
+        t6: p.d.mul(x.r_prime_prime).sub(k.g.mul(x.m_prime)).sub(k.htilde.mul(x.t_prime)),
+        t7: pair2(j, k.h_cap, hr, p.s),
+        t8: pair2(hr, k.u, k.g.mul(x.r_prime_prime_prime).neg(), k.h_cap),
+    }
+}
+priv fn verify_non_revocation(s: Statement, proof: NonRevocation, m2: Scalar, challenge: Scalar, mut t: Transcript) fails { Error } {
+    let .Some(key) = s.key.r_key else { fail .Rejected }
+    let .Some(reg) = s.registry else { fail .Rejected }
+    let .Some(z) = s.accumulator_key else { fail .Rejected }
+    let k = Rev.parse(key)?
+    let p = Points.parse(proof.c_list)?
+    p.commit(mut t)
+    let acc = point2(reg.accum)?
+    let a = rev_tau(k, acc, Masks.parse(proof.x_list)?, p, m2)
+    let c = challenge.neg()
+    a.t1 = a.t1.add(p.e.mul(c))
+    a.t3 = a.t3.mul(pair2(k.h0.add(p.g), k.h_cap, p.a.neg(), k.y).pow(c))
+    a.t4 = a.t4.mul(pair2(p.g, acc, k.g.neg(), p.w).mul(gt(z.z)?.conj()).pow(c))
+    a.t5 = a.t5.add(p.d.mul(c))
+    a.t7 = a.t7.mul(pair2(k.pk.add(p.g), p.s, k.g.neg(), k.g_dash).pow(c))
+    a.t8 = a.t8.mul(pair2(p.g, k.u, k.g.neg(), p.u).pow(c))
+    a.append(mut t)
+}
+
+struct PendingRev { c: Commitments, x: Masks, masks: Masks }
+fn PendingRev.wipe(mut a: PendingRev) { a.x.wipe(); a.masks.wipe() }
+priv fn prepare_rev(s: Statement, credential: Credential, m2: Int, mut t: Transcript) -> PendingRev
+    needs { std.sys.Random } fails { Error } {
+    let .Some(key) = s.key.r_key else { fail .Invalid }
+    let .Some(reg) = s.registry else { fail .Invalid }
+    let .Some(z) = s.accumulator_key else { fail .Invalid }
+    let .Some(sig) = credential.signature.r_credential else { fail .Invalid }
+    let .Some(w) = credential.witness else { fail .Invalid }
+    let k = Rev.parse(key)?
+    check_witness(k, sig, natural(credential.signature.p_credential.m_2, 256)?, reg, z, w)?
+    let x = Masks {}
+    errdefer x.wipe()
+    x.rho = random_scalar()?; x.r = random_scalar()?; x.r_prime = random_scalar()?
+    x.r_prime_prime = random_scalar()?; x.r_prime_prime_prime = random_scalar()?
+    x.o = random_scalar()?; x.o_prime = random_scalar()?
+    x.s = read_scalar(sig.vr_prime_prime)?; x.c = read_scalar(sig.c)?
+    x.m = x.rho.mul(x.c); x.m_prime = x.r.mul(x.r_prime_prime)
+    x.t = x.o.mul(x.c); x.t_prime = x.o_prime.mul(x.r_prime_prime)
+    let p = Points {
+        e: k.h.mul(x.rho).add(k.htilde.mul(x.o)),
+        d: k.g.mul(x.r).add(k.htilde.mul(x.o_prime)),
+        a: g1(sig.sigma)?.add(k.htilde.mul(x.rho)),
+        g: g1(sig.g_i)?.add(k.htilde.mul(x.r)),
+        w: point2(w.omega)?.add(k.h_cap.mul(x.r_prime)),
+        s: g2(sig.witness_signature.sigma_i)?.add(k.h_cap.mul(x.r_prime_prime)),
+        u: g2(sig.witness_signature.u_i)?.add(k.h_cap.mul(x.r_prime_prime_prime)),
+    }
+    let masks = Masks.random()?
+    errdefer masks.wipe()
+    p.commit(mut t)
+    rev_tau(k, point2(reg.accum)?, masks, p, reduce_scalar(m2)).append(mut t)
+    PendingRev { c: p.encode(), x: move x, masks: move masks }
+}
