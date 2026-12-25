@@ -1,0 +1,434 @@
+/// JSON-LD 1.1 Framing.
+namespace helix
+
+/// The flags that a frame can set for itself.
+@derive(Copy)
+struct Flags { embed: Embed, explicit: bool, require_all: bool }
+
+struct Framer {
+    map: NodeMap,
+    /// The place of the merged graph, or [[NONE]] when the default graph is framed.
+    merged: u32,
+    flags: Flags,
+    omit_default: bool,
+    /// The nodes that are embedded in the current top node.
+    embeds: std.BTreeSet<str> = std.BTreeSet.new(),
+    /// The nodes around the current one, as graph and node.
+    stack: Vec<(u32, u32)> = [],
+    /// The nodes that refer to a node, by graph, property and node.
+    reverse: std.BTreeMap<str, Vec<u32>> = std.BTreeMap.new(),
+    reversed: std.BTreeSet<u32> = std.BTreeSet.new(),
+}
+
+fn Machine.frame_document(mut m: Machine, move document: std.json.Value, move frame: std.json.Value, options: Options) -> std.json.Value needs { Contexts } fails { Fault } {
+    let expanded = m.expand_document(move document, options)?
+    let given = tidy(move frame, mut m.meter, 0)?
+    let context = if look(given, "@context") is .Some(own) { own.to_owned() } else { empty_object() }
+
+    // A frame that names `@graph` at its top asks for the default graph only.
+    let top = m.process(0, context, m.base.clone(), How {})?
+    let is_default = false
+    for i in 0..count(given) { if given.is_object() && m.iri(top, name_at(given, i), .Property) == .Some("@graph") { is_default = true } }
+    m.is_frame = true
+    let pattern = into_items(m.expand_input(0, given)?)
+    m.is_frame = false
+    if pattern.is_empty() { pattern.push(empty_object()) }
+    if pattern.len() != 1 { fail invalid("invalid frame", "@graph") }
+
+    let map = m.node_map(move expanded)?
+    let merged = NONE
+    if !is_default {
+        let joined = m.merge(map)?
+        merged = map.graphs.len().to_u32()
+        map.graphs.push(move joined)
+    }
+    let start = if is_default { 0 } else { merged }
+    let flags = Flags { embed: options.embed, explicit: options.explicit, require_all: options.require_all }
+    let f = Framer { map: move map, merged, flags, omit_default: options.omit_default }
+    let subjects = f.map.graphs[start.to_u64()].order()
+    let framed = list_of(m.frame_nodes(mut f, start, subjects, pattern[0], flags, "", false, 0)?)
+    if options.prune_blank {
+        let uses: std.BTreeMap<str, u64> = std.BTreeMap.new()
+        count_labels(framed, mut uses)
+        framed = without_labels(move framed, uses)
+    }
+    framed = without_preserve(move framed)
+    without_null_marks(m.compact_with(framed, context, options, options.omit_graph)?)
+}
+
+/// The first item of a member, or none.
+priv fn first_of(value: std.json.Value, name: view str) -> Option<view std.json.Value> {
+    let .Some(found) = look(value, name) else { return .None }
+    if !found.is_array() { return .Some(found) }
+    if count(found) == 0 { return .None }
+    .Some(item_at(found, 0))
+}
+
+/// A flag of a frame, which expansion may have turned into a value object.
+priv fn flag_of(frame: std.json.Value, name: view str) -> Option<std.json.Value> {
+    let .Some(found) = first_of(frame, name) else { return .None }
+    if first_of(found, "@value") is .Some(inner) { return .Some(inner.to_owned()) }
+    .Some(found.to_owned())
+}
+
+priv fn read_flags(frame: std.json.Value, given: Flags) -> Flags fails { Fault } {
+    let out = given
+    if flag_of(frame, "@embed") is .Some(value) {
+        match value {
+            .Bool { value: flag } => out.embed = if flag { .Once } else { .Never },
+            .Str { value: text } => match text {
+                "@always" => out.embed = .Always,
+                "@once" => out.embed = .Once,
+                "@never" => out.embed = .Never,
+                _ => fail invalid("invalid @embed value", text),
+            },
+            _ => fail invalid("invalid @embed value", value.encode()),
+        }
+    }
+    if flag_of(frame, "@explicit") is .Some(value) { out.explicit = is_set_flag(value) }
+    if flag_of(frame, "@requireAll") is .Some(value) { out.require_all = is_set_flag(value) }
+    out
+}
+
+priv fn is_set_flag(value: std.json.Value) -> bool { value.as_bool() == .Some(true) || value.as_str_view() == .Some("true") }
+
+priv fn check_frame(frame: std.json.Value) fails { Fault } {
+    if !frame.is_object() { fail invalid("invalid frame", frame.encode()) }
+    if look(frame, "@id") is .Some(ids) {
+        for i in 0..count(ids) {
+            let id = item_at(ids, i)
+            if is_empty_object(id) { continue }
+            let .Str { value: text } = id else { fail invalid("invalid frame", id.encode()) }
+            if !is_absolute(text) || is_blank(text) { fail invalid("invalid frame", text) }
+        }
+    }
+    if look(frame, "@type") is .Some(types) {
+        for i in 0..count(types) {
+            let kind = item_at(types, i)
+            if kind.is_object() { continue }
+            let .Str { value: text } = kind else { fail invalid("invalid frame", kind.encode()) }
+            if text != "@json" && (!is_absolute(text) || is_blank(text)) { fail invalid("invalid frame", text) }
+        }
+    }
+}
+
+/// The framing algorithm. It gives the output for each subject that matches. Without a `property`, each of them
+/// starts a new result.
+fn Machine.frame_nodes(mut m: Machine, mut f: Framer, graph: u32, subjects: Vec<u32>, frame: std.json.Value, given: Flags, property: view str, embedded: bool, depth: u64) -> Vec<std.json.Value> fails { Fault } {
+    // The graph can be deeper than the document was.
+    if depth > m.meter.limits.depth { fail too_much("depth") }
+    check_frame(frame)?
+    let flags = read_flags(frame, given)?
+    let g = graph.to_u64()
+    let out: Vec<std.json.Value> = []
+    for n in subjects {
+        if !m.matches(f, graph, n, frame, flags.require_all)? { continue }
+        m.meter.spend_value()?
+        let id = f.map.graphs[g].nodes[n.to_u64()].id.clone()
+        if property.is_empty() { f.embeds = std.BTreeSet.new() }
+        let mark = "$graph $id"
+        let is_embedded = f.embeds.contains(mark)
+        if embedded {
+            let is_inside = f.stack.contains((graph, n))
+            if flags.embed is .Never || is_inside || (flags.embed is .Once && is_embedded) {
+                m.meter.spend_text(id.len())?
+                out.push(single("@id", text_of(id)))
+                continue
+            }
+        } else if is_embedded {
+            continue
+        }
+        let _ = f.embeds.insert(mark)
+        f.stack.push((graph, n))
+        let node = m.frame_node(mut f, graph, n, id, subjects, frame, flags, depth)?
+        let _ = f.stack.try_pop()
+        out.push(move node)
+    }
+    out
+}
+
+fn Machine.frame_node(mut m: Machine, mut f: Framer, graph: u32, n: u32, id: str, subjects: Vec<u32>, frame: std.json.Value, flags: Flags, depth: u64) -> std.json.Value fails { Fault } {
+    let g = graph.to_u64()
+    let output = Members.new()
+    m.meter.spend_text(id.len())?
+    output.set("@id", text_of(id.clone()))
+    if f.map.places.get_cloned(id) is .Some(inner) {
+        let wants = has(frame, "@graph")
+        if inner != 0 && (wants || graph != f.merged) {
+            let nodes = f.map.graphs[inner.to_u64()].order()
+            let sub = if first_of(frame, "@graph") is .Some(own) && own.is_object() { own.to_owned() } else { empty_object() }
+            let found = m.frame_nodes(mut f, inner, nodes, sub, f.flags, "@graph", false, depth + 1)?
+            if found.len() > 0 { output.add("@graph", list_of(move found), true) }
+        }
+    }
+    if first_of(frame, "@included") is .Some(sub) {
+        let found = m.frame_nodes(mut f, graph, subjects, sub, f.flags, "@included", false, depth + 1)?
+        if found.len() > 0 { output.add("@included", list_of(move found), true) }
+    }
+    for i in f.map.graphs[g].nodes[n.to_u64()].members.order() {
+        let name = f.map.graphs[g].nodes[n.to_u64()].members.names[i].clone()
+        if !is_keyword(name) && flags.explicit && !has(frame, name) { continue }
+        let values = m.duplicate(f.map.graphs[g].nodes[n.to_u64()].members.values[i])?
+        if is_keyword(name) { output.set(name, move values); continue }
+        // A property that the frame does not name is framed with an empty frame and the same flags.
+        let own = first_of(frame, name)
+        let sub = if own is .Some(s) { s.to_owned() } else { empty_object() }
+        let sub_flags = if own.is_some() { f.flags } else { flags }
+        for item in move into_items(move values) {
+            m.meter.spend_value()?
+            if look(item, "@list") is .Some(list) {
+                let own_list = first_of(sub, "@list")
+                let list_frame = if own_list is .Some(s) { s.to_owned() } else { empty_object() }
+                let list_flags = if own_list.is_some() { f.flags } else { flags }
+                let items: Vec<std.json.Value> = []
+                for k in 0..count(list) {
+                    let entry = item_at(list, k)
+                    if is_reference(entry) { items.append_move(m.frame_reference(mut f, graph, entry, list_frame, list_flags, "@list", depth)?) }
+                    else { items.push(entry.to_owned()) }
+                }
+                output.add(name, single("@list", list_of(move items)), true)
+            } else if is_reference(item) {
+                let found = m.frame_reference(mut f, graph, item, sub, sub_flags, name, depth)?
+                output.add(name, list_of(move found), false)
+                output.as_array(name)
+            } else if value_matches(sub, item) {
+                output.add(name, move item, true)
+            }
+        }
+    }
+    for i in 0..count(frame) {
+        let name = name_at(frame, i)
+        let next = first_of(frame, name)
+        if name == "@type" { if next is .Some(kind) { if !has(kind, "@default") { continue } } else { continue } }
+        else if is_keyword(name) { continue }
+        if output.has(name) { continue }
+        let omit = if next is .Some(sub) { if flag_of(sub, "@omitDefault") is .Some(flag) { is_set_flag(flag) } else { f.omit_default } } else { f.omit_default }
+        if omit { continue }
+        let kept: std.json.Value = text_of("@null")
+        if next is .Some(sub) { if look(sub, "@default") is .Some(own) { kept = m.duplicate(own)? } }
+        let marks: Vec<std.json.Value> = []
+        marks.push(single("@preserve", list_of(as_list(move kept))))
+        output.set(name, list_of(move marks))
+    }
+    if look(frame, "@reverse") is .Some(reverse) {
+        let made = Members.new()
+        for i in 0..count(reverse) {
+            let name = name_at(reverse, i)
+            let sub = if first_of(reverse, name) is .Some(own) { own.to_owned() } else { empty_object() }
+            f.index_reverse(graph)
+            for other in f.reverse.get_cloned("$graph $name $id") ?? [] {
+                // What is embedded here does not count for the rest of the result.
+                let before = std.mem.replace(mut f.embeds, std.BTreeSet.new())
+                let found = m.frame_nodes(mut f, graph, [other], sub, f.flags, "", true, depth + 1)?
+                f.embeds = move before
+                made.add(name, list_of(move found), true)
+            }
+        }
+        if made.names.len() > 0 { output.set("@reverse", made.close_sorted()) }
+    }
+    output.close_sorted()
+}
+
+/// Makes a member an array, if it is there.
+fn Members.as_array(mut m: Members, name: view str) {
+    let .Some(at) = m.find(name) else { return }
+    if m.values[at].is_array() { return }
+    let items = as_list(std.mem.replace(mut m.values[at], .Null))
+    m.values[at] = list_of(move items)
+}
+
+fn Machine.frame_reference(mut m: Machine, mut f: Framer, graph: u32, item: std.json.Value, sub: std.json.Value, flags: Flags, property: view str, depth: u64) -> Vec<std.json.Value> fails { Fault } {
+    let id = look_text(item, "@id") ?? ""
+    let .Some(n) = f.map.graphs[graph.to_u64()].places.get_cloned(id) else { return [] }
+    m.frame_nodes(mut f, graph, [n], sub, flags, property, true, depth + 1)?
+}
+
+/// Notes which nodes of a graph refer to which.
+fn Framer.index_reverse(mut f: Framer, graph: u32) {
+    if !f.reversed.insert(graph) { return }
+    let g = graph.to_u64()
+    for n in f.map.graphs[g].order() {
+        let size = f.map.graphs[g].nodes[n.to_u64()].members.names.len()
+        for i in 0..size {
+            let name = f.map.graphs[g].nodes[n.to_u64()].members.names[i].clone()
+            if is_keyword(name) { continue }
+            let ids: Vec<str> = []
+            let values = f.map.graphs[g].nodes[n.to_u64()].members.values[i]
+            for k in 0..count(values) { if look_text(item_at(values, k), "@id") is .Some(id) { ids.push(id) } }
+            for id in ids {
+                let key = "$graph $name $id"
+                let known = f.reverse.remove(key) ?? []
+                known.push(n)
+                f.reverse.insert(key, move known)
+            }
+        }
+    }
+}
+
+/// The frame matching algorithm for one node.
+fn Machine.matches(m: Machine, f: Framer, graph: u32, n: u32, frame: std.json.Value, require_all: bool) -> bool fails { Fault } {
+    let node = f.map.graphs[graph.to_u64()].nodes[n.to_u64()]
+    let is_wildcard = true
+    let is_some = false
+    for i in 0..count(frame) {
+        let name = name_at(frame, i)
+        let wanted = item_at(frame, i)
+        let is_match = false
+        if name == "@id" {
+            for k in 0..count(wanted) { if is_empty_object(item_at(wanted, k)) || item_at(wanted, k).as_str_view() == .Some(node.id[0..]) { is_match = true } }
+            if !require_all { return is_match }
+        } else if name == "@type" {
+            is_wildcard = false
+            let types: Vec<str> = if node.members.find("@type") is .Some(at) { texts_of(node.members.values[at]) } else { [] }
+            if count(wanted) == 0 { is_match = types.is_empty() }
+            for k in 0..count(wanted) {
+                let kind = item_at(wanted, k)
+                if is_empty_object(kind) { if !types.is_empty() { is_match = true } }
+                else if has(kind, "@default") { is_match = true }
+                else if kind.as_str() is .Some(text) { if types.contains(text) { is_match = true } }
+            }
+            if !require_all { return is_match }
+        } else if is_keyword(name) {
+            continue
+        } else {
+            is_wildcard = false
+            let place = node.members.find(name)
+            let size = if place is .Some(at) { count(node.members.values[at]) } else { 0 }
+            let sub = first_of(frame, name)
+            if sub is .Some(pattern) {
+                if !pattern.is_object() { fail invalid("invalid frame", pattern.encode()) }
+                // A property with a default never decides.
+                if size == 0 && has(pattern, "@default") { continue }
+                if place is .Some(at) { is_match = m.any_matches(f, graph, node.members.values[at], pattern, require_all)? }
+            } else {
+                if size > 0 { return false }
+                is_match = true
+            }
+        }
+        if !is_match && require_all { return false }
+        if is_match { is_some = true }
+    }
+    is_wildcard || is_some
+}
+
+/// Whether one of the values of a property matches a frame.
+fn Machine.any_matches(m: Machine, f: Framer, graph: u32, values: std.json.Value, pattern: std.json.Value, require_all: bool) -> bool fails { Fault } {
+    if is_wildcard_frame(pattern) { return count(values) > 0 }
+    if look(pattern, "@list") is .Some(_) {
+        let .Some(sub) = first_of(pattern, "@list") else { return false }
+        for i in 0..count(values) {
+            if look(item_at(values, i), "@list") is .Some(list) { if m.any_matches(f, graph, list, sub, require_all)? { return true } }
+        }
+        return false
+    }
+    for i in 0..count(values) {
+        let value = item_at(values, i)
+        if is_value(value) { if is_value_pattern(pattern) && value_matches(pattern, value) { return true }; continue }
+        if is_value_pattern(pattern) { continue }
+        let id = look_text(value, "@id") ?? ""
+        if f.map.graphs[graph.to_u64()].places.get_cloned(id) is .Some(n) { if m.matches(f, graph, n, pattern, require_all)? { return true } }
+    }
+    false
+}
+
+/// Whether a frame asks for nothing.
+priv fn is_wildcard_frame(pattern: std.json.Value) -> bool {
+    for i in 0..count(pattern) {
+        match name_at(pattern, i) {
+            "@default" | "@embed" | "@explicit" | "@omitDefault" | "@requireAll" => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn is_value_pattern(pattern: std.json.Value) -> bool { has(pattern, "@value") || has(pattern, "@language") }
+
+/// The value pattern matching algorithm.
+priv fn value_matches(pattern: std.json.Value, value: std.json.Value) -> bool {
+    if !has(pattern, "@value") && !has(pattern, "@type") && !has(pattern, "@language") { return true }
+    part_matches(pattern, value, "@value") && part_matches(pattern, value, "@type") && part_matches(pattern, value, "@language")
+}
+
+priv fn part_matches(pattern: std.json.Value, value: std.json.Value, name: view str) -> bool {
+    let own = look(value, name)
+    let wanted = look(pattern, name)
+    let .Some(list) = wanted else {
+        // Without `@value`, only an absent one fits. The others may be left out when the value has none.
+        return own.is_none()
+    }
+    let n = if list.is_array() { count(list) } else { 1 }
+    let .Some(actual) = own else { return n == 0 && name != "@value" }
+    for i in 0..n {
+        let item: view std.json.Value = if list.is_array() { item_at(list, i) } else { list }
+        if is_empty_object(item) { return true }
+        if item.is_number() && actual.is_number() { if item.as_f64() == actual.as_f64() { return true } }
+        else if item == actual { return true }
+    }
+    false
+}
+
+/// Counts how often the label of each blank node occurs.
+priv fn count_labels(value: std.json.Value, mut uses: std.BTreeMap<str, u64>) {
+    if is_value(value) { return }
+    if value.is_object() {
+        if look_text(value, "@id") is .Some(id) { if is_blank(id) { note_label(mut uses, id) } }
+        if look(value, "@type") is .Some(types) { for text in texts_of(types) { if is_blank(text) { note_label(mut uses, text) } } }
+    }
+    for i in 0..count(value) { count_labels(item_at(value, i), mut uses) }
+}
+
+priv fn note_label(mut uses: std.BTreeMap<str, u64>, label: str) {
+    let n = uses.get_cloned(label) ?? 0
+    uses.insert(label.clone(), n + 1)
+}
+
+/// Removes the labels that occur once.
+priv fn without_labels(move value: std.json.Value, uses: std.BTreeMap<str, u64>) -> std.json.Value {
+    if is_value(value) { return value }
+    if value.is_array() {
+        let out: Vec<std.json.Value> = []
+        for item in move into_items(move value) { out.push(without_labels(move item, uses)) }
+        return list_of(move out)
+    }
+    if !value.is_object() { return value }
+    let members = Members.open(move value)
+    let is_single = false
+    if members.find("@id") is .Some(at) { if members.values[at].as_str() is .Some(id) { is_single = is_blank(id) && uses.get_cloned(id) == .Some(1u64) } }
+    if is_single { let _ = members.remove("@id") }
+    for i in 0..members.names.len() { members.values[i] = without_labels(std.mem.replace(mut members.values[i], .Null), uses) }
+    members.close()
+}
+
+/// Puts the first kept default in the place of each `@preserve`.
+priv fn without_preserve(move value: std.json.Value) -> std.json.Value {
+    if is_value(value) { return value }
+    if value.is_array() {
+        let out: Vec<std.json.Value> = []
+        for item in move into_items(move value) { out.push(without_preserve(move item)) }
+        return list_of(move out)
+    }
+    if !value.is_object() { return value }
+    if first_of(value, "@preserve") is .Some(kept) { return kept.to_owned() }
+    let members = Members.open(move value)
+    for i in 0..members.names.len() { members.values[i] = without_preserve(std.mem.replace(mut members.values[i], .Null)) }
+    members.close()
+}
+
+/// Turns the text `@null` into null, and an array with only that into an empty one.
+priv fn without_null_marks(move value: std.json.Value) -> std.json.Value {
+    if value.as_str_view() == .Some("@null") { return .Null }
+    if value.is_array() {
+        let out: Vec<std.json.Value> = []
+        for item in move into_items(move value) { out.push(without_null_marks(move item)) }
+        if out.len() == 1 && out[0].is_null() { out.clear() }
+        return list_of(move out)
+    }
+    if !value.is_object() { return value }
+    let members = Members.open(move value)
+    for i in 0..members.names.len() {
+        if members.names[i] == "@context" { continue }
+        members.values[i] = without_null_marks(std.mem.replace(mut members.values[i], .Null))
+    }
+    members.close()
+}

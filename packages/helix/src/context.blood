@@ -1,0 +1,694 @@
+/// Context processing (JSON-LD 1.1 API, section 4). Active contexts are layers in one list: a new context
+/// is a layer with only its own definitions on top of the one before, so nothing is copied. A layer never
+/// changes once it is complete, so its number identifies it, and the same context on the same layer is
+/// processed once.
+namespace helix
+
+/// The number of no layer and no scope.
+priv const NONE: u32 = std.u32.MAX
+
+priv const SET: u8 = 1
+priv const LIST: u8 = 2
+priv const INDEX: u8 = 4
+priv const LANGUAGE: u8 = 8
+priv const GRAPH: u8 = 16
+priv const ID: u8 = 32
+priv const TYPE: u8 = 64
+
+/// A mapping that can be absent, or set to null.
+@derive(Eq)
+enum Tag { Unset, Null, Is { text: str } }
+
+/// A term definition.
+struct Term {
+    /// The IRI mapping. A term that is mapped to null has none.
+    iri: Option<str> = .None,
+    kind: Option<str> = .None,
+    language: Tag = .Unset,
+    direction: Tag = .Unset,
+    container: u8 = 0,
+    index: Option<str> = .None,
+    nest: Option<str> = .None,
+    /// The context that applies inside of the term, in `Machine.scopes`.
+    scope: u32 = NONE,
+    is_prefix: bool = false,
+    is_protected: bool = false,
+    is_reverse: bool = false,
+}
+
+/// An active context, with only the definitions that the one below does not have.
+struct Layer {
+    parent: u32,
+    /// The context to go back to in the next node object.
+    previous: u32,
+    base: Option<str>,
+    vocab: Option<str>,
+    language: Option<str>,
+    direction: Option<str>,
+    has_protected: bool,
+    /// How many layers are below. A lookup may have to go through all of them.
+    height: u64,
+    terms: std.BTreeMap<str, Term>,
+}
+
+/// A context inside of a term definition, and the address that its relative addresses belong to.
+struct Scope { value: std.json.Value, base_url: Option<str> }
+
+/// The `@context` of a document that was loaded.
+struct Remote { url: str, value: std.json.Value, is_busy: bool }
+
+/// The state of one call.
+struct Machine {
+    meter: Meter,
+    /// The address of the document. Relative addresses of contexts belong to it.
+    base: Option<str>,
+    /// The base IRI of a new context.
+    start_base: Option<str>,
+    is_safe: bool,
+    is_frame: bool = false,
+    compact_arrays: bool = true,
+    layers: Vec<Layer> = [],
+    scopes: Vec<Scope> = [],
+    remotes: Vec<Remote> = [],
+    remote_places: std.BTreeMap<str, u32> = std.BTreeMap.new(),
+    /// Layers by the layer below and the remote context or scope on it.
+    made_remote: std.BTreeMap<u64, u32> = std.BTreeMap.new(),
+    made_scope: std.BTreeMap<u64, u32> = std.BTreeMap.new(),
+    /// Remote contexts that were checked as the scope of a term. Contexts may name each other in a circle.
+    checked: std.BTreeSet<str> = std.BTreeSet.new(),
+    inverses: Vec<Inverse> = [],
+    inverse_places: std.BTreeMap<u32, u64> = std.BTreeMap.new(),
+}
+
+@derive(Copy)
+struct How {
+    propagate: bool = true,
+    /// A context of a property may change protected terms.
+    can_override: bool = false,
+    /// Only looks for errors in the context of a term that is being defined.
+    is_check: bool = false,
+    /// How many remote contexts led to this one.
+    chain: u64 = 0,
+}
+
+fn Machine.new(options: Options, is_safe: bool) -> Machine {
+    let m = Machine {
+        meter: Meter { limits: options.limits.clone() },
+        base: options.base.clone(),
+        start_base: options.base.clone(),
+        is_safe,
+        compact_arrays: options.compact_arrays,
+    }
+    m.layers.push(m.initial())
+    m
+}
+
+fn Machine.initial(m: Machine) -> Layer {
+    Layer {
+        parent: NONE, previous: NONE, base: m.start_base.clone(), vocab: .None, language: .None, direction: .None,
+        has_protected: false, height: 0, terms: std.BTreeMap.new(),
+    }
+}
+
+/// Fails in safe mode, because something would be lost.
+fn Machine.lose(m: Machine, code: view str, at: view str) fails { Fault } {
+    if m.is_safe { fail Fault.Lossy { code: code.to_owned(), at: excerpt(at) } }
+}
+
+/// The definition of a term in an active context.
+fn Machine.term(m: Machine, ctx: u32, name: view str) -> Option<view Term> {
+    let at = ctx
+    while at != NONE {
+        if m.layers[at.to_u64()].terms.contains(name) { return m.layers[at.to_u64()].terms.get_view(name) }
+        at = m.layers[at.to_u64()].parent
+    }
+    .None
+}
+
+fn Machine.container(m: Machine, ctx: u32, name: view str) -> u8 { if m.term(ctx, name) is .Some(t) { t.container } else { 0 } }
+
+fn Machine.scope(m: Machine, ctx: u32, name: view str) -> u32 { if m.term(ctx, name) is .Some(t) { t.scope } else { NONE } }
+
+/// The language of a term, or the default one.
+fn Machine.language(m: Machine, ctx: u32, name: view str) -> Option<str> {
+    if m.term(ctx, name) is .Some(t) {
+        match t.language {
+            .Is { text } => return .Some(text.clone()),
+            .Null => return .None,
+            .Unset => {}
+        }
+    }
+    m.layers[ctx.to_u64()].language.clone()
+}
+
+/// The base direction of a term, or the default one.
+fn Machine.direction(m: Machine, ctx: u32, name: view str) -> Option<str> {
+    if m.term(ctx, name) is .Some(t) {
+        match t.direction {
+            .Is { text } => return .Some(text.clone()),
+            .Null => return .None,
+            .Unset => {}
+        }
+    }
+    m.layers[ctx.to_u64()].direction.clone()
+}
+
+/// Puts an empty layer on another one.
+fn Machine.push_layer(mut m: Machine, parent: u32) -> u32 fails { Fault } {
+    m.meter.spend_terms(1)?
+    let from = m.layers[parent.to_u64()]
+    if from.height >= m.meter.limits.layers { fail too_much("layers") }
+    let layer = Layer {
+        parent, previous: from.previous, base: from.base.clone(), vocab: from.vocab.clone(), language: from.language.clone(),
+        direction: from.direction.clone(), has_protected: from.has_protected, height: from.height + 1, terms: std.BTreeMap.new(),
+    }
+    m.layers.push(move layer)
+    (m.layers.len() - 1).to_u32()
+}
+
+/// Applies a local context to an active one. The local context is tidy.
+fn Machine.process(mut m: Machine, ctx: u32, local: std.json.Value, base_url: Option<str>, how: How) -> u32 needs { Contexts } fails { Fault } {
+    let result = ctx
+    let own = how
+    if look(local, "@propagate") is .Some(flag) { own.propagate = flag.as_bool() ?? how.propagate }
+    if !own.propagate && m.layers[result.to_u64()].previous == NONE {
+        result = m.push_layer(ctx)?
+        m.layers[result.to_u64()].previous = ctx
+    }
+    if local.is_array() {
+        for i in 0..count(local) { result = m.apply(result, item_at(local, i), base_url, own)? }
+        return result
+    }
+    m.apply(result, local, base_url, own)?
+}
+
+fn Machine.apply(mut m: Machine, ctx: u32, local: std.json.Value, base_url: Option<str>, how: How) -> u32 needs { Contexts } fails { Fault } {
+    match local {
+        .Null => {
+            if !how.can_override && m.layers[ctx.to_u64()].has_protected { fail invalid("invalid context nullification", "null") }
+            m.meter.spend_terms(1)?
+            m.layers.push(m.initial())
+            let made = (m.layers.len() - 1).to_u32()
+            if !how.propagate { m.layers[made.to_u64()].previous = ctx }
+            made
+        }
+        .Str { value } => m.apply_remote(ctx, value, base_url, how)?,
+        .Object { .. } => m.apply_definition(ctx, local, base_url, how)?,
+        _ => fail invalid("invalid local context", local.encode()),
+    }
+}
+
+priv fn cache_key(ctx: u32, item: u32, how: How) -> u64 {
+    // Both numbers stay far below 2^31, because `Limits.terms` counts the layers and scopes.
+    ((ctx.to_u64() & 0x7fff_ffff) << 33) | ((item.to_u64() & 0x7fff_ffff) << 2) | (if how.propagate { 2 } else { 0 }) | (if how.can_override { 1 } else { 0 })
+}
+
+/// The full address of a context.
+priv fn address_of(text: view str, base_url: Option<str>) -> str fails { Fault } {
+    let url = if base_url is .Some(base) { resolve(base, text) } else { text.to_owned() }
+    if scheme_len(url).is_none() { fail invalid("loading document failed", text) }
+    url
+}
+
+fn Machine.apply_remote(mut m: Machine, ctx: u32, text: view str, base_url: Option<str>, how: How) -> u32 needs { Contexts } fails { Fault } {
+    let url = address_of(text, base_url)?
+    if how.is_check && !m.checked.insert(url.clone()) { return ctx }
+    // A check sees each context once, so it ends by itself.
+    if !how.is_check && how.chain >= m.meter.limits.chain { fail too_much("chain") }
+    let at = m.load(url)?
+    let key = cache_key(ctx, at, how)
+    if !how.is_check { if m.made_remote.get_cloned(key) is .Some(made) { return made } }
+    if m.remotes[at.to_u64()].is_busy {
+        if how.is_check { return ctx }
+        fail too_much("chain")
+    }
+    let value = std.mem.replace(mut m.remotes[at.to_u64()].value, .Null)
+    m.remotes[at.to_u64()].is_busy = true
+    let made = m.process(ctx, value, .Some(url), How { chain: how.chain + 1, ..how })?
+    m.remotes[at.to_u64()].is_busy = false
+    m.remotes[at.to_u64()].value = move value
+    if !how.is_check { m.made_remote.insert(key, made) }
+    made
+}
+
+/// Applies the context inside of a term definition.
+fn Machine.apply_scope(mut m: Machine, ctx: u32, scope: u32, how: How) -> u32 needs { Contexts } fails { Fault } {
+    let key = cache_key(ctx, scope, how)
+    if !how.is_check { if m.made_scope.get_cloned(key) is .Some(made) { return made } }
+    let value = std.mem.replace(mut m.scopes[scope.to_u64()].value, .Null)
+    let base_url = m.scopes[scope.to_u64()].base_url.clone()
+    let made = m.process(ctx, value, base_url, how)?
+    m.scopes[scope.to_u64()].value = move value
+    if !how.is_check { m.made_scope.insert(key, made) }
+    made
+}
+
+/// Loads a remote context, or finds it among those that were loaded.
+fn Machine.load(mut m: Machine, url: str) -> u32 needs { Contexts } fails { Fault } {
+    if m.remote_places.get_cloned(url) is .Some(at) { return at }
+    if m.remotes.len() >= m.meter.limits.contexts { fail too_much("contexts") }
+    let text = Contexts.load(url) catch { e => fail Fault.Unloadable { url: excerpt(url), why: e.why } }
+    if text.len() > m.meter.limits.context_text { fail too_much("context_text") }
+    let parsed = parse_text(text, m.meter.limits) catch { _ => fail Fault.Unloadable { url: excerpt(url), why: "not JSON" } }
+    let document = Members.open(tidy(move parsed, mut m.meter, 0)?)
+    let .Some(value) = document.remove("@context") else { fail invalid("invalid remote context", url) }
+    let at = m.remotes.len().to_u32()
+    m.remotes.push(Remote { url: url.clone(), value: move value, is_busy: false })
+    m.remote_places.insert(url.clone(), at)
+    at
+}
+
+/// Reads JSON text within the limits.
+priv fn parse_text(text: view str, limits: Limits) -> std.json.Value fails { Fault } {
+    if text.len() > limits.text { fail too_much("text") }
+    if nesting_of(text) > std.num.min(limits.depth + 1, std.json.MAX_VALUE_DEPTH) { fail too_much("depth") }
+    std.json.decode_value_bytes(text, std.json.MAX_VALUE_DEPTH) catch { e => fail Fault.Malformed { at: e.offset() } }
+}
+
+/// How deep the brackets of a JSON text nest.
+priv fn nesting_of(text: view str) -> u64 {
+    let depth: u64 = 0
+    let deepest: u64 = 0
+    let in_text = false
+    let i: u64 = 0
+    while i < text.len() {
+        match text.byte(i) {
+            0x5c => i += 1,
+            '"' => in_text = !in_text,
+            '[' | '{' => if !in_text { depth += 1; deepest = std.num.max(deepest, depth) },
+            ']' | '}' => if !in_text && depth > 0 { depth -= 1 },
+            _ => {}
+        }
+        i += 1
+    }
+    deepest
+}
+
+/// The steps for one context definition.
+fn Machine.apply_definition(mut m: Machine, ctx: u32, given: std.json.Value, base_url: Option<str>, how: How) -> u32 needs { Contexts } fails { Fault } {
+    if look(given, "@version") is .Some(version) {
+        if !version.is_number() || version.as_f64() != .Some(1.1) { fail invalid("invalid @version value", version.encode()) }
+    }
+    let merged = std.json.Value.Null
+    if look(given, "@import") is .Some(source) { merged = m.import(given, source, base_url)? }
+    let local: view std.json.Value = if merged.is_null() { given } else { merged }
+
+    let layer = m.push_layer(ctx)?
+    let at = layer.to_u64()
+    // A remote context can't change the base of the document that uses it.
+    if how.chain == 0 {
+        if look(local, "@base") is .Some(value) {
+            match value {
+                .Null => m.layers[at].base = .None,
+                .Str { value: base } => {
+                    if scheme_len(base).is_some() { m.layers[at].base = .Some(base.clone()) }
+                    else if m.layers[at].base is .Some(old) { m.layers[at].base = .Some(resolve(old, base)) }
+                    else { fail invalid("invalid base IRI", base) }
+                }
+                _ => fail invalid("invalid base IRI", value.encode()),
+            }
+        }
+    }
+    if look(local, "@vocab") is .Some(value) {
+        match value {
+            .Null => m.layers[at].vocab = .None,
+            .Str { value: vocab } => {
+                let .Some(iri) = m.iri(layer, vocab, .Type) else { fail invalid("invalid vocab mapping", vocab) }
+                if !is_absolute(iri) { m.lose("relative @vocab reference", vocab)? }
+                m.layers[at].vocab = .Some(iri)
+            }
+            _ => fail invalid("invalid vocab mapping", value.encode()),
+        }
+    }
+    if look(local, "@language") is .Some(value) {
+        match value {
+            .Null => m.layers[at].language = .None,
+            .Str { value: language } => {
+                if !is_language(language) { m.lose("invalid @language value", language)? }
+                m.layers[at].language = .Some(lower(language))
+            }
+            _ => fail invalid("invalid default language", value.encode()),
+        }
+    }
+    if look(local, "@direction") is .Some(value) {
+        match read_direction(value)? {
+            .Is { text } => m.layers[at].direction = .Some(text),
+            _ => m.layers[at].direction = .None,
+        }
+    }
+    if look(local, "@propagate") is .Some(value) { if !value.is_bool() { fail invalid("invalid @propagate value", value.encode()) } }
+    let is_protected = false
+    if look(local, "@protected") is .Some(value) {
+        let .Some(flag) = value.as_bool() else { fail invalid("invalid @protected value", value.encode()) }
+        is_protected = flag
+    }
+
+    let task = Task { layer, is_protected, base_url: base_url.clone(), how, states: Vec.filled(count(local), 0u8) }
+    for i in 0..count(local) {
+        if is_context_entry(name_at(local, i)) { continue }
+        m.define(local, mut task, i, 0)?
+    }
+    // Scopes are checked after all terms are there, as when they are used. In the order of the terms, an
+    // error would depend on the names.
+    for i in 0..count(local) {
+        if is_context_entry(name_at(local, i)) { continue }
+        let scope: u32 = if m.layers[at].terms.get_view(name_at(local, i)) is .Some(t) { t.scope } else { NONE }
+        if scope == NONE { continue }
+        let layers = m.layers.len()
+        let scopes = m.scopes.len()
+        let check = How { can_override: true, is_check: true, chain: how.chain }
+        let _ = try { m.apply_scope(layer, scope, check)? } catch {
+            Fault.Invalid { .. } => fail invalid("invalid scoped context", name_at(local, i)),
+            e => fail e,
+        }
+        m.layers.truncate(layers)
+        m.scopes.truncate(scopes)
+    }
+    layer
+}
+
+/// The names in a context that define no term.
+priv fn is_context_entry(name: view str) -> bool {
+    match name {
+        "@base" | "@direction" | "@import" | "@language" | "@propagate" | "@protected" | "@version" | "@vocab" => true,
+        _ => false,
+    }
+}
+
+/// `@import`: the entries of another context, under those of this one.
+fn Machine.import(mut m: Machine, given: std.json.Value, source: std.json.Value, base_url: Option<str>) -> std.json.Value needs { Contexts } fails { Fault } {
+    let .Some(text) = source.as_str_view() else { fail invalid("invalid @import value", source.encode()) }
+    let url = address_of(text, base_url)?
+    let at = m.load(url)?.to_u64()
+    if m.remotes[at].is_busy { fail invalid("invalid context entry", url) }
+    if !m.remotes[at].value.is_object() { fail invalid("invalid remote context", url) }
+    if has(m.remotes[at].value, "@import") { fail invalid("invalid context entry", url) }
+    m.meter.spend_terms(count(m.remotes[at].value) + count(given))?
+    let out = Members.open(m.remotes[at].value.clone())
+    for i in 0..count(given) { out.set(name_at(given, i), item_at(given, i).to_owned()) }
+    let _ = out.remove("@import")
+    out.close_sorted()
+}
+
+priv fn read_direction(value: std.json.Value) -> Tag fails { Fault } {
+    match value {
+        .Null => .Null,
+        .Str { value: text } if text == "ltr" || text == "rtl" => Tag.Is { text: text.clone() },
+        _ => fail invalid("invalid base direction", value.encode()),
+    }
+}
+
+/// What the definitions of one context share.
+struct Task {
+    layer: u32,
+    is_protected: bool,
+    base_url: Option<str>,
+    how: How,
+    /// For each entry of the context: 0 is untouched, 1 is being defined, and 2 is done.
+    states: Vec<u8>,
+}
+
+/// Creates a term definition (section 4.2), and first those that it depends on.
+fn Machine.define(mut m: Machine, local: std.json.Value, mut task: Task, i: u64, depth: u64) fails { Fault } {
+    let name = name_at(local, i)
+    if task.states[i] == 2 { return }
+    if task.states[i] == 1 { fail invalid("cyclic IRI mapping", name) }
+    if name.is_empty() { fail invalid("invalid term definition", name) }
+    if depth > m.meter.limits.depth { fail too_much("depth") }
+    m.meter.spend_terms(1)?
+    task.states[i] = 1
+    let value = item_at(local, i)
+    if name == "@type" {
+        if !is_type_definition(value) { fail invalid("keyword redefinition", name) }
+    } else if is_keyword(name) {
+        fail invalid("keyword redefinition", name)
+    } else if has_keyword_form(name) {
+        m.lose("reserved term", name)?
+        task.states[i] = 2
+        return
+    }
+    if !(value is .Null | .Str { .. } | .Object { .. }) { fail invalid("invalid term definition", name) }
+
+    let out = Term { is_protected: task.is_protected }
+    if look(value, "@protected") is .Some(flag) {
+        let .Some(on) = flag.as_bool() else { fail invalid("invalid @protected value", name) }
+        out.is_protected = on
+    }
+    if look(value, "@type") is .Some(kind) {
+        let .Some(text) = kind.as_str_view() else { fail invalid("invalid type mapping", name) }
+        let .Some(iri) = m.iri_in(local, mut task, text, depth)? else { fail invalid("invalid type mapping", name) }
+        let is_known = iri == "@id" || iri == "@json" || iri == "@none" || iri == "@vocab"
+        if !is_known && (scheme_len(iri).is_none() || !is_absolute(iri)) { fail invalid("invalid type mapping", name) }
+        out.kind = .Some(iri)
+    }
+
+    let colon = std.text.find_byte_from(name, 0, { b => b == ':' }) ?? 0
+    let has_slash = std.text.find_byte_from(name, 0, { b => b == '/' }).is_some()
+    // A text stands for its `@id`, and null for an `@id` of null.
+    let own_id: Option<view std.json.Value> = if value.is_object() { look(value, "@id") } else { .Some(value) }
+    if look(value, "@reverse") is .Some(reverse) {
+        if own_id.is_some() || has(value, "@nest") { fail invalid("invalid reverse property", name) }
+        let .Some(text) = reverse.as_str_view() else { fail invalid("invalid IRI mapping", name) }
+        if has_keyword_form(text) {
+            m.lose("reserved @reverse value", text)?
+            task.states[i] = 2
+            return
+        }
+        let .Some(iri) = m.iri_in(local, mut task, text, depth)? else { fail invalid("invalid IRI mapping", name) }
+        if !is_absolute(iri) { fail invalid("invalid IRI mapping", name) }
+        out.iri = .Some(iri)
+        out.is_reverse = true
+    } else if own_id is .Some(id) && id.as_str_view() != .Some(name) {
+        if !id.is_null() {
+            let .Some(text) = id.as_str_view() else { fail invalid("invalid IRI mapping", name) }
+            if !is_keyword(text) && has_keyword_form(text) {
+                m.lose("reserved @id value", text)?
+                task.states[i] = 2
+                return
+            }
+            let .Some(iri) = m.iri_in(local, mut task, text, depth)? else { fail invalid("invalid IRI mapping", name) }
+            if !is_keyword(iri) && !is_absolute(iri) { fail invalid("invalid IRI mapping", name) }
+            if iri == "@context" || iri == "@preserve" { fail invalid("invalid keyword alias", name) }
+            if (colon > 0 && colon + 1 < name.len()) || has_slash {
+                // The term is an IRI itself, and must not mean another one.
+                task.states[i] = 2
+                if m.iri_in(local, mut task, name, depth)? != .Some(iri.clone()) { fail invalid("invalid IRI mapping", name) }
+            }
+            if colon == 0 && !name.starts_with(":") && !has_slash && value.is_str() { out.is_prefix = ends_as_prefix(iri) }
+            out.iri = .Some(iri)
+        }
+    } else if colon > 0 {
+        let prefix: view str = name[0..colon]
+        let suffix: view str = name[colon + 1..]
+        let expanded = name.to_owned()
+        if !suffix.starts_with("//") {
+            if place_in(local, prefix) is .Some(at) { m.define(local, mut task, at, depth + 1)? }
+            if m.term(task.layer, prefix) is .Some(t) { if t.iri is .Some(iri) { expanded = "$iri$suffix" } }
+        }
+        out.iri = .Some(expanded)
+    } else if has_slash {
+        let .Some(iri) = m.iri(task.layer, name, .Property) else { fail invalid("invalid IRI mapping", name) }
+        if !is_absolute(iri) { fail invalid("invalid IRI mapping", name) }
+        out.iri = .Some(iri)
+    } else if name == "@type" {
+        out.iri = .Some("@type")
+    } else if m.layers[task.layer.to_u64()].vocab is .Some(vocab) {
+        out.iri = .Some("$vocab$name")
+    } else {
+        fail invalid("invalid IRI mapping", name)
+    }
+    if out.iri is .Some(iri) { m.meter.spend_text(iri.len())? }
+
+    if look(value, "@container") is .Some(container) {
+        let .Some(bits) = read_container(container) else {
+            fail invalid(if out.is_reverse { "invalid reverse property" } else { "invalid container mapping" }, name)
+        }
+        if out.is_reverse && bits & ~(SET | INDEX) != 0 { fail invalid("invalid reverse property", name) }
+        if bits & TYPE != 0 {
+            if out.kind.is_none() { out.kind = .Some("@id") }
+            if out.kind != .Some("@id") && out.kind != .Some("@vocab") { fail invalid("invalid type mapping", name) }
+        }
+        out.container = bits
+    }
+    if look(value, "@index") is .Some(index) {
+        let .Some(text) = index.as_str_view() else { fail invalid("invalid term definition", name) }
+        if out.container & INDEX == 0 { fail invalid("invalid term definition", name) }
+        let iri = m.iri_in(local, mut task, text, depth)? ?? ""
+        if !is_absolute(iri) { fail invalid("invalid term definition", name) }
+        out.index = .Some(text.to_owned())
+    }
+    if look(value, "@context") is .Some(scoped) {
+        m.meter.spend_terms(count(scoped) + 1)?
+        out.scope = m.scopes.len().to_u32()
+        m.scopes.push(Scope { value: scoped.to_owned(), base_url: task.base_url.clone() })
+    }
+    if !has(value, "@type") {
+        if look(value, "@language") is .Some(language) {
+            match language {
+                .Null => out.language = .Null,
+                .Str { value: text } => out.language = Tag.Is { text: lower(text) },
+                _ => fail invalid("invalid language mapping", name),
+            }
+        }
+        if look(value, "@direction") is .Some(direction) { out.direction = read_direction(direction)? }
+    }
+    if look(value, "@nest") is .Some(nest) {
+        let .Some(text) = nest.as_str_view() else { fail invalid("invalid @nest value", name) }
+        if text != "@nest" && has_keyword_form(text) { fail invalid("invalid @nest value", name) }
+        out.nest = .Some(text.to_owned())
+    }
+    if look(value, "@prefix") is .Some(prefix) {
+        if name.contains(":") || has_slash { fail invalid("invalid term definition", name) }
+        let .Some(on) = prefix.as_bool() else { fail invalid("invalid @prefix value", name) }
+        if on && is_keyword(out.iri ?? "") { fail invalid("invalid term definition", name) }
+        out.is_prefix = on
+    }
+    for k in 0..count(value) {
+        match name_at(value, k) {
+            "@id" | "@reverse" | "@container" | "@context" | "@direction" | "@index" | "@language" => {}
+            "@nest" | "@prefix" | "@protected" | "@type" => {}
+            _ => fail invalid("invalid term definition", name),
+        }
+    }
+
+    if !task.how.can_override {
+        if m.term(task.layer, name) is .Some(old) {
+            if old.is_protected {
+                if !m.is_same(old, out) { fail invalid("protected term redefinition", name) }
+                out.is_protected = true
+            }
+        }
+    }
+    if out.is_protected { m.layers[task.layer.to_u64()].has_protected = true }
+    m.layers[task.layer.to_u64()].terms.insert(name.to_owned(), move out)
+    task.states[i] = 2
+}
+
+/// `@type` may only be defined as a set, or be protected.
+priv fn is_type_definition(value: std.json.Value) -> bool {
+    if count(value) == 0 || !value.is_object() { return false }
+    for i in 0..count(value) {
+        match name_at(value, i) {
+            "@container" => if read_container(item_at(value, i)) != .Some(SET) { return false },
+            "@protected" => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Whether an IRI can stand before the rest of another one without a flag that says so.
+priv fn ends_as_prefix(iri: view str) -> bool {
+    if is_blank(iri) { return true }
+    if iri.is_empty() || is_keyword(iri) { return false }
+    match iri.byte(iri.len() - 1) {
+        ':' | '/' | '?' | '#' | '[' | ']' | '@' => true,
+        _ => false,
+    }
+}
+
+/// The bits of `@container`, or none if the combination is not allowed.
+priv fn read_container(value: std.json.Value) -> Option<u8> {
+    if value.is_null() { return .Some(0) }
+    let bits: u8 = 0
+    if value.is_array() {
+        for i in 0..count(value) {
+            let .Some(bit) = container_bit(item_at(value, i)) else { return .None }
+            bits |= bit
+        }
+    } else {
+        let .Some(bit) = container_bit(value) else { return .None }
+        bits = bit
+    }
+    let rest = bits & ~SET
+    let is_allowed = if rest & GRAPH != 0 {
+        rest == GRAPH || rest == GRAPH | ID || rest == GRAPH | INDEX
+    } else if rest == LIST {
+        bits & SET == 0
+    } else {
+        rest & (rest - (if rest == 0 { 0 } else { 1 })) == 0
+    }
+    if is_allowed { .Some(bits) } else { .None }
+}
+
+priv fn container_bit(value: std.json.Value) -> Option<u8> {
+    match value.as_str_view() ?? "" {
+        "@set" => .Some(SET),
+        "@list" => .Some(LIST),
+        "@index" => .Some(INDEX),
+        "@language" => .Some(LANGUAGE),
+        "@graph" => .Some(GRAPH),
+        "@id" => .Some(ID),
+        "@type" => .Some(TYPE),
+        _ => .None,
+    }
+}
+
+/// Whether two definitions are equal, except for their protection.
+fn Machine.is_same(m: Machine, a: Term, b: Term) -> bool {
+    if a.iri != b.iri || a.kind != b.kind || a.language != b.language || a.direction != b.direction { return false }
+    if a.container != b.container || a.index != b.index || a.nest != b.nest { return false }
+    if a.is_prefix != b.is_prefix || a.is_reverse != b.is_reverse { return false }
+    if a.scope == NONE || b.scope == NONE { return a.scope == b.scope }
+    let one = m.scopes[a.scope.to_u64()]
+    let two = m.scopes[b.scope.to_u64()]
+    // Names are sorted, so their order in the text does not matter.
+    one.value == two.value && one.base_url == two.base_url
+}
+
+priv fn place_in(local: std.json.Value, name: view str) -> Option<u64> {
+    match local {
+        .Object { keys, .. } => place_of(keys.view_of(), name),
+        _ => .None,
+    }
+}
+
+/// IRI expansion inside of a context: it first defines the terms that the text uses.
+fn Machine.iri_in(mut m: Machine, local: std.json.Value, mut task: Task, text: view str, depth: u64) -> Option<str> fails { Fault } {
+    if is_keyword(text) { return .Some(text.to_owned()) }
+    if has_keyword_form(text) { return .None }
+    if place_in(local, text) is .Some(at) { if task.states[at] != 2 { m.define(local, mut task, at, depth + 1)? } }
+    if m.term(task.layer, text) is .None {
+        let colon = std.text.find_byte_from(text, 0, { b => b == ':' }) ?? 0
+        if colon > 0 && !text[colon + 1..].starts_with("//") {
+            if place_in(local, text[0..colon]) is .Some(at) { if task.states[at] != 2 { m.define(local, mut task, at, depth + 1)? } }
+        }
+    }
+    m.iri(task.layer, text, .Property)
+}
+
+/// What an IRI stands for. It decides which part of the context applies to it.
+@derive(Copy)
+enum Role {
+    /// The name of a property, or a keyword: terms and `@vocab`.
+    Property,
+    /// The name of a reverse property. Only compaction makes the difference.
+    Reverse,
+    /// A type: terms, `@vocab` and then the base IRI.
+    Type,
+    /// The identifier of a node: the base IRI only.
+    Id,
+}
+
+/// IRI expansion (section 5.2). There
+/// is no result for a term that is mapped to null, and for a text that looks like a keyword.
+fn Machine.iri(m: Machine, ctx: u32, text: view str, role: Role) -> Option<str> {
+    if is_keyword(text) { return .Some(text.to_owned()) }
+    if has_keyword_form(text) { return .None }
+    if m.term(ctx, text) is .Some(t) {
+        if !(role is .Id) { return t.iri.clone() }
+        if t.iri is .Some(iri) { if is_keyword(iri) { return .Some(iri.clone()) } }
+    }
+    let colon = std.text.find_byte_from(text, 0, { b => b == ':' }) ?? 0
+    if colon > 0 {
+        let prefix: view str = text[0..colon]
+        let suffix: view str = text[colon + 1..]
+        if prefix == "_" || suffix.starts_with("//") { return .Some(text.to_owned()) }
+        if m.term(ctx, prefix) is .Some(t) { if t.is_prefix { if t.iri is .Some(iri) { return .Some("$iri$suffix") } } }
+        if is_absolute(text) { return .Some(text.to_owned()) }
+    }
+    let layer = m.layers[ctx.to_u64()]
+    if !(role is .Id) { if layer.vocab is .Some(start) { return .Some("$start$text") } }
+    if role is .Type || role is .Id { if layer.base is .Some(base) { return .Some(resolve(base, text)) } }
+    .Some(text.to_owned())
+}

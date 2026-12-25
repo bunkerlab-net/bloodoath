@@ -1,0 +1,315 @@
+/// JSON values for the algorithms. After [[tidy]] the names in each object are sorted and different, so a
+/// lookup is a binary search. A stranger who picks the names can't make it slow.
+namespace helix
+
+/// Counts what a call has used.
+struct Meter {
+    limits: Limits,
+    values: u64 = 0,
+    text: u64 = 0,
+    terms: u64 = 0,
+    nodes: u64 = 0,
+    quads: u64 = 0,
+}
+
+fn Meter.spend_value(mut m: Meter) fails { Fault } {
+    m.values += 1
+    if m.values > m.limits.values { fail too_much("values") }
+}
+
+fn Meter.spend_text(mut m: Meter, n: u64) fails { Fault } {
+    m.text += n
+    if m.text > m.limits.text { fail too_much("text") }
+}
+
+fn Meter.spend_terms(mut m: Meter, n: u64) fails { Fault } {
+    m.terms += n
+    if m.terms > m.limits.terms { fail too_much("terms") }
+}
+
+/// Sorts the names in all objects, and refuses names that occur twice and values that nest too deep. It
+/// moves the values and copies none.
+priv fn tidy(move value: std.json.Value, mut meter: Meter, depth: u64) -> std.json.Value fails { Fault } {
+    meter.spend_value()?
+    if depth > meter.limits.depth { fail too_much("depth") }
+    match move value {
+        .List { items } => {
+            let list = Vec { items: move items }
+            for i in 0..list.len() {
+                let item = std.Vec.replace(mut list, i, .Null) ?? .Null
+                if item is .List { .. } | .Object { .. } { item = tidy(move item, mut meter, depth + 1)? } else { meter.spend_value()? }
+                list[i] = move item
+            }
+            list_of(move list)
+        }
+        .Object { keys, values } => {
+            let from = Vec { items: move values }
+            let names = Vec { items: move keys }
+            if names.len() != from.len() { fail Fault.Malformed { at: 0 } }
+            let pairs: Vec<(str, std.json.Value)> = Vec.with_capacity(names.len())
+            let is_sorted = true
+            for i in 0..from.len() {
+                let item = std.Vec.replace(mut from, i, .Null) ?? .Null
+                if item is .List { .. } | .Object { .. } { item = tidy(move item, mut meter, depth + 1)? } else { meter.spend_value()? }
+                if i > 0 && names[i] <= names[i - 1] { is_sorted = false }
+                from[i] = move item
+            }
+            if is_sorted { return object_of(move names, move from) }
+            for i in 0..from.len() {
+                pairs.push((std.Vec.replace(mut names, i, "") ?? "", std.Vec.replace(mut from, i, .Null) ?? .Null))
+            }
+            pairs.sort_by({ a, b => a.0.cmp(b.0) })
+            for i in 1..pairs.len() { if pairs[i].0 == pairs[i - 1].0 { fail invalid("duplicate name", pairs[i].0) } }
+            names.clear()
+            from.clear()
+            for pair in move pairs {
+                let (name, item) = move pair
+                names.push(move name)
+                from.push(move item)
+            }
+            object_of(move names, move from)
+        }
+        other => move other,
+    }
+}
+
+priv fn list_of(move items: Vec<std.json.Value>) -> std.json.Value {
+    let Vec { items: raw } = move items
+    .List { items: move raw }
+}
+
+priv fn object_of(move names: Vec<str>, move values: Vec<std.json.Value>) -> std.json.Value {
+    let Vec { items: raw_names } = move names
+    let Vec { items: raw_values } = move values
+    .Object { keys: move raw_names, values: move raw_values }
+}
+
+/// An object with one member.
+priv fn single(name: view str, move value: std.json.Value) -> std.json.Value {
+    let values: Vec<std.json.Value> = []
+    values.push(move value)
+    object_of([name.to_owned()], move values)
+}
+
+priv fn text_of(move text: str) -> std.json.Value { .Str { value: move text } }
+
+priv fn empty_object() -> std.json.Value {
+    let names: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    object_of(move names, move values)
+}
+
+/// How many items an array has, or how many members an object has. Another value has none.
+priv fn count(value: std.json.Value) -> u64 { if value is .List { .. } | .Object { .. } { value.len() } else { 0 } }
+
+/// The name of a member. The caller checks the index with [[count]].
+priv fn name_at(value: std.json.Value, i: u64) -> view str {
+    match value {
+        .Object { keys, .. } => keys[i],
+        _ => "",
+    }
+}
+
+/// An item of an array or the value of a member. The caller checks the index with [[count]].
+priv fn item_at(value: std.json.Value, i: u64) -> view std.json.Value {
+    match value {
+        .List { items } => items[i],
+        .Object { values, .. } => values[i],
+        _ => value,
+    }
+}
+
+/// Where a name is in sorted names.
+priv fn place_of(names: [str], name: view str) -> Option<u64> {
+    let low: u64 = 0
+    let high: u64 = names.len
+    while low < high {
+        let middle = low + (high - low) / 2
+        match names[middle].cmp(name) {
+            .Equal => return .Some(middle),
+            .Less => low = middle + 1,
+            .Greater => high = middle,
+        }
+    }
+    .None
+}
+
+/// A member of a tidy object.
+priv fn look(value: std.json.Value, name: view str) -> Option<view std.json.Value> {
+    match value {
+        .Object { keys, values } => {
+            let .Some(at) = place_of(keys.view_of(), name) else { return .None }
+            .Some(values[at])
+        }
+        _ => .None,
+    }
+}
+
+priv fn has(value: std.json.Value, name: view str) -> bool { look(value, name).is_some() }
+
+/// A copy of a member that is a text.
+priv fn look_text(value: std.json.Value, name: view str) -> Option<str> {
+    if look(value, name) is .Some(found) { found.as_str() } else { .None }
+}
+
+/// The texts in an array, or the only text.
+priv fn texts_of(value: std.json.Value) -> Vec<str> {
+    if value is .Str { value: text } { return [text.clone()] }
+    let out: Vec<str> = []
+    if value.is_array() { for i in 0..count(value) { if item_at(value, i).as_str() is .Some(text) { out.push(text) } } }
+    out
+}
+
+priv fn is_scalar(value: std.json.Value) -> bool { value is .Bool { .. } | .Number { .. } | .Str { .. } }
+
+priv fn is_empty_object(value: std.json.Value) -> bool { value.is_object() && value.len() == 0 }
+
+/// An array becomes its items, null becomes nothing, and another value becomes the only item.
+priv fn into_items(move value: std.json.Value) -> Vec<std.json.Value> {
+    match move value {
+        .List { items } => Vec { items: move items },
+        .Null => [],
+        other => {
+            let one: Vec<std.json.Value> = []
+            one.push(move other)
+            one
+        }
+    }
+}
+
+/// An object that is being made. It keeps the order in which its members came.
+struct Members {
+    names: Vec<str> = [],
+    values: Vec<std.json.Value> = [],
+    /// Where each name is. It is empty while there are few of them.
+    places: std.BTreeMap<str, u64> = std.BTreeMap.new(),
+}
+
+/// Up to this many names are compared one after the other.
+priv const FEW: u64 = 12
+
+fn Members.new() -> Members { Members {} }
+
+/// Takes an object apart, to change it.
+fn Members.open(move value: std.json.Value) -> Members {
+    match move value {
+        .Object { keys, values } => {
+            let m = Members { names: Vec { items: move keys }, values: Vec { items: move values } }
+            m.index()
+            m
+        }
+        _ => Members {},
+    }
+}
+
+fn Members.index(mut m: Members) {
+    m.places = std.BTreeMap.new()
+    if m.names.len() > FEW { for i in 0..m.names.len() { m.places.insert(m.names[i].clone(), i) } }
+}
+
+fn Members.find(m: Members, name: view str) -> Option<u64> {
+    if m.names.len() > FEW { return m.places.get_cloned(name) }
+    m.names.find_index({ n => n == name })
+}
+
+fn Members.has(m: Members, name: view str) -> bool { m.find(name).is_some() }
+
+/// Sets a member, in place of the one that was there.
+fn Members.set(mut m: Members, name: view str, move value: std.json.Value) -> () {
+    if m.find(name) is .Some(at) { m.values[at] = move value; return }
+    m.names.push(name.to_owned())
+    m.values.push(move value)
+    if m.names.len() == FEW + 1 { m.index() }
+    else if m.names.len() > FEW { m.places.insert(name.to_owned(), m.names.len() - 1) }
+}
+
+/// Takes a member out.
+fn Members.remove(mut m: Members, name: view str) -> Option<std.json.Value> {
+    let .Some(at) = m.find(name) else { return .None }
+    let _ = m.names.try_remove(at)
+    let out = m.values.try_remove(at)
+    m.index()
+    out
+}
+
+/// Adds to a member as `addValue` of the library does. An array adds each of its items. The member becomes
+/// an array when it has a second value, or at once if `is_list` is set.
+fn Members.add(mut m: Members, name: view str, move value: std.json.Value, is_list: bool) -> () {
+    if value is .List { .. } {
+        let items = into_items(move value)
+        if items.is_empty() {
+            if is_list && !m.has(name) { m.set(name, list_of(move items)) }
+            return
+        }
+        let .Some(at) = m.find(name) else {
+            if is_list || items.len() > 1 { m.set(name, list_of(move items)) }
+            else { m.set(name, items.pop() ?? .Null) }
+            return
+        }
+        let old = as_list(std.mem.replace(mut m.values[at], .Null))
+        old.append_move(move items)
+        m.values[at] = list_of(move old)
+        return
+    }
+    let .Some(at) = m.find(name) else {
+        if is_list {
+            let items: Vec<std.json.Value> = []
+            items.push(move value)
+            m.set(name, list_of(move items))
+        } else {
+            m.set(name, move value)
+        }
+        return
+    }
+    let old = as_list(std.mem.replace(mut m.values[at], .Null))
+    old.push(move value)
+    m.values[at] = list_of(move old)
+}
+
+/// The items of an array, or any other value as the only item, null too.
+priv fn as_list(move value: std.json.Value) -> Vec<std.json.Value> {
+    if value is .List { .. } { return into_items(move value) }
+    let out: Vec<std.json.Value> = []
+    out.push(move value)
+    out
+}
+
+/// The object, with its members in the order in which they came.
+fn Members.close(move m: Members) -> std.json.Value {
+    let Members { names, values, .. } = move m
+    object_of(move names, move values)
+}
+
+/// The object with sorted names, as [[look]] needs it.
+fn Members.close_sorted(move m: Members) -> std.json.Value {
+    let Members { names, values, .. } = move m
+    let is_sorted = true
+    for i in 1..names.len() { if names[i] < names[i - 1] { is_sorted = false } }
+    if is_sorted { return object_of(move names, move values) }
+    let order: Vec<u64> = Vec.from_fn(names.len()) { i => i }
+    order.sort_by({ a, b => names[a].cmp(names[b]) })
+    let sorted_names: Vec<str> = Vec.with_capacity(names.len())
+    let sorted_values: Vec<std.json.Value> = Vec.with_capacity(names.len())
+    for at in order {
+        sorted_names.push(std.mem.replace(mut names[at], ""))
+        sorted_values.push(std.mem.replace(mut values[at], .Null))
+    }
+    object_of(move sorted_names, move sorted_values)
+}
+
+/// Whether an expanded value is a value object.
+priv fn is_value(v: std.json.Value) -> bool { has(v, "@value") }
+
+priv fn is_list(v: std.json.Value) -> bool { has(v, "@list") }
+
+/// Whether an expanded value is a node object.
+priv fn is_node(v: std.json.Value) -> bool { v.is_object() && !has(v, "@value") && !has(v, "@list") && !has(v, "@set") }
+
+/// Whether an expanded value has an `@id` and nothing else.
+priv fn is_reference(v: std.json.Value) -> bool { v.len() == 1 && has(v, "@id") }
+
+/// Whether an expanded value has `@graph` and otherwise only `@id` and `@index`.
+priv fn is_graph(v: std.json.Value) -> bool {
+    if !has(v, "@graph") { return false }
+    v.len() == 1 + (if has(v, "@id") { 1 } else { 0 }) + (if has(v, "@index") { 1 } else { 0 })
+}

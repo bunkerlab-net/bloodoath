@@ -1,0 +1,132 @@
+/// JSON-LD 1.1 and RDFC-1.0. See the package's README for the calls that Credo makes.
+namespace helix
+
+/// Why a document was refused.
+@derive(Eq, Show)
+pub enum Fault {
+    /// It breaks a rule of JSON-LD. `code` is the name of the error in the specification.
+    Invalid { code: str, at: str },
+    /// Safe mode only: a part of the document would not be in the result. `code` is the library's name for it.
+    Lossy { code: str, at: str },
+    /// A remote context could not be loaded.
+    Unloadable { url: str, why: str },
+    /// It needs more than this field of [[Limits]] allows.
+    TooMuch { limit: str },
+    /// The text is not JSON or not N-Quads.
+    Malformed { at: u64 },
+}
+
+/// The name of the error. Those of JSON-LD are the ones that its test suites expect.
+pub fn Fault.code(f: Fault) -> str {
+    match f {
+        .Invalid { code, .. } | .Lossy { code, .. } => code.clone(),
+        .Unloadable { .. } => "loading remote context failed",
+        .TooMuch { limit } => if limit == "chain" { "context overflow" } else { "too much" },
+        .Malformed { .. } => "malformed",
+    }
+}
+
+/// What one call may use. The documents and their contexts come from strangers.
+pub struct Limits {
+    /// How deep arrays and objects may nest, in documents and in contexts.
+    pub depth: u64 = 64,
+    /// How many JSON values may be read and framed, in the document and its contexts together.
+    pub values: u64 = 200_000,
+    /// The size of a text that is read, and of the text that a call produces from terms and IRIs, in bytes.
+    pub text: u64 = 16_000_000,
+    /// The size of one remote context, in bytes.
+    pub context_text: u64 = 1_000_000,
+    /// How many different remote contexts may be loaded.
+    pub contexts: u64 = 32,
+    /// How long a chain of remote contexts that name each other may be.
+    pub chain: u64 = 10,
+    /// How many definitions of terms may be made. Each use of a context makes its definitions again.
+    pub terms: u64 = 300_000,
+    /// How many contexts may lie on top of each other at one place in a document.
+    pub layers: u64 = 256,
+    pub nodes: u64 = 100_000,
+    pub quads: u64 = 200_000,
+    /// How many steps canonicalization may take for blank nodes that look alike. Their number can grow
+    /// with the factorial of the size of the graph.
+    pub steps: u64 = 100_000,
+    /// How deep these steps may nest.
+    pub recursion: u64 = 512,
+}
+
+/// What a value with a base direction becomes in RDF.
+@derive(Copy, Eq, Show)
+pub enum Direction { Datatype, Compound }
+
+/// Where the output of Credo's libraries differs from the specifications.
+@derive(Copy, Eq, Show)
+pub enum Dialect {
+    /// The specifications.
+    Standard,
+    /// `@digitalcredentials/jsonld` 9.0.0 with `rdf-canonize` 3.4.0. In literals only `"`, `\`, line feed
+    /// and carriage return are escaped, a string with the type `xsd:double` is written as a number, equal
+    /// quads stay, and lines are sorted as UTF-16.
+    Credo,
+}
+
+/// Which hash function canonicalization uses.
+@derive(Copy, Eq, Show)
+pub enum Hash { Sha256, Sha384 }
+
+/// `@embed` of a frame.
+@derive(Copy, Eq, Show)
+pub enum Embed { Always, Once, Never }
+
+/// How to read and write documents. The defaults are those of `@digitalcredentials/jsonld`.
+pub struct Options {
+    /// The address of the document. Relative IRIs stay relative without it.
+    pub base: Option<str> = .None,
+    /// Makes the loss of data an error. The default is `true` for RDF and canonicalization and `false` for
+    /// the other calls.
+    pub safe: Option<bool> = .None,
+    /// A context to apply before the ones of the document.
+    pub expand_context: Option<std.json.Value> = .None,
+    /// Whether compaction writes an array of one value as that value.
+    pub compact_arrays: bool = true,
+    /// Whether compaction writes IRIs relative to `base`.
+    pub compact_to_relative: bool = true,
+    pub direction: Option<Direction> = .None,
+    pub dialect: Dialect = .Standard,
+    pub hash: Hash = .Sha256,
+    pub embed: Embed = .Once,
+    pub explicit: bool = false,
+    pub require_all: bool = false,
+    pub omit_default: bool = false,
+    /// Whether a framed document with one node is that node, and not an array in `@graph`.
+    pub omit_graph: bool = true,
+    /// Whether framing removes the labels of blank nodes that are used once.
+    pub prune_blank: bool = true,
+    pub limits: Limits = Limits {},
+}
+
+/// A context that a layer of [[Contexts]] can't give.
+@derive(Eq, Show)
+pub struct Missing { pub why: str }
+
+/// Where remote contexts come from.
+pub shareable service Contexts {
+    /// The JSON text of the document at `url`. The caller parses it, once in each call of this package.
+    fn load(url: str) -> str fails { Missing }
+}
+
+/// Only the contexts that Credo compiles in.
+pub layer Contexts.Bundled: Contexts {
+    fn load(url: str) -> str fails { Missing } {
+        if bundled(url) is .Some(text) { return text }
+        fail Missing { why: "not a bundled context" }
+    }
+}
+
+/// The first characters of a text from the document, for an error.
+priv fn excerpt(text: view str) -> str {
+    let start: view str = text[0..text.floor_char_boundary(80)]
+    start.to_owned()
+}
+
+priv fn invalid(code: view str, at: view str) -> Fault { Fault.Invalid { code: code.to_owned(), at: excerpt(at) } }
+
+priv fn too_much(limit: view str) -> Fault { Fault.TooMuch { limit: limit.to_owned() } }

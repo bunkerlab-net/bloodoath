@@ -1,0 +1,276 @@
+/// RDF Dataset Canonicalization (RDFC-1.0, which is URDNA2015 with other escapes). It gives blank nodes labels
+/// that depend only on the graph, so that equal graphs have equal texts.
+namespace helix
+
+/// A dataset in canonical form.
+pub struct Canonical {
+    /// Canonical N-Quads.
+    pub nquads: str,
+    /// The old and the new label of each blank node, without `_:`, in the order of the new ones.
+    pub labels: Vec<(str, str)>,
+}
+
+/// A quad with its fixed parts as text. A blank node is a number, or [[NONE]] where there is none.
+priv struct Row {
+    subject: u32,
+    object: u32,
+    graph: u32,
+    subject_text: Vec<u8>,
+    predicate_text: Vec<u8>,
+    object_text: Vec<u8>,
+    graph_text: Vec<u8>,
+}
+
+priv struct Canonizer {
+    limits: Limits,
+    dialect: Dialect,
+    hash: Hash,
+    rows: Vec<Row> = [],
+    names: Vec<str> = [],
+    places: std.BTreeMap<str, u32> = std.BTreeMap.new(),
+    /// The rows that each blank node is in.
+    uses: Vec<Vec<u32>> = [],
+    /// The hash of each blank node from its own quads.
+    first: Vec<str> = [],
+    /// The canonical number of each blank node, or [[NONE]], and the blank nodes in this order.
+    issued: Vec<u32> = [],
+    order: Vec<u32> = [],
+    steps: u64 = 0,
+}
+
+/// Canonicalizes a dataset. It fails with `TooMuch` for a graph that is made to take forever.
+pub fn canonicalize(dataset: Dataset, options: Options) -> Canonical fails { Fault } {
+    if dataset.quads.len() > options.limits.quads { fail too_much("quads") }
+    let c = Canonizer { limits: options.limits.clone(), dialect: options.dialect, hash: options.hash }
+    if options.dialect is .Standard {
+        // A dataset is a set, and a quad that is there twice would change the hashes.
+        let once = dataset.distinct()
+        for q in once.quads { c.read(q)? }
+    } else {
+        for q in dataset.quads { c.read(q)? }
+    }
+
+    let groups: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let members: Vec<Vec<u32>> = []
+    for n in 0..c.names.len() {
+        let hash = c.first_degree(n.to_u32())
+        if groups.get_cloned(hash) is .Some(at) { members[at].push(n.to_u32()) } else {
+            members.push([n.to_u32()])
+            groups.insert(hash.clone(), members.len() - 1)
+        }
+        c.first.push(hash)
+    }
+    let hashes = groups.keys_cloned()
+    // Blank nodes that no other looks like come first.
+    for hash in hashes {
+        let at = groups.get_cloned(hash) ?? 0
+        if members[at].len() == 1 { c.issue(members[at][0]) }
+    }
+    for hash in hashes {
+        let at = groups.get_cloned(hash) ?? 0
+        if members[at].len() == 1 { continue }
+        let results: Vec<(str, Vec<u32>)> = []
+        for n in members[at] {
+            if c.issued[n.to_u64()] != NONE { continue }
+            results.push(c.many_degrees(n, [n], 0)?)
+        }
+        results.sort_by({ a, b => a.0.cmp(b.0) })
+        for result in results { for n in result.1 { c.issue(n) } }
+    }
+
+    let lines: Vec<Vec<u8>> = Vec.with_capacity(c.rows.len())
+    for i in 0..c.rows.len() { lines.push(c.line(i, NONE)) }
+    let labels: Vec<(str, str)> = []
+    for i in 0..c.order.len() { labels.push((c.names[c.order[i].to_u64()].clone(), "c14n$i")) }
+    Canonical { nquads: join_lines(mut lines, options.dialect), labels }
+}
+
+/// The hash of a canonical text.
+priv fn digest_of(text: [u8], hash: Hash) -> Vec<u8> {
+    match hash {
+        .Sha256 => std.slice.to_vec(std.crypto.sha256(text)),
+        .Sha384 => std.slice.to_vec(std.crypto.sha384(text)),
+    }
+}
+
+priv fn Canonizer.digest(c: Canonizer, text: [u8]) -> str { std.enc.hex_str(digest_of(text, c.hash)) }
+
+priv fn Canonizer.spend(mut c: Canonizer, n: u64) fails { Fault } {
+    c.steps += n
+    if c.steps > c.limits.steps { fail too_much("steps") }
+}
+
+priv fn Canonizer.issue(mut c: Canonizer, n: u32) {
+    if c.issued[n.to_u64()] != NONE { return }
+    c.issued[n.to_u64()] = c.order.len().to_u32()
+    c.order.push(n)
+}
+
+/// The number of a blank node, or [[NONE]] for another term.
+priv fn Canonizer.number(mut c: Canonizer, term: RdfTerm) -> u32 fails { Fault } {
+    let .Blank { label } = term else { return NONE }
+    if c.places.get_cloned(label) is .Some(n) { return n }
+    if c.names.len() >= c.limits.nodes { fail too_much("nodes") }
+    let n = c.names.len().to_u32()
+    c.names.push(label.clone())
+    c.places.insert(label.clone(), n)
+    c.uses.push([])
+    c.issued.push(NONE)
+    n
+}
+
+priv fn Canonizer.read(mut c: Canonizer, q: Quad) fails { Fault } {
+    let row = Row {
+        subject: c.number(q.subject)?, object: c.number(q.object)?, graph: NONE,
+        subject_text: [], predicate_text: [], object_text: [], graph_text: [],
+    }
+    if row.subject == NONE { push_term(mut row.subject_text, q.subject, c.dialect) }
+    push_iri(mut row.predicate_text, q.predicate)
+    if row.object == NONE { push_term(mut row.object_text, q.object, c.dialect) }
+    if q.graph is .Some(graph) {
+        row.graph = c.number(graph)?
+        if row.graph == NONE { push_term(mut row.graph_text, graph, c.dialect) }
+    }
+    let at = c.rows.len().to_u32()
+    let (s, o, g) = (row.subject, row.object, row.graph)
+    if s != NONE { c.uses[s.to_u64()].push(at) }
+    if o != NONE && o != s { c.uses[o.to_u64()].push(at) }
+    if g != NONE && g != s && g != o { c.uses[g.to_u64()].push(at) }
+    c.rows.push(move row)
+}
+
+/// The line of a row. With a blank node in `about`, that one is `_:a` and all others are `_:z`. Without one,
+/// they have their canonical labels.
+priv fn Canonizer.line(c: Canonizer, at: u64, about: u32) -> Vec<u8> {
+    let row = c.rows[at]
+    let out: Vec<u8> = []
+    if row.subject == NONE { out.push_bytes(row.subject_text) } else { c.push_label(mut out, row.subject, about) }
+    out.push_byte(' ')
+    out.push_bytes(row.predicate_text)
+    out.push_byte(' ')
+    if row.object == NONE { out.push_bytes(row.object_text) } else { c.push_label(mut out, row.object, about) }
+    if row.graph != NONE { out.push_byte(' '); c.push_label(mut out, row.graph, about) }
+    else if row.graph_text.len() > 0 { out.push_byte(' '); out.push_bytes(row.graph_text) }
+    out.push_str(" .\n")
+    out
+}
+
+priv fn Canonizer.push_label(c: Canonizer, mut out: Vec<u8>, n: u32, about: u32) {
+    if about != NONE { out.push_str(if n == about { "_:a" } else { "_:z" }); return }
+    out.push_str("_:c14n")
+    out.push_u64(c.issued[n.to_u64()].to_u64())
+}
+
+/// Hash First Degree Quads (section 4.6).
+priv fn Canonizer.first_degree(c: Canonizer, n: u32) -> str {
+    let lines: Vec<Vec<u8>> = []
+    for at in c.uses[n.to_u64()] { lines.push(c.line(at.to_u64(), n)) }
+    lines.sort_by({ a, b => compare_lines(a, b, c.dialect) })
+    let all: Vec<u8> = []
+    for line in lines { all.push_bytes(line) }
+    c.digest(all)
+}
+
+/// Hash Related Blank Node (section 4.7).
+priv fn Canonizer.related(c: Canonizer, n: u32, row: u64, issuer: [u32], position: u8) -> str {
+    let text: Vec<u8> = []
+    text.push_byte(position)
+    if position != 'g' { text.push_bytes(c.rows[row].predicate_text) }
+    if c.issued[n.to_u64()] != NONE {
+        c.push_label(mut text, n, NONE)
+    } else if place_among(issuer, n) is .Some(i) {
+        text.push_str("_:b")
+        text.push_u64(i)
+    } else {
+        text.push_str(c.first[n.to_u64()])
+    }
+    c.digest(text)
+}
+
+priv fn place_among(issuer: [u32], n: u32) -> Option<u64> { std.slice.find_index(issuer, { x => x == n }) }
+
+/// Hash N-Degree Quads (section 4.8). `issuer` holds the blank nodes with a temporary label, in the order of
+/// their numbers. It gives the hash and the issuer that belongs to it.
+priv fn Canonizer.many_degrees(mut c: Canonizer, n: u32, issuer: Vec<u32>, depth: u64) -> (str, Vec<u32>) fails { Fault } {
+    if depth > c.limits.recursion { fail too_much("recursion") }
+    let groups: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let lists: Vec<Vec<u32>> = []
+    for i in 0..c.uses[n.to_u64()].len() {
+        let at = c.uses[n.to_u64()][i].to_u64()
+        let spots: [(u32, u8); 3] = [(c.rows[at].subject, 's'), (c.rows[at].object, 'o'), (c.rows[at].graph, 'g')]
+        for spot in spots {
+            let (other, position) = spot
+            if other == NONE || other == n { continue }
+            c.spend(1 + c.rows[at].predicate_text.len() / 256)?
+            let hash = c.related(other, at, issuer, position)
+            if groups.get_cloned(hash) is .Some(g) { lists[g].push(other) } else {
+                lists.push([other])
+                groups.insert(hash, lists.len() - 1)
+            }
+        }
+    }
+    let data = ""
+    let current = issuer.clone()
+    for hash in groups.keys_cloned() {
+        data.push(hash)
+        let list = lists[groups.get_cloned(hash) ?? 0].clone()
+        let turn: Vec<u64> = Vec.from_fn(list.len()) { i => i }
+        let best = ""
+        let best_issuer: Vec<u32> = []
+        loop {
+            // Each blank node of the list is looked up in the issuer.
+            c.spend(1 + list.len() * (list.len() + current.len()) / 256)?
+            if c.try_order(list, turn, current, best, depth)? is .Some(found) {
+                let (path, made) = found.clone()
+                best = path
+                best_issuer = made
+            }
+            if !next_order(mut turn) { break }
+        }
+        data.push(best)
+        current = move best_issuer
+    }
+    (c.digest(data), current)
+}
+
+/// Step 5.4: the path for one order of the related blank nodes, if it comes before `best`.
+priv fn Canonizer.try_order(mut c: Canonizer, list: Vec<u32>, turn: Vec<u64>, issuer: Vec<u32>, best: str, depth: u64) -> Option<(str, Vec<u32>)> fails { Fault } {
+    let made = issuer.clone()
+    let path = ""
+    let open: Vec<u32> = []
+    for i in turn {
+        let n = list[i]
+        if c.issued[n.to_u64()] != NONE {
+            path.push("_:c14n${c.issued[n.to_u64()]}")
+        } else {
+            let at = place_among(made, n) ?? made.len()
+            if at == made.len() { open.push(n); made.push(n) }
+            path.push("_:b$at")
+        }
+        if !best.is_empty() && path > best { return .None }
+    }
+    for n in open {
+        let at = place_among(made, n) ?? 0
+        let (hash, next) = c.many_degrees(n, made, depth + 1)?
+        path.push("_:b$at<$hash>")
+        made = next
+        if !best.is_empty() && path > best { return .None }
+    }
+    if best.is_empty() || path < best { .Some((path, made)) } else { .None }
+}
+
+/// Turns an order into the next one in lexicographic order. It gives `false` after the last one.
+priv fn next_order(mut turn: Vec<u64>) -> bool {
+    let n = turn.len()
+    if n < 2 { return false }
+    let i = n - 1
+    while i > 0 && turn[i - 1] >= turn[i] { i -= 1 }
+    if i == 0 { return false }
+    let j = n - 1
+    while turn[j] <= turn[i - 1] { j -= 1 }
+    turn.swap(i - 1, j)
+    let low = i
+    let high = n - 1
+    while low < high { turn.swap(low, high); low += 1; high -= 1 }
+    true
+}

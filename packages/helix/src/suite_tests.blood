@@ -1,0 +1,159 @@
+/// The W3C test suites, from `testdata/`. See the package's NOTICE and README for their sources and results.
+namespace helix
+
+priv const DATA: str = "packages/helix/testdata"
+
+/// Remote documents of the test suites.
+layer Contexts.Stored(documents: std.BTreeMap<str, str>): Contexts {
+    fn load(url: str) -> str fails { Missing } {
+        if documents.get_cloned(url) is .Some(text) { return text }
+        fail Missing { why: "not in testdata" }
+    }
+}
+
+fn lines_of(name: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let out: Vec<std.json.Value> = []
+    for line in std.sys.Fs.read_text("$DATA/$name.jsonl")?.lines() {
+        if !line.is_empty() { out.push(std.json.Value.parse(line)?) }
+    }
+    out
+}
+
+fn stored() -> std.BTreeMap<str, str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let out: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for line in lines_of("remote")? { out.insert(text_in(line, "url"), text_in(line, "text")) }
+    out
+}
+
+fn text_in(line: std.json.Value, name: str) -> str { if line.get_view(name) is .Some(v) { v.as_str() ?? "" } else { "" } }
+
+/// The options of a test.
+priv fn options_of(line: std.json.Value) -> Options fails { std.json.Bad } {
+    let out = Options { base: .Some(text_in(line, "base")), safe: .Some(false) }
+    let .Some(given) = line.get_view("option") else { return out }
+    for i in 0..count(given) {
+        let value = item_at(given, i)
+        let flag = value.as_bool() ?? false
+        match name_at(given, i) {
+            "compactArrays" => out.compact_arrays = flag,
+            "compactToRelative" => out.compact_to_relative = flag,
+            "expandContext" => out.expand_context = .Some(std.json.Value.parse(value.as_str() ?? "")?),
+            "rdfDirection" => out.direction = .Some(if value.as_str() == .Some("i18n-datatype") { .Datatype } else { .Compound }),
+            "omitGraph" => out.omit_graph = flag,
+            // JSON-LD 1.0 differs in framing by these two only, as far as the suite looks.
+            "processingMode" => if value.as_str() == .Some("json-ld-1.0") { out.prune_blank = false; out.omit_graph = false },
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Whether two documents are equal. Arrays are compared in order, which is stricter than the suites ask for.
+fn is_equal(a: std.json.Value, b: std.json.Value) -> bool {
+    match (a, b) {
+        (.Object { .. }, .Object { .. }) => {
+            if count(a) != count(b) { return false }
+            for i in 0..count(a) {
+                let .Some(other) = b.get_view(name_at(a, i)) else { return false }
+                if !is_equal(item_at(a, i), other) { return false }
+            }
+            true
+        }
+        (.List { .. }, .List { .. }) => {
+            if count(a) != count(b) { return false }
+            for i in 0..count(a) { if !is_equal(item_at(a, i), item_at(b, i)) { return false } }
+            true
+        }
+        (.Number { .. }, .Number { .. }) => a.as_f64() == b.as_f64(),
+        _ => a == b,
+    }
+}
+
+/// What a test of a suite did wrong, or nothing.
+priv fn run_line(suite: str, line: std.json.Value) -> Option<str> needs { Contexts } {
+    let options = options_of(line) catch { std.json.Bad { .. } => return .Some("bad options") }
+    let want = text_in(line, "error")
+    let input = text_in(line, "input")
+    let out = try {
+        match suite {
+            "expand" => expand_text(input, options)?,
+            "compact" => compact_text(input, text_in(line, "context"), options)?,
+            "frame" => frame_text(input, text_in(line, "frame"), options)?,
+            _ => to_rdf_text(input, options)?,
+        }
+    } catch {
+        e => {
+            if want.is_empty() { return .Some("$e") }
+            return if e.code() == want { .None } else { .Some("wanted $want, got $e") }
+        }
+    }
+    if !want.is_empty() { return .Some("wanted $want, got $out") }
+    if line.get_view("syntax").is_some() { return .None }
+    let expected = text_in(line, "expect")
+    if suite == "toRdf" {
+        // Labels of blank nodes may differ, and the canonical forms may not.
+        let ours = same_form(out) catch { e => return .Some("own output: $e") }
+        let theirs = same_form(expected) catch { e => return .Some("expected output: $e") }
+        return if ours == theirs { .None } else { .Some("got $out") }
+    }
+    let ours = std.json.Value.parse(out) catch { std.json.Bad { .. } => return .Some("output is not JSON") }
+    let theirs = std.json.Value.parse(expected) catch { std.json.Bad { .. } => return .Some("expected output is not JSON") }
+    if is_equal(ours, theirs) { .None } else { .Some("got $out\nwant $expected") }
+}
+
+priv fn same_form(nquads: str) -> str fails { Fault } { canonicalize(read_quads(nquads, Limits {})?, Options {})?.nquads }
+
+/// Runs a part of a suite and prints what fails.
+priv fn run_suite(suite: str, part: u64, parts: u64) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let failed: u64 = 0
+    let documents = stored()?
+    let lines = lines_of(suite)?
+    provide { Contexts.Stored(documents) } {
+        for i in 0..lines.len() {
+            if i % parts != part { continue }
+            if run_line(suite, lines[i]) is .Some(why) {
+                failed += 1
+                std.sys.Stdio.eprintln("$suite ${text_in(lines[i], "id")} ${text_in(lines[i], "name")}: $why")
+            }
+        }
+    }
+    failed
+}
+
+test "expand suite" { provide { std.sys.Host } { assert run_suite("expand", 0, 1)? == 0 } }
+
+test "compact suite" { provide { std.sys.Host } { assert run_suite("compact", 0, 1)? == 0 } }
+
+test "frame suite" { provide { std.sys.Host } { assert run_suite("frame", 0, 1)? == 0 } }
+
+test "toRdf suite" { provide { std.sys.Host } { assert run_suite("toRdf", 0, 1)? == 0 } }
+
+test "canonicalization suite" {
+    provide { std.sys.Host } {
+        let failed: u64 = 0
+        for line in lines_of("rdfc")? {
+            let kind = text_in(line, "kind")
+            let options = Options { hash: if text_in(line, "hash") == "SHA384" { .Sha384 } else { .Sha256 } }
+            let why = try {
+                let out = canonicalize(read_quads(text_in(line, "input"), Limits {})?, options)?
+                if kind == "RDFC10EvalTest" { if out.nquads == text_in(line, "expect") { "" } else { "got ${out.nquads}" } }
+                else if kind == "RDFC10MapTest" {
+                    let map = std.json.Value.parse(text_in(line, "expect")) ?? .Null
+                    let is_same = count(map) == out.labels.len()
+                    for pair in out.labels { if look_any(map, pair.0) != .Some(pair.1.clone()) { is_same = false } }
+                    if is_same { "" } else { "got other labels" }
+                } else { "should fail" }
+            } catch {
+                Fault.TooMuch { limit } => if kind == "RDFC10NegativeEvalTest" { "" } else { "too much $limit" },
+                e => "$e",
+            }
+            if !why.is_empty() {
+                failed += 1
+                std.sys.Stdio.eprintln("rdfc ${text_in(line, "id")} ${text_in(line, "name")}: $why")
+            }
+        }
+        assert failed == 0
+    }
+}
+
+priv fn look_any(map: std.json.Value, name: str) -> Option<str> { if map.get_view(name) is .Some(v) { v.as_str() } else { .None } }

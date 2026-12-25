@@ -1,0 +1,477 @@
+/// Expansion (JSON-LD 1.1 API, section 5). The output is tidy: names in objects are sorted.
+namespace helix
+
+/// What a term says about its values.
+struct Facts {
+    container: u8,
+    is_json: bool,
+    is_reverse: bool,
+    index: Option<str>,
+}
+
+fn Machine.facts(m: Machine, ctx: u32, name: view str) -> Facts {
+    let .Some(t) = m.term(ctx, name) else { return Facts { container: 0, is_json: false, is_reverse: false, index: .None } }
+    Facts { container: t.container, is_json: t.kind == .Some("@json"), is_reverse: t.is_reverse, index: t.index.clone() }
+}
+
+/// What the entries of one node object share, also those in `@nest`.
+struct Entry {
+    /// The context that types are expanded with.
+    type_ctx: u32,
+    /// The active property, or an empty text for none.
+    property: str,
+    is_json: bool,
+}
+
+/// The result of one object while it is being made.
+struct Draft { all: Members, reverse: Members }
+
+/// Where an element stands.
+@derive(Copy)
+enum Inside {
+    Node,
+    /// In an index map, where the context of a type still applies.
+    Map,
+    /// In `@list`, where nothing is free-floating and arrays are lists of their own.
+    List,
+}
+
+/// Expands an element. An empty `property` stands for none, and null for no result.
+fn Machine.expand(mut m: Machine, ctx: u32, property: view str, element: std.json.Value, inside: Inside) -> std.json.Value needs { Contexts } fails { Fault } {
+    // `@default` in a frame holds ordinary values.
+    let was_frame = m.is_frame
+    if property == "@default" { m.is_frame = false }
+    let out = match element {
+        .Null => std.json.Value.Null,
+        .List { .. } => m.expand_list(ctx, property, element, inside)?,
+        .Object { .. } => m.expand_object(ctx, property, element, inside)?,
+        _ => m.expand_scalar(ctx, property, element, inside)?,
+    }
+    m.is_frame = was_frame
+    out
+}
+
+fn Machine.expand_list(mut m: Machine, ctx: u32, property: view str, element: std.json.Value, inside: Inside) -> std.json.Value needs { Contexts } fails { Fault } {
+    let nests = inside is .List || m.container(ctx, property) & LIST != 0
+    let out: Vec<std.json.Value> = []
+    for i in 0..count(element) {
+        let item = m.expand(ctx, property, item_at(element, i), if nests { .List } else { inside })?
+        if item.is_null() { continue }
+        if item.is_array() {
+            if nests { out.push(single("@list", move item)) } else { out.append_move(into_items(move item)) }
+        } else {
+            out.push(move item)
+        }
+    }
+    list_of(move out)
+}
+
+fn Machine.expand_scalar(mut m: Machine, ctx: u32, property: view str, element: std.json.Value, inside: Inside) -> std.json.Value needs { Contexts } fails { Fault } {
+    if property.is_empty() || property == "@graph" {
+        // A value in a list without a property is lost with the list.
+        if !(inside is .List) { m.lose("free-floating scalar", element.encode())? }
+        return .Null
+    }
+    let active = ctx
+    let scope = m.scope(ctx, property)
+    if scope != NONE { active = m.apply_scope(ctx, scope, How { can_override: true })? }
+    m.expand_value(active, property, element)?
+}
+
+/// Value expansion (section 5.3).
+fn Machine.expand_value(mut m: Machine, ctx: u32, property: view str, value: std.json.Value) -> std.json.Value fails { Fault } {
+    let kind: Option<str> = if m.term(ctx, property) is .Some(t) { t.kind.clone() } else { .None }
+    if value is .Str { value: text } {
+        if kind == .Some("@id") || kind == .Some("@vocab") {
+            let iri = m.iri(ctx, text, if kind == .Some("@vocab") { .Type } else { .Id })
+            if iri.is_none() { m.lose("reserved @id value", text)? }
+            return single("@id", m.iri_value(iri)?)
+        }
+    }
+    let out = Members.new()
+    if kind is .Some(iri) && iri != "@id" && iri != "@vocab" && iri != "@none" {
+        out.set("@type", text_of(iri.clone()))
+    } else if value.is_str() {
+        if m.language(ctx, property) is .Some(language) { out.set("@language", text_of(language)) }
+        if m.direction(ctx, property) is .Some(direction) { out.set("@direction", text_of(direction)) }
+    }
+    if value is .Str { value: text } { m.meter.spend_text(text.len())? }
+    out.set("@value", value.clone())
+    out.close_sorted()
+}
+
+fn Machine.iri_value(mut m: Machine, move iri: Option<str>) -> std.json.Value fails { Fault } {
+    let .Some(text) = move iri else { return .Null }
+    m.meter.spend_text(text.len())?
+    text_of(move text)
+}
+
+fn Machine.expand_object(mut m: Machine, ctx: u32, property: view str, element: std.json.Value, inside: Inside) -> std.json.Value needs { Contexts } fails { Fault } {
+    let active = ctx
+    let scope = m.scope(ctx, property)
+    let previous = m.layers[ctx.to_u64()].previous
+    if previous != NONE && !(inside is .Map) {
+        // A context of a type does not reach into other nodes. It does for a value and a reference.
+        let is_same_node = for i in 0..count(element) {
+            let iri = m.iri(ctx, name_at(element, i), .Property)
+            if iri == .Some("@value") || (iri == .Some("@id") && count(element) == 1) { break true }
+        } else { false }
+        if !is_same_node { active = previous }
+    }
+    if scope != NONE { active = m.apply_scope(active, scope, How { can_override: true })? }
+    if look(element, "@context") is .Some(local) { active = m.process(active, local, m.base.clone(), How {})? }
+
+    let type_ctx = active
+    let input_type: Option<str> = .None
+    let has_type = false
+    for i in 0..count(element) {
+        if m.iri(active, name_at(element, i), .Property) != .Some("@type") { continue }
+        let types = texts_of(item_at(element, i))
+        if !has_type && !types.is_empty() { input_type = m.iri(type_ctx, types[types.len() - 1], .Type) }
+        has_type = true
+        types.sort()
+        for name in types {
+            let inner = m.scope(type_ctx, name)
+            if inner != NONE { active = m.apply_scope(active, inner, How { propagate: false })? }
+        }
+    }
+
+    let draft = Draft { all: Members.new(), reverse: Members.new() }
+    let entry = Entry { type_ctx, property: property.to_owned(), is_json: input_type == .Some("@json") }
+    m.expand_entries(active, element, entry, mut draft)?
+    let Draft { all, reverse } = move draft
+    if reverse.names.len() > 0 { all.set("@reverse", reverse.close_sorted()) }
+    m.finish(move all, property, inside)?
+}
+
+/// Steps 13 and 14: expands the entries of an object, and of the objects that are nested in it.
+fn Machine.expand_entries(mut m: Machine, ctx: u32, element: std.json.Value, entry: Entry, mut draft: Draft) needs { Contexts } fails { Fault } {
+    let nests: Vec<u64> = []
+    for i in 0..count(element) {
+        let key = name_at(element, i)
+        if key == "@context" { continue }
+        let value = item_at(element, i)
+        let expanded = m.iri(ctx, key, .Property)
+        let .Some(name) = expanded else { m.lose("invalid property", key)?; continue }
+        if is_keyword(name) {
+            if name == "@nest" { nests.push(i); continue }
+            m.expand_keyword(ctx, name, value, entry, mut draft)?
+            continue
+        }
+        if !is_absolute(name) { m.lose("invalid property", key)?; continue }
+        m.meter.spend_text(name.len())?
+        m.expand_property(ctx, key, name, value, mut draft)?
+    }
+    for i in nests {
+        let key = name_at(element, i)
+        let active = ctx
+        let scope = m.scope(ctx, key)
+        if scope != NONE { active = m.apply_scope(ctx, scope, How { can_override: true })? }
+        let value = item_at(element, i)
+        let n = if value.is_array() { count(value) } else { 1 }
+        for k in 0..n {
+            let nested: view std.json.Value = if value.is_array() { item_at(value, k) } else { value }
+            if !nested.is_object() { fail invalid("invalid @nest value", key) }
+            for j in 0..count(nested) {
+                if m.iri(active, name_at(nested, j), .Property) == .Some("@value") { fail invalid("invalid @nest value", key) }
+            }
+            m.expand_entries(active, nested, entry, mut draft)?
+        }
+    }
+}
+
+/// Step 13.4: an entry whose name is a keyword.
+fn Machine.expand_keyword(mut m: Machine, ctx: u32, name: view str, value: std.json.Value, entry: Entry, mut draft: Draft) needs { Contexts } fails { Fault } {
+    if entry.property == "@reverse" { fail invalid("invalid reverse property map", name) }
+    if draft.all.has(name) && name != "@included" && name != "@type" { fail invalid("colliding keywords", name) }
+    match name {
+        "@id" => {
+            if value is .Str { value: text } {
+                let iri = m.iri(ctx, text, .Id)
+                if iri.is_none() { m.lose("reserved @id value", text)? }
+                if iri is .Some(id) { if !is_absolute(id) { m.lose("relative @id reference", text)? } }
+                let out = m.iri_value(iri)?
+                draft.all.set("@id", if m.is_frame { list_of(as_list(move out)) } else { move out })
+                return
+            }
+            if !m.is_frame { fail invalid("invalid @id value", value.encode()) }
+            if is_empty_object(value) { draft.all.set("@id", list_of(as_list(value.clone()))); return }
+            if !value.is_array() || count(value) == 0 { fail invalid("invalid @id value", value.encode()) }
+            let out: Vec<std.json.Value> = []
+            for i in 0..count(value) {
+                if is_empty_object(item_at(value, i)) && count(value) == 1 { out.push(empty_object()); continue }
+                let .Some(text) = item_at(value, i).as_str() else { fail invalid("invalid @id value", value.encode()) }
+                out.push(m.iri_value(m.iri(ctx, text, .Id))?)
+            }
+            draft.all.set("@id", list_of(move out))
+        }
+        "@type" => m.expand_type(value, entry, mut draft)?,
+        "@graph" => {
+            if !value.is_array() && !value.is_object() { fail invalid("invalid @graph value", value.encode()) }
+            let out = m.expand(ctx, "@graph", value, .Node)?
+            draft.all.set("@graph", list_of(into_items(move out)))
+        }
+        "@included" => {
+            let out = into_items(m.expand(ctx, "", value, .Node)?)
+            for item in out { if !is_node(item) { fail invalid("invalid @included value", value.encode()) } }
+            if out.is_empty() && !value.is_array() { fail invalid("invalid @included value", value.encode()) }
+            draft.all.add("@included", list_of(move out), true)
+        }
+        "@value" => {
+            if entry.is_json { draft.all.set("@value", value.clone()); return }
+            if m.is_frame {
+                let is_pattern = is_scalar(value) || value.is_null() || is_empty_object(value) || value.is_array()
+                if !is_pattern { fail invalid("invalid value object value", value.encode()) }
+                draft.all.set("@value", list_of(if value.is_null() { [] } else { as_list(value.clone()) }))
+                return
+            }
+            if !is_scalar(value) && !value.is_null() { fail invalid("invalid value object value", value.encode()) }
+            if value is .Str { value: text } { m.meter.spend_text(text.len())? }
+            draft.all.set("@value", value.clone())
+        }
+        "@language" => {
+            if value is .Str { value: text } {
+                if !is_language(text) { m.lose("invalid @language value", text)? }
+                let out = text_of(lower(text))
+                draft.all.set("@language", if m.is_frame { list_of(as_list(move out)) } else { move out })
+                return
+            }
+            if value.is_null() && !m.is_frame { return }
+            if !m.is_frame { fail invalid("invalid language-tagged string", value.encode()) }
+            draft.all.set("@language", pattern_of(value, "invalid language-tagged string")?)
+        }
+        "@direction" => {
+            if value is .Str { value: text } {
+                if text != "ltr" && text != "rtl" { fail invalid("invalid base direction", text) }
+                let out = text_of(text.clone())
+                draft.all.set("@direction", if m.is_frame { list_of(as_list(move out)) } else { move out })
+                return
+            }
+            if !m.is_frame { fail invalid("invalid base direction", value.encode()) }
+            draft.all.set("@direction", pattern_of(value, "invalid base direction")?)
+        }
+        "@index" => {
+            if !value.is_str() { fail invalid("invalid @index value", value.encode()) }
+            draft.all.set("@index", value.clone())
+        }
+        "@list" => {
+            if entry.property.is_empty() || entry.property == "@graph" { m.lose("object with only @list", value.encode())?; return }
+            let out = m.expand(ctx, entry.property, value, .List)?
+            draft.all.set("@list", list_of(into_items(move out)))
+        }
+        "@set" => {
+            let out = m.expand(ctx, entry.property, value, .Node)?
+            draft.all.set("@set", move out)
+        }
+        "@reverse" => {
+            if !value.is_object() { fail invalid("invalid @reverse value", value.encode()) }
+            let out = Members.open(m.expand(ctx, "@reverse", value, .Node)?)
+            // Properties that are reversed twice point forward again.
+            if out.remove("@reverse") is .Some(twice) {
+                let inner = Members.open(twice.clone())
+                for i in 0..inner.names.len() {
+                    draft.all.add(inner.names[i], std.mem.replace(mut inner.values[i], .Null), true)
+                }
+            }
+            for i in 0..out.names.len() {
+                let items = std.mem.replace(mut out.values[i], .Null)
+                draft.add_reverse(out.names[i], move items)?
+            }
+        }
+        "@default" | "@embed" | "@explicit" | "@omitDefault" | "@requireAll" => {
+            if !m.is_frame { m.lose("invalid property", name)?; return }
+            let out = m.expand(ctx, name, value, .Node)?
+            draft.all.set(name, list_of(into_items(move out)))
+        }
+        // The other keywords belong into contexts and mean nothing here.
+        _ => m.lose("invalid property", name)?,
+    }
+}
+
+/// The value of `@language` or `@direction` in a frame that is not a text.
+priv fn pattern_of(value: std.json.Value, code: view str) -> std.json.Value fails { Fault } {
+    if is_empty_object(value) { return list_of(as_list(value.clone())) }
+    if !value.is_array() { fail invalid(code, value.encode()) }
+    let out: Vec<std.json.Value> = []
+    for i in 0..count(value) {
+        let item = item_at(value, i)
+        if is_empty_object(item) { out.push(empty_object()); continue }
+        let .Some(text) = item.as_str() else { fail invalid(code, value.encode()) }
+        out.push(text_of(lower(text)))
+    }
+    list_of(move out)
+}
+
+fn Machine.expand_type(mut m: Machine, value: std.json.Value, entry: Entry, mut draft: Draft) fails { Fault } {
+    if m.is_frame && value.is_object() {
+        // A wildcard, or a default type.
+        if count(value) == 0 { draft.all.add("@type", value.clone(), true); return }
+        let types: Vec<std.json.Value> = []
+        let choices = if look(value, "@default") is .Some(given) { texts_of(given) } else { [] }
+        if count(value) != 1 || choices.is_empty() { fail invalid("invalid type value", value.encode()) }
+        for name in choices { types.push(m.iri_value(m.iri(entry.type_ctx, name, .Type))?) }
+        draft.all.add("@type", single("@default", list_of(move types)), true)
+        return
+    }
+    let n = if value.is_array() { count(value) } else { 1 }
+    let out: Vec<std.json.Value> = []
+    for i in 0..n {
+        let item: view std.json.Value = if value.is_array() { item_at(value, i) } else { value }
+        if m.is_frame && is_empty_object(item) { out.push(empty_object()); continue }
+        let .Some(text) = item.as_str() else { fail invalid("invalid type value", value.encode()) }
+        let iri = m.iri(entry.type_ctx, text, .Type)
+        let is_lost = if iri is .Some(name) { name != "@json" && !is_absolute(name) } else { true }
+        if is_lost { m.lose("relative @type reference", text)? }
+        out.push(m.iri_value(iri)?)
+    }
+    if value.is_array() || m.is_frame { draft.all.add("@type", list_of(move out), true); return }
+    draft.all.add("@type", out.pop() ?? .Null, false)
+}
+
+/// Adds the values of a reverse property.
+fn Draft.add_reverse(mut draft: Draft, name: view str, move value: std.json.Value) fails { Fault } {
+    let items = as_list(move value)
+    for item in items { if is_value(item) || is_list(item) { fail invalid("invalid reverse property value", name) } }
+    draft.reverse.add(name, list_of(move items), true)
+}
+
+/// Steps 13.5 to 13.13: an entry whose name is an IRI.
+fn Machine.expand_property(mut m: Machine, ctx: u32, key: view str, name: view str, value: std.json.Value, mut draft: Draft) needs { Contexts } fails { Fault } {
+    let facts = m.facts(ctx, key)
+    let c = facts.container
+    let out: std.json.Value = if facts.is_json {
+        let literal = Members.new()
+        literal.set("@type", text_of("@json"))
+        literal.set("@value", value.clone())
+        literal.close()
+    } else if c & LANGUAGE != 0 && value.is_object() {
+        m.expand_languages(ctx, key, value)?
+    } else if c & (INDEX | ID | TYPE) != 0 && value.is_object() {
+        m.expand_index(ctx, key, facts, value)?
+    } else {
+        m.expand(ctx, key, value, .Node)?
+    }
+    if out.is_null() { return }
+    if c & LIST != 0 && !is_list(out) { out = single("@list", list_of(into_items(move out))) }
+    if c & GRAPH != 0 && c & (ID | INDEX) == 0 {
+        let graphs: Vec<std.json.Value> = []
+        for item in move into_items(move out) { graphs.push(single("@graph", list_of(into_items(move item)))) }
+        out = list_of(move graphs)
+    }
+    if facts.is_reverse { draft.add_reverse(name, move out)?; return }
+    draft.all.add(name, move out, true)
+}
+
+fn Machine.expand_languages(mut m: Machine, ctx: u32, key: view str, value: std.json.Value) -> std.json.Value fails { Fault } {
+    let direction = m.direction(ctx, key)
+    let out: Vec<std.json.Value> = []
+    for i in 0..count(value) {
+        let language = name_at(value, i)
+        let is_none = m.iri(ctx, language, .Property) == .Some("@none")
+        if !is_none && !is_language(language) { m.lose("invalid @language value", language)? }
+        let given = item_at(value, i)
+        let n = if given.is_array() { count(given) } else { 1 }
+        for k in 0..n {
+            let item: view std.json.Value = if given.is_array() { item_at(given, k) } else { given }
+            if item.is_null() { continue }
+            if !item.is_str() { fail invalid("invalid language map value", item.encode()) }
+            let literal = Members.new()
+            if direction is .Some(d) { literal.set("@direction", text_of(d.clone())) }
+            if !is_none { literal.set("@language", text_of(lower(language))) }
+            literal.set("@value", item.to_owned())
+            out.push(literal.close())
+        }
+    }
+    list_of(move out)
+}
+
+fn Machine.expand_index(mut m: Machine, ctx: u32, key: view str, facts: Facts, value: std.json.Value) -> std.json.Value needs { Contexts } fails { Fault } {
+    let c = facts.container
+    let index_key = facts.index ?? "@index"
+    let is_property = c & INDEX != 0 && index_key != "@index"
+    let property = if is_property { m.iri(ctx, index_key, .Property) ?? "" } else { "" }
+    let out: Vec<std.json.Value> = []
+    for i in 0..count(value) {
+        let index = name_at(value, i)
+        let map_ctx = ctx
+        if c & (ID | TYPE) != 0 && m.layers[ctx.to_u64()].previous != NONE { map_ctx = m.layers[ctx.to_u64()].previous }
+        if c & TYPE != 0 {
+            let scope = m.scope(map_ctx, index)
+            if scope != NONE { map_ctx = m.apply_scope(map_ctx, scope, How { propagate: false })? }
+        }
+        let expanded = m.iri(ctx, index, .Property)
+        let is_none = expanded == .Some("@none")
+        let items = into_items(m.expand(map_ctx, key, item_at(value, i), .Map)?)
+        for item in move items {
+            let item = if c & GRAPH != 0 && !is_graph(item) { single("@graph", list_of(into_items(move item))) } else { move item }
+            if is_none { out.push(move item); continue }
+            let made = Members.open(move item)
+            if is_property {
+                if made.has("@value") { fail invalid("invalid value object", index) }
+                let values: Vec<std.json.Value> = []
+                values.push(m.expand_value(ctx, index_key, text_of(index.to_owned()))?)
+                if made.remove(property) is .Some(old) { values.append_move(as_list(move old)) }
+                made.set(property, list_of(move values))
+            } else if c & INDEX != 0 {
+                if !made.has("@index") { made.set("@index", text_of(index.to_owned())) }
+            } else if made.has("@value") {
+                fail invalid("invalid value object", index)
+            } else if c & ID != 0 {
+                if !made.has("@id") { made.set("@id", m.iri_value(m.iri(ctx, index, .Id))?) }
+            } else {
+                let types: Vec<std.json.Value> = []
+                types.push(m.iri_value(expanded.clone())?)
+                if made.remove("@type") is .Some(old) { types.append_move(as_list(move old)) }
+                made.set("@type", list_of(move types))
+            }
+            out.push(made.close_sorted())
+        }
+    }
+    list_of(move out)
+}
+
+/// Steps 15 to 19: checks the result, and drops what stands for nothing.
+fn Machine.finish(mut m: Machine, move all: Members, property: view str, inside: Inside) -> std.json.Value fails { Fault } {
+    let n = all.names.len()
+    if all.find("@value") is .Some(at) {
+        let is_typed = all.has("@type")
+        let is_tagged = all.has("@language")
+        let known: u64 = 1 + (if is_typed { 1 } else { 0 }) + (if is_tagged { 1 } else { 0 })
+            + (if all.has("@direction") { 1 } else { 0 }) + (if all.has("@index") { 1 } else { 0 })
+        if known != n || (is_typed && (is_tagged || all.has("@direction"))) { fail invalid("invalid value object", all.close().encode()) }
+        let is_json = false
+        if all.find("@type") is .Some(k) {
+            is_json = all.values[k].as_str_view() == .Some("@json")
+            if !m.is_frame && !is_json {
+                let text = all.values[k].as_str() ?? ""
+                if !all.values[at].is_null() && (!is_absolute(text) || is_blank(text)) { fail invalid("invalid typed value", text) }
+            }
+        }
+        if !is_json {
+            if all.values[at].is_null() {
+                m.lose("null @value value", "null")?
+                return .Null
+            }
+            if is_tagged && !m.is_frame && !all.values[at].is_str() { fail invalid("invalid language-tagged value", all.values[at].encode()) }
+        }
+    } else if all.find("@type") is .Some(at) {
+        if !all.values[at].is_array() {
+            let types = as_list(std.mem.replace(mut all.values[at], .Null))
+            all.values[at] = list_of(move types)
+        }
+    }
+    if all.has("@set") || all.has("@list") {
+        if n > (if all.has("@index") { 2 } else { 1 }) { fail invalid("invalid set or list object", all.close().encode()) }
+        if all.remove("@set") is .Some(set) { return set.clone() }
+    }
+    if n == 1 && all.has("@language") {
+        m.lose("object with only @language", "@language")?
+        return .Null
+    }
+    if (property.is_empty() || property == "@graph") && !(inside is .List) && !m.is_frame {
+        if n == 0 { m.lose("empty object", "{}")?; return .Null }
+        if all.has("@value") { m.lose("object with only @value", all.close().encode())?; return .Null }
+        if n == 1 && all.find("@id") is .Some(at) { m.lose("object with only @id", all.values[at].encode())?; return .Null }
+    }
+    all.close_sorted()
+}

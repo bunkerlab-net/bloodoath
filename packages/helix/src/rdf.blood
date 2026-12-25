@@ -1,0 +1,252 @@
+/// RDF datasets, and how JSON-LD becomes one (JSON-LD 1.1 API, section 8).
+namespace helix
+
+pub const XSD_STRING: str = "http://www.w3.org/2001/XMLSchema#string"
+pub const XSD_BOOLEAN: str = "http://www.w3.org/2001/XMLSchema#boolean"
+pub const XSD_INTEGER: str = "http://www.w3.org/2001/XMLSchema#integer"
+pub const XSD_DOUBLE: str = "http://www.w3.org/2001/XMLSchema#double"
+pub const RDF_TYPE: str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
+pub const RDF_LANG_STRING: str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString"
+priv const RDF_JSON: str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#JSON"
+priv const RDF_FIRST: str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#first"
+priv const RDF_REST: str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#rest"
+priv const RDF_NIL: str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#nil"
+priv const RDF_VALUE: str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#value"
+priv const RDF_LANGUAGE: str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#language"
+priv const RDF_DIRECTION: str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#direction"
+
+/// A term of RDF.
+@derive(Eq, Show)
+pub enum RdfTerm {
+    Iri { iri: str },
+    /// `label` is without the `_:`.
+    Blank { label: str },
+    Literal { value: str, datatype: str, language: Option<str> },
+}
+
+/// A statement. The default graph has no name.
+@derive(Eq, Show)
+pub struct Quad {
+    pub subject: RdfTerm,
+    /// The IRI of the predicate.
+    pub predicate: str,
+    pub object: RdfTerm,
+    pub graph: Option<RdfTerm>,
+}
+
+@derive(Eq, Show)
+pub struct Dataset { pub quads: Vec<Quad> = [] }
+
+/// The term for the identifier of a node, or none if it is not a well-formed IRI.
+priv fn resource(id: view str, dialect: Dialect) -> Option<RdfTerm> {
+    if is_blank(id) {
+        let label: view str = id[2..]
+        return .Some(RdfTerm.Blank { label: label.to_owned() })
+    }
+    if is_well_formed(id, dialect) { .Some(RdfTerm.Iri { iri: id.to_owned() }) } else { .None }
+}
+
+/// The conversion of one document.
+struct Speaker {
+    direction: Option<Direction>,
+    dialect: Dialect,
+    out: Dataset = Dataset {},
+}
+
+fn Machine.say(mut m: Machine, mut s: Speaker, subject: RdfTerm, predicate: view str, move object: RdfTerm, graph: Option<RdfTerm>) fails { Fault } {
+    m.meter.quads += 1
+    if m.meter.quads > m.meter.limits.quads { fail too_much("quads") }
+    let size = predicate.len() + (if subject is .Iri { iri } { iri.len() } else { 0 }) + (if graph is .Some(.Iri { iri }) { iri.len() } else { 0 })
+    m.meter.spend_text(size)?
+    s.out.quads.push(Quad { subject: subject.clone(), predicate: predicate.to_owned(), object: move object, graph: graph.clone() })
+}
+
+/// Turns an expanded document into a dataset.
+fn Machine.to_dataset(mut m: Machine, move expanded: std.json.Value, direction: Option<Direction>, dialect: Dialect) -> Dataset fails { Fault } {
+    let map = m.node_map(move expanded)?
+    let s = Speaker { direction, dialect }
+    for at in map.order() {
+        let g = at.to_u64()
+        let graph: Option<RdfTerm> = .None
+        if g != 0 {
+            graph = resource(map.graphs[g].name, dialect)
+            if graph.is_none() { m.lose("relative graph reference", map.graphs[g].name)?; continue }
+        }
+        for k in map.graphs[g].order() {
+            let n = k.to_u64()
+            let size = map.graphs[g].nodes[n].members.names.len()
+            let .Some(subject) = resource(map.graphs[g].nodes[n].id, dialect) else {
+                if size > 0 { m.lose("relative subject reference", map.graphs[g].nodes[n].id)? }
+                continue
+            }
+            for i in map.graphs[g].nodes[n].members.order() {
+                let name = map.graphs[g].nodes[n].members.names[i].clone()
+                if name == "@type" {
+                    let types = map.graphs[g].nodes[n].members.values[i].clone()
+                    for j in 0..count(types) {
+                        let text = item_at(types, j).as_str() ?? ""
+                        let .Some(object) = resource(text, dialect) else { m.lose("relative object reference", text)?; continue }
+                        m.say(mut s, subject, RDF_TYPE, move object, graph)?
+                    }
+                    continue
+                }
+                if is_keyword(name) { continue }
+                if is_blank(name) { m.lose("blank node predicate", name)?; continue }
+                if !is_well_formed(name, dialect) { m.lose("relative predicate reference", name)?; continue }
+                // The labels for lists come from the map, so its values move out.
+                let values = std.mem.replace(mut map.graphs[g].nodes[n].members.values[i], .Null)
+                for j in 0..count(values) {
+                    let object = m.object_of(mut s, mut map, item_at(values, j), graph)?
+                    if object is .Some(term) { m.say(mut s, subject, name, term.clone(), graph)? }
+                }
+            }
+        }
+    }
+    s.out
+}
+
+/// The dataset without quads that occur twice, in the order of their N-Quads.
+fn Dataset.distinct(d: Dataset) -> Dataset {
+    let lines: Vec<(Vec<u8>, u64)> = []
+    for i in 0..d.quads.len() { lines.push((d.quads[i].line(.Standard), i)) }
+    lines.sort_by({ a, b => a.0.cmp(b.0) })
+    let out = Dataset {}
+    for i in 0..lines.len() {
+        if i > 0 && lines[i].0 == lines[i - 1].0 { continue }
+        out.quads.push(d.quads[lines[i].1].clone())
+    }
+    out
+}
+
+/// Section 8.2: the term for an item, or none if it can't be one.
+fn Machine.object_of(mut m: Machine, mut s: Speaker, mut map: NodeMap, item: std.json.Value, graph: Option<RdfTerm>) -> Option<RdfTerm> fails { Fault } {
+    if look(item, "@list") is .Some(list) { return .Some(m.list_term(mut s, mut map, list, graph)?) }
+    if !is_value(item) {
+        let id = look_text(item, "@id") ?? ""
+        let out = resource(id, s.dialect)
+        if out.is_none() { m.lose("relative object reference", id)? }
+        return out
+    }
+    let .Some(value) = look(item, "@value") else { return .None }
+    let datatype: Option<str> = look_text(item, "@type")
+    let language: Option<str> = look_text(item, "@language")
+    let direction: Option<str> = look_text(item, "@direction")
+    if datatype == .Some("@json") {
+        let text = canonical_json(value)?
+        m.meter.spend_text(text.len())?
+        return .Some(RdfTerm.Literal { value: text, datatype: RDF_JSON, language: .None })
+    }
+    if datatype is .Some(iri) { if !is_well_formed(iri, s.dialect) { m.lose("relative @type reference", iri)?; return .None } }
+    if language is .Some(tag) { if !is_language(tag) { m.lose("invalid @language value", tag)?; return .None } }
+    let (text, natural) = match value {
+        .Bool { value: flag } => (if flag { "true" } else { "false" }, XSD_BOOLEAN),
+        .Number { value: number } => m.number_text(number.text, datatype == .Some(XSD_DOUBLE), s.dialect)?,
+        .Str { value: text } => {
+            // The library reads such a text as a number. A text that is none would become `NaN`.
+            if s.dialect is .Credo && datatype == .Some(XSD_DOUBLE) {
+                let x = std.num.parse_f64(text) catch { _ => fail Fault.Lossy { code: "invalid xsd:double", at: excerpt(text) } }
+                if !x.is_finite() { fail Fault.Lossy { code: "invalid xsd:double", at: excerpt(text) } }
+                (double_text(x), XSD_DOUBLE)
+            } else {
+                (text.clone(), XSD_STRING)
+            }
+        }
+        _ => return .None,
+    }
+    m.meter.spend_text(text.len())?
+    if direction is .Some(d) {
+        match s.direction {
+            .Some(.Datatype) => {
+                let tag = language ?? ""
+                return .Some(RdfTerm.Literal { value: text, datatype: "https://www.w3.org/ns/i18n#${lower(tag)}_$d", language: .None })
+            }
+            .Some(.Compound) => {
+                let node = RdfTerm.Blank { label: unprefixed(map.new_label()) }
+                m.say(mut s, node, RDF_VALUE, plain(text), graph)?
+                if language is .Some(tag) { m.say(mut s, node, RDF_LANGUAGE, plain(lower(tag)), graph)? }
+                m.say(mut s, node, RDF_DIRECTION, plain(d), graph)?
+                return .Some(node)
+            }
+            .None => m.lose("rdfDirection not set", text)?,
+        }
+    }
+    if language.is_some() { return .Some(RdfTerm.Literal { value: text, datatype: RDF_LANG_STRING, language }) }
+    .Some(RdfTerm.Literal { value: text, datatype: datatype ?? natural, language: .None })
+}
+
+priv fn plain(text: view str) -> RdfTerm { RdfTerm.Literal { value: text.to_owned(), datatype: XSD_STRING, language: .None } }
+
+priv fn unprefixed(label: str) -> str { label[2..].clone() }
+
+/// Section 8.3: the first node of a linked list.
+fn Machine.list_term(mut m: Machine, mut s: Speaker, mut map: NodeMap, list: std.json.Value, graph: Option<RdfTerm>) -> RdfTerm fails { Fault } {
+    let n = count(list)
+    let nil = RdfTerm.Iri { iri: RDF_NIL }
+    if n == 0 { return nil }
+    let head = RdfTerm.Blank { label: unprefixed(map.new_label()) }
+    let node = head.clone()
+    for i in 0..n {
+        let object = m.object_of(mut s, mut map, item_at(list, i), graph)?
+        if object is .Some(term) { m.say(mut s, node, RDF_FIRST, term.clone(), graph)? }
+        let next = if i + 1 < n { RdfTerm.Blank { label: unprefixed(map.new_label()) } } else { nil.clone() }
+        m.say(mut s, node, RDF_REST, next.clone(), graph)?
+        node = next
+    }
+    head
+}
+
+/// The canonical text of a JSON literal.
+priv fn canonical_json(value: std.json.Value) -> str fails { Fault } {
+    let doc = std.json.Doc.parse(value.encode()) catch { e => fail Fault.Malformed { at: e.offset() } }
+    let bytes = plasma.jcs(doc.root()) catch { _ => fail invalid("invalid JSON literal", value.encode()) }
+    bytes.to_str() catch { _ => fail invalid("invalid JSON literal", value.encode()) }
+}
+
+/// The canonical text of a number and its datatype. JSON-LD sees a number as JavaScript does, as a double.
+fn Machine.number_text(m: Machine, text: view str, is_double: bool, dialect: Dialect) -> (str, str) fails { Fault } {
+    let x = std.num.parse_f64(text) catch { _ => fail invalid("invalid number", text) }
+    if !x.is_finite() { fail invalid("invalid number", text) }
+    let magnitude = if x < 0.0 { -x } else { x }
+    if is_double || magnitude >= 1.0e21 { return (double_text(x), XSD_DOUBLE) }
+    if x != x.trunc() {
+        if dialect is .Credo && !(plasma.js_number(x) ?? "").contains(".") {
+            // The library takes a number such as 1e-7, which JavaScript writes without a point, for an integer.
+            m.lose("inexact number", text)?
+            return ("0", XSD_INTEGER)
+        }
+        return (double_text(x), XSD_DOUBLE)
+    }
+    let out = if x == 0.0 { "0" } else { std.text.fmt_f64_fixed(x, 0) }
+    // The signature covers a rounded number, and a reader of the JSON would see other digits. JavaScript rounds
+    // before it writes, so what it wrote is fine in its dialect.
+    if is_digits(text) && text != out && text != "-0" {
+        let written = if dialect is .Credo { plasma.js_number(x) ?? "" } else { "" }
+        if text != written { m.lose("inexact number", text)? }
+    }
+    (out, XSD_INTEGER)
+}
+
+priv fn is_digits(text: view str) -> bool {
+    for i in 0..text.len() { if !std.text.is_ascii_digit(text.byte(i)) && !(i == 0 && text.byte(0) == '-') { return false } }
+    true
+}
+
+/// The canonical text of an `xsd:double` as JSON-LD wants it: 16 digits, without zeros at their end.
+priv fn double_text(x: f64) -> str {
+    if x == 0.0 { return "0.0E0" }
+    let text = std.text.fmt_f64_sci(x, 15)
+    let e = text.find("e") catch { NotFound { .. } => return text }
+    let end = e
+    while end > 0 && text.byte(end - 1) == '0' { end -= 1 }
+    if end > 0 && text.byte(end - 1) == '.' { end += 1 }
+    let out = text[0..end].clone()
+    out.push("E")
+    let i = e + 1
+    if i < text.len() && (text.byte(i) == '+' || text.byte(i) == '-') {
+        if text.byte(i) == '-' { out.push("-") }
+        i += 1
+    }
+    while i + 1 < text.len() && text.byte(i) == '0' { i += 1 }
+    out.push(text[i..])
+    out
+}

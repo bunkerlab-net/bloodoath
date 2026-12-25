@@ -1,0 +1,267 @@
+/// N-Quads (RDF 1.1 N-Quads), and their canonical form (RDFC-1.0, section 5).
+namespace helix
+
+/// The escapes of the dialect in a literal.
+priv fn push_literal(mut out: Vec<u8>, text: view str, dialect: Dialect) {
+    out.push_byte('"')
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        match b {
+            '"' => out.push_str("\\\""),
+            0x5c => out.push_str("\\\\"),
+            0x0a => out.push_str("\\n"),
+            0x0d => out.push_str("\\r"),
+            _ => {
+                if dialect is .Credo || (b >= 0x20 && b != 0x7f) { out.push_byte(b); continue }
+                match b {
+                    0x08 => out.push_str("\\b"),
+                    0x09 => out.push_str("\\t"),
+                    0x0c => out.push_str("\\f"),
+                    _ => {
+                        out.push_str("\\u")
+                        out.push_hex(b.to_u64(), 4, .Upper)
+                    }
+                }
+            }
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn push_iri(mut out: Vec<u8>, iri: view str) {
+    out.push_byte('<')
+    out.push_str(iri)
+    out.push_byte('>')
+}
+
+priv fn push_term(mut out: Vec<u8>, term: RdfTerm, dialect: Dialect) {
+    match term {
+        .Iri { iri } => push_iri(mut out, iri),
+        .Blank { label } => { out.push_str("_:"); out.push_str(label) }
+        .Literal { value, datatype, language } => {
+            push_literal(mut out, value, dialect)
+            if language is .Some(tag) { out.push_byte('@'); out.push_str(tag) }
+            else if datatype != XSD_STRING { out.push_str("^^"); push_iri(mut out, datatype) }
+        }
+    }
+}
+
+/// The line of a quad, with its line feed.
+fn Quad.line(q: Quad, dialect: Dialect) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_term(mut out, q.subject, dialect)
+    out.push_byte(' ')
+    push_iri(mut out, q.predicate)
+    out.push_byte(' ')
+    push_term(mut out, q.object, dialect)
+    if q.graph is .Some(graph) { out.push_byte(' '); push_term(mut out, graph, dialect) }
+    out.push_str(" .\n")
+    out
+}
+
+/// Compares lines in code point order, or in UTF-16 order as JavaScript does. Both agree except for characters
+/// above U+FFFF, which UTF-16 puts before U+E000.
+priv fn compare_lines(a: [u8], b: [u8], dialect: Dialect) -> Ordering {
+    if dialect is .Standard { return std.slice.cmp(a, b) }
+    let n = std.num.min(a.len, b.len)
+    for i in 0..n {
+        if a[i] == b[i] { continue }
+        let x = a[i].to_u32()
+        let y = b[i].to_u32()
+        // 0xee and 0xef start U+E000 to U+FFFF, and 0xf0 and more start what is above.
+        if x == 0xee || x == 0xef { x += 0x100 }
+        if y == 0xee || y == 0xef { y += 0x100 }
+        return x.cmp(y)
+    }
+    a.len.cmp(b.len)
+}
+
+/// Sorts the lines and joins them.
+priv fn join_lines(mut lines: Vec<Vec<u8>>, dialect: Dialect) -> str {
+    lines.sort_by({ a, b => compare_lines(a, b, dialect) })
+    let out = std.bytes.Bytes.new()
+    for line in lines { out.push_bytes(line) }
+    out.into_str_lossy()
+}
+
+/// Writes a dataset as N-Quads, one line for each quad, in order.
+pub fn write_quads(dataset: Dataset) -> str {
+    let lines: Vec<Vec<u8>> = Vec.with_capacity(dataset.quads.len())
+    for q in dataset.quads { lines.push(q.line(.Standard)) }
+    join_lines(mut lines, .Standard)
+}
+
+/// Reads N-Quads. Quads that occur twice are kept once.
+pub fn read_quads(text: str, limits: Limits) -> Dataset fails { Fault } {
+    if text.len() > limits.text { fail too_much("text") }
+    let r = Reader { bytes: text, at: 0 }
+    let out = Dataset {}
+    while r.at < r.bytes.len {
+        r.skip_blanks()
+        if r.at < r.bytes.len && !r.is_line_end() {
+            if out.quads.len() >= limits.quads { fail too_much("quads") }
+            let q = r.quad()?
+            out.quads.push(move q)
+            r.skip_blanks()
+        }
+        if r.peek() == '#' { while r.at < r.bytes.len && r.peek() != 0x0a && r.peek() != 0x0d { r.at += 1 } }
+        if r.at < r.bytes.len {
+            if r.peek() != 0x0a && r.peek() != 0x0d { fail Fault.Malformed { at: r.at } }
+            r.at += 1
+        }
+    }
+    out.distinct()
+}
+
+@derive(Copy)
+priv struct Reader { bytes: [u8], at: u64 }
+
+/// The next byte, or 0 at the end.
+priv fn Reader.peek(r: Reader) -> u8 { if r.at < r.bytes.len { r.bytes[r.at] } else { 0 } }
+
+priv fn Reader.is_line_end(r: Reader) -> bool { r.peek() == 0x0a || r.peek() == 0x0d || r.peek() == '#' }
+
+priv fn Reader.skip_blanks(mut r: Reader) { while r.peek() == ' ' || r.peek() == 0x09 { r.at += 1 } }
+
+priv fn Reader.expect(mut r: Reader, b: u8) fails { Fault } {
+    if r.at >= r.bytes.len || r.bytes[r.at] != b { fail Fault.Malformed { at: r.at } }
+    r.at += 1
+}
+
+priv fn Reader.quad(mut r: Reader) -> Quad fails { Fault } {
+    let start = r.at
+    let subject = r.term()?
+    if subject is .Literal { .. } { fail Fault.Malformed { at: start } }
+    r.skip_blanks()
+    let predicate = r.iri()?
+    r.skip_blanks()
+    let object = r.term()?
+    r.skip_blanks()
+    let graph: Option<RdfTerm> = .None
+    if r.peek() != '.' {
+        let at = r.at
+        let name = r.term()?
+        if name is .Literal { .. } { fail Fault.Malformed { at } }
+        graph = .Some(move name)
+        r.skip_blanks()
+    }
+    r.expect('.')?
+    Quad { subject: move subject, predicate, object: move object, graph: move graph }
+}
+
+priv fn Reader.term(mut r: Reader) -> RdfTerm fails { Fault } {
+    match r.peek() {
+        '<' => RdfTerm.Iri { iri: r.iri()? },
+        '_' => {
+            r.at += 1
+            r.expect(':')?
+            RdfTerm.Blank { label: r.label()? }
+        }
+        '"' => r.literal()?,
+        _ => fail Fault.Malformed { at: r.at },
+    }
+}
+
+priv fn Reader.text(r: Reader, move out: std.bytes.Bytes) -> str fails { Fault } {
+    out.to_str() catch { _ => fail Fault.Malformed { at: r.at } }
+}
+
+priv fn Reader.iri(mut r: Reader) -> str fails { Fault } {
+    let start = r.at
+    r.expect('<')?
+    let out = std.bytes.Bytes.new()
+    loop {
+        if r.at >= r.bytes.len { fail Fault.Malformed { at: r.at } }
+        let b = r.bytes[r.at]
+        if b == '>' { break }
+        if b == 0x5c { r.escape(mut out, false)?; continue }
+        out.push_bytes(r.bytes[r.at..r.at + 1])
+        r.at += 1
+    }
+    r.at += 1
+    let text = r.text(move out)?
+    if !is_in_grammar(text) { fail Fault.Malformed { at: start } }
+    text
+}
+
+/// A blank node label. A dot may stand in it, but not at its end.
+priv fn Reader.label(mut r: Reader) -> str fails { Fault } {
+    let start = r.at
+    while r.at < r.bytes.len && !is_label_end(r.bytes[r.at]) { r.at += 1 }
+    while r.at > start && r.bytes[r.at - 1] == '.' { r.at -= 1 }
+    if r.at == start || r.bytes[start] == '-' || r.bytes[start] == '.' { fail Fault.Malformed { at: start } }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(r.bytes[start..r.at])
+    r.text(move out)?
+}
+
+priv fn is_label_end(b: u8) -> bool { b < 0x80 && !std.text.is_ascii_alnum(b) && b != '_' && b != '-' && b != '.' }
+
+priv fn Reader.literal(mut r: Reader) -> RdfTerm fails { Fault } {
+    r.expect('"')?
+    let out = std.bytes.Bytes.new()
+    loop {
+        if r.at >= r.bytes.len || r.peek() == 0x0a || r.peek() == 0x0d { fail Fault.Malformed { at: r.at } }
+        let b = r.bytes[r.at]
+        if b == '"' { break }
+        if b == 0x5c { r.escape(mut out, true)?; continue }
+        out.push_bytes(r.bytes[r.at..r.at + 1])
+        r.at += 1
+    }
+    r.at += 1
+    let value = r.text(move out)?
+    if r.peek() == '@' {
+        r.at += 1
+        let start = r.at
+        while std.text.is_ascii_alnum(r.peek()) || r.peek() == '-' { r.at += 1 }
+        let tag = std.bytes.Bytes.new()
+        tag.push_bytes(r.bytes[start..r.at])
+        let language = r.text(move tag)?
+        if !is_language(language) { fail Fault.Malformed { at: start } }
+        return RdfTerm.Literal { value, datatype: RDF_LANG_STRING, language: .Some(language) }
+    }
+    if r.peek() == '^' {
+        r.at += 1
+        r.expect('^')?
+        return RdfTerm.Literal { value, datatype: r.iri()?, language: .None }
+    }
+    RdfTerm.Literal { value, datatype: XSD_STRING, language: .None }
+}
+
+/// The value of a hexadecimal digit, or 16 for another byte.
+priv fn hex_value(b: u8) -> u32 {
+    if std.text.is_ascii_digit(b) { return (b - 0x30).to_u32() }
+    let low = std.text.ascii_lower(b)
+    if low >= 0x61 && low <= 0x66 { (low - 0x57).to_u32() } else { 16 }
+}
+
+/// Reads one escape. In an IRI only the numeric ones are allowed.
+priv fn Reader.escape(mut r: Reader, mut out: std.bytes.Bytes, is_literal: bool) fails { Fault } {
+    let start = r.at
+    r.expect(0x5c)?
+    let kind = r.peek()
+    r.at += 1
+    if kind == 'u' || kind == 'U' {
+        let n: u64 = if kind == 'u' { 4 } else { 8 }
+        let code: u32 = 0
+        for _ in 0..n {
+            let digit = hex_value(r.peek())
+            if digit > 15 || code >= 0x100_0000 { fail Fault.Malformed { at: start } }
+            code = code * 16 + digit
+            r.at += 1
+        }
+        if code > 0x10_ffff || (code >= 0xd800 && code < 0xe000) { fail Fault.Malformed { at: start } }
+        let _ = out.push_scalar(code)
+        return
+    }
+    if !is_literal { fail Fault.Malformed { at: start } }
+    match kind {
+        't' => out.push_byte(0x09),
+        'b' => out.push_byte(0x08),
+        'n' => out.push_byte(0x0a),
+        'r' => out.push_byte(0x0d),
+        'f' => out.push_byte(0x0c),
+        '"' | '\'' | 0x5c => out.push_byte(kind),
+        _ => fail Fault.Malformed { at: start },
+    }
+}

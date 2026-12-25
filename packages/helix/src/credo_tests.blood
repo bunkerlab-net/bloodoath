@@ -1,0 +1,60 @@
+/// The calls that Credo makes, on Credo's own examples. `testdata/credo.jsonl` holds what
+/// `@digitalcredentials/jsonld` 9.0.0 with `rdf-canonize` 3.4.0 gives for them.
+namespace helix
+
+/// The bundled contexts, and those that Credo has for its tests only.
+layer Contexts.More(documents: std.BTreeMap<str, str>): Contexts needs { Contexts } {
+    fn load(url: str) -> str fails { Missing } {
+        if documents.get_cloned(url) is .Some(text) { return text }
+        Contexts.load(url)?
+    }
+}
+
+/// What differs from the library in one line, or nothing.
+fn compare_line(line: std.json.Value, dialect: Dialect) -> Option<str> needs { Contexts } {
+    let input = text_in(line, "input")
+    let error = text_in(line, "error")
+    let expected = text_in(line, "expect")
+    let is_canonize = text_in(line, "kind") == "canonize"
+    let out = try {
+        match text_in(line, "kind") {
+            "canonize" => canonize_text(input, Options { dialect })?,
+            "expand" => expand_text(input, Options { dialect })?,
+            "compact" => compact_text(input, text_in(line, "second"), Options { compact_to_relative: false })?,
+            _ => frame_text(input, text_in(line, "second"), Options {})?,
+        }
+    } catch {
+        e => { return if e.code() == error { .None } else { .Some("wanted '$error', got $e") } }
+    }
+    if !error.is_empty() { return .Some("wanted '$error', got $out") }
+    if is_canonize {
+        if out != expected { return .Some("got  ${out.replace("\n", "|")}\nwant ${expected.replace("\n", "|")}") }
+        let hash = std.enc.hex_str(digest_text(input, Options { dialect }) ?? [])
+        return if hash == text_in(line, "hash") { .None } else { .Some("got the hash $hash") }
+    }
+    let ours = std.json.Value.parse(out) ?? .Null
+    let theirs = std.json.Value.parse(expected) ?? .Null
+    if is_equal(ours, theirs) { .None } else { .Some("got  $out\nwant $expected") }
+}
+
+test "credo examples" {
+    provide { std.sys.Host } {
+        let documents: std.BTreeMap<str, str> = std.BTreeMap.new()
+        for line in lines_of("credo_contexts")? { documents.insert(text_in(line, "url"), text_in(line, "text")) }
+        let failed: u64 = 0
+        let lines = lines_of("credo")?
+        assert lines.len() > 50
+        provide { Contexts.Bundled, Contexts.More(documents) } {
+            for line in lines {
+                // Nothing in these documents is where the library differs from the specifications.
+                for dialect in [Dialect.Standard, Dialect.Credo] {
+                    if compare_line(line, dialect) is .Some(why) {
+                        failed += 1
+                        std.sys.Stdio.eprintln("$dialect ${text_in(line, "kind")} ${text_in(line, "name")}: $why")
+                    }
+                }
+            }
+        }
+        assert failed == 0
+    }
+}

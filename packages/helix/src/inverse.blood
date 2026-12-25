@@ -1,0 +1,135 @@
+/// The way back from IRIs to terms (JSON-LD 1.1 API, sections 4.3 and 6.2).
+namespace helix
+
+/// The inverse of an active context.
+struct Inverse {
+    /// For each IRI, a place in `choices`.
+    iris: std.BTreeMap<str, u64> = std.BTreeMap.new(),
+    /// The best term for a container and a type or language. See [[choice_key]].
+    choices: Vec<std.BTreeMap<str, str>> = [],
+    /// The terms that can be prefixes, by their IRI, best first.
+    prefixes: std.BTreeMap<str, u64> = std.BTreeMap.new(),
+    prefix_terms: Vec<Vec<str>> = [],
+    /// The lengths of these IRIs, in order.
+    prefix_sizes: Vec<u64> = [],
+}
+
+@derive(Copy)
+enum Side { Language, Type, Any }
+
+/// The name of a choice: the container, the kind of mapping, and its value.
+priv fn choice_key(container: u8, side: Side, value: view str) -> str {
+    "$container${match side { .Language => "l", .Type => "t", .Any => "a" }}$value"
+}
+
+/// Shorter terms are better, and among equally long ones the first in code point order.
+priv fn compare_terms(a: view str, b: view str) -> Ordering { if a.len() == b.len() { a.cmp(b) } else { utf16_len(a).cmp(utf16_len(b)) } }
+
+/// The length as JavaScript counts it. The specification does not say what the length of a term is.
+priv fn utf16_len(text: view str) -> u64 {
+    let n: u64 = 0
+    for c in text.chars() { n += if c > 0xffff { 2 } else { 1 } }
+    n
+}
+
+/// Makes the inverse of an active context at its first use.
+fn Machine.invert(mut m: Machine, ctx: u32) -> u64 fails { Fault } {
+    if m.inverse_places.get_cloned(ctx) is .Some(at) { return at }
+    // The terms of all layers. Those of upper layers hide the ones below.
+    let owners: std.BTreeMap<str, u32> = std.BTreeMap.new()
+    let at = ctx
+    while at != NONE {
+        for name in move m.layers[at.to_u64()].terms.keys_cloned() {
+            m.meter.spend_terms(1)?
+            if !owners.contains(name) { owners.insert(move name, at) }
+        }
+        at = m.layers[at.to_u64()].parent
+    }
+    let names = owners.keys_cloned()
+    names.sort_by({ a, b => compare_terms(a, b) })
+    let out = Inverse {}
+    let layer = m.layers[ctx.to_u64()]
+    let normal = language_key(layer.language, layer.direction)
+    for name in names {
+        let .Some(t) = m.term(ctx, name) else { continue }
+        let .Some(iri) = t.iri else { continue }
+        let iri = iri.clone()
+        let t = t.to_owned()
+        out.add_term(name, iri, t, normal)
+    }
+    let place = m.inverses.len()
+    m.inverses.push(move out)
+    m.inverse_places.insert(ctx, place)
+    place
+}
+
+/// The name for a language and a direction, either of which can be absent.
+priv fn language_key(language: Option<str>, direction: Option<str>) -> str {
+    match (language, direction) {
+        (.Some(l), .Some(d)) => lower("${l}_$d"),
+        (.Some(l), .None) => lower(l),
+        (.None, .Some(d)) => "_$d",
+        (.None, .None) => "@none",
+    }
+}
+
+fn Inverse.add_term(mut inverse: Inverse, name: view str, iri: view str, t: Term, normal: view str) {
+    let at = if inverse.iris.get_cloned(iri) is .Some(old) { old } else {
+        inverse.choices.push(std.BTreeMap.new())
+        inverse.iris.insert(iri.to_owned(), inverse.choices.len() - 1)
+        inverse.choices.len() - 1
+    }
+    if t.is_prefix && !is_keyword(iri) {
+        if inverse.prefixes.get_cloned(iri) is .Some(old) { inverse.prefix_terms[old].push(name.to_owned()) } else {
+            inverse.prefix_terms.push([name.to_owned()])
+            inverse.prefixes.insert(iri.to_owned(), inverse.prefix_terms.len() - 1)
+            let sizes = inverse.prefix_sizes.view_of()
+            let place = std.slice.partition_point(sizes, { n => n < iri.len() })
+            if place == sizes.len || sizes[place] != iri.len() { inverse.prefix_sizes.insert(place, iri.len()) ?? () }
+        }
+    }
+    let c = t.container
+    inverse.offer(at, choice_key(c, .Any, "@none"), name)
+    if t.is_reverse {
+        inverse.offer(at, choice_key(c, .Type, "@reverse"), name)
+        return
+    }
+    if t.kind is .Some(kind) {
+        if kind == "@none" {
+            inverse.offer(at, choice_key(c, .Language, "@any"), name)
+            inverse.offer(at, choice_key(c, .Type, "@any"), name)
+            inverse.offer(at, choice_key(c, .Language, "@none"), name)
+            inverse.offer(at, choice_key(c, .Type, "@none"), name)
+        } else {
+            inverse.offer(at, choice_key(c, .Type, kind), name)
+        }
+        return
+    }
+    match (t.language, t.direction) {
+        (.Unset, .Unset) => {
+            inverse.offer(at, choice_key(c, .Language, normal), name)
+            inverse.offer(at, choice_key(c, .Language, "@none"), name)
+            inverse.offer(at, choice_key(c, .Type, "@none"), name)
+        }
+        (.Is { text }, .Is { text: direction }) => inverse.offer(at, choice_key(c, .Language, "${text}_$direction"), name),
+        (.Is { text }, _) => inverse.offer(at, choice_key(c, .Language, text), name),
+        (_, .Is { text }) => inverse.offer(at, choice_key(c, .Language, "_$text"), name),
+        (.Unset, .Null) => inverse.offer(at, choice_key(c, .Language, "@none"), name),
+        (.Null, _) => inverse.offer(at, choice_key(c, .Language, "@null"), name),
+    }
+}
+
+/// Terms come best first, so the first one stays.
+fn Inverse.offer(mut inverse: Inverse, at: u64, move key: str, name: view str) {
+    if !inverse.choices[at].contains(key) { inverse.choices[at].insert(move key, name.to_owned()) }
+}
+
+/// Term selection (section 4.4).
+fn Inverse.select(inverse: Inverse, at: u64, containers: [u8], side: Side, wanted: [str]) -> Option<str> {
+    for container in containers {
+        for value in wanted {
+            if inverse.choices[at].get_view(choice_key(container, side, value)) is .Some(term) { return .Some(term.to_owned()) }
+        }
+    }
+    .None
+}

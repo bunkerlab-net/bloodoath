@@ -1,0 +1,225 @@
+/// IRIs, keywords and language tags.
+namespace helix
+
+/// The keywords of JSON-LD 1.1 and of framing.
+priv fn is_keyword(text: view str) -> bool {
+    if !text.starts_with("@") { return false }
+    match text {
+        "@base" | "@container" | "@context" | "@default" | "@direction" | "@embed" | "@explicit" | "@graph" => true,
+        "@id" | "@import" | "@included" | "@index" | "@json" | "@language" | "@list" | "@nest" | "@none" => true,
+        "@omitDefault" | "@prefix" | "@preserve" | "@propagate" | "@protected" | "@requireAll" | "@reverse" => true,
+        "@set" | "@type" | "@value" | "@version" | "@vocab" => true,
+        _ => false,
+    }
+}
+
+/// Whether a text looks like a keyword. JSON-LD reserves these for later versions.
+priv fn has_keyword_form(text: view str) -> bool {
+    if text.len() < 2 || text.byte(0) != '@' { return false }
+    for i in 1..text.len() { if !std.text.is_ascii_alpha(text.byte(i)) { return false } }
+    true
+}
+
+/// The length of the scheme before the first colon, or none if there is no valid scheme.
+priv fn scheme_len(text: view str) -> Option<u64> {
+    if text.is_empty() || !std.text.is_ascii_alpha(text.byte(0)) { return .None }
+    for i in 1..text.len() {
+        let b = text.byte(i)
+        if b == ':' { return .Some(i) }
+        if !std.text.is_ascii_alnum(b) && b != '+' && b != '-' && b != '.' { return .None }
+    }
+    .None
+}
+
+priv fn is_blank(text: view str) -> bool { text.starts_with("_:") }
+
+/// Whether a text is an IRI or the label of a blank node, as far as JSON-LD looks at it.
+priv fn is_absolute(text: view str) -> bool {
+    if !is_blank(text) && scheme_len(text).is_none() { return false }
+    for c in text.chars() { if is_space(c) { return false } }
+    true
+}
+
+/// White space as in `\s` of JavaScript.
+priv fn is_space(c: u32) -> bool {
+    match c {
+        0x20 | 0xa0 | 0x1680 | 0x2028 | 0x2029 | 0x202f | 0x205f | 0x3000 | 0xfeff => true,
+        _ => (c >= 0x09 && c <= 0x0d) || (c >= 0x2000 && c <= 0x200a),
+    }
+}
+
+/// Whether an IRI can stand in N-Quads: it has a scheme and none of the characters that the grammar forbids.
+priv fn is_in_grammar(iri: view str) -> bool {
+    if scheme_len(iri).is_none() { return false }
+    for i in 0..iri.len() {
+        match iri.byte(i) {
+            '<' | '>' | '"' | '{' | '}' | '|' | '^' | '`' | 0x5c => return false,
+            b => if b <= 0x20 { return false },
+        }
+    }
+    true
+}
+
+priv fn has_one_fragment(iri: view str) -> bool {
+    let n: u64 = 0
+    for i in 0..iri.len() { if iri.byte(i) == '#' { n += 1 } }
+    n <= 1
+}
+
+/// Whether an IRI may be in a dataset. The library accepts more, but not even for its dialect may an IRI end the
+/// `<>` around it.
+priv fn is_well_formed(iri: view str, dialect: Dialect) -> bool {
+    if dialect is .Standard { return is_in_grammar(iri) && has_one_fragment(iri) }
+    if !is_absolute(iri) { return false }
+    for i in 0..iri.len() {
+        let b = iri.byte(i)
+        if b == '<' || b == '>' || b == '"' || b == 0x5c || b < 0x20 { return false }
+    }
+    true
+}
+
+/// Whether a text has the form of a language tag, as the library checks it.
+priv fn is_language(text: view str) -> bool {
+    let run: u64 = 0
+    let is_first = true
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '-' {
+            if run == 0 { return false }
+            run = 0
+            is_first = false
+            continue
+        }
+        if !(if is_first { std.text.is_ascii_alpha(b) } else { std.text.is_ascii_alnum(b) }) { return false }
+        run += 1
+        if run > 8 { return false }
+    }
+    run > 0
+}
+
+/// Language tags are compared and written in lower case, as the library does.
+priv fn lower(text: view str) -> str {
+    let own = text.to_owned()
+    std.text.ascii_lower_str(own)
+}
+
+/// The parts of an IRI reference (RFC 3986, appendix B). A part that is absent differs from an empty one.
+priv struct Parts {
+    scheme: Option<str>,
+    authority: Option<str>,
+    path: str,
+    query: Option<str>,
+    fragment: Option<str>,
+}
+
+priv fn Parts.parse(text: view str) -> Parts {
+    let rest: view str = text[0..]
+    let fragment: Option<str> = .None
+    if (try rest.find("#")) is .Ok(i) {
+        fragment = .Some(rest[i + 1..].clone())
+        rest = rest[0..i]
+    }
+    let query: Option<str> = .None
+    if (try rest.find("?")) is .Ok(i) {
+        query = .Some(rest[i + 1..].clone())
+        rest = rest[0..i]
+    }
+    let scheme: Option<str> = .None
+    if scheme_len(rest) is .Some(n) {
+        scheme = .Some(rest[0..n].clone())
+        rest = rest[n + 1..]
+    }
+    let authority: Option<str> = .None
+    if rest.starts_with("//") {
+        let end = try { rest.find_from("/", 2)? } catch { NotFound { .. } => rest.len() }
+        authority = .Some(rest[2..end].clone())
+        rest = rest[end..]
+    }
+    Parts { scheme, authority, path: rest.to_owned(), query, fragment }
+}
+
+priv fn Parts.text(p: Parts) -> str {
+    let out = ""
+    if p.scheme is .Some(s) { out.push(s); out.push(":") }
+    if p.authority is .Some(a) { out.push("//"); out.push(a) }
+    out.push(p.path)
+    if p.query is .Some(q) { out.push("?"); out.push(q) }
+    if p.fragment is .Some(f) { out.push("#"); out.push(f) }
+    out
+}
+
+/// RFC 3986, section 5.2.4.
+priv fn without_dots(path: str) -> str {
+    if path.is_empty() { return "" }
+    let is_rooted = path.starts_with("/")
+    let segments = std.text.split_views(path, "/")
+    let out: Vec<str> = []
+    let last = segments.len() - 1
+    for i in 0..segments.len() {
+        if i == 0 && is_rooted { continue }
+        let segment: view str = segments[i]
+        if segment == "." || segment == ".." {
+            if segment == ".." { let _ = out.try_pop() }
+            if i == last { out.push("") }
+        } else {
+            out.push(segment.to_owned())
+        }
+    }
+    let joined = std.text.join(out, "/")
+    if is_rooted { "/$joined" } else { joined }
+}
+
+/// Resolves a reference against a base (RFC 3986, section 5.2), without any other normalization.
+priv fn resolve(base: view str, reference: view str) -> str {
+    let rel = Parts.parse(reference)
+    if rel.scheme.is_some() {
+        rel.path = without_dots(rel.path)
+        return rel.text()
+    }
+    let from = Parts.parse(base)
+    if rel.authority.is_some() {
+        return Parts { scheme: from.scheme, authority: rel.authority, path: without_dots(rel.path), query: rel.query, fragment: rel.fragment }.text()
+    }
+    if rel.path.is_empty() {
+        let query = if rel.query.is_some() { rel.query } else { from.query }
+        return Parts { scheme: from.scheme, authority: from.authority, path: from.path, query, fragment: rel.fragment }.text()
+    }
+    let path = if rel.path.starts_with("/") {
+        without_dots(rel.path)
+    } else if from.path.is_empty() && from.authority.is_some() {
+        without_dots("/${rel.path}")
+    } else {
+        without_dots("${from.path[0..after_last_slash(from.path)]}${rel.path}")
+    }
+    Parts { scheme: from.scheme, authority: from.authority, path, query: rel.query, fragment: rel.fragment }.text()
+}
+
+priv fn after_last_slash(path: view str) -> u64 {
+    let i = path.len()
+    while i > 0 && path.byte(i - 1) != '/' { i -= 1 }
+    i
+}
+
+/// Writes an IRI relative to a base, or as it is if they have no common start.
+priv fn relativize(base: view str, iri: view str) -> str {
+    let from = Parts.parse(base)
+    let to = Parts.parse(iri)
+    if from.scheme.is_none() || from.scheme != to.scheme || from.authority != to.authority { return iri.to_owned() }
+    // Without an authority or a rooted path there are no segments to share.
+    if from.authority.is_none() && !from.path.starts_with("/") { return iri.to_owned() }
+    let ours = without_dots(from.path).split("/")
+    let theirs = without_dots(to.path).split("/")
+    // The last segment of a path without a query and a fragment stays, because the reference can't be empty.
+    let keep: u64 = if to.query.is_some() || to.fragment.is_some() { 0 } else { 1 }
+    let same: u64 = 0
+    while same < ours.len() && theirs.len() - same > keep && ours[same] == theirs[same] { same += 1 }
+    let out = ""
+    for i in same + 1..ours.len() { let _ = i; out.push("../") }
+    for i in same..theirs.len() {
+        if i > same { out.push("/") }
+        out.push(theirs[i])
+    }
+    if to.query is .Some(q) { out.push("?"); out.push(q) }
+    if to.fragment is .Some(f) { out.push("#"); out.push(f) }
+    if out.is_empty() { "./" } else { out }
+}

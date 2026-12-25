@@ -1,0 +1,199 @@
+/// The node map (JSON-LD 1.1 API, section 7.2): one entry for each node of each graph, with all that the
+/// document says about it.
+namespace helix
+
+/// A node. The values of its properties are references, value objects and lists.
+struct Node {
+    id: str,
+    /// `@type` holds texts. `@index` is not an array.
+    members: Members,
+}
+
+struct Graph {
+    name: str,
+    places: std.BTreeMap<str, u32> = std.BTreeMap.new(),
+    nodes: Vec<Node> = [],
+}
+
+struct NodeMap {
+    /// The default graph is the first one.
+    graphs: Vec<Graph>,
+    places: std.BTreeMap<str, u32>,
+    /// The new labels of blank nodes, by their old ones.
+    labels: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    next_label: u64 = 0,
+    /// The values that are in a property already, as texts. A set would be quadratic without them.
+    seen: std.BTreeSet<str> = std.BTreeSet.new(),
+}
+
+priv const DEFAULT: str = "@default"
+
+/// Makes the node map of an expanded document.
+fn Machine.node_map(mut m: Machine, move expanded: std.json.Value) -> NodeMap fails { Fault } {
+    let map = NodeMap { graphs: [Graph { name: DEFAULT }], places: std.BTreeMap.new() }
+    map.places.insert(DEFAULT.clone(), 0u32)
+    for item in move into_items(move expanded) { if is_node(item) { let _ = m.add_node(mut map, 0, move item)? } }
+    map
+}
+
+fn NodeMap.new_label(mut map: NodeMap) -> str {
+    map.next_label += 1
+    "_:b${map.next_label - 1}"
+}
+
+/// The new label for a blank node, or the same IRI.
+fn NodeMap.relabel(mut map: NodeMap, id: view str) -> str {
+    if !is_blank(id) { return id.to_owned() }
+    if map.labels.get_cloned(id) is .Some(old) { return old }
+    let made = map.new_label()
+    map.labels.insert(id.to_owned(), made.clone())
+    made
+}
+
+fn NodeMap.graph(mut map: NodeMap, name: view str) -> u32 {
+    if map.places.get_cloned(name) is .Some(at) { return at }
+    let at = map.graphs.len().to_u32()
+    map.graphs.push(Graph { name: name.to_owned() })
+    map.places.insert(name.to_owned(), at)
+    at
+}
+
+fn Machine.node(mut m: Machine, mut map: NodeMap, graph: u32, id: view str) -> u32 fails { Fault } {
+    let g = graph.to_u64()
+    if map.graphs[g].places.get_cloned(id) is .Some(at) { return at }
+    m.meter.nodes += 1
+    if m.meter.nodes > m.meter.limits.nodes { fail too_much("nodes") }
+    let at = map.graphs[g].nodes.len().to_u32()
+    map.graphs[g].nodes.push(Node { id: id.to_owned(), members: Members.new() })
+    map.graphs[g].places.insert(id.to_owned(), at)
+    at
+}
+
+/// Adds a value to a property of a node, if it is not there. Lists are always added.
+fn NodeMap.append(mut map: NodeMap, graph: u32, node: u32, property: view str, move value: std.json.Value) {
+    let g = graph.to_u64()
+    let n = node.to_u64()
+    if !is_list(value) {
+        // The numbers have no spaces, so the parts can't run into each other.
+        if !map.seen.insert("$graph $node ${property.len()} $property${value.encode()}") { return }
+    }
+    map.graphs[g].nodes[n].members.add(property, move value, true)
+}
+
+/// Adds a node object and all that is in it, and gives its identifier.
+fn Machine.add_node(mut m: Machine, mut map: NodeMap, graph: u32, move element: std.json.Value) -> str fails { Fault } {
+    let given = Members.open(move element)
+    let id = if given.find("@id") is .Some(at) {
+        // An identifier that expanded to null names no node.
+        if given.values[at].as_str() is .Some(text) { map.relabel(text) } else { map.new_label() }
+    } else {
+        map.new_label()
+    }
+    let node = m.node(mut map, graph, id)?
+    for i in 0..given.names.len() {
+        let name = given.names[i].clone()
+        let value = std.mem.replace(mut given.values[i], .Null)
+        match name {
+            "@id" => {}
+            "@type" => {
+                for item in move as_list(move value) {
+                    if item.as_str() is .Some(text) { map.append(graph, node, "@type", text_of(map.relabel(text))) }
+                }
+            }
+            "@index" => {
+                let members = map.graphs[graph.to_u64()].nodes[node.to_u64()].members
+                if members.find("@index") is .Some(at) { if members.values[at] != value { fail invalid("conflicting indexes", id) } }
+                map.graphs[graph.to_u64()].nodes[node.to_u64()].members.set("@index", move value)
+            }
+            "@reverse" => {
+                let reverse = Members.open(move value)
+                for k in 0..reverse.names.len() {
+                    let property = map.relabel(reverse.names[k])
+                    for item in move into_items(std.mem.replace(mut reverse.values[k], .Null)) {
+                        let other = m.add_node(mut map, graph, move item)?
+                        let subject = m.node(mut map, graph, other)?
+                        map.append(graph, subject, property, single("@id", text_of(id.clone())))
+                    }
+                }
+            }
+            "@graph" => {
+                let inner = map.graph(id)
+                for item in move into_items(move value) { if is_node(item) { let _ = m.add_node(mut map, inner, move item)? } }
+            }
+            "@included" => for item in move into_items(move value) { let _ = m.add_node(mut map, graph, move item)? },
+            _ => {
+                if is_keyword(name) { continue }
+                let property = map.relabel(name)
+                // A property without values stays, because compaction shows it.
+                map.graphs[graph.to_u64()].nodes[node.to_u64()].members.add(property, list_of([]), true)
+                for item in move into_items(move value) {
+                    let placed = m.place(mut map, graph, move item)?
+                    if !placed.is_null() { map.append(graph, node, property, move placed) }
+                }
+            }
+        }
+    }
+    id
+}
+
+/// What stands for an expanded item in the property of a node: a value object as it is, and a reference for a
+/// node object, which gets its own entry.
+fn Machine.place(mut m: Machine, mut map: NodeMap, graph: u32, move item: std.json.Value) -> std.json.Value fails { Fault } {
+    if is_value(item) { return item }
+    if is_list(item) {
+        let given = Members.open(move item)
+        let out: Vec<std.json.Value> = []
+        for inner in move into_items(given.remove("@list") ?? .Null) {
+            let placed = m.place(mut map, graph, move inner)?
+            if !placed.is_null() { out.push(move placed) }
+        }
+        return single("@list", list_of(move out))
+    }
+    if !item.is_object() { return .Null }
+    // A reference to a text that looks like a keyword.
+    if look(item, "@id") is .Some(id) { if id.is_null() { return .Null } }
+    let id = m.add_node(mut map, graph, move item)?
+    single("@id", text_of(move id))
+}
+
+/// The places of the nodes of a graph, in the order of their identifiers.
+fn Graph.order(g: Graph) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(g.nodes.len())
+    for id in g.places.keys_cloned() { if g.places.get_cloned(id) is .Some(at) { out.push(at) } }
+    out
+}
+
+/// The places of the graphs, in the order of their names.
+fn NodeMap.order(map: NodeMap) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(map.graphs.len())
+    for name in map.places.keys_cloned() { if map.places.get_cloned(name) is .Some(at) { out.push(at) } }
+    out
+}
+
+/// The indexes of the members, in the order of their names.
+fn Members.order(m: Members) -> Vec<u64> {
+    let out: Vec<u64> = Vec.from_fn(m.names.len()) { i => i }
+    out.sort_by({ a, b => m.names[a].cmp(m.names[b]) })
+    out
+}
+
+/// Joins what all graphs say about each node into one graph, for framing.
+fn Machine.merge(mut m: Machine, map: NodeMap) -> Graph fails { Fault } {
+    let out = NodeMap { graphs: [Graph { name: "@merged" }], places: std.BTreeMap.new() }
+    for at in map.order() {
+        let from = map.graphs[at.to_u64()]
+        for k in from.order() {
+            let given = from.nodes[k.to_u64()]
+            let node = m.node(mut out, 0, given.id)?
+            for i in 0..given.members.names.len() {
+                let name = given.members.names[i]
+                let value = given.members.values[i]
+                if name == "@index" { out.graphs[0].nodes[node.to_u64()].members.set("@index", value.clone()); continue }
+                out.graphs[0].nodes[node.to_u64()].members.add(name, list_of([]), true)
+                for j in 0..count(value) { out.append(0, node, name, item_at(value, j).to_owned()) }
+            }
+        }
+    }
+    let graph = out.graphs.try_pop() ?? Graph { name: "@merged" }
+    graph
+}

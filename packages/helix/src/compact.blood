@@ -1,0 +1,481 @@
+/// Compaction (JSON-LD 1.1 API, section 6). The input is expanded and tidy.
+namespace helix
+
+/// An object that is being made, with the maps and nested objects in it that are still growing.
+struct Sheet {
+    members: Members = Members {},
+    /// The objects in it, and which of them belongs to which member.
+    inner: Vec<Sheet> = [],
+    places: std.BTreeMap<u64, u64> = std.BTreeMap.new(),
+}
+
+/// The place in `inner` of the object that is the value of a member. It makes both if they are not there.
+fn Sheet.open_inner(mut s: Sheet, name: view str) -> u64 {
+    if s.members.find(name) is .Some(at) { if s.places.get_cloned(at) is .Some(k) { return k } }
+    s.members.set(name, .Null)
+    let at = s.members.find(name) ?? 0
+    s.inner.push(Sheet {})
+    s.places.insert(at, s.inner.len() - 1)
+    s.inner.len() - 1
+}
+
+fn Sheet.close(move s: Sheet) -> std.json.Value {
+    let Sheet { members, inner, places } = move s
+    for at in 0..members.names.len() {
+        if places.get_cloned(at) is .Some(k) { members.values[at] = std.mem.replace(mut inner[k], Sheet {}).close() }
+    }
+    members.close()
+}
+
+/// The keyword or its alias.
+fn Machine.alias(mut m: Machine, ctx: u32, keyword: view str) -> str fails { Fault } { m.compact_iri(ctx, keyword, .Null, .Property)? }
+
+/// IRI compaction (section 6.2). `value` is what the IRI is the property of, or null.
+fn Machine.compact_iri(mut m: Machine, ctx: u32, iri: view str, value: std.json.Value, role: Role) -> str fails { Fault } {
+    let out = m.shorten(ctx, iri, value, role)?
+    m.meter.spend_text(out.len())?
+    out
+}
+
+fn Machine.shorten(mut m: Machine, ctx: u32, iri: view str, value: std.json.Value, role: Role) -> str fails { Fault } {
+    let inverse = m.invert(ctx)?
+    if !(role is .Id) {
+        if m.inverses[inverse].iris.get_cloned(iri) is .Some(at) {
+            if m.choose(ctx, inverse, at, value, role)? is .Some(term) { return term.clone() }
+        }
+        if m.layers[ctx.to_u64()].vocab is .Some(start) {
+            if iri.len() > start.len() && iri.starts_with(start) {
+                let suffix: view str = iri[start.len()..]
+                if m.term(ctx, suffix) is .None { return suffix.to_owned() }
+            }
+        }
+    }
+    let best: Option<str> = .None
+    for size in m.inverses[inverse].prefix_sizes {
+        if size >= iri.len() { break }
+        if !iri.is_char_boundary(size) { continue }
+        let .Some(k) = m.inverses[inverse].prefixes.get_cloned(iri[0..size]) else { continue }
+        for term in m.inverses[inverse].prefix_terms[k] {
+            let candidate = "$term:${iri[size..]}"
+            let is_usable = if m.term(ctx, candidate) is .Some(t) { value.is_null() && t.iri is .Some(own) && own == iri } else { true }
+            if !is_usable { continue }
+            let is_better = if best is .Some(old) { compare_terms(candidate, old) is .Less } else { true }
+            if is_better { best = .Some(candidate) }
+            // The other terms for the same prefix are longer or later.
+            break
+        }
+    }
+    if best is .Some(found) { return found.clone() }
+    if scheme_len(iri) is .Some(n) {
+        if !iri[n + 1..].starts_with("//") {
+            if m.term(ctx, iri[0..n]) is .Some(t) { if t.is_prefix { fail invalid("IRI confused with prefix", iri) } }
+        }
+    }
+    if role is .Id {
+        if m.layers[ctx.to_u64()].base is .Some(base) {
+            let out = relativize(base, iri)
+            return if has_keyword_form(out) { "./$out" } else { out }
+        }
+    }
+    iri.to_owned()
+}
+
+/// Finds the term that fits an IRI and its value best.
+fn Machine.choose(mut m: Machine, ctx: u32, inverse: u64, at: u64, given: std.json.Value, role: Role) -> Option<str> fails { Fault } {
+    let value: view std.json.Value = if look(given, "@preserve") is .Some(kept) { if count(kept) > 0 && kept.is_array() { item_at(kept, 0) } else { kept } } else { given }
+    let has_index = has(value, "@index")
+    let containers: Vec<u8> = []
+    let side = Side.Language
+    let want = "@null"
+    let is_empty_list = false
+    if has_index && !is_graph(value) { containers.push(INDEX); containers.push(INDEX | SET) }
+    if role is .Reverse {
+        side = .Type
+        want = "@reverse"
+        containers.push(SET)
+    } else if look(value, "@list") is .Some(list) {
+        if !has_index { containers.push(LIST) }
+        is_empty_list = count(list) == 0
+        let layer = m.layers[ctx.to_u64()]
+        let (language, kind) = if is_empty_list { (language_key(layer.language, layer.direction), "@none") } else { common_of(list) }
+        if kind != "@none" { side = .Type; want = kind } else { want = language }
+    } else if is_graph(value) {
+        let has_id = has(value, "@id")
+        if has_index { containers.push(GRAPH | INDEX); containers.push(GRAPH | INDEX | SET) }
+        if has_id { containers.push(GRAPH | ID); containers.push(GRAPH | ID | SET) }
+        containers.push(GRAPH)
+        containers.push(GRAPH | SET)
+        containers.push(SET)
+        if !has_index { containers.push(GRAPH | INDEX); containers.push(GRAPH | INDEX | SET) }
+        if !has_id { containers.push(GRAPH | ID); containers.push(GRAPH | ID | SET) }
+        containers.push(INDEX)
+        containers.push(INDEX | SET)
+        side = .Type
+        want = "@id"
+    } else {
+        if is_value(value) {
+            let language = look_text(value, "@language")
+            let direction = look_text(value, "@direction")
+            if (language.is_some() || direction.is_some()) && !has_index {
+                want = language_key(language, direction)
+                containers.push(LANGUAGE)
+                containers.push(LANGUAGE | SET)
+            } else if look_text(value, "@type") is .Some(kind) {
+                side = .Type
+                want = kind
+            }
+        } else {
+            side = .Type
+            want = "@id"
+            containers.push(ID)
+            containers.push(ID | SET)
+            containers.push(TYPE)
+            containers.push(TYPE | SET)
+        }
+        containers.push(SET)
+    }
+    containers.push(0u8)
+    if !has_index { containers.push(INDEX); containers.push(INDEX | SET) }
+    if value.is_object() && value.len() == 1 && has(value, "@value") { containers.push(LANGUAGE); containers.push(LANGUAGE | SET) }
+
+    let wanted: Vec<str> = []
+    if want == "@reverse" { wanted.push("@reverse") }
+    let id: Option<str> = if want == "@id" || want == "@reverse" { look_text(value, "@id") } else { .None }
+    if id is .Some(iri) {
+        // A value that is a term fits `@vocab` better than `@id`.
+        let short = m.compact_iri(ctx, iri, .Null, .Property)?
+        let is_term = if m.term(ctx, short) is .Some(t) { t.iri == .Some(iri.clone()) } else { false }
+        wanted.push(if is_term { "@vocab" } else { "@id" })
+        wanted.push(if is_term { "@id" } else { "@vocab" })
+    } else if want != "@reverse" {
+        wanted.push(want.clone())
+    }
+    wanted.push("@none")
+    wanted.push("@any")
+    // The direction alone, after the language with it.
+    if side is .Language { if (try want.find("_")) is .Ok(k) { wanted.push(want[k..].clone()) } }
+    if is_empty_list { side = .Any }
+    m.inverses[inverse].select(at, containers, side, wanted)
+}
+
+/// The language and the type that all items of a list have, or `@none`.
+priv fn common_of(list: std.json.Value) -> (str, str) {
+    let language: Option<str> = .None
+    let kind: Option<str> = .None
+    for i in 0..count(list) {
+        let item = item_at(list, i)
+        let own_language = "@none"
+        let own_kind = "@none"
+        if is_value(item) {
+            let tag = look_text(item, "@language")
+            let direction = look_text(item, "@direction")
+            if tag.is_some() || direction.is_some() { own_language = language_key(tag, direction) }
+            else if look_text(item, "@type") is .Some(t) { own_kind = t }
+            else { own_language = "@null" }
+        } else {
+            own_kind = "@id"
+        }
+        if language is .Some(old) { if old != own_language && is_value(item) { language = .Some("@none") } } else { language = .Some(own_language) }
+        if kind is .Some(old) { if old != own_kind { kind = .Some("@none") } } else { kind = .Some(own_kind) }
+    }
+    (language ?? "@none", kind ?? "@none")
+}
+
+/// Compacts an element. An empty `property` stands for none.
+fn Machine.compact(mut m: Machine, ctx: u32, property: view str, element: std.json.Value) -> std.json.Value needs { Contexts } fails { Fault } {
+    if element.is_object() { return m.compact_object(ctx, property, element)? }
+    if !element.is_array() { return m.duplicate(element)? }
+    let out: Vec<std.json.Value> = []
+    for i in 0..count(element) {
+        let item = m.compact(ctx, property, item_at(element, i))?
+        if !item.is_null() { out.push(move item) }
+    }
+    let stays = !m.compact_arrays || property == "@graph" || property == "@set" || m.container(ctx, property) & (LIST | SET) != 0
+    if out.len() == 1 && !stays { return out.pop() ?? .Null }
+    list_of(move out)
+}
+
+/// A copy that counts against the limits.
+fn Machine.duplicate(mut m: Machine, value: std.json.Value) -> std.json.Value fails { Fault } {
+    m.weigh(value)?
+    value.clone()
+}
+
+fn Machine.weigh(mut m: Machine, value: std.json.Value) fails { Fault } {
+    if value is .Str { value: text } { m.meter.spend_text(text.len())? }
+    for i in 0..count(value) { m.weigh(item_at(value, i))? }
+}
+
+fn Machine.compact_object(mut m: Machine, ctx: u32, property: view str, element: std.json.Value) -> std.json.Value needs { Contexts } fails { Fault } {
+    let active = ctx
+    let previous = m.layers[ctx.to_u64()].previous
+    if previous != NONE && !is_value(element) && !is_reference(element) { active = previous }
+    let scope = m.scope(ctx, property)
+    if scope != NONE { active = m.apply_scope(active, scope, How { can_override: true })? }
+
+    if is_value(element) { return m.compact_value(active, property, element)? }
+    if m.reference_text(active, property, element)? is .Some(text) { return text_of(text.clone()) }
+    if look(element, "@list") is .Some(list) { if m.container(active, property) & LIST != 0 { return m.compact(active, property, list)? } }
+
+    // Expansion reads types in this context, so they are written in it. The specification takes the one from
+    // before the context of the property, which a reader would not get back.
+    let type_ctx = active
+    if look(element, "@type") is .Some(types) {
+        let names: Vec<str> = []
+        for text in texts_of(types) { names.push(m.compact_iri(type_ctx, text, .Null, .Property)?) }
+        names.sort()
+        for name in names {
+            let inner = m.scope(type_ctx, name)
+            if inner != NONE { active = m.apply_scope(active, inner, How { propagate: false })? }
+        }
+    }
+
+    let sheet = Sheet {}
+    for i in 0..count(element) {
+        let name = name_at(element, i)
+        let value = item_at(element, i)
+        match name {
+            "@id" => {
+                let alias = m.alias(active, "@id")?
+                let out: std.json.Value = if value is .Str { value: text } { text_of(m.compact_iri(active, text, .Null, .Id)?) } else { value.to_owned() }
+                sheet.members.set(alias, move out)
+            }
+            "@type" => {
+                let alias = m.alias(active, "@type")?
+                let out: Vec<std.json.Value> = []
+                for text in texts_of(value) { out.push(text_of(m.compact_iri(type_ctx, text, .Null, .Property)?)) }
+                let is_set = m.container(active, alias) & SET != 0 || !m.compact_arrays || out.is_empty()
+                sheet.members.add(alias, list_of(move out), is_set)
+            }
+            "@reverse" => {
+                let rest = Members.new()
+                let reversed = Members.open(m.compact(active, "@reverse", value)?)
+                for k in 0..reversed.names.len() {
+                    let term = reversed.names[k].clone()
+                    let item = std.mem.replace(mut reversed.values[k], .Null)
+                    let facts = m.facts(active, term)
+                    if facts.is_reverse { sheet.members.add(term, move item, facts.container & SET != 0 || !m.compact_arrays) }
+                    else { rest.set(term, move item) }
+                }
+                if rest.names.len() > 0 {
+                    let alias = m.alias(active, "@reverse")?
+                    sheet.members.set(alias, rest.close())
+                }
+            }
+            "@preserve" => {
+                let out = m.compact(active, property, value)?
+                if !(out.is_array() && count(out) == 0) { sheet.members.set("@preserve", move out) }
+            }
+            "@index" if m.container(active, property) & INDEX != 0 => {}
+            "@graph" | "@list" | "@included" => m.compact_property(active, property, name, value, mut sheet)?,
+            _ => {
+                if is_keyword(name) {
+                    let alias = m.alias(active, name)?
+                    let out = m.duplicate(value)?
+                    sheet.members.set(alias, move out)
+                } else {
+                    m.compact_property(active, property, name, value, mut sheet)?
+                }
+            }
+        }
+    }
+    sheet.close()
+}
+
+/// Where the values of a term with `@nest` go: into that object, or into the node itself.
+fn Machine.nest_of(m: Machine, ctx: u32, term: view str, mut sheet: Sheet) -> Option<u64> fails { Fault } {
+    let .Some(t) = m.term(ctx, term) else { return .None }
+    let .Some(nest) = t.nest else { return .None }
+    if m.iri(ctx, nest, .Property) != .Some("@nest") { fail invalid("invalid @nest value", nest) }
+    .Some(sheet.open_inner(nest))
+}
+
+/// Steps 12.7 and 12.8: all values of one property.
+fn Machine.compact_property(mut m: Machine, ctx: u32, property: view str, name: view str, values: std.json.Value, mut sheet: Sheet) needs { Contexts } fails { Fault } {
+    let role: Role = if property == "@reverse" { .Reverse } else { .Property }
+    if values.is_array() && count(values) == 0 {
+        let term = m.compact_iri(ctx, name, values, role)?
+        if m.nest_of(ctx, term, mut sheet)? is .Some(k) { sheet.inner[k].members.add(term, list_of([]), true) }
+        else { sheet.members.add(term, list_of([]), true) }
+        return
+    }
+    let n = if values.is_array() { count(values) } else { 1 }
+    for i in 0..n {
+        let item: view std.json.Value = if values.is_array() { item_at(values, i) } else { values }
+        let term = m.compact_iri(ctx, name, item, role)?
+        if m.nest_of(ctx, term, mut sheet)? is .Some(k) { m.compact_item(ctx, term, name, item, mut sheet.inner[k])? }
+        else { m.compact_item(ctx, term, name, item, mut sheet)? }
+    }
+}
+
+fn Machine.compact_item(mut m: Machine, ctx: u32, term: view str, name: view str, item: std.json.Value, mut sheet: Sheet) needs { Contexts } fails { Fault } {
+    let facts = m.facts(ctx, term)
+    let c = facts.container
+    let is_set = c & SET != 0 || name == "@graph" || name == "@list" || !m.compact_arrays
+    if look(item, "@list") is .Some(list) {
+        let inner = list_of(as_list(m.compact(ctx, term, list)?))
+        if c & LIST != 0 { sheet.members.set(term, move inner); return }
+        let out = Members.new()
+        let alias = m.alias(ctx, "@list")?
+        out.set(alias, move inner)
+        m.keep_index(ctx, item, mut out)?
+        sheet.members.add(term, out.close(), is_set)
+        return
+    }
+    if is_graph(item) {
+        let .Some(graph) = look(item, "@graph") else { return }
+        let inner = m.compact(ctx, term, graph)?
+        let id = look_text(item, "@id")
+        if c & GRAPH != 0 && c & ID != 0 {
+            let key = if id is .Some(iri) { m.compact_iri(ctx, iri, .Null, .Id)? } else { m.alias(ctx, "@none")? }
+            let at = sheet.open_inner(term)
+            sheet.inner[at].members.add(key, move inner, is_set)
+        } else if c & GRAPH != 0 && c & INDEX != 0 && id.is_none() {
+            let key = if look_text(item, "@index") is .Some(index) { index } else { m.alias(ctx, "@none")? }
+            let at = sheet.open_inner(term)
+            sheet.inner[at].members.add(key, move inner, is_set)
+        } else if c & GRAPH != 0 && id.is_none() {
+            // Several nodes would be read as several graphs.
+            if inner.is_array() && count(inner) > 1 {
+                let alias = m.alias(ctx, "@included")?
+                inner = single(alias, move inner)
+            }
+            sheet.members.add(term, move inner, is_set)
+        } else {
+            if inner.is_array() && count(inner) == 1 && m.compact_arrays {
+                let items = into_items(move inner)
+                inner = items.pop() ?? .Null
+            }
+            let out = Members.new()
+            let alias = m.alias(ctx, "@graph")?
+            out.set(alias, move inner)
+            if id is .Some(iri) {
+                let id_alias = m.alias(ctx, "@id")?
+                out.set(id_alias, text_of(m.compact_iri(ctx, iri, .Null, .Id)?))
+            }
+            m.keep_index(ctx, item, mut out)?
+            sheet.members.add(term, out.close(), is_set)
+        }
+        return
+    }
+    let out = m.compact(ctx, term, item)?
+    if c & (LANGUAGE | INDEX | ID | TYPE) == 0 || c & GRAPH != 0 {
+        let is_empty = out.is_array() && count(out) == 0
+        sheet.members.add(term, move out, is_set || is_empty)
+        return
+    }
+    let key: Option<str> = .None
+    if c & LANGUAGE != 0 {
+        if look(item, "@value") is .Some(value) { out = m.duplicate(value)? }
+        key = look_text(item, "@language")
+    } else if c & INDEX != 0 && (facts.index.is_none() || facts.index == .Some("@index")) {
+        key = look_text(item, "@index")
+    } else if c & INDEX != 0 {
+        let index = facts.index ?? "@index"
+        let iri = m.iri(ctx, index, .Property) ?? index
+        let own = m.compact_iri(ctx, iri, .Null, .Property)?
+        // The term can be shorter for this value than for the property alone.
+        key = take_first(mut out, index)
+        if key.is_none() { key = take_first(mut out, own) }
+    } else if c & ID != 0 {
+        let own = m.alias(ctx, "@id")?
+        key = take_first(mut out, own)
+    } else {
+        let own = m.alias(ctx, "@type")?
+        key = take_first(mut out, own)
+        // A node that is now only a reference can be shorter.
+        if out.is_object() && out.len() == 1 && look_text(item, "@id") is .Some(id) {
+            if m.iri(ctx, name_at(out, 0), .Property) == .Some("@id") { out = m.compact(ctx, term, single("@id", text_of(id.clone())))? }
+        }
+    }
+    let place = if key is .Some(text) { text.clone() } else { m.alias(ctx, "@none")? }
+    let at = sheet.open_inner(term)
+    sheet.inner[at].members.add(place, move out, is_set)
+}
+
+/// Takes the first text out of a member of a compacted object. Another value stays.
+priv fn take_first(mut value: std.json.Value, name: view str) -> Option<str> {
+    if !value.is_object() { return .None }
+    let members = Members.open(std.mem.replace(mut value, .Null))
+    let found: Option<str> = .None
+    if members.find(name) is .Some(at) {
+        let items = as_list(std.mem.replace(mut members.values[at], .Null))
+        if items.len() > 0 {
+            found = items[0].as_str()
+            if found.is_some() { let _ = items.try_remove(0) }
+        }
+        if items.is_empty() { let _ = members.remove(name) }
+        else if items.len() == 1 { members.values[at] = items.pop() ?? .Null }
+        else { members.values[at] = list_of(move items) }
+    }
+    value = members.close()
+    found
+}
+
+/// Adds the `@index` of an expanded item to its compacted form.
+fn Machine.keep_index(mut m: Machine, ctx: u32, item: std.json.Value, mut out: Members) fails { Fault } {
+    let .Some(index) = look_text(item, "@index") else { return }
+    let alias = m.alias(ctx, "@index")?
+    out.set(alias, text_of(index))
+}
+
+/// The short form of a reference, if its term says that its values are references.
+fn Machine.reference_text(mut m: Machine, ctx: u32, property: view str, element: std.json.Value) -> Option<str> fails { Fault } {
+    let .Some(id) = look_text(element, "@id") else { return .None }
+    let has_index = has(element, "@index")
+    if element.len() != (if has_index { 2 } else { 1 }) { return .None }
+    if has_index && m.container(ctx, property) & INDEX == 0 { return .None }
+    let kind: Option<str> = if m.term(ctx, property) is .Some(t) { t.kind.clone() } else { .None }
+    if kind != .Some("@id") && kind != .Some("@vocab") { return .None }
+    .Some(m.compact_iri(ctx, id, .Null, if kind == .Some("@vocab") { .Type } else { .Id })?)
+}
+
+/// Value compaction (section 6.3) of a value object.
+fn Machine.compact_value(mut m: Machine, ctx: u32, property: view str, element: std.json.Value) -> std.json.Value fails { Fault } {
+    let .Some(value) = look(element, "@value") else { return .Null }
+    let kind: Option<str> = if m.term(ctx, property) is .Some(t) { t.kind.clone() } else { .None }
+    let own = look_text(element, "@type")
+    // An index that the map around it does not say must stay.
+    if !has(element, "@index") || m.container(ctx, property) & INDEX != 0 {
+        let is_plain = if own.is_some() { own == kind }
+            else if kind == .Some("@none") { false }
+            else if !value.is_str() { true }
+            else { look_text(element, "@language") == m.language(ctx, property) && look_text(element, "@direction") == m.direction(ctx, property) }
+        if is_plain { return m.duplicate(value)? }
+    }
+    let out = Members.new()
+    for i in 0..count(element) {
+        let name = name_at(element, i)
+        if name == "@index" && m.container(ctx, property) & INDEX != 0 { continue }
+        let alias = m.alias(ctx, name)?
+        let item = if name == "@type" && own is .Some(iri) { text_of(m.compact_iri(ctx, iri, .Null, .Property)?) } else { m.duplicate(item_at(element, i))? }
+        out.set(alias, move item)
+    }
+    out.close()
+}
+
+/// Compacts expanded input with a context that the caller gives, and puts that context into the result.
+fn Machine.compact_with(mut m: Machine, expanded: std.json.Value, given: std.json.Value, options: Options, omit_graph: bool) -> std.json.Value needs { Contexts } fails { Fault } {
+    // Compaction starts in a context of its own, because its base can differ.
+    m.start_base = if options.compact_to_relative { options.base.clone() } else { .None }
+    m.layers.push(m.initial())
+    let start = (m.layers.len() - 1).to_u32()
+    let context = unwrap_context(given)
+    let ctx = m.process(start, tidy(context.clone(), mut m.meter, 0)?, m.base.clone(), How {})?
+    let body = m.compact(ctx, "", expanded)?
+    if body.is_array() || !omit_graph {
+        let items = into_items(move body)
+        if items.is_empty() && omit_graph { body = empty_object() } else {
+            let alias = m.alias(ctx, "@graph")?
+            body = single(alias, list_of(move items))
+        }
+    }
+    let kept: Vec<std.json.Value> = []
+    for entry in move into_items(move context) { if !is_empty_object(entry) { kept.push(move entry) } }
+    if kept.is_empty() { return body }
+    let out = Members.new()
+    out.set("@context", if kept.len() == 1 { kept.pop() ?? .Null } else { list_of(move kept) })
+    let rest = Members.open(move body)
+    for i in 0..rest.names.len() { out.set(rest.names[i], std.mem.replace(mut rest.values[i], .Null)) }
+    out.close()
+}

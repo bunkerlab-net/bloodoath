@@ -1,0 +1,372 @@
+/// The rules that the suites do not look at: safe mode, limits, damaged input, dialects and the bundled contexts.
+namespace helix
+
+/// The calls of the tests use no remote context, or a bundled one.
+priv fn canon(document: str, options: Options) -> str fails { Fault } {
+    provide { Contexts.Bundled } { canonize_text(document, options)? }
+}
+
+/// The error of a call, or an empty text.
+priv fn error_of(document: str, options: Options) -> str {
+    try { let _ = canon(document, options)?; "" } catch { e => e.code() }
+}
+
+/// The limit that a call reaches, or another text.
+priv fn limit_of(document: str, options: Options) -> str {
+    try { let _ = canon(document, options)?; "none" } catch { Fault.TooMuch { limit } => limit, e => "$e" }
+}
+
+test "resolves references as RFC 3986 section 5.4 says" {
+    let base = "http://a/b/c/d;p?q"
+    let cases: [(str, str); 41] = [
+        ("g:h", "g:h"), ("g", "http://a/b/c/g"), ("./g", "http://a/b/c/g"), ("g/", "http://a/b/c/g/"), ("/g", "http://a/g"),
+        ("//g", "http://g"), ("?y", "http://a/b/c/d;p?y"), ("g?y", "http://a/b/c/g?y"), ("#s", "http://a/b/c/d;p?q#s"),
+        ("g#s", "http://a/b/c/g#s"), ("g?y#s", "http://a/b/c/g?y#s"), (";x", "http://a/b/c/;x"), ("g;x", "http://a/b/c/g;x"),
+        ("g;x?y#s", "http://a/b/c/g;x?y#s"), ("", "http://a/b/c/d;p?q"), (".", "http://a/b/c/"), ("./", "http://a/b/c/"),
+        ("..", "http://a/b/"), ("../", "http://a/b/"), ("../g", "http://a/b/g"), ("../..", "http://a/"), ("../../", "http://a/"),
+        ("../../g", "http://a/g"), ("../../../g", "http://a/g"), ("../../../../g", "http://a/g"), ("/./g", "http://a/g"),
+        ("/../g", "http://a/g"), ("g.", "http://a/b/c/g."), (".g", "http://a/b/c/.g"), ("g..", "http://a/b/c/g.."),
+        ("..g", "http://a/b/c/..g"), ("./../g", "http://a/b/g"), ("./g/.", "http://a/b/c/g/"), ("g/./h", "http://a/b/c/g/h"),
+        ("g/../h", "http://a/b/c/h"), ("g;x=1/./y", "http://a/b/c/g;x=1/y"), ("g;x=1/../y", "http://a/b/c/y"),
+        ("g?y/./x", "http://a/b/c/g?y/./x"), ("g?y/../x", "http://a/b/c/g?y/../x"), ("g#s/./x", "http://a/b/c/g#s/./x"),
+        ("g#s/../x", "http://a/b/c/g#s/../x"),
+    ]
+    for case in cases {
+        let (reference, want) = case
+        assert resolve(base, reference) == want
+    }
+}
+
+test "bundled contexts are Credo's" {
+    // Of `JSON.stringify` of each context in Credo 0.7.5.
+    let sums: [(str, str); 19] = [
+        ("911ee5b98b166cc7acd5910a934885a1e466e81a167fc66941722ee3a69703e3", "https://w3id.org/security/v1"),
+        ("272c56f1a8ed52b63a4f76ffbeaa105b23e3862703df36dfb33292ad6cdb81a8", "https://w3id.org/security/v2"),
+        ("1b7dd38de8a681b395353c7bfce1f57ae6eb8eb4e0c8ae887ef56e97ba4c0668", "https://w3id.org/security/suites/x25519-2019/v1"),
+        ("c3d1eea8c0bbf29676e3141d2f29cca3717259800f0e75caee7dbab3e782f25b", "https://w3id.org/security/suites/ed25519-2018/v1"),
+        ("9ccf2b2a579a86c1fd167f4d1dfbdebc72dae44c7b4d592715cd621e1b5c6ba8", "https://w3id.org/security/suites/ed25519-2020/v1"),
+        ("7c3019390a39363294507a9033310191d0de36b62eb2b012750cc732bc73ee34", "https://w3id.org/security/suites/secp256k1-2019/v1"),
+        ("1947f813cc1507616b3b8df9db44c0c1735ec0aec215f88def08f2fc0ac0113b", "https://w3id.org/security/multikey/v1"),
+        ("b782caba84eb0c7410a2c95641b5e36ea35539f7d9e3340297dec474f9a55693", "https://w3id.org/security/jwk/v1"),
+        ("778eb3a2ffad5df9773231da61b42c098e9849844873a6b5bf9be95c70d73df7", "https://www.w3.org/2018/credentials/v1"),
+        ("bf6fd611e6773d58f649459a45dbbb81f94e8cfd058a756644cd5a4a882c4050", "https://www.w3.org/ns/credentials/v2"),
+        ("d2c2be6f2b930c4e1c2889ad1b56c74f72f020d10f7ce72a382fd1f4194cce9c", "https://www.w3.org/ns/cid/v1"),
+        ("e85fe9b5b52e975b4c25804a375eda1c7b44aab32abde4814d3f13e5d1a149a6", "https://w3id.org/did/v1"),
+        ("7973dfedb8a0f68aea7a8b55b8cd853c7d66f130bcac48ea030f0641151f5b84", "https://www.w3.org/ns/odrl.jsonld"),
+        ("a9837e4811ad5fe462e5b2c828e3b0f19c3c5fa7fe2175a8ffb3a8145ca0c23a", "http://schema.org/"),
+        ("cf2021197dc4a49a929b6db0e4d67701bd4dffba80e1d92798fde06ca8d0df51", "https://identity.foundation/presentation-exchange/submission/v1"),
+        ("ce6ab7f5729910f4fd7f35ec2cdb91f15446d1d2f886b6ccc1c1380b47fa8383", "https://purl.imsglobal.org/spec/ob/v3p0/context.json"),
+        ("0c61a34e8b0487bc2ec1cd8819501d1bbdadee2d1e99608b7fa7f6977912cd4e", "https://w3c-ccg.github.io/vc-status-rl-2020/contexts/vc-revocation-list-2020/v1.jsonld"),
+        ("be223c58c54657e930970f0d11f03caf7287bddc7be7e6f010855190c6b39c21", "https://w3id.org/security/data-integrity/v2"),
+        ("48d7c1e81307b2c5ac5c603f0c5a9744583b87016437d4e5b8b02badfc8bc288", "https://identity.foundation/linked-vp/contexts/v1"),
+    ]
+    for sum in sums {
+        let (hash, url) = sum
+        assert bundled(url) is .Some(text) && std.enc.hex_str(std.crypto.sha256(text)) == hash
+    }
+    // Credo pins three of them by the hash of the published file (`contextHashes.ts`), which is indented.
+    let pinned: [(str, str, str); 3] = [
+        ("https://w3id.org/security/data-integrity/v2", "67f21e6e33a6c14e5ccfd2fc7865f7474fb71a04af7e94136cb399dfac8ae8f4", ""),
+        ("https://w3id.org/security/multikey/v1", "ba2c182de2d92f7e47184bcca8fcf0beaee6d3986c527bf664c195bbc7c58597", "\n"),
+        ("https://w3id.org/security/jwk/v1", "0f14b62f6071aafe00df265770ea0c7508e118247d79b7d861a406d2aa00bece", "\n"),
+    ]
+    for pin in pinned {
+        let (url, hash, end) = pin
+        let text = std.json.format_pretty(bundled(url) ?? "")?
+        assert std.enc.hex_str(std.crypto.sha256("${text.trim()}$end")) == hash
+    }
+    assert bundled_urls().len() == 21
+    assert bundled("https://w3id.org/did/v1#part") == bundled("https://www.w3.org/ns/did/v1")
+    assert bundled("https://example.com/").is_none()
+}
+
+test "every bundled context can be used" {
+    for url in bundled_urls() {
+        assert error_of(r#"{"@context":["URL",{"urn-p":"urn:p"}],"@id":"urn:a","urn-p":"x"}"#.replace("URL", url), Options {}) == ""
+    }
+}
+
+test "safe mode does what the library's does" {
+    provide { std.sys.Host } {
+        let documents = stored()?
+        let inputs: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new()
+        for line in lines_of("toRdf")? { inputs.insert(text_in(line, "id"), line.clone()) }
+        let failed: u64 = 0
+        let n: u64 = 0
+        provide { Contexts.Stored(documents) } {
+            for line in lines_of("safe")? {
+                let id = text_in(line, "id")
+                // Here the library breaks the specification: see the README.
+                if "tc037 tc038 ter54 ter56 tli12".contains(id) { continue }
+                // Two things are wrong with this one, and the library finds the other one first.
+                if id == "tin09" { continue }
+                n += 1
+                let .Some(input) = inputs.get_cloned(id) else { failed += 1; continue }
+                let options = Options { base: .Some(text_in(input, "base")), dialect: .Credo }
+                let got = try { std.enc.hex_str(digest_text(text_in(input, "input"), options)?) } catch { e => "error ${e.code()}" }
+                let want = if text_in(line, "hash").is_empty() { "error ${text_in(line, "error")}" } else { text_in(line, "hash") }
+                if got != want { failed += 1; std.sys.Stdio.eprintln("safe $id: got $got, want $want") }
+            }
+        }
+        assert n > 400
+        assert failed == 0
+    }
+}
+
+test "safe mode refuses what a signature would not cover" {
+    let cases: [(str, str); 12] = [
+        ("invalid property", r#"{"@id":"urn:a","unknown":"x"}"#),
+        ("relative @id reference", r#"{"@id":"a","urn:p":"x"}"#),
+        ("relative @type reference", r#"{"@id":"urn:a","@type":"T"}"#),
+        ("relative object reference", r#"{"@context":{"p":{"@id":"urn:p","@type":"@id"}},"@id":"urn:a","p":""}"#),
+        ("reserved term", r#"{"@context":{"@foo":"urn:p"},"@id":"urn:a","urn:p":"x"}"#),
+        ("reserved @id value", r#"{"@id":"@foo","urn:p":"x"}"#),
+        ("invalid @language value", r#"{"@id":"urn:a","urn:p":{"@value":"x","@language":"a b"}}"#),
+        ("rdfDirection not set", r#"{"@id":"urn:a","urn:p":{"@value":"x","@direction":"rtl"}}"#),
+        ("free-floating scalar", r#"{"@id":"urn:a","@graph":["x"]}"#),
+        ("blank node predicate", r#"{"@id":"urn:a","_:p":"x"}"#),
+        ("duplicate name", r#"{"@id":"urn:a","urn:p":"x","urn:p":"y"}"#),
+        ("inexact number", r#"{"@id":"urn:a","urn:p":9007199254740993}"#),
+    ]
+    for case in cases {
+        let (code, document) = case
+        assert error_of(document, Options {}) == code
+        assert error_of(document, Options { dialect: .Credo }) == code
+    }
+    // The same data gets through where nothing is signed.
+    assert canon(r#"{"@id":"urn:a","unknown":"x","urn:p":"y"}"#, Options { safe: .Some(false) })? == "<urn:a> <urn:p> \"y\" .\n"
+}
+
+test "an IRI can't end early in N-Quads" {
+    for bad in ["urn:a> <urn:x> <urn:y", "urn:a>", "urn:<a", "urn:a\\\"b"] {
+        let document = r#"{"@id":"urn:s","urn:p":{"@id":"BAD"}}"#.replace("BAD", bad)
+        for dialect in [Dialect.Standard, Dialect.Credo] { assert !error_of(document, Options { dialect }).is_empty() }
+    }
+}
+
+test "the dialects differ in what the README says" {
+    let text = r#"{"@id":"urn:a","urn:p":"a\tb\u007f\u0001\n"}"#
+    assert canon(text, Options {})? == "<urn:a> <urn:p> \"a\\tb\\u007F\\u0001\\n\" .\n"
+    assert canon(text, Options { dialect: .Credo })? == "<urn:a> <urn:p> \"a\tb\u{7f}\u{1}\\n\" .\n"
+
+    let typed = r#"{"@id":"urn:a","urn:p":{"@value":"0.50","@type":"http://www.w3.org/2001/XMLSchema#double"}}"#
+    assert canon(typed, Options {})? == "<urn:a> <urn:p> \"0.50\"^^<http://www.w3.org/2001/XMLSchema#double> .\n"
+    assert canon(typed, Options { dialect: .Credo })? == "<urn:a> <urn:p> \"5.0E-1\"^^<http://www.w3.org/2001/XMLSchema#double> .\n"
+    // The library would write `NaN`.
+    assert error_of(typed.replace("0.50", "half"), Options { dialect: .Credo }) == "invalid xsd:double"
+
+    // The library would write the integer 0.
+    let small = r#"{"@id":"urn:a","urn:p":1e-7}"#
+    assert canon(small, Options {})? == "<urn:a> <urn:p> \"1.0E-7\"^^<http://www.w3.org/2001/XMLSchema#double> .\n"
+    assert error_of(small, Options { dialect: .Credo }) == "inexact number"
+
+    // JavaScript writes 2^60 with zeros at its end. The digits of the value itself are fine everywhere.
+    let large = r#"{"@id":"urn:a","urn:p":1152921504606847000}"#
+    assert error_of(large, Options {}) == "inexact number"
+    let want = "<urn:a> <urn:p> \"1152921504606846976\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n"
+    assert canon(large, Options { dialect: .Credo })? == want
+    assert canon(large.replace("7000", "6976"), Options {})? == want
+}
+
+test "made-up documents give what the library gives" {
+    provide { std.sys.Host, Contexts.Bundled } {
+        let failed: u64 = 0
+        let lines = lines_of("made")?
+        assert lines.len() > 60
+        for line in lines {
+            if compare_line(line, .Credo) is .Some(why) { failed += 1; std.sys.Stdio.eprintln("${text_in(line, "name")}: $why") }
+        }
+        assert failed == 0
+    }
+}
+
+test "a document that needs too much is refused" {
+    let nested = "${"[".repeat(5_000)}${"]".repeat(5_000)}"
+    assert !error_of(nested, Options {}).is_empty()
+    let deep = r#"{"@id":"urn:a","urn:p":X}"#
+    let inner = r#""x""#
+    for _ in 0..70 { inner = deep.replace("X", inner) }
+    assert limit_of(inner, Options {}) == "depth"
+
+    let many = r#"{"@id":"urn:a","urn:p":[X1]}"#.replace("X", "1,".repeat(300))
+    assert limit_of(many, Options { limits: Limits { values: 200 } }) == "values"
+    assert limit_of(many, Options {}) == "none"
+    assert limit_of(many, Options { limits: Limits { text: 500 } }) == "text"
+
+    // A long IRI behind a short name.
+    let iri = "urn:${"a".repeat(1_000)}"
+    let names = ""
+    for i in 0..60 { names.push(",\"p:$i\":1") }
+    let blown = r#"{"@context":{"p":{"@id":"IRI","@prefix":true}},"@id":"urn:a"NAMES}"#.replace("IRI", iri).replace("NAMES", names)
+    assert limit_of(blown, Options { limits: Limits { text: 50_000 } }) == "text"
+    assert limit_of(blown, Options {}) == "none"
+
+    let nodes = ""
+    for i in 0..40 { nodes.push("${if i > 0 { "," } else { "" }}{\"@id\":\"urn:$i\",\"urn:p\":1}") }
+    assert limit_of("[$nodes]", Options { limits: Limits { nodes: 30 } }) == "nodes"
+    assert limit_of("[$nodes]", Options { limits: Limits { quads: 30 } }) == "quads"
+    assert limit_of("[$nodes]", Options { limits: Limits { terms: 1 } }) == "none"
+}
+
+test "a deep document within the limit works in all calls" {
+    let inner = "1"
+    for _ in 0..62 { inner = "{\"urn:p\":$inner}" }
+    provide { Contexts.Bundled } {
+        assert canonize_text(inner, Options {})?.lines().len() == 62
+        assert compact_text(inner, r#"{"p":"urn:p"}"#, Options {})?.starts_with(r#"{"@context":{"p":"urn:p"},"p":{"p":"#)
+        assert frame_text(inner, "{}", Options {})?.len() > 0
+    }
+}
+
+test "terms that depend on each other in a long chain are refused" {
+    let terms = "\"t0\":\"urn:t\""
+    for i in 1..200 { terms.push(",\"t$i\":\"t${i - 1}:x\"") }
+    // Terms are defined in the order of their names, so some are far from the first one.
+    let document = r#"{"@context":{TERMS},"@id":"urn:a","urn:p":1}"#.replace("TERMS", terms)
+    assert limit_of(document, Options {}) == "depth"
+    assert error_of(r#"{"@context":{"a":"b:x","b":"a:x"},"@id":"urn:a"}"#, Options {}) == "cyclic IRI mapping"
+}
+
+priv fn with_remote(documents: [(str, str)], document: str, options: Options) -> str {
+    let map: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for pair in documents { map.insert(pair.0.clone(), pair.1.clone()) }
+    provide { Contexts.Stored(map) } { try { canonize_text(document, options)? } catch { Fault.TooMuch { limit } => limit, e => e.code() } }
+}
+
+test "remote contexts are limited" {
+    let circle = [("urn:a", r#"{"@context":["urn:b"]}"#), ("urn:b", r#"{"@context":["urn:a"]}"#)]
+    assert with_remote(circle, r#"{"@context":"urn:a","@id":"urn:x"}"#, Options {}) == "chain"
+    // As the context of a term, a context may name itself.
+    let inner = [("urn:a", r#"{"@context":{"p":{"@id":"urn:p","@context":"urn:a"}}}"#)]
+    assert with_remote(inner, r#"{"@context":"urn:a","@id":"urn:x","p":{"p":"y"}}"#, Options {}) == "<urn:x> <urn:p> _:c14n0 .\n_:c14n0 <urn:p> \"y\" .\n"
+
+    let chain: Vec<(str, str)> = []
+    for i in 0..12 { chain.push(("urn:$i", r#"{"@context":["urn:N"]}"#.replace("N", "${i + 1}"))) }
+    chain.push(("urn:12", r#"{"@context":{}}"#))
+    assert with_remote(chain, r#"{"@context":"urn:0","@id":"urn:x"}"#, Options {}) == "chain"
+    assert with_remote(chain, r#"{"@context":"urn:4","@id":"urn:x","urn:p":1}"#, Options { limits: Limits { contexts: 5 } }) == "contexts"
+    assert with_remote(chain, r#"{"@context":"urn:4","@id":"urn:x"}"#, Options { limits: Limits { context_text: 10 } }) == "context_text"
+    assert with_remote(chain, r#"{"@context":"urn:none","@id":"urn:x"}"#, Options {}) == "loading remote context failed"
+    let stacked = r#"{"@context":[{}X],"@id":"urn:x"}"#.replace("X", ",{}".repeat(300))
+    assert limit_of(stacked, Options {}) == "layers"
+    assert with_remote([("urn:a", "{")], r#"{"@context":"urn:a","@id":"urn:x"}"#, Options {}) == "loading remote context failed"
+    assert with_remote([("urn:a", "[]")], r#"{"@context":"urn:a","@id":"urn:x"}"#, Options {}) == "invalid remote context"
+
+    // Many contexts that each name all others would take forever without the limit for terms.
+    let web: Vec<(str, str)> = []
+    let names = ""
+    for i in 0..20 { names.push("${if i > 0 { "," } else { "" }}\"t$i\":{\"@id\":\"urn:t$i\",\"@context\":\"urn:$i\"}") }
+    for i in 0..20 { web.push(("urn:$i", "{\"@context\":{$names}}")) }
+    assert with_remote(web, r#"{"@context":"urn:0","@id":"urn:x","urn:p":1}"#, Options {}).starts_with("<urn:x>")
+}
+
+/// A graph in which every blank node refers to every other one.
+priv fn clique(n: u64) -> Dataset {
+    let out = Dataset {}
+    for i in 0..n {
+        for j in 0..n {
+            if i == j { continue }
+            out.quads.push(Quad { subject: .Blank { label: "e$i" }, predicate: "urn:p", object: .Blank { label: "e$j" }, graph: .None })
+        }
+    }
+    out
+}
+
+test "poisoned graphs fail quickly" {
+    for n in [10u64, 40] {
+        let result = try canonicalize(clique(n), Options {})
+        assert result is .Err(.TooMuch { limit }) && limit == "steps"
+    }
+    assert canonicalize(clique(4), Options {})?.labels.len() == 4
+    assert (try canonicalize(clique(4), Options { limits: Limits { steps: 10 } })) is .Err(.TooMuch { .. })
+
+    // Two equal chains, in which the end decides. The walk to it must not go too deep.
+    let chains = Dataset {}
+    for side in ["a", "b"] {
+        for i in 0..100 {
+            chains.quads.push(Quad { subject: .Blank { label: "$side$i" }, predicate: "urn:next", object: .Blank { label: "$side${i + 1}" }, graph: .None })
+        }
+    }
+    assert canonicalize(chains, Options {})?.labels.len() == 202
+    assert (try canonicalize(chains, Options { limits: Limits { recursion: 20 } })) is .Err(.TooMuch { limit }) && limit == "recursion"
+}
+
+test "a frame can't make the output explode" {
+    // Each node has two ways to the next one, so there are 2^n ways through them.
+    let nodes = ""
+    for i in 0..40 { nodes.push(r#"{"@id":"urn:nI","urn:a":{"@id":"urn:nJ"},"urn:b":{"@id":"urn:nJ"}},"#.replace("I", "$i").replace("J", "${i + 1}")) }
+    nodes.push(r#"{"@id":"urn:n40","urn:a":"end"}"#)
+    provide { Contexts.Bundled } {
+        let always = try frame_text("[$nodes]", r#"{"@id":"urn:n0","@embed":"@always"}"#, Options {})
+        assert always is .Err(.TooMuch { limit }) && limit == "values"
+        assert (try frame_text("[$nodes]", r#"{"@id":"urn:n0"}"#, Options {})) is .Ok(_)
+        assert (try frame_text("[$nodes]", r#"{"@id":"urn:n0"}"#, Options { limits: Limits { depth: 20 } })) is .Err(.TooMuch { .. })
+    }
+}
+
+priv const FULL: str = r#"{"@context":{"@version":1.1,"@base":"http://e/","@vocab":"http://v/","@language":"en","@direction":"ltr",
+"T":{"@id":"http://v/T","@context":{"q":{"@id":"http://q","@type":"@json"}}},"n":"@nest","id":"@id","type":"@type",
+"l":{"@id":"http://l","@container":"@list"},"m":{"@id":"http://m","@container":"@language"},"r":{"@reverse":"http://r"},
+"i":{"@id":"http://i","@container":["@index","@set"],"@index":"ix"},"g":{"@id":"http://g","@container":["@graph","@id"]},
+"d":{"@id":"http://d","@type":"@id"},"y":{"@id":"http://y","@container":"@type"}},
+"id":"a","type":["T","U"],"q":{"z":[1,null,{"b":2.5}]},"l":[1,[2,"x"],{"id":"_:b"}],"m":{"de":"d","@none":["e"]},"r":{"id":"c"},
+"i":{"k":{"p":1}},"g":{"h":{"p":true}},"n":{"p":3},"d":["f","_:b"],"y":{"T":{"p":1}},"@included":[{"id":"s","p":1}],
+"@graph":[{"id":"z","p":{"@value":"v","@type":"http://t"}}],"@reverse":{"w":{"id":"u"}}}"#
+
+/// The document with its value number `at` changed. It counts down, and is done at 0.
+priv fn change_at(value: std.json.Value, mut at: i64, by: std.json.Value) -> std.json.Value {
+    at -= 1
+    if at == 0 { return by.clone() }
+    if !value.is_array() && !value.is_object() { return value.clone() }
+    let items: Vec<std.json.Value> = []
+    for i in 0..count(value) { items.push(change_at(item_at(value, i), mut at, by)) }
+    if value.is_array() { return list_of(move items) }
+    let names: Vec<str> = []
+    for i in 0..count(value) { names.push(name_at(value, i).to_owned()) }
+    object_of(move names, move items)
+}
+
+test "damaged documents never trap" {
+    let whole = std.json.Value.parse(FULL)?
+    let options = Options { safe: .Some(false), direction: .Some(.Compound) }
+    let context = std.json.Value.parse(FULL)?
+    let passed: u64 = 0
+    let refused: u64 = 0
+    provide { Contexts.Bundled } {
+        assert (try canonize(whole.clone(), options)) is .Ok(_)
+        for by in ["null", "-1e999", "\"@id\"", "[]", r#"{"@id":null}"#, r#"[{"@value":[]},"@none"]"#] {
+            let replacement = std.json.Value.parse(by)?
+            for place in 1..150 {
+                let at = place.to_i64()
+                let damaged = change_at(whole, mut at, replacement)
+                if at > 0 { break }
+                let result = try compact(damaged.clone(), context, options)
+                let _ = try canonize(damaged.clone(), options)
+                let _ = try frame(whole.clone(), damaged, options)
+                if result.is_ok() { passed += 1 } else { refused += 1 }
+            }
+        }
+    }
+    // Both happen, so the changes reach the code behind the first checks.
+    assert passed > 100 && refused > 100
+}
+
+test "damaged N-Quads never trap" {
+    let text = "<urn:s> <urn:p> \"a\\u00e9\\n\\U0001F600\"@en-us <urn:g> . # c\n_:b.1 <urn:p> \"1\"^^<urn:t> _:g .\r\n"
+    let whole = read_quads(text, Limits {})?
+    assert whole.quads.len() == 2
+    assert read_quads(write_quads(whole), Limits {})? == whole
+    let refused: u64 = 0
+    for i in 0..text.len() {
+        let start = text[0..i].clone()
+        if (try read_quads(start, Limits {})) is .Err(_) { refused += 1 }
+        for b in ["<", ">", "\\", "\"", "\\u12", "\\uD800", "\\U00110000", "_:", "@", "^", " ", "\u{0}"] {
+            let damaged = "$start$b${text[i..]}"
+            let _ = try read_quads(damaged, Limits {})
+        }
+    }
+    assert refused > 60
+    for bad in ["<urn:s> <urn:p> .", "\"s\" <urn:p> <urn:o> .", "<urn:s> _:p <urn:o> .", "<s> <urn:p> <urn:o> .", "<urn:s> <urn:p> \"\\uD800\" .", "<urn:s> <urn:p> <urn:o> \"g\" .", "<urn:s> <urn:p> <urn:o> . <urn:x>"] {
+        assert (try read_quads(bad, Limits {})) is .Err(.Malformed { .. })
+    }
+}
