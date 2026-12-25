@@ -21,12 +21,21 @@ hk install --mise
 
 `scripts/test-marrow.sh` also tests on PostgreSQL, and `scripts/test-spleen.sh` on OpenBao. Both need Docker.
 
-`scripts/run-local.sh` runs the demo with OpenBao and SQLite at <http://localhost:8080>. So far it shows two buttons and
-checks its own health: accounts and credentials come later. `oath-demo --help` lists the settings.
+## Run the demo
 
-`scripts/cluster-up.sh` makes a local Kind cluster with Istio and OpenBao, and prints the Tilt command that runs three
-replicas of the demo with PostgreSQL at <http://oath.localhost:8080>. `scripts/cluster-down.sh` removes it. The chart in
-`deploy/helm/oath-demo` knows the Kubernetes login only: a wrapped SecretID works once, so replicas can't share one.
+```sh
+docker compose up --build --wait
+```
+
+Then open <http://localhost:8080>. It runs two replicas behind a proxy, with PostgreSQL and OpenBao. So far the demo shows
+two buttons and checks its own health: accounts and credentials come later. `compose.yaml` says how to stop it and how to
+delete its data. `scripts/test-demo.sh` tests all of this, also what happens when a replica or OpenBao is lost.
+
+For Kubernetes there is a chart in `deploy/helm/oath-demo`. `scripts/cluster-up.sh` makes a local Kind cluster with Istio
+and OpenBao, and prints the Tilt command that runs the chart there. The chart knows OpenBao's Kubernetes login only: a
+wrapped SecretID works once, so replicas can't share one.
+
+## Read
 
 - [Architecture](docs/architecture.md): the rules, and what each package owns
 - [Storage](packages/marrow/README.md)

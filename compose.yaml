@@ -1,0 +1,103 @@
+# The demo on one machine: http://localhost:8080
+#
+#   docker compose up --build --wait     builds and starts it
+#   docker compose down                  stops it, and keeps the data
+#   docker compose down --volumes        also deletes the data and all keys
+#
+# Two replicas run behind a proxy, so that state which one of them keeps to itself shows as a fault.
+# This is for development only: the password is public, and OpenBao's unseal key lies beside its data.
+name: oath-demo
+
+x-demo: &demo
+  image: oath-demo:local
+  pull_policy: never
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  environment:
+    OATH_DB_URL: postgres://oath:oath@postgres/oath?sslmode=disable
+    OATH_PUBLIC_URL: http://localhost:${OATH_PORT:-8080}
+    # In its container, that name means the replica itself.
+    OATH_SELF_URL: http://127.0.0.1:8080
+    OATH_BAO_URL: http://openbao:8200
+    OATH_BAO_AUTH: approle
+    OATH_BAO_ROLE_ID: oath-demo
+    OATH_BAO_WRAPPED_SECRET_ID_FILE: /run/openbao/wrapped-secret-id
+    OATH_LOG_FORMAT: ${OATH_LOG_FORMAT:-pretty}
+    OATH_LOG_LEVEL: ${OATH_LOG_LEVEL:-info}
+  depends_on:
+    postgres: {condition: service_healthy}
+    deployer: {condition: service_healthy}
+  healthcheck:
+    test: [CMD, wget, -q, -O, /dev/null, 'http://127.0.0.1:9000/health/ready']
+    interval: 2s
+    timeout: 2s
+    start_period: 60s
+    start_interval: 500ms
+
+services:
+  proxy:
+    image: docker.io/caddy:2-alpine
+    restart: unless-stopped
+    ports: ['127.0.0.1:${OATH_PORT:-8080}:8080']
+    volumes: ['./deploy/compose/Caddyfile:/etc/caddy/Caddyfile:ro']
+    depends_on:
+      demo-1: {condition: service_healthy}
+      demo-2: {condition: service_healthy}
+
+  demo-1:
+    <<: *demo
+    build: .
+    volumes: ['credentials-1:/run/openbao:ro']
+
+  demo-2:
+    <<: *demo
+    volumes: ['credentials-2:/run/openbao:ro']
+
+  postgres:
+    image: docker.io/postgres:19-alpine
+    restart: unless-stopped
+    environment: {POSTGRES_USER: oath, POSTGRES_PASSWORD: oath, POSTGRES_DB: oath}
+    volumes: ['postgres:/var/lib/postgresql']
+    healthcheck:
+      # Over TCP, because the server of the first setup listens on a socket only.
+      test: [CMD, pg_isready, -q, -h, 127.0.0.1, -U, oath]
+      interval: 2s
+      start_period: 60s
+      start_interval: 500ms
+
+  openbao:
+    image: docker.io/openbao/openbao:2.7.4
+    restart: unless-stopped
+    # It unseals itself with a key that is made at the first start.
+    entrypoint: [sh, -c, '[ -f /openbao/file/seal.key ] || head -c 32 /dev/urandom > /openbao/file/seal.key; exec bao server -config=/openbao/config/openbao.hcl']
+    user: openbao
+    volumes:
+      - ./deploy/compose/openbao.hcl:/openbao/config/openbao.hcl:ro
+      - openbao:/openbao/file
+
+  deployer:
+    image: docker.io/openbao/openbao:2.7.4
+    restart: unless-stopped
+    entrypoint: [sh, /deployer.sh]
+    user: root
+    volumes:
+      - ./deploy/compose/deployer.sh:/deployer.sh:ro
+      - ./packages/spleen/README.md:/spleen.md:ro
+      - deployer:/deployer
+      - credentials-1:/credentials/1
+      - credentials-2:/credentials/2
+    depends_on: [openbao]
+    healthcheck:
+      test: [CMD, test, -s, /credentials/2/wrapped-secret-id]
+      interval: 2s
+      start_period: 60s
+      start_interval: 500ms
+
+volumes:
+  postgres:
+  openbao:
+  deployer:
+  credentials-1:
+  credentials-2:
