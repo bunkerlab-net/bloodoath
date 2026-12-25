@@ -102,7 +102,11 @@ pub fn read_varint(bytes: [u8], mut at: u64) -> u64 fails { std.Malformed } {
         let b = bytes[at].to_u64()
         at += 1
         value = value | (b & 0x7f) << (7 * i)
-        if b & 0x80 == 0 { return value }
+        if b & 0x80 == 0 {
+            // A zero at the end is a longer way to write the same number, and one key would have two names.
+            if b == 0 && i > 0 { fail std.Malformed { at } }
+            return value
+        }
     }
     fail std.Malformed { at }
 }
@@ -140,11 +144,12 @@ pub fn multihash(bytes: [u8], hash: HashName) -> Vec<u8> {
     out
 }
 
-/// The hash inside of a multihash. Unlike Credo, this refuses a length that doesn't fit.
+/// The hash inside of a multihash. Unlike Credo 0.7.5, this refuses a length that doesn't fit, and SHA-1, because
+/// anybody can make two texts with the same one.
 pub fn multihash_decode(bytes: [u8]) -> (HashName, Vec<u8>) fails { std.Malformed } {
     let at: u64 = 0
     let code = read_varint(bytes, mut at)?
-    let hash: HashName = match code { 0x11 => .Sha1, 0x12 => .Sha256, 0x13 => .Sha512, 0x20 => .Sha384, _ => fail std.Malformed { at: 0 } }
+    let hash: HashName = match code { 0x12 => .Sha256, 0x13 => .Sha512, 0x20 => .Sha384, _ => fail std.Malformed { at: 0 } }
     if read_varint(bytes, mut at)? != hash.len() || bytes.len - at != hash.len() { fail std.Malformed { at } }
     (hash, std.slice.to_vec(bytes[at..]))
 }

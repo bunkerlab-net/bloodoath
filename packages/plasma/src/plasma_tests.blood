@@ -57,7 +57,7 @@ test "damaged varints and multihashes are refused" {
     assert (try read_varint([0x80], mut at)).is_err()
     at = 0
     assert (try read_varint([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01], mut at)).is_err()
-    for hash in [HashName.Sha1, .Sha256, .Sha384, .Sha512] {
+    for hash in [HashName.Sha256, .Sha384, .Sha512] {
         assert HashName.parse(hash.text()) == .Some(hash)
         let made = multihash("test", hash)
         assert multihash_decode(made)? == (hash, hash.digest("test"))
@@ -66,6 +66,9 @@ test "damaged varints and multihashes are refused" {
     // From Credo's MultihashEncoder.test.ts.
     assert std.enc.hex_str(multihash("Hello World!", .Sha256)) == "12207f83b1657ff1fc53b92dc18148a1d65dfc2d4b1fa3d677284addd200126d9069"
     for bad in ["", "12", "1220", "1120aa", "ff20"] { assert (try multihash_decode(hex(bad)?)).is_err() }
+    assert (try multihash_decode(multihash("test", .Sha1))).is_err()
+    // The number 0x12 in two bytes.
+    assert (try multihash_decode(hex("9200207f83b1657ff1fc53b92dc18148a1d65dfc2d4b1fa3d677284addd200126d9069")?)).is_err()
 }
 
 test "JCS matches RFC 8785" {
