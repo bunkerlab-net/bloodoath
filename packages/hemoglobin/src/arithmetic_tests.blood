@@ -1,0 +1,32 @@
+namespace hemoglobin
+
+// Reference arithmetic: Python pow(7, 2**3071 + 3, 2**2050 - 159).
+test "CL supports the extra two bits of the OpenSSL modulus" {
+    let r = Ring.new(bit_at(2050).minus(small(159)))?
+    let e = bit_at(3071).plus(small(3))
+    let y = r.power(r.enter(small(7)), e, 3072)
+    assert r.leave(y).text() == "24664886549092533704362253238882963576410146495461687704933864338508866189340882279402398669135065358038367693977516468497479802714080980680493134820584667621834863163574589351324615250522099731954066861810252084070357672743675539145601873608240017638250648571920116371482037111605042509171523836229220276916126080116534810762758727141317686392239634982990887522651976697370579817542055399346957994838685462076061356468717774831522675797982342159857004665916230769874128779576299064236922153906385465221960431253527271657976336912319604105342378133160108657522006468767703029800770169276512365991539280787547070024338"
+    assert r.product(y, r.inverse(y)?).eq(r.one)
+}
+
+test "public inverse rejects non-units" {
+    let ring = Ring.new(small(35))?
+    assert (try ring.inverse(ring.enter(small(7)))).is_err()
+    assert (try decimal("-1x")).is_err()
+    assert decimal("-18446744073709551617")?.times(small(2)).text() == "-36893488147419103234"
+}
+
+test "AMCL generator x is minus one" {
+    let x = ONE.neg()
+    assert x.sq().mul(x).add(fp(2)).eq(ONE)
+    assert fp(7).inv().mul(fp(7)).eq(ONE)
+    assert fp(7).plain().w[0] == 7
+}
+
+test "Miller-Rabin accepts the Mersenne prime and rejects its square" {
+    provide { std.sys.Random.Live } {
+        let p = bit_at(127).minus(small(1))
+        assert probable(p, 4)?
+        assert !probable(p.times(p), 4)?
+    }
+}

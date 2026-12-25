@@ -1,0 +1,192 @@
+namespace hemoglobin
+
+@inline
+fn sum_words(mut out: [u64], a: [u64], b: [u64]) -> bool {
+    let carry = false
+    for i in 0..out.len {
+        let (v, c) = std.u64.carrying_add(a[i], b[i], carry)
+        out[i] = v
+        carry = c
+    }
+    carry
+}
+
+@inline
+fn difference(mut out: [u64], a: [u64], b: [u64]) -> bool {
+    let borrow = false
+    for i in 0..out.len {
+        let (v, c) = std.u64.borrowing_sub(a[i], b[i], borrow)
+        out[i] = v
+        borrow = c
+    }
+    borrow
+}
+
+@inline
+fn restore(mut out: [u64], n: [u64], borrow: bool, overflow: bool) {
+    let (b, _) = std.u64.carrying_add(0, 0, borrow)
+    let (c, _) = std.u64.carrying_add(0, 0, overflow)
+    let mask = std.crypto.ct_mask_u64(b & (c ^ 1))
+    let carry = false
+    for i in 0..out.len {
+        let (v, next) = std.u64.carrying_add(out[i], n[i] & mask, carry)
+        out[i] = v
+        carry = next
+    }
+}
+
+@inline
+fn trim(mut out: [u64], n: [u64], overflow: bool) {
+    let borrow = false
+    for i in 0..out.len {
+        let (v, c) = std.u64.borrowing_sub(out[i], n[i], borrow)
+        out[i] = v
+        borrow = c
+    }
+    restore(mut out, n, borrow, overflow)
+}
+
+// Accumulate one partial product, carrying both halves independently.
+@inline(always)
+fn mac(mut t: [u64], a: [u64], b: u64) -> u64 {
+    let high: u64 = 0
+    let c1 = false
+    let c2 = false
+    for j in 0..t.len {
+        let p = a[j].mul_wide(b)
+        let (s, c) = std.u64.carrying_add(t[j], p.lo, c1)
+        let (v, d) = std.u64.carrying_add(s, high, c2)
+        t[j] = v
+        high = p.hi
+        c1 = c
+        c2 = d
+    }
+    let (h, _) = std.u64.carrying_add(high, 0, c1)
+    let (v, _) = std.u64.carrying_add(h, 0, c2)
+    v
+}
+
+@overflow(wrap)
+fn coefficient(word: u64) -> u64 {
+    let x = word
+    for _: u64 in 0..5 { x = x * (2 - word * x) }
+    0 - x
+}
+
+// Montgomery reduction interleaved with multiplication. The low word
+// cancels in each round. The extra two words absorb both carries.
+@inline
+@overflow(wrap)
+fn mont(mut dst: [u64], a: [u64], b: [u64], n: [u64], inv: u64, mut t: [u64]) {
+    let k = n.len
+    for i in 0..k + 1 { t[i] = 0 }
+    for i in 0..k {
+        let u = mac(mut t[0..k], a, b[i])
+        let m = t[0] * inv
+        let v = mac(mut t[0..k], n, m)
+        let (lo, c) = std.u64.carrying_add(t[k], u, false)
+        let (hi, d) = std.u64.carrying_add(lo, v, false)
+        let (h, _) = std.u64.carrying_add(0, 0, c)
+        let (over, _) = std.u64.carrying_add(h, 0, d)
+        for j in 1..k { t[j - 1] = t[j] }
+        t[k - 1] = hi
+        t[k] = over
+    }
+    for j in 0..k { dst[j] = t[j] }
+    trim(mut dst, n, t[k] != 0)
+}
+
+// OpenSSL's LARGE_PRIME means a 1024-bit Sophie Germain prime.
+// The safe prime is one bit longer, so n can have 2050 bits.
+struct Ring { n: Int, k: u64, inv: u64, one: Int, rr: Int }
+
+fn Ring.new(n: Int) -> Ring fails { Error } {
+    if n.neg || n.bits() > 2112 || n.bits() < 2 || n.w[0] & 1 == 0 { fail .Invalid }
+    let k = (n.bits() + 63) / 64
+    let r = Ring { n, k, inv: coefficient(n.w[0]), one: small(1), rr: Int {} }
+    let a = small(1)
+    for _: u64 in 0..64 * k { a = r.add(a, a) }
+    r.one = a
+    for _: u64 in 0..k { a = r.add(a, a) }
+    for _: u64 in 0..6 { a = r.product(a, a) }
+    r.rr = a
+    r
+}
+
+fn Ring.add(r: Ring, a: Int, b: Int) -> Int {
+    let z = Int {}
+    let carry = sum_words(mut z.w[0..r.k], a.w, b.w)
+    trim(mut z.w[0..r.k], r.n.w, carry)
+    z
+}
+
+fn Ring.sub(r: Ring, a: Int, b: Int) -> Int {
+    let z = Int {}
+    let borrow = difference(mut z.w[0..r.k], a.w, b.w)
+    restore(mut z.w[0..r.k], r.n.w, borrow, false)
+    z
+}
+
+fn Ring.product(r: Ring, a: Int, b: Int) -> Int {
+    let t: [u64; 34] = [0; 34]
+    let z = Int {}
+    mont(mut z.w[0..r.k], a.w, b.w, r.n.w[0..r.k], r.inv, mut t)
+    std.mem.volatile_zero_slice(mut t)
+    z
+}
+
+fn Ring.enter(r: Ring, a: Int) -> Int { r.product(a, r.rr) }
+fn Ring.leave(r: Ring, a: Int) -> Int { r.product(a, small(1)) }
+
+// The window count is a protocol constant, not an exponent bit length.
+fn Ring.power(r: Ring, base: Int, e: Int, width: u64) -> Int {
+    let table: [Int; 16] = [Int {}; 16]
+    defer { for j: u64 in 0..16 { table[j].wipe() } }
+    table[0] = r.one
+    table[1] = base
+    for j: u64 in 2..16 { table[j] = r.product(table[j - 1], base) }
+    let acc = r.one
+    let digit = (width + 3) / 4
+    let pick = Int {}
+    defer pick.wipe()
+    while digit > 0 {
+        digit -= 1
+        for _: u64 in 0..4 { acc = r.product(acc, acc) }
+        let d = ((e.w[digit / 16] >> (4 * (digit % 16))) & 15).black_box()
+        for i in 0..r.k { pick.w[i] = 0 }
+        for j: u64 in 0..16 {
+            let mask = std.crypto.ct_mask_u64(std.crypto.ct_is_zero_u64(d ^ j))
+            for i in 0..r.k { pick.w[i] = pick.w[i] | (table[j].w[i] & mask) }
+        }
+        acc = r.product(acc, pick)
+    }
+    acc
+}
+
+// Extended binary GCD for public residues only. Both coefficients stay
+// reduced, and non-units (including zero) are rejected.
+fn Ring.inverse(r: Ring, a: Int) -> Int fails { Error } {
+    let u = r.leave(a)
+    let v = r.n
+    let x = small(1)
+    let y = small(0)
+    while !u.eq(small(1)) && !v.eq(small(1)) {
+        if u.bits() == 0 || v.bits() == 0 { fail .Invalid }
+        if u.w[0] & 1 == 0 {
+            u.half()
+            if x.w[0] & 1 != 0 { x = x.plus(r.n) }
+            x.half()
+        } else if v.w[0] & 1 == 0 {
+            v.half()
+            if y.w[0] & 1 != 0 { y = y.plus(r.n) }
+            y.half()
+        } else if u.less(v) {
+            v = v.minus(u)
+            y = r.sub(y, x)
+        } else {
+            u = u.minus(v)
+            x = r.sub(x, y)
+        }
+    }
+    r.enter(if u.eq(small(1)) { x } else { y })
+}

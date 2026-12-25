@@ -1,0 +1,73 @@
+namespace hemoglobin
+
+fn Ring.wipe(mut r: Ring) {
+    r.n.wipe()
+    r.rr.wipe()
+    r.one.wipe()
+    r.inv = 0u64.black_box()
+}
+
+// Trial division by odd primes, with the second residue test sieving
+// 2x+1 at the same time as x in safe-prime generation.
+fn sieve(x: Int, safe: bool) -> bool {
+    let d: u64 = 3
+    while d < 4096 {
+        let rem: u64 = 0
+        for j: u64 in 0..16 {
+            let limb = x.w[15 - j]
+            rem = ((rem << 32) | (limb >> 32)) % d
+            rem = ((rem << 32) | (limb & 0xffffffff)) % d
+        }
+        if rem == 0 || (safe && 2 * rem + 1 == d) { return false }
+        d += 2
+    }
+    true
+}
+
+fn probable(x: Int, rounds: u64) -> bool needs { std.sys.Random } fails { Error } {
+    let ring = Ring.new(x)?
+    defer ring.wipe()
+    let minus_one = ring.sub(Int {}, ring.one)
+    defer minus_one.wipe()
+    let odd = x.minus(small(1))
+    defer odd.wipe()
+    let twos: u64 = 0
+    while odd.w[0] & 1 == 0 { odd.half(); twos += 1 }
+    for _ in 0..rounds {
+        let a = below(x.minus(small(2)))?.plus(small(1))
+        defer a.wipe()
+        let y = ring.power(ring.enter(a), odd, ring.k * 64)
+        defer y.wipe()
+        let passed = y.eq(ring.one) || y.eq(minus_one)
+        for _ in 1..twos {
+            y = ring.product(y, y)
+            if y.eq(minus_one) { passed = true }
+        }
+        if !passed { return false }
+    }
+    true
+}
+
+// Return the prime half; that is what CredentialPrimaryPrivateKey stores.
+fn prime_half() -> Int needs { std.sys.Random } fails { Error } {
+    for _: u64 in 0..4194304 {
+        let x = random_bits(1024)?
+        defer x.wipe()
+        x.w[0] = x.w[0] | 1
+        x.w[15] = x.w[15] | (1u64 << 63)
+        if !sieve(x, true) || !probable(x, 1)? { continue }
+        let safe = x.plus(x).plus(small(1))
+        defer safe.wipe()
+        if probable(safe, 64)? && probable(x, 63)? { return x }
+    }
+    fail .Random
+}
+
+fn signature_prime() -> Int needs { std.sys.Random } fails { Error } {
+    for _: u64 in 0..16384 {
+        let e = random_bits(119)?.plus(bit_at(596))
+        e.w[0] = e.w[0] | 1
+        if sieve(e, false) && probable(e, 64)? { return e }
+    }
+    fail .Random
+}

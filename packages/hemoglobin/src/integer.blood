@@ -1,0 +1,159 @@
+namespace hemoglobin
+
+@derive(Copy, Show)
+pub enum Error { Invalid, Random, Rejected }
+
+// Fixed storage for the largest CL response (3060 bits plus a carry).
+@derive(Copy)
+struct Int { w: [u64; 50] = [0; 50], neg: bool = false }
+
+fn small(v: u64) -> Int {
+    let a = Int {}
+    a.w[0] = v
+    a
+}
+
+fn bit_at(bit: u64) -> Int {
+    let a = Int {}
+    a.w[bit / 64] = 1u64 << (bit % 64)
+    a
+}
+
+fn Int.bits(x: Int) -> u64 {
+    let i: u64 = 50
+    while i > 0 {
+        i -= 1
+        if x.w[i] != 0 { return i * 64 + 64 - x.w[i].leading_zeros() }
+    }
+    0
+}
+
+fn Int.eq(x: Int, y: Int) -> bool {
+    let d: u64 = 0
+    for i: u64 in 0..50 { d = d | (x.w[i] ^ y.w[i]) }
+    d == 0 && x.neg == y.neg
+}
+
+fn Int.less(x: Int, y: Int) -> bool {
+    let borrow = false
+    for i: u64 in 0..50 {
+        let (_, b) = std.u64.borrowing_sub(x.w[i], y.w[i], borrow)
+        borrow = b
+    }
+    borrow
+}
+
+fn Int.plus(x: Int, y: Int) -> Int {
+    let z = Int { neg: x.neg }
+    if x.neg != y.neg {
+        let borrow = difference(mut z.w, x.w, y.w)
+        if borrow { let _ = difference(mut z.w, y.w, x.w); z.neg = y.neg }
+        if z.bits() == 0 { z.neg = false }
+    } else {
+        let _ = sum_words(mut z.w, x.w, y.w)
+    }
+    z
+}
+
+fn Int.minus(x: Int, y: Int) -> Int {
+    let b = y
+    b.neg = !b.neg
+    x.plus(b)
+}
+
+// Callers bound products before use, including signed responses.
+fn Int.times(x: Int, y: Int) -> Int {
+    let z = Int {}
+    for i: u64 in 0..50 { let _ = mac(mut z.w[i..50], x.w, y.w[i]) }
+    z.neg = x.neg != y.neg && z.bits() != 0
+    z
+}
+
+fn Int.half(mut x: Int) {
+    for i: u64 in 0..49 { x.w[i] = (x.w[i] >> 1) | (x.w[i + 1] << 63) }
+    x.w[49] = x.w[49] >> 1
+}
+
+fn from_bytes(bytes: [u8]) -> Int requires bytes.len <= 400 {
+    let a = Int {}
+    for i in 0..bytes.len {
+        a.w[i / 8] = a.w[i / 8] | (bytes[bytes.len - 1 - i].to_u64() << (8 * (i % 8)))
+    }
+    a
+}
+
+fn Int.append(x: Int, mut b: std.bytes.Bytes) {
+    let n = (x.bits() + 7) / 8
+    for j in 0..n {
+        let i = n - 1 - j
+        b.push_byte((x.w[i / 8] >> (8 * (i % 8))).to_u8())
+    }
+}
+
+fn decimal(text: str) -> Int fails { Error } {
+    let x = Int { neg: text.starts_with("-") }
+    let first: u64 = if x.neg { 1 } else { 0 }
+    if text.len() <= first || text.len() > 965 { fail .Invalid }
+    for j in first..text.len() {
+        let d = text.byte(j)
+        if d < 48 || d > 57 { fail .Invalid }
+        let carry = d.to_u64() - 48
+        for i: u64 in 0..50 {
+            let p = x.w[i].mul_wide(10)
+            let (lo, c) = std.u64.carrying_add(p.lo, carry, false)
+            let (hi, _) = std.u64.carrying_add(p.hi, 0, c)
+            x.w[i] = lo
+            carry = hi
+        }
+        if carry != 0 { fail .Invalid }
+    }
+    if x.bits() == 0 { x.neg = false }
+    x
+}
+
+fn Int.text(x: Int) -> str {
+    let a = x
+    defer a.wipe()
+    let digits: [u8; 965] = [0; 965]
+    defer std.mem.volatile_zero(mut digits)
+    let i: u64 = 965
+    loop {
+        let rem: u64 = 0
+        for j: u64 in 0..50 {
+            let word = a.w[49 - j]
+            let hi = (rem << 32) | (word >> 32)
+            let lo = ((hi % 10) << 32) | (word & 0xffffffff)
+            a.w[49 - j] = ((hi / 10) << 32) | (lo / 10)
+            rem = lo % 10
+        }
+        i -= 1
+        digits[i] = rem.to_u8() + 48
+        if a.bits() == 0 { break }
+    }
+    if x.neg { i -= 1; digits[i] = 45 }
+    std.text.from_utf8_slice(digits[i..965]) ?? "0"
+}
+
+fn random_bits(bits: u64) -> Int needs { std.sys.Random } fails { Error } {
+    let n = (bits + 7) / 8
+    let b = std.sys.Random.bytes(n) catch { _ => fail Error.Random }
+    defer std.mem.volatile_zero_slice(mut b)
+    if b.len() != n { fail .Random }
+    b[0] = b[0] & (255u8 >> (8 * n - bits).to_u8())
+    from_bytes(b)
+}
+
+fn below(n: Int) -> Int needs { std.sys.Random } fails { Error } {
+    let bits = n.bits()
+    for _: u64 in 0..128 {
+        let v = random_bits(bits)?
+        if v.less(n) && !v.eq(small(0)) { return v }
+        v.wipe()
+    }
+    fail .Random
+}
+
+fn Int.wipe(mut x: Int) {
+    std.mem.volatile_zero_slice(mut x.w)
+    x.neg = false
+}

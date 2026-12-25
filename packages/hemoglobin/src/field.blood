@@ -1,0 +1,64 @@
+namespace hemoglobin
+
+// AMCL bn254, not the alt_bn128 curve. Constants from rom_bn254_64
+// converted from radix 2^56. Coordinates here use R = 2^256.
+const P: [u64; 4] = [0xa700000000000013, 0x6121000000000013, 0xba344d8000000008, 0x2523648240000001]
+const ORDER: [u64; 4] = [0xa10000000000000d, 0xff9f800000000010, 0xba344d8000000007, 0x2523648240000001]
+const ONE: F = F { w: [0x15ffffffffffff8e, 0xb939ffffffffff8a, 0xa2c62effffffffcd, 0x212ba4f27ffffff5] }
+const RR: F = F { w: [0xb3e886745370473d, 0x55efbf6e8c1cc3f1, 0x281e3a1b7f86954f, 0x1b0a32fdf6403a3d] }
+const P_INV: u64 = 0x8435e50d79435e5
+const P_MINUS_TWO: [u64; 4] = [0xa700000000000011, 0x6121000000000013, 0xba344d8000000008, 0x2523648240000001]
+const SQRT_POWER: [u64; 4] = [0xe9c0000000000005, 0x1848400000000004, 0x6e8d136000000002, 0x948d92090000000]
+
+@derive(Copy)
+struct F { w: [u64; 4] = [0; 4] }
+
+fn F.add(x: F, y: F) -> F {
+    let z = F {}
+    let carry = sum_words(mut z.w, x.w, y.w)
+    trim(mut z.w, P, carry)
+    z
+}
+
+fn F.sub(x: F, y: F) -> F {
+    let z = F {}
+    let borrow = difference(mut z.w, x.w, y.w)
+    restore(mut z.w, P, borrow, false)
+    z
+}
+
+fn F.mul(x: F, y: F) -> F {
+    let z = F {}
+    let t: [u64; 5] = [0; 5]
+    mont(mut z.w, x.w, y.w, P, P_INV, mut t)
+    z
+}
+
+fn F.sq(x: F) -> F { x.mul(x) }
+fn F.neg(x: F) -> F { F {}.sub(x) }
+fn F.double(x: F) -> F { x.add(x) }
+fn F.eq(x: F, y: F) -> bool {
+    let d: u64 = 0
+    for i: u64 in 0..4 { d = d | (x.w[i] ^ y.w[i]) }
+    d == 0
+}
+
+fn F.pick(x: F, y: F, bit: u64) -> F {
+    let z = F {}
+    for i: u64 in 0..4 { z.w[i] = std.crypto.ct_select_u64(bit, y.w[i], x.w[i]) }
+    z
+}
+
+fn F.pow(x: F, exp: [u64; 4]) -> F {
+    let z = ONE
+    for j: u64 in 0..256 {
+        let i = 255 - j
+        z = z.sq()
+        z = z.pick(z.mul(x), (exp[i / 64] >> (i % 64)) & 1)
+    }
+    z
+}
+
+fn F.inv(x: F) -> F { x.pow(P_MINUS_TWO) }
+fn F.plain(x: F) -> F { x.mul(F { w: [1, 0, 0, 0] }) }
+fn fp(x: u64) -> F { F { w: [x, 0, 0, 0] }.mul(RR) }
