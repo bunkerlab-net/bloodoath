@@ -1,0 +1,59 @@
+/// Messages that a mediator keeps until their receiver picks them up: Credo's `DidCommQueueTransportRepository`.
+namespace marrow.pickup
+
+/// How long a message that was handed out stays hidden. If its receiver doesn't confirm it in this time,
+/// the message can be picked up again. Credo hides it until a restart.
+priv const HIDDEN_MS: i64 = 60_000
+
+@derive(sql.Row, Eq, Show)
+pub struct Queued {
+    pub id: str,
+    /// The encrypted message.
+    pub body: str,
+    pub received_at: i64,
+}
+
+/// Adds a message for a connection. `recipients` are DIDs or keys.
+pub fn add(tenant: plasma.Tenant, connection_id: str, recipients: [str], body: str) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let id = plasma.new_id()?
+    let list = std.json.encode(recipients.to_vec())
+    let _ = sql"""
+        INSERT INTO pickup (id, tenant_id, connection_id, recipients, body, received_at, lease_until)
+        VALUES ($id, ${tenant.id()}, $connection_id, $list, $body, ${marrow.clock()}, 0)
+        """.exec()?
+    id
+}
+
+/// The condition for messages that wait, for everybody behind the connection or for one recipient.
+priv fn waiting(tenant: plasma.Tenant, connection_id: str, recipient: Option<str>) -> sql.Query needs { sql.Db } {
+    let own = sql"tenant_id = ${tenant.id()} AND connection_id = $connection_id AND lease_until <= ${marrow.clock()}"
+    let .Some(one) = recipient else { return own }
+    let each = if sql.Db.dialect() is .Postgres { sql.frag("CROSS JOIN LATERAL json_array_elements_text(CAST(q.recipients AS json)) AS e(value)") } else { sql.frag("CROSS JOIN json_each(q.recipients) e") }
+    sql"$own AND id IN (SELECT q.id FROM pickup q $each WHERE q.tenant_id = ${tenant.id()} AND q.connection_id = $connection_id AND e.value = $one)"
+}
+
+pub fn count(tenant: plasma.Tenant, connection_id: str, recipient: Option<str>) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM pickup WHERE ${waiting(tenant, connection_id, recipient)}".scalar<i64>()?
+}
+
+/// Hands out up to `limit` messages, the oldest first, and hides them for a minute. [[remove]] them when
+/// the receiver has them.
+pub fn take(tenant: plasma.Tenant, connection_id: str, recipient: Option<str>, limit: i64) -> Vec<Queued> needs { sql.Db } fails { sql.Error } {
+    let out = sql"""
+        UPDATE pickup SET lease_until = ${marrow.clock()} + $HIDDEN_MS
+        WHERE id IN (SELECT id FROM pickup WHERE ${waiting(tenant, connection_id, recipient)} ORDER BY received_at, id LIMIT $limit ${marrow.locking("FOR UPDATE SKIP LOCKED")})
+        RETURNING id, body, received_at
+        """.returning_all<Queued>()?
+    out.sort_by({ a, b => if a.received_at == b.received_at { a.id.cmp(b.id) } else { a.received_at.cmp(b.received_at) } })
+    out
+}
+
+/// Deletes messages that arrived. Only those of this connection, whatever ids somebody sends.
+pub fn remove(tenant: plasma.Tenant, connection_id: str, ids: [str]) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM pickup WHERE ${marrow.among(sql.frag("id"), ids)} AND tenant_id = ${tenant.id()} AND connection_id = $connection_id".exec()?
+}
+
+/// Lets the messages be picked up again now, for example because the socket broke.
+pub fn put_back(tenant: plasma.Tenant, connection_id: str, ids: [str]) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE pickup SET lease_until = 0 WHERE ${marrow.among(sql.frag("id"), ids)} AND tenant_id = ${tenant.id()} AND connection_id = $connection_id".exec()?
+}

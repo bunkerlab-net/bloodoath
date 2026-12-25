@@ -1,0 +1,75 @@
+/// Types that every package shares: whose data it is, and where a key lives.
+namespace plasma
+
+/// Whose records and keys something works on. It is the first parameter of every function that
+/// touches storage or keys, so there is no way to forget it.
+@derive(Eq, Hash, Show)
+pub struct Tenant { priv id: str }
+
+priv const ROOT: str = "root"
+
+/// The agent itself, which holds the list of the other tenants.
+pub fn Tenant.root() -> Tenant { Tenant { id: ROOT } }
+
+pub fn Tenant.is_root(t: Tenant) -> bool { t.id == ROOT }
+
+/// A new tenant with a random id.
+pub fn Tenant.random() -> Tenant needs { std.sys.Random } fails { std.os.Errno } { Tenant { id: std.enc.hex_str(std.sys.Random.bytes(16)?) } }
+
+/// Reads [[Tenant.id]]. `.None` if it is no id, so that text from a request can't reach another path.
+pub fn Tenant.parse(id: str) -> Option<Tenant> {
+    if id == ROOT || (id.len() == 32 && std.enc.is_lower_hex(id)) { .Some(Tenant { id: id.clone() }) } else { .None }
+}
+
+/// 32 lowercase hex digits, or `root`.
+pub fn Tenant.id(t: Tenant) -> str { t.id.clone() }
+
+/// Which part of OpenBao has a key.
+@derive(Copy, Eq, Hash, Show)
+pub enum Vault {
+    /// The key never leaves OpenBao.
+    Transit,
+    /// OpenBao can't calculate with the key, so Oath reads it for one operation.
+    Kv,
+}
+
+/// Names a key. Records store its text form.
+@derive(Eq, Hash, Show)
+pub struct KeyRef { pub vault: Vault, pub id: str }
+
+/// `None` unless `id` has 1 to 128 of the characters `A-Z a-z 0-9 _ -`.
+pub fn KeyRef.new(vault: Vault, move id: str) -> Option<KeyRef> {
+    let bytes: [u8] = id
+    if bytes.len == 0 || bytes.len > 128 || !bytes.all({ b => is_key_character(b) }) { return .None }
+    .Some(KeyRef { vault, id })
+}
+
+priv fn is_key_character(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+/// `t:<id>` or `k:<id>`.
+pub fn KeyRef.text(k: KeyRef) -> str { "${if k.vault is .Transit { "t" } else { "k" }}:${k.id}" }
+
+pub fn KeyRef.parse(text: str) -> Option<KeyRef> {
+    let vault: Vault = if text.starts_with("t:") { .Transit } else if text.starts_with("k:") { .Kv } else { return .None }
+    KeyRef.new(vault, text[2..].clone())
+}
+
+/// A random UUID, as Credo gives its records and messages.
+pub fn new_id() -> str needs { std.sys.Random } fails { std.os.Errno } { std.Uuid.v4()?.text() }
+
+/// The replica's clock in milliseconds since 1970. Compare times in the database with
+/// `marrow.database_time` instead.
+pub fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// Whole seconds since 1970, as JWTs want them.
+pub fn now_s() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+/// `2026-01-02T03:04:05.678Z`, as JavaScript's `toISOString` writes it.
+pub fn iso_time(ms: i64) -> str {
+    let whole = std.time.format_rfc3339(std.time.Timestamp { ns: ms / 1_000 * 1_000_000_000 })
+    let rest = ms % 1_000
+    let digits = "${1_000 + rest}"
+    "${whole[0..19]}.${digits[1..]}Z"
+}

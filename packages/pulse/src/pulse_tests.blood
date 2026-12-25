@@ -1,0 +1,43 @@
+namespace pulse
+
+test "a log line is one JSON object, whatever is in it" {
+    let out = std.bytes.Bytes.new()
+    let fields: Vec<std.log.Field> = [.Str("url.path", "/a\"b\n"), .Int("n", -3), .Uint("u", 3), .Float("f", 0.5), .Float("nan", 0.0 / 0.0), .Bool("b", true)]
+    push_line(mut out, LogConfig { version: "1.0", node: "pod-1" }, std.time.Timestamp { ns: 0 }, .Warn, "vein", "line\nbreak", fields)
+    let text = out.to_str()?
+    assert text.lines().len() == 1 && text.ends_with("}\n")
+    let doc = std.json.Doc.parse(text)?
+    for want in [("log.level", "warn"), ("message", "line\nbreak"), ("service.name", "oath"), ("service.node.name", "pod-1"), ("log.logger", "vein"), ("url.path", "/a\"b\n")] {
+        let own = if doc.root().get(want.0) is .Some(node) { node.as_str() ?? "" } else { "missing" }
+        std.test.assert_eq("${want.0}", std.text.ascii_lower_str(own), want.1)
+    }
+    assert text.contains("\"nan\":null") && text.contains("\"n\":-3") && text.contains("\"b\":true")
+}
+
+test "a replica is ready while the database and OpenBao answer, and until it stops" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(100))
+        provide { Vitals.Live() } {
+            assert !Vitals.is_started() && !Vitals.is_ready()
+            Vitals.checked(.Database, true)
+            assert !Vitals.is_started() && !Vitals.is_ready()
+            Vitals.checked(.OpenBao, false)
+            assert !Vitals.is_ready()
+            Vitals.checked(.OpenBao, true)
+            assert Vitals.is_started() && Vitals.is_ready()
+            std.sys.Clock.Test.advance(std.time.seconds(10))
+            Vitals.checked(.Database, true)
+            std.sys.Clock.Test.advance(std.time.seconds(10))
+            // OpenBao was last seen 20 seconds ago.
+            assert Vitals.is_started() && !Vitals.is_ready()
+            Vitals.checked(.OpenBao, true)
+            assert Vitals.is_ready()
+            Vitals.request_finished("GET", "/tails/{hash}", 200, 3_000_000)
+            Vitals.errands_lost(2)
+            let text = Vitals.scrape()
+            for line in ["oath_database_up 1", "oath_openbao_up 1", "oath_outbox_lost 2", "http_server_requests_seconds_bucket{method=\"GET\",route=\"/tails/{hash}\",status=\"200\",le=\"0.005\"} 1"] { assert text.contains(line) }
+            Vitals.begin_shutdown()
+            assert !Vitals.is_ready() && Vitals.is_stopping()
+        }
+    }
+}

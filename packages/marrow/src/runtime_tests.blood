@@ -1,0 +1,197 @@
+/// Leases, one-time values, the cache, the outbox, events, the pickup queue, tails, tenants and the sweep.
+namespace marrow
+
+priv fn one() -> plasma.Tenant { plasma.Tenant.parse("0123456789abcdef0123456789abcdef") ?? plasma.Tenant.root() }
+priv fn two() -> plasma.Tenant { plasma.Tenant.parse("fedcba9876543210fedcba9876543210") ?? plasma.Tenant.root() }
+
+/// Lets everything in a table run out.
+priv fn age(table: str, column: str) needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE ${sql.ident(table)} SET ${sql.ident(column)} = 1".exec()? }
+
+priv fn check_values() needs { sql.Db } fails { sql.Error, marrow.lease.Lost } {
+    let _ = migrate()?
+    let .Some(first) = marrow.lease.acquire("job", "r1", 60_000)? else { fail sql.Error.NotFound }
+    assert marrow.lease.acquire("job", "r2", 60_000)?.is_none()
+    marrow.lease.renew(first, 60_000)?
+    marrow.lease.release(first)?
+    let late: Option<()> = try marrow.lease.renew(first, 60_000)
+    assert late.is_none()
+    let .Some(second) = marrow.lease.acquire("job", "r2", 60_000)? else { fail sql.Error.NotFound }
+    assert second.fence == first.fence + 1
+
+    assert marrow.once.put(one(), "nonce", "k", "v", 60_000)? && !marrow.once.put(one(), "nonce", "k", "w", 60_000)?
+    // The same key in another scope or tenant is another value.
+    assert marrow.once.take(two(), "nonce", "k")?.is_none() && marrow.once.take(one(), "nonc", "ek")?.is_none()
+    assert marrow.once.peek(one(), "nonce", "k")? == .Some("v") && marrow.once.take(one(), "nonce", "k")? == .Some("v") && marrow.once.take(one(), "nonce", "k")?.is_none()
+    assert marrow.once.put(one(), "nonce", "old", "v", 60_000)?
+    age("once", "expires_at")?
+    assert marrow.once.take(one(), "nonce", "old")?.is_none() && marrow.once.put(one(), "nonce", "old", "w", 60_000)?
+
+    marrow.cache.set(one(), "did", "k", "v", 60_000)?
+    marrow.cache.set(one(), "did", "k", "w", 60_000)?
+    assert marrow.cache.get(one(), "did", "k")? == .Some("w") && marrow.cache.get(two(), "did", "k")?.is_none()
+    marrow.cache.remove(one(), "did", "k")?
+    assert marrow.cache.get(one(), "did", "k")?.is_none()
+
+    let file: Vec<u8> = [0, 2, 255, 7]
+    let hash = marrow.tails.put(file)?
+    assert marrow.tails.put(file)? == hash && marrow.tails.find(hash)? == .Some(file) && marrow.tails.find("x")?.is_none()
+}
+
+priv fn check_outbox() needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let _ = migrate()?
+    let _ = marrow.outbox.put(one(), "later", "z", 60_000)?
+    let id = marrow.outbox.put(one(), "send", "hello", 0)?
+    assert marrow.outbox.take(["other", "later"], 60_000)?.is_none() && marrow.outbox.take([], 60_000)?.is_none()
+    let .Some(errand) = marrow.outbox.take(["other", "send"], 60_000)? else { fail sql.Error.NotFound }
+    assert errand == marrow.outbox.Errand { id: id.clone(), tenant_id: one().id(), kind: "send", body: "hello", attempts: 1 }
+    assert marrow.outbox.take(["send"], 60_000)?.is_none()
+
+    // The first worker takes too long, and a second one gets the errand. Then the first must not end it.
+    age("outbox", "run_at")?
+    let .Some(again) = marrow.outbox.take(["send"], 60_000)? else { fail sql.Error.NotFound }
+    assert again.attempts == 2 && !marrow.outbox.finish(errand)?
+    marrow.outbox.fail_errand(errand)?
+    assert marrow.outbox.take(["send"], 60_000)?.is_none()
+    let before = database_time()?
+    marrow.outbox.fail_errand(again)?
+    let wait = sql"SELECT run_at FROM outbox WHERE id = $id".scalar<i64>()? - before
+    assert wait >= 5_000 && wait < 15_000
+
+    for n in 3..7i64 {
+        age("outbox", "run_at")?
+        let .Some(next) = marrow.outbox.take(["send"], 60_000)? else { fail sql.Error.NotFound }
+        assert next.attempts == n
+        marrow.outbox.fail_errand(next)?
+    }
+    // Six attempts are all. The row stays for somebody to look at.
+    assert marrow.outbox.count_lost()? == 1
+    let _ = marrow.outbox.put(one(), "send", "bye", 0)?
+    let .Some(bye) = marrow.outbox.take(["send"], 60_000)? else { fail sql.Error.NotFound }
+    assert marrow.outbox.finish(bye)? && marrow.outbox.take(["send"], 60_000)?.is_none()
+    let _ = marrow.outbox.put(one(), "send", "refused", 0)?
+    let .Some(refused) = marrow.outbox.take(["send"], 60_000)? else { fail sql.Error.NotFound }
+    marrow.outbox.abandon(refused)?
+    assert marrow.outbox.count_lost()? == 2
+}
+
+priv fn check_messages() needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let _ = migrate()?
+    let a = marrow.pickup.add(one(), "c1", ["did:a", "did:b"], "m1")?
+    let b = marrow.pickup.add(one(), "c1", ["did:b"], "m2")?
+    let _ = marrow.pickup.add(one(), "c2", ["did:a"], "m3")?
+    assert marrow.pickup.count(one(), "c1", .None)? == 2 && marrow.pickup.count(two(), "c1", .None)? == 0
+    assert marrow.pickup.count(one(), "c1", .Some("did:a"))? == 1 && marrow.pickup.count(one(), "c1", .Some("did"))? == 0
+    let got = marrow.pickup.take(one(), "c1", .Some("did:a"), 10)?
+    assert got.len() == 1 && got[0].id == a && got[0].body == "m1"
+    // A message that was handed out is hidden until it comes back.
+    assert marrow.pickup.count(one(), "c1", .None)? == 1
+    marrow.pickup.put_back(one(), "c1", [a.clone()])?
+    assert marrow.pickup.take(one(), "c1", .None, 10)?.len() == 2 && marrow.pickup.take(one(), "c1", .None, 10)?.is_empty()
+    age("pickup", "lease_until")?
+    marrow.pickup.remove(one(), "c2", [a.clone(), b.clone()])?
+    marrow.pickup.remove(two(), "c1", [a.clone(), b])?
+    assert marrow.pickup.count(one(), "c1", .None)? == 2
+    marrow.pickup.remove(one(), "c1", [a])?
+    assert marrow.pickup.take(one(), "c1", .None, 1)?.len() == 1
+
+    let start = database_time()?
+    marrow.event.emit(one(), "ProofStateChanged", "p1", "{}")?
+    let seen = marrow.event.since(one(), start, 10)?
+    assert seen.len() == 1 && seen[0].topic == "ProofStateChanged" && seen[0].record_id == "p1"
+    assert marrow.event.since(two(), start, 10)?.is_empty() && marrow.event.since(one(), start + 60_000, 10)?.is_empty()
+}
+
+priv fn check_tenants() needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let _ = migrate()?
+    let made = marrow.tenant.create("Faber")?
+    let other = marrow.tenant.create("Acme")?
+    let id = made.id()
+    assert marrow.tenant.open(id)? == .Some(made.clone()) && marrow.tenant.open("root")?.is_none() && marrow.tenant.open(one().id())?.is_none()
+    marrow.tenant.update(id, marrow.tenant.Config { label: "Faber College" })?
+    assert marrow.tenant.search(marrow.record.Query.tag("label", "Faber College"), marrow.record.Page {})?.len() == 1
+    marrow.tenant.add_route(made, "z6Mk1")?
+    marrow.tenant.add_route(other, "z6Mk2")?
+    let taken: Option<()> = try marrow.tenant.add_route(other, "z6Mk1")
+    assert taken.is_none()
+    assert marrow.tenant.find_by_key("z6Mk1")? == .Some(made.clone()) && marrow.tenant.find_by_key("z6Mk3")?.is_none()
+
+    let _ = marrow.record.create(made, "x", marrow.tenant.TenantRoutingRecord { tenantId: "", recipientKeyFingerprint: "" })?
+    let _ = marrow.record.create(other, "x", marrow.tenant.TenantRoutingRecord { tenantId: "", recipientKeyFingerprint: "" })?
+    let _ = marrow.outbox.put(made, "send", "", 0)?
+    marrow.event.emit(made, "t", "", "")?
+    let _ = marrow.pickup.add(made, "c", [], "")?
+    marrow.tenant.delete(made)?
+    assert marrow.tenant.open(id)?.is_none() && marrow.tenant.find_by_key("z6Mk1")?.is_none() && marrow.tenant.find_by_key("z6Mk2")?.is_some()
+    for table in ["record", "record_tag", "record_unique", "outbox", "event", "pickup"] { assert sql"SELECT count(*) FROM ${sql.ident(table)} WHERE tenant_id = $id".scalar<i64>()? == 0 }
+    assert marrow.record.find<marrow.tenant.TenantRoutingRecord>(other, "x")?.is_some()
+    assert (try marrow.tenant.delete(plasma.Tenant.root())) is .Err(.Usage)
+}
+
+priv fn check_sweep() needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let _ = migrate()?
+    for i in 0..3u64 {
+        let _ = marrow.once.put(one(), "s", "$i", "", 60_000)?
+        marrow.cache.set(one(), "s", "$i", "", 60_000)?
+        marrow.event.emit(one(), "t", "$i", "")?
+    }
+    assert marrow.sweep.run(10)? == 0
+    age("once", "expires_at")?
+    age("event", "created_at")?
+    assert marrow.sweep.run(2)? == 4 && marrow.sweep.run(2)? == 2 && marrow.sweep.run(2)? == 0
+    assert marrow.cache.get(one(), "s", "1")?.is_some()
+}
+
+test "leases, one-time values, the cache and tails" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } { check_values()? }
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_values()? }
+        }
+    }
+}
+
+test "errands are repeated, handed over and given up" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } { check_outbox()? }
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_outbox()? }
+        }
+    }
+}
+
+test "messages wait for their receiver, and events are told" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } { check_messages()? }
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_messages()? }
+        }
+    }
+}
+
+test "tenants come and go with everything they have" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } { check_tenants()? }
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_tenants()? }
+        }
+    }
+}
+
+test "the sweep removes what has expired and nothing else" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } { check_sweep()? }
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_sweep()? }
+        }
+    }
+}

@@ -1,0 +1,120 @@
+/// The JSON Canonicalization Scheme (RFC 8785): one text for each JSON value, so that it can be signed.
+namespace plasma
+
+/// The canonical text of a JSON value. It fails for an object that has a name twice.
+pub fn jcs(node: std.json.DocNode) -> std.bytes.Bytes fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    push_jcs(mut out, node)?
+    out
+}
+
+/// [[jcs]] of a JSON text.
+pub fn jcs_text(text: str) -> str fails { std.Malformed } {
+    let doc = std.json.Doc.parse(text) catch { e => fail std.Malformed { at: e.offset() } }
+    jcs(doc.root())?.to_str()?
+}
+
+/// Compares names as UTF-16, as JavaScript sorts. There, characters above U+FFFF come before those from
+/// U+E000 to U+FFFF.
+priv fn utf16_order(a: str, b: str) -> Ordering {
+    let one = a.chars()
+    let two = b.chars()
+    loop {
+        let x = one.next()
+        let y = two.next()
+        let .Some(p) = x else { return if y.is_none() { .Equal } else { .Less } }
+        let .Some(q) = y else { return .Greater }
+        if p != q { return if utf16_rank(p) < utf16_rank(q) { .Less } else { .Greater } }
+    }
+}
+
+priv fn utf16_rank(c: u32) -> u32 { if c >= 0xe000 && c <= 0xffff { c + 0x20_0000 } else { c } }
+
+priv fn push_jcs(mut out: std.bytes.Bytes, node: std.json.DocNode) fails { std.Malformed } {
+    if node.is_object() {
+        let members: Vec<(str, std.json.DocNode)> = []
+        let fields = node.fields()
+        while fields.next(node) is .Some(field) { members.push((field.key_str(), field.value)) }
+        members.sort_by({ a, b => utf16_order(a.0, b.0) })
+        out.push_byte('{')
+        for i in 0..members.len() {
+            if i > 0 {
+                if members[i].0 == members[i - 1].0 { fail std.Malformed { at: 0 } }
+                out.push_byte(',')
+            }
+            std.json.push_str(mut out, members[i].0)
+            out.push_byte(':')
+            push_jcs(mut out, members[i].1)?
+        }
+        out.push_byte('}')
+    } else if node.is_array() {
+        out.push_byte('[')
+        let elems = node.elems()
+        let is_first = true
+        while elems.next(node) is .Some(elem) {
+            if !is_first { out.push_byte(',') }
+            is_first = false
+            push_jcs(mut out, elem)?
+        }
+        out.push_byte(']')
+    } else if node.as_str() is .Some(text) {
+        std.json.push_str(mut out, text)
+    } else if node.is_number() {
+        let .Some(x) = node.as_f64() else { fail std.Malformed { at: 0 } }
+        out.push_str(js_number(x)?)
+    } else {
+        out.push_bytes(node.raw_bytes())
+    }
+}
+
+/// A number as JavaScript writes it.
+pub fn js_number(x: f64) -> str fails { std.Malformed } {
+    if !x.is_finite() { fail std.Malformed { at: 0 } }
+    if x == 0.0 { return "0" }
+    // The digits of the shortest text that reads back as `x`, and where the point is among them.
+    let digits: Vec<u8> = []
+    let point: i64 = 0
+    let exponent: i64 = 0
+    let has_point = false
+    let text = "$x"
+    let from: [u8] = text
+    let i: u64 = if from[0] == '-' { 1 } else { 0 }
+    while i < from.len {
+        let b = from[i]
+        if b == '.' { has_point = true }
+        else if b == 'e' || b == 'E' {
+            let rest = text[i + 1..]
+            exponent = std.num.parse_i64(if rest.starts_with("+") { rest[1..] } else { rest }) catch { _ => fail std.Malformed { at: i } }
+            break
+        } else {
+            if !has_point { point += 1 }
+            digits.push(b)
+        }
+        i += 1
+    }
+    let lead: u64 = 0
+    while lead + 1 < digits.len() && digits[lead] == '0' { lead += 1; point -= 1 }
+    let end = digits.len()
+    while end > lead + 1 && digits[end - 1] == '0' { end -= 1 }
+    let all = std.bytes.Bytes.from_vec(std.slice.to_vec(digits.view_of()[lead..end])).into_str_lossy()
+    let k = all.len().to_i64()
+    let n = point + exponent
+    let out = if x < 0.0 { "-" } else { "" }
+    if n >= k && n <= 21 {
+        out.push(all)
+        for _ in 0..n - k { out.push("0") }
+    } else if n > 0 && n <= 21 {
+        out.push(all[0..n.to_u64()])
+        out.push(".")
+        out.push(all[n.to_u64()..])
+    } else if n > -6 && n <= 0 {
+        out.push("0.")
+        for _ in 0..-n { out.push("0") }
+        out.push(all)
+    } else {
+        out.push(all[0..1])
+        if k > 1 { out.push("."); out.push(all[1..]) }
+        out.push(if n > 0 { "e+${n - 1}" } else { "e-${1 - n}" })
+    }
+    out
+}

@@ -1,0 +1,71 @@
+/// Storage. Every other package reads and writes the database through these functions.
+///
+/// A function that writes is atomic by itself. To join several, run them inside one transaction: see
+/// the package's `README.md`.
+namespace marrow
+
+/// The advisory lock that a migrating replica holds: `oath` in ASCII.
+const MIGRATION_LOCK: i64 = 0x6f_61_74_68
+
+/// Applies the pending migrations and returns how many there were.
+///
+/// On PostgreSQL one replica does this at a time, and the others wait here. The lock and all
+/// migrations share one transaction, so a replica that dies halfway leaves nothing behind.
+///
+/// Waiting for the lock or building an index can take longer than any sensible limit on a database
+/// reply, so do not call this under [[Tourniquet.Net]] or [[Tourniquet.Poll]]. Connections keep the
+/// limit they were opened with, so use a pool that no request shares.
+pub fn migrate() -> u64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> u64 {
+        if sql.Db.dialect() is .Postgres { let _ = tx.exec(sql"SELECT pg_advisory_xact_lock($MIGRATION_LOCK)")? }
+        provide { sql.InTx(tx.id()) } { sql.migrate(migrations())? }
+    })?
+}
+
+/// [[migrate]] on a connection of its own that no socket limit applies to, as long as the caller
+/// provides no tourniquet. Use this at startup, before the pool that serves requests exists.
+pub fn migrate_postgres(url: str) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { sql.Error }
+{
+    let pool = sql.pg.Pool.open_url(url)?
+    defer pool.close()
+    provide { sql.pg.Pooled(pool) } { migrate()? }
+}
+
+/// The database's clock in milliseconds since 1970. Replicas compare times against it, because
+/// their own clocks differ.
+pub fn database_time() -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT ${clock()}".scalar<i64>()? }
+
+/// [[database_time]] as an SQL expression.
+fn clock() -> sql.Query needs { sql.Db } {
+    if sql.Db.dialect() is .Postgres {
+        sql.frag("CAST(extract(epoch FROM clock_timestamp()) * 1000 AS BIGINT)")
+    } else {
+        // Blood's SQLite returns NULL for `unixepoch('subsec')`, so the time value is explicit.
+        sql.frag("CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)")
+    }
+}
+
+/// The end of a `SELECT` that locks its rows until the transaction ends. SQLite has one writer at a
+/// time, so it needs no such clause and has none.
+fn locking(clause: str) -> sql.Query needs { sql.Db } { sql.frag(if sql.Db.dialect() is .Postgres { clause } else { "" }) }
+
+/// A condition that `column` is one of any number of texts. No text matches nothing.
+fn among(column: sql.Query, texts: [str]) -> sql.Query needs { sql.Db } {
+    if texts.len == 0 { return sql.frag("1 = 0") }
+    if texts.len == 1 { return sql"$column = ${texts[0]}" }
+    // One bound value for the whole list, so any number fits.
+    let list = std.json.encode(texts.to_vec())
+    if sql.Db.dialect() is .Postgres { sql"$column IN (SELECT value FROM json_array_elements_text(CAST($list AS json)) AS t(value))" } else { sql"$column IN (SELECT value FROM json_each($list))" }
+}
+
+/// The digest that stands for a key in a table. A copy of the database then holds no usable codes, and
+/// a long key fits into an index. The lengths keep the parts apart.
+fn digest(tenant: plasma.Tenant, scope: str, key: str) -> str {
+    std.enc.hex_32(std.crypto.sha256("${tenant.id()}:${scope.len()}:$scope$key"))
+}
+
+/// Somebody else changed the row since it was read. Read it again, and decide again.
+@derive(Copy, Eq, Show)
+pub struct Conflict {}

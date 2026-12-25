@@ -1,0 +1,82 @@
+/// Replicas at work at the same moment, each on a connection of its own. This needs PostgreSQL: a
+/// SQLite file has one writer and one replica.
+namespace marrow
+
+priv const REPLICAS: u64 = 12
+
+@derive(std.Json)
+priv struct Tally { count: i64 }
+
+impl marrow.record.Kept for Tally {
+    fn kind() -> str { "Tally" }
+    fn tags(x: Self) -> Vec<(str, str)> { [("count", "${x.count}")] }
+    fn uniques(_x: Self) -> Vec<(str, str)> { [] }
+}
+
+/// What one replica does in a round. `.None` is a failed query, which no test here expects.
+priv fn act(pool: sql.pg.Pool, what: str, worker: u64) -> Option<bool>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    provide { sql.pg.Pooled(pool) } {
+        let won = try {
+            match what {
+                "migrate" => migrate()? > 0
+                "lease" => marrow.lease.acquire("job", "replica-$worker", 60_000)?.is_some()
+                "put" => marrow.once.put(one(), "s", "new", "$worker", 60_000)?
+                "take" => marrow.once.take(one(), "s", "new")?.is_some()
+                "outbox" => marrow.outbox.take(["send"], 60_000)?.is_some()
+                "pickup" => !marrow.pickup.take(one(), "c", .None, 1)?.is_empty()
+                "count" => {
+                    for _ in 0..5u64 { let _ = marrow.record.change(one(), "t", |mut t: Tally| -> () { t.count += 1 })? }
+                    true
+                }
+                "demote" => {
+                    // Each administrator removes itself.
+                    let demoted: Option<()> = try marrow.account.set_role("admin-$worker", .User)
+                    demoted.is_some()
+                }
+                _ => false
+            }
+        } catch { _ => return .None }
+        .Some(won)
+    }
+}
+
+/// How many replicas got `true` when all act at once.
+priv fn winners(pool: sql.pg.Pool, what: str) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+{
+    let won: u64 = 0
+    for result in std.tasks.run_workers(REPLICAS, |w: u64| -> Option<bool> { act(pool, what, w) }) {
+        assert result.is_some()
+        if result ?? false { won += 1 }
+    }
+    won
+}
+
+test "of many replicas, one wins" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            assert winners(pool, "migrate") == 1
+            provide { sql.pg.Pooled(pool) } {
+                let _ = marrow.outbox.put(one(), "send", "", 0)?
+                let _ = marrow.pickup.add(one(), "c", [], "")?
+                let _ = marrow.record.create(one(), "t", Tally { count: 0 })?
+                for i in 0..REPLICAS { marrow.account.create("admin-$i", "admin-$i", "", plasma.Tenant.random()?, .Admin)? }
+            }
+            for what in ["lease", "put", "take", "outbox", "pickup"] {
+                let won = winners(pool, what)
+                std.test.assert_eq("$what", "$won", "1")
+            }
+            assert winners(pool, "count") == REPLICAS && winners(pool, "demote") == REPLICAS - 1
+            provide { sql.pg.Pooled(pool) } {
+                // No change is lost, and one administrator is left.
+                let count = (REPLICAS * 5).to_i64()
+                assert marrow.record.find_one<Tally>(one(), marrow.record.Query.tag("count", "$count"))?.is_some()
+                assert sql"SELECT count(*) FROM account WHERE role = 'admin'".scalar<i64>()? == 1
+            }
+        }
+    }
+}

@@ -1,0 +1,158 @@
+/// The schema. Each constant is one migration, and the same text runs on SQLite and PostgreSQL.
+///
+/// `README.md` has the rules for a new migration. Never edit one that a release has shipped: every
+/// database remembers the checksum of what it ran.
+namespace marrow
+
+/// The records of all packages, which `marrow.record` reads and writes.
+priv const RECORDS: str = """
+CREATE TABLE record (
+    tenant_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    id TEXT NOT NULL,
+    body TEXT NOT NULL,
+    version BIGINT NOT NULL,
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL,
+    PRIMARY KEY (tenant_id, kind, id)
+);
+CREATE INDEX record_age ON record (tenant_id, kind, created_at, id);
+
+CREATE TABLE record_tag (
+    tenant_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    record_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    value TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, kind, record_id, name, value),
+    FOREIGN KEY (tenant_id, kind, record_id) REFERENCES record (tenant_id, kind, id) ON DELETE CASCADE
+);
+CREATE INDEX record_tag_value ON record_tag (tenant_id, kind, name, value, record_id);
+
+CREATE TABLE record_unique (
+    tenant_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    value TEXT NOT NULL,
+    record_id TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, kind, name, value),
+    FOREIGN KEY (tenant_id, kind, record_id) REFERENCES record (tenant_id, kind, id) ON DELETE CASCADE
+);
+CREATE INDEX record_unique_record ON record_unique (tenant_id, kind, record_id);
+"""
+
+/// What the replicas share while they work.
+priv const RUNTIME: str = """
+CREATE TABLE job_lease (
+    name TEXT PRIMARY KEY,
+    holder TEXT NOT NULL,
+    fence BIGINT NOT NULL,
+    expires_at BIGINT NOT NULL
+);
+
+CREATE TABLE once (
+    digest TEXT PRIMARY KEY,
+    body TEXT NOT NULL,
+    expires_at BIGINT NOT NULL
+);
+CREATE INDEX once_end ON once (expires_at);
+
+CREATE TABLE cache (
+    digest TEXT PRIMARY KEY,
+    body TEXT NOT NULL,
+    expires_at BIGINT NOT NULL
+);
+CREATE INDEX cache_end ON cache (expires_at);
+
+CREATE TABLE outbox (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    body TEXT NOT NULL,
+    attempts BIGINT NOT NULL,
+    run_at BIGINT NOT NULL
+);
+CREATE INDEX outbox_next ON outbox (kind, run_at);
+CREATE INDEX outbox_tenant ON outbox (tenant_id);
+
+CREATE TABLE event (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    topic TEXT NOT NULL,
+    record_id TEXT NOT NULL,
+    body TEXT NOT NULL,
+    created_at BIGINT NOT NULL
+);
+CREATE INDEX event_tenant ON event (tenant_id, created_at, id);
+CREATE INDEX event_age ON event (created_at);
+
+CREATE TABLE pickup (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    connection_id TEXT NOT NULL,
+    recipients TEXT NOT NULL,
+    body TEXT NOT NULL,
+    received_at BIGINT NOT NULL,
+    lease_until BIGINT NOT NULL
+);
+CREATE INDEX pickup_connection ON pickup (tenant_id, connection_id, received_at, id);
+
+CREATE TABLE tails (
+    hash TEXT PRIMARY KEY,
+    body TEXT NOT NULL
+);
+"""
+
+/// The people of the demo, which `marrow.account` reads and writes.
+priv const ACCOUNTS: str = """
+CREATE TABLE account (
+    id TEXT PRIMARY KEY,
+    username TEXT NOT NULL UNIQUE,
+    display_name TEXT NOT NULL,
+    tenant_id TEXT NOT NULL UNIQUE,
+    role TEXT NOT NULL,
+    is_disabled BOOLEAN NOT NULL,
+    created_at BIGINT NOT NULL
+);
+
+CREATE TABLE passkey (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES account (id) ON DELETE CASCADE,
+    label TEXT NOT NULL,
+    cose_key TEXT NOT NULL,
+    sign_count BIGINT NOT NULL,
+    can_have_backup BOOLEAN NOT NULL,
+    transports TEXT NOT NULL,
+    created_at BIGINT NOT NULL,
+    used_at BIGINT NOT NULL
+);
+CREATE INDEX passkey_account ON passkey (account_id);
+
+CREATE TABLE session (
+    token_hash TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES account (id) ON DELETE CASCADE,
+    created_at BIGINT NOT NULL,
+    seen_at BIGINT NOT NULL,
+    expires_at BIGINT NOT NULL
+);
+CREATE INDEX session_account ON session (account_id);
+CREATE INDEX session_end ON session (expires_at);
+
+CREATE TABLE enrollment (
+    code_hash TEXT PRIMARY KEY,
+    account_id TEXT REFERENCES account (id) ON DELETE CASCADE,
+    role TEXT NOT NULL,
+    expires_at BIGINT NOT NULL
+);
+CREATE INDEX enrollment_account ON enrollment (account_id);
+CREATE INDEX enrollment_end ON enrollment (expires_at);
+"""
+
+/// Every migration, oldest first.
+pub fn migrations() -> Vec<sql.Migration> {
+    [
+        sql.Migration { version: 1, name: "records", up: RECORDS },
+        sql.Migration { version: 2, name: "runtime", up: RUNTIME },
+        sql.Migration { version: 3, name: "accounts", up: ACCOUNTS },
+    ]
+}

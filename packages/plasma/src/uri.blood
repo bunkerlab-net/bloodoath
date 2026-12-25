@@ -1,0 +1,39 @@
+/// Small helpers for URIs and DIDs, as in Credo's `core/src/utils`.
+namespace plasma
+
+/// Joins `base` and `parts` with one slash between each. Empty parts are left out.
+pub fn join_uri(base: str, parts: [str]) -> str {
+    if parts.len == 0 { return base.clone() }
+    let out = if base.ends_with("/") { base[0..base.len() - 1].clone() } else { base.clone() }
+    for part in parts {
+        let own = part.trim()
+        if own.starts_with("/") { own = own[1..].clone() }
+        if own.ends_with("/") { own = own[0..own.len() - 1].clone() }
+        if own.is_empty() { continue }
+        out.push("/")
+        out.push(own)
+    }
+    out
+}
+
+/// The part before the first colon.
+pub fn scheme_of(uri: str) -> str {
+    let end = uri.find(":") catch { _ => return uri.clone() }
+    uri[0..end].clone()
+}
+
+/// The host of an `http` or `https` URL, without its port.
+pub fn domain_of(url: str) -> Option<str> {
+    if !url.starts_with("http://") && !url.starts_with("https://") { return .None }
+    let parsed = std.url.parse(url) catch { _ => return .None }
+    if parsed.host.is_empty() { .None } else { .Some(parsed.host.clone()) }
+}
+
+/// Whether the text starts like a DID, of `method` if it is set. Reading the DID is up to `genome`.
+pub fn is_did(text: str, method: Option<str>) -> bool { if method is .Some(m) { text.starts_with("did:$m:") } else { text.starts_with("did:") } }
+
+/// The unqualified DID that Indy derives from an Ed25519 key: its first 16 bytes in base58.
+pub fn indy_did(public_key: [u8]) -> str fails { std.Malformed } {
+    if public_key.len != 32 { fail std.Malformed { at: public_key.len } }
+    base58(public_key[0..16])
+}

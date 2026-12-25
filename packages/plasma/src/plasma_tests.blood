@@ -1,0 +1,103 @@
+namespace plasma
+
+priv fn hex(text: str) -> Vec<u8> fails { std.Malformed } { std.enc.hex_decode_vec(text)? }
+
+test "tenants and keys read back, and nothing else reads" {
+    provide { std.sys.Random.Live } {
+        let made = Tenant.random()?
+        let id = made.id()
+        assert id.len() == 32 && Tenant.parse(id) == .Some(made.clone()) && made != Tenant.random()?
+    }
+    assert Tenant.parse("root") == .Some(Tenant.root()) && Tenant.root().is_root()
+    for bad in ["", "Root", "../root", "0123456789ABCDEF0123456789abcdef", "0123456789abcdef0123456789abcde", "0123456789abcdef0123456789abcdef0"] { assert Tenant.parse(bad).is_none() }
+    for text in ["t:abc-_9", "k:Z", "k:-"] {
+        let .Some(key) = KeyRef.parse(text) else { std.test.fail_msg(text); return }
+        assert key.text() == text
+    }
+    for bad in ["", "t:", "x:abc", "abc", "t:a/b", "k:a.b", "t:ä", "t: a"] { assert KeyRef.parse(bad).is_none() }
+    let long = std.enc.hex_str(Vec.zeroed_u8(64))
+    assert KeyRef.new(.Kv, "${long}0").is_none() && KeyRef.new(.Kv, long).is_some()
+}
+
+test "times look like JavaScript's" {
+    assert iso_time(0) == "1970-01-01T00:00:00.000Z"
+    assert iso_time(1_767_323_045_007) == "2026-01-02T03:04:05.007Z"
+}
+
+// The vectors of draft-msporny-base58-03, and leading zeros.
+test "base58 matches the draft and Credo's tests" {
+    assert base58("Hello World!") == "2NEpo7TZRRrLZSi2U"
+    assert base58("The quick brown fox jumps over the lazy dog.") == "USm3fpXnKG5EUBx2ndxBDMPVciP5hGey2Jh4NDv6gmeo1LkMeiKrLJUUBk6Z"
+    assert base58(hex("0000287fb4cd")?) == "11233QC4"
+    assert base58([]) == "" && base58([0]) == "1" && base58([0, 0, 1]) == "112"
+    for bad in ["0", "O", "I", "l", "a b", "ä"] { assert (try base58_decode(bad)).is_err() }
+    let text = "KWfinQuRQ3ekD1danFHqvKRg9koFp8vpokUeREEgjSyHwweeKDFaxVHi"
+    assert multibase("This is a valid base58btc encoded string!") == "z$text" && multibase_decode("z$text")?.to_str()? == "This is a valid base58btc encoded string!"
+    for bad in ["", "u4444", "g$text"] { assert (try multibase_decode(bad)).is_err() }
+}
+
+test "base58 and varints read back what they wrote" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for _ in 0u64..100 {
+        let bytes: Vec<u8> = []
+        for _ in 0..r.below(70) { bytes.push(if r.below(4) == 0 { 0 } else { (r.next() & 0xff).to_u8() }) }
+        assert base58_decode(base58(bytes))? == bytes
+        let n = r.next() >> (1 + r.below(63))
+        let out: Vec<u8> = []
+        push_varint(mut out, n)
+        let at: u64 = 0
+        assert read_varint(out, mut at)? == n && at == out.len()
+    }
+}
+
+test "damaged varints and multihashes are refused" {
+    let at: u64 = 0
+    assert (try read_varint([], mut at)).is_err()
+    at = 0
+    assert (try read_varint([0x80], mut at)).is_err()
+    at = 0
+    assert (try read_varint([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01], mut at)).is_err()
+    for hash in [HashName.Sha1, .Sha256, .Sha384, .Sha512] {
+        assert HashName.parse(hash.text()) == .Some(hash)
+        let made = multihash("test", hash)
+        assert multihash_decode(made)? == (hash, hash.digest("test"))
+        assert (try multihash_decode(made.view_of()[..made.len() - 1])).is_err()
+    }
+    // From Credo's MultihashEncoder.test.ts.
+    assert std.enc.hex_str(multihash("Hello World!", .Sha256)) == "12207f83b1657ff1fc53b92dc18148a1d65dfc2d4b1fa3d677284addd200126d9069"
+    for bad in ["", "12", "1220", "1120aa", "ff20"] { assert (try multihash_decode(hex(bad)?)).is_err() }
+}
+
+test "JCS matches RFC 8785" {
+    // Section 3.2.2 and 3.2.3.
+    assert jcs_text(r#"{"numbers":[333333333.33333329,1E30,4.50,2e-3,0.000000000000000000000000001],"string":"\u20ac$\u000F\u000aA'\u0042\u0022\u005c\\\"\/","literals":[null,true,false]}"#)?
+        == r#"{"literals":[null,true,false],"numbers":[333333333.3333333,1e+30,4.5,0.002,1e-27],"string":"€$\u000f\nA'B\"\\\\\"/"}"#
+    assert jcs_text(r#"{"\u20ac":"Euro Sign","\r":"Carriage Return","\ufb33":"Hebrew Letter Dalet With Dagesh","1":"One","\ud83d\ude00":"Emoji: Grinning Face","\u0080":"Control","\u00f6":"Latin Small Letter O With Diaeresis"}"#)?
+        == "{\"\\r\":\"Carriage Return\",\"1\":\"One\",\"\u{80}\":\"Control\",\"ö\":\"Latin Small Letter O With Diaeresis\",\"€\":\"Euro Sign\",\"😀\":\"Emoji: Grinning Face\",\"\u{fb33}\":\"Hebrew Letter Dalet With Dagesh\"}"
+    assert jcs_text(" { } ")? == "{}" && jcs_text("[ ]")? == "[]" && jcs_text("\"a\"")? == "\"a\""
+    for bad in ["", "{", r#"{"a":1,"a":2}"#, "[1,]"] { assert (try jcs_text(bad)).is_err() }
+}
+
+// Appendix B of RFC 8785: the bits of a number, and its text.
+test "numbers match appendix B of RFC 8785" {
+    for c in [
+        (0x0000000000000000u64, "0"), (0x8000000000000000, "0"), (0x0000000000000001, "5e-324"), (0x8000000000000001, "-5e-324"),
+        (0x7fefffffffffffff, "1.7976931348623157e+308"), (0xffefffffffffffff, "-1.7976931348623157e+308"),
+        (0x4340000000000000, "9007199254740992"), (0xc340000000000000, "-9007199254740992"), (0x4430000000000000, "295147905179352830000"),
+        (0x44b52d02c7e14af5, "9.999999999999997e+22"), (0x44b52d02c7e14af6, "1e+23"), (0x44b52d02c7e14af7, "1.0000000000000001e+23"),
+        (0x444b1ae4d6e2ef4e, "999999999999999700000"), (0x444b1ae4d6e2ef4f, "999999999999999900000"), (0x444b1ae4d6e2ef50, "1e+21"),
+        (0x3eb0c6f7a0b5ed8c, "9.999999999999997e-7"), (0x3eb0c6f7a0b5ed8d, "0.000001"), (0x41b3de4355555553, "333333333.3333332"),
+        (0x41b3de4355555554, "333333333.33333325"), (0x41b3de4355555555, "333333333.3333333"), (0x41b3de4355555556, "333333333.3333334"),
+        (0x41b3de4355555557, "333333333.33333343"), (0xbecbf647612f3696, "-0.0000033333333333333333"), (0x43143ff3c1cb0959, "1424953923781206.2"),
+    ] { assert js_number(std.f64.from_bits(c.0))? == c.1 }
+    assert (try js_number(std.f64.from_bits(0x7ff0000000000000))).is_err() && (try js_number(std.f64.from_bits(0x7fffffffffffffff))).is_err()
+}
+
+test "URIs join and split as in Credo" {
+    assert join_uri("https://a.org/", ["/b/", "", "c"]) == "https://a.org/b/c" && join_uri("https://a.org/", []) == "https://a.org/"
+    assert scheme_of("didcomm://x") == "didcomm" && scheme_of("none") == "none"
+    assert domain_of("https://a.org:8080/x?y#z") == .Some("a.org") && domain_of("ftp://a.org").is_none()
+    assert is_did("did:key:z6", .None) && is_did("did:key:z6", .Some("key")) && !is_did("did:key:z6", .Some("web")) && !is_did("dad", .None)
+    let key: Vec<u8> = [i for i in 0..32u8]
+    assert indy_did(key)? == "12drXXUifSrRnXLGbXg8E" && (try indy_did("short")).is_err()
+}

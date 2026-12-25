@@ -1,0 +1,29 @@
+/// Values that may be used once: challenges, nonces, authorization codes, and the ids of messages that
+/// must not be handled twice.
+///
+/// The database's clock decides when a value expires. Only a digest of the key is stored. It covers the
+/// tenant and the scope, so a key of another tenant finds nothing.
+namespace marrow.once
+
+/// Stores a value for `ttl` milliseconds unless its key is in use, and returns whether it did. Of
+/// several callers with one key, exactly one gets `true`. Use it to accept a message id only once.
+pub fn put(tenant: plasma.Tenant, scope: str, key: str, body: str, ttl: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let now = marrow.clock()
+    sql"""
+        INSERT INTO once (digest, body, expires_at) VALUES (${marrow.digest(tenant, scope, key)}, $body, $now + $ttl)
+        ON CONFLICT (digest) DO UPDATE SET body = excluded.body, expires_at = excluded.expires_at WHERE once.expires_at <= $now
+        """.exec()? > 0
+}
+
+/// Takes the value out. Of several callers, exactly one gets it. A value that has expired is gone.
+///
+/// Inside a transaction the value comes back if the transaction rolls back. If a failure must use up
+/// the value, call this in a transaction of its own.
+pub fn take(tenant: plasma.Tenant, scope: str, key: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM once WHERE digest = ${marrow.digest(tenant, scope, key)} AND expires_at > ${marrow.clock()} RETURNING body".scalar_opt<str>()?
+}
+
+/// Looks at the value and leaves it.
+pub fn peek(tenant: plasma.Tenant, scope: str, key: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT body FROM once WHERE digest = ${marrow.digest(tenant, scope, key)} AND expires_at > ${marrow.clock()}".scalar_opt<str>()?
+}

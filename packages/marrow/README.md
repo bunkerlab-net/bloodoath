@@ -1,0 +1,101 @@
+# marrow
+
+Storage. All state is in the database, so any replica can serve any request. The same code and the same
+migrations run on SQLite and PostgreSQL.
+
+Functions declare `needs { sql.Db }` and take the tenant first. An id of another tenant finds nothing.
+
+| Namespace | Keeps |
+| --- | --- |
+| `marrow.record` | The records of all packages, as Credo's `StorageService` does |
+| `marrow.once` | Values that may be used once: challenges, nonces, codes, ids of messages |
+| `marrow.cache` | What can be fetched again. It replaces Credo's cache in memory |
+| `marrow.outbox` | Work that follows a change: messages to send, webhooks, long jobs |
+| `marrow.event` | What Credo's `EventEmitter` tells its listeners |
+| `marrow.pickup` | Messages that a mediator holds for their receiver |
+| `marrow.lease` | Jobs that one replica at a time may do |
+| `marrow.tails` | Tails files of revocation registries |
+| `marrow.tenant` | The list of tenants, and which tenant has a key |
+| `marrow.account` | People of the demo, their passkeys and sessions |
+| `marrow.sweep` | Removes what has expired |
+
+## Records
+
+```blood
+@derive(std.Json)
+pub struct GenericRecord { pub content: std.json.Value, pub tags: Vec<(str, str)> }
+
+impl marrow.record.Kept for GenericRecord {
+    fn kind() -> str { "GenericRecord" }
+    fn tags(x: Self) -> Vec<(str, str)> { x.tags.clone() }
+    fn uniques(_x: Self) -> Vec<(str, str)> { [] }
+}
+
+let made = marrow.record.create(tenant, plasma.new_id()?, record)?
+let found = marrow.record.search<GenericRecord>(tenant, marrow.record.Query.tag("color", "red"), marrow.record.Page {})?
+```
+
+- `kind` is the name of Credo's record class, and tags have Credo's names.
+- `uniques` are values that no other record of the tenant and kind may have. The database checks them, so two
+  replicas can't both store a thread id or a nonce.
+- `create` fails with `UniqueViolation`, and `change` with `NotFound`.
+- To change a record without waiting for anything, use `change`. If the work in between calls OpenBao or
+  another server, read with `find`, do the work, and store with `save`. It fails with `marrow.Conflict` if somebody
+  else was faster. Then start again from the new state.
+- `Query.Not` also matches records without the tag.
+
+## Transactions
+
+Each function is atomic by itself. A change, its events and its outgoing messages belong in one transaction:
+
+```blood
+sql.tx_write(|mut tx: sql.Tx| -> () {
+    provide { sql.InTx(tx.id()) } {
+        let _ = marrow.record.create(tenant, id, record.clone())?
+        marrow.event.emit(tenant, "CredentialStateChanged", id, body)?
+        let _ = marrow.outbox.put(tenant, "didcomm", message, 0)?
+    }
+})?
+```
+
+- Use `sql.tx_write` for anything that writes. With `sql.tx`, two SQLite writers can fail each other.
+- Never call another server inside a transaction. It holds locks and a connection.
+- The compiler can't expand such a block inside a generic function. Put it into a function without type parameters.
+- `once.take` inside a transaction comes back if that transaction fails. If a failure must use up the value, take it
+  before.
+- Never read a value and then write a decision that depends on it, unless a lock, a version or a condition protects it.
+
+## Errands
+
+`outbox.take` gives an errand to one worker for a time. The worker calls `finish`, `fail_errand` or `abandon`. If it
+dies, another worker gets the errand when the time is over. An errand that fails is repeated after 1, 5, 25, 125 and
+625 seconds. After the sixth attempt its row stays, and `count_lost` counts it. A receiver may get a message twice, so it
+must remember ids with `once.put`.
+
+## Migrations
+
+`marrow.migrate_postgres(url)` applies them on PostgreSQL, and `marrow.migrate()` on the database that is provided. One
+replica migrates and the others wait, however long that takes. So don't call them under `Tourniquet`, which limits how
+long a database may take to answer.
+
+To add one, append it to `migrations()` in `src/schema.blood`. Never change one that was released: `sql.migrate`
+compares checksums and refuses to start. During a rolling update the old replicas still run on the new schema, so add
+first, and remove in a later release.
+
+- One text for both databases: `TEXT`, `BIGINT` and `BOOLEAN`.
+- Times are milliseconds since 1970 by the database's clock.
+- Every foreign key has an index that starts with its columns. A test checks this.
+
+Blood's SQLite supports a correlated subquery only on one column of the outer table, and no `WITH RECURSIVE`. Use
+`IN (SELECT ...)`.
+
+## What is not here
+
+- Credo's events for each stored record (`RecordSavedEvent` and others). Packages emit their own events, such as
+  `ProofStateChanged`.
+- Encryption. Records are stored as they come. Private keys never come here, because `spleen` keeps them in OpenBao.
+
+## Tests
+
+`blood test packages/marrow` uses SQLite only and says so. `scripts/test-marrow.sh` runs every test on both, and fails if
+PostgreSQL was not used. `POSTGRES_IMAGE` chooses the version.

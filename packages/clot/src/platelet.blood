@@ -1,0 +1,241 @@
+/// Public keys. A platelet recognizes a wound and holds the seal in place.
+namespace clot
+
+/// How a token or document is signed, by its JOSE name (RFC 7518, RFC 8037, RFC 9964).
+@derive(Copy, Eq, Show)
+pub enum Seal {
+    HS256, HS384, HS512, RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, ES512,
+    /// Ed25519 or Ed448. The key decides.
+    EdDSA,
+    MlDsa(MlDsa),
+}
+
+pub fn Seal.name(s: Seal) -> str {
+    match s {
+        .HS256 => "HS256"
+        .HS384 => "HS384"
+        .HS512 => "HS512"
+        .RS256 => "RS256"
+        .RS384 => "RS384"
+        .RS512 => "RS512"
+        .PS256 => "PS256"
+        .PS384 => "PS384"
+        .PS512 => "PS512"
+        .ES256 => "ES256"
+        .ES384 => "ES384"
+        .ES512 => "ES512"
+        .EdDSA => "EdDSA"
+        .MlDsa(set) => set.name()
+    }
+}
+
+/// The algorithm with this exact JOSE name. `none` has no value here, so it can never be accepted.
+pub fn Seal.from_name(name: str) -> Option<Seal> {
+    let all: [Seal; 13] = [.HS256, .HS384, .HS512, .RS256, .RS384, .RS512, .PS256, .PS384, .PS512, .ES256, .ES384, .ES512, .EdDSA]
+    for s in all { if s.name() == name { return .Some(s) } }
+    if MlDsa.from_name(name) is .Some(set) { .Some(.MlDsa(set)) } else { .None }
+}
+
+/// Whether both sides share one secret.
+pub fn Seal.is_symmetric(s: Seal) -> bool { s is .HS256 | .HS384 | .HS512 }
+
+/// The hash that is signed. EdDSA and ML-DSA have none, because they take the message itself.
+fn Seal.hash(s: Seal) -> Option<tls.HashAlg> {
+    match s {
+        .HS256 | .RS256 | .PS256 | .ES256 => .Some(.Sha256)
+        .HS384 | .RS384 | .PS384 | .ES384 => .Some(.Sha384)
+        .HS512 | .RS512 | .PS512 | .ES512 => .Some(.Sha512)
+        .EdDSA | .MlDsa(_) => .None
+    }
+}
+
+/// The left half of the hash of `text`, as the claims `at_hash`, `c_hash` and `s_hash` hold it
+/// (OpenID Connect Core, section 3.1.3.6). `kind` is that of the key that signs the token, because
+/// EdDSA uses SHA-512 with Ed25519 and SHAKE256 with Ed448. ML-DSA uses SHAKE256. SHAKE256 gives 64
+/// bytes here, as in Keycloak.
+pub fn Seal.half_hash(s: Seal, kind: Option<KeyKind>, text: [u8]) -> str {
+    let digest: [u8; 64] = [0; 64]
+    let n: u64 = 64
+    if s.hash() is .Some(hash) {
+        n = hash.len()
+        tls.hash_into(hash, text, mut digest[0..n])
+    } else if s is .EdDSA && kind != .Some(.Ed448) {
+        digest = std.crypto.sha512(text)
+    } else {
+        std.crypto.shake256_into(text, mut digest)
+    }
+    base64url_text(digest[0..n / 2])
+}
+
+/// The curve an ES algorithm is bound to. RFC 7518 allows no other pairing.
+fn Seal.curve(s: Seal) -> Option<Curve> {
+    match s { .ES256 => .Some(.P256), .ES384 => .Some(.P384), .ES512 => .Some(.P521), _ => .None }
+}
+
+enum PublicBody {
+    Rsa(RsaPublic),
+    Ec { curve: Curve, point: Vec<u8> },
+    Ed25519([u8; 32]),
+    Ed448(Vec<u8>),
+    X25519([u8; 32]),
+    MlDsa { set: MlDsa, key: Vec<u8> },
+}
+
+/// What a key is, without its value.
+@derive(Copy, Eq, Show)
+pub enum KeyKind {
+    Rsa { bits: u64 },
+    Ec { curve: Curve },
+    Ed25519,
+    Ed448,
+    /// Key agreement only. It cannot sign.
+    X25519,
+    MlDsa { set: MlDsa },
+}
+
+/// A public key.
+pub struct Platelet { body: PublicBody }
+
+pub fn Platelet.rsa(modulus: [u8], exponent: [u8]) -> Platelet fails { Error } {
+    Platelet { body: .Rsa(RsaPublic.new(modulus, exponent)?) }
+}
+
+/// A key from its uncompressed point, `04 || x || y`.
+pub fn Platelet.ec(curve: Curve, point: [u8]) -> Platelet fails { Error } {
+    if !curve.point_valid(point) { fail Error.BadKey { why: "the point is not on the curve" } }
+    Platelet { body: .Ec { curve, point: std.slice.to_vec(point) } }
+}
+
+fn array_32(bytes: [u8]) -> [u8; 32] fails { Error } {
+    if bytes.len != 32 { fail Error.BadKey { why: "the key must have 32 bytes" } }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = bytes[i] }
+    out
+}
+
+pub fn Platelet.ed25519(key: [u8]) -> Platelet fails { Error } { Platelet { body: .Ed25519(array_32(key)?) } }
+
+/// A key from its 57 bytes (RFC 8032, section 5.2.5). They must be a point on the curve.
+pub fn Platelet.ed448(key: [u8]) -> Platelet fails { Error } {
+    if !ed448_public_valid(key) { fail Error.BadKey { why: "the bytes are not an Ed448 key" } }
+    Platelet { body: .Ed448(std.slice.to_vec(key)) }
+}
+
+/// A key from the bytes of FIPS 204, algorithm 22. Any bytes of the right length are a key.
+pub fn Platelet.ml_dsa(set: MlDsa, key: [u8]) -> Platelet fails { Error } {
+    if key.len != set.public_len() { fail Error.BadKey { why: "the ML-DSA key has the wrong length" } }
+    Platelet { body: .MlDsa { set, key: std.slice.to_vec(key) } }
+}
+
+pub fn Platelet.x25519(key: [u8]) -> Platelet fails { Error } { Platelet { body: .X25519(array_32(key)?) } }
+
+pub fn Platelet.kind(p: Platelet) -> KeyKind {
+    match p.body {
+        .Rsa(key) => .Rsa { bits: be_bits(key.n) }
+        .Ec { curve, .. } => .Ec { curve }
+        .Ed25519(_) => .Ed25519
+        .Ed448(_) => .Ed448
+        .X25519(_) => .X25519
+        .MlDsa { set, .. } => .MlDsa { set }
+    }
+}
+
+/// The modulus and exponent of an RSA key, big-endian without leading zeros.
+pub fn Platelet.rsa_numbers(p: Platelet) -> Option<(Vec<u8>, Vec<u8>)> {
+    match p.body { .Rsa(key) => .Some((key.n.clone(), key.e.clone())), _ => .None }
+}
+
+/// The bytes of an elliptic key: `04 || x || y`, or 57 bytes for Ed448, or 32 bytes for Ed25519 and
+/// X25519.
+pub fn Platelet.point(p: Platelet) -> Option<Vec<u8>> {
+    match p.body {
+        .Rsa(_) | .MlDsa { .. } => .None
+        .Ec { point, .. } => .Some(point.clone())
+        .Ed25519(key) => .Some(std.slice.to_vec(key))
+        .Ed448(key) => .Some(key.clone())
+        .X25519(key) => .Some(std.slice.to_vec(key))
+    }
+}
+
+/// The bytes of an ML-DSA key, as FIPS 204 writes them.
+pub fn Platelet.ml_dsa_bytes(p: Platelet) -> Option<Vec<u8>> {
+    match p.body { .MlDsa { key, .. } => .Some(key.clone()), _ => .None }
+}
+
+pub fn Platelet.equals(p: Platelet, other: Platelet) -> bool { p.to_spki() == other.to_spki() }
+
+/// Checks a signature. The algorithm must fit the key: an ES algorithm only its own curve, an ML-DSA
+/// algorithm only its own parameter set, and an HS algorithm no public key at all.
+pub fn Platelet.verify(p: Platelet, seal: Seal, message: [u8], signature: [u8]) fails { Error } {
+    let digest: [u8; 64] = [0; 64]
+    let good = match p.body {
+        .Rsa(key) => {
+            let .Some(hash) = seal.hash() else { fail Error.BadSignature }
+            let n = hash.len()
+            match seal {
+                .RS256 | .RS384 | .RS512 => { tls.hash_into(hash, message, mut digest[0..n]); key.verify_pkcs1(hash, digest[0..n], signature) }
+                .PS256 | .PS384 | .PS512 => { tls.hash_into(hash, message, mut digest[0..n]); key.verify_pss(hash, digest[0..n], signature) }
+                _ => false
+            }
+        }
+        .Ec { curve, point } => {
+            if seal.curve() is .Some(wanted) && wanted == curve && seal.hash() is .Some(hash) {
+                let n = hash.len()
+                tls.hash_into(hash, message, mut digest[0..n])
+                curve.verify(point, digest[0..n], signature)
+            } else { false }
+        }
+        .Ed25519(key) => seal is .EdDSA && std.crypto.ed25519_verify_bytes(key, message, signature) is .Valid
+        .Ed448(key) => seal is .EdDSA && ed448_verify(key, message, signature)
+        .X25519(_) => false
+        .MlDsa { set, key } => seal == .MlDsa(set) && set.verify(key, message, signature)
+    }
+    if !good { fail Error.BadSignature }
+}
+
+/// Checks a signature as X.509 and WebAuthn write it: like [[Platelet.verify]], but an ES signature is a
+/// SEQUENCE of two numbers in DER.
+pub fn Platelet.verify_der(p: Platelet, seal: Seal, message: [u8], signature: [u8]) fails { Error } {
+    if seal.curve() is .Some(curve) { p.verify(seal, message, signature_from_der(signature, curve.len())?)? } else { p.verify(seal, message, signature)? }
+}
+
+/// The start of a DigestInfo with SHA-1 (RFC 8017, section 9.2).
+priv const SHA1_INFO: [u8; 15] = [0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00, 0x04, 0x14]
+
+/// Checks a PKCS#1 v1.5 signature with SHA-1. Others can make two messages with one SHA-1 hash, so use it
+/// only for security keys and TPM chips that can do nothing else, and never for tokens.
+pub fn Platelet.verify_rsa_sha1(p: Platelet, message: [u8], signature: [u8]) fails { Error } {
+    let .Rsa(key) = p.body else { fail Error.BadSignature }
+    // A signature is a number below the modulus.
+    if signature.len != key.n.len() || std.bytes.cmp(signature, key.n) != .Less { fail Error.BadSignature }
+    let plain = std.bytes.Bytes.with_capacity(key.n.len())
+    tls.rsa_modpow(signature, key.e, key.n, mut plain)
+    let wanted: Vec<u8> = [0, 1]
+    for _ in 0..key.n.len() - SHA1_INFO.len - 23 { wanted.push(0xff) }
+    wanted.push(0)
+    wanted.push_bytes(SHA1_INFO)
+    wanted.push_bytes(std.crypto.sha1(message))
+    if !std.bytes.eq(plain, wanted) { fail Error.BadSignature }
+}
+
+/// The hash functions of RSA-OAEP. `digest` hashes the label and `mask` drives MGF1. XML encryption
+/// can mix them, and JOSE cannot.
+@derive(Copy, Eq, Show)
+pub struct Oaep { priv digest: MaskHash, priv mask: MaskHash }
+
+/// JOSE `RSA-OAEP`: SHA-1 for both, which is still safe in this role.
+pub fn Oaep.sha1() -> Oaep { Oaep { digest: .Sha1, mask: .Sha1 } }
+
+/// JOSE `RSA-OAEP-256`.
+pub fn Oaep.sha256() -> Oaep { Oaep { digest: .Sha256, mask: .Sha256 } }
+
+/// SHA-256 with a SHA-1 mask, the default of Java and of XML encryption when only the digest is set.
+pub fn Oaep.sha256_mask_sha1() -> Oaep { Oaep { digest: .Sha256, mask: .Sha1 } }
+
+/// Encrypts a short secret, such as a content key, to an RSA key.
+pub fn Platelet.encrypt(p: Platelet, oaep: Oaep, secret: [u8]) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+    let .Rsa(key) = p.body else { fail Error.Unsupported { what: "encryption to a key that is not RSA" } }
+    let seed = entropy(oaep.digest.len())?
+    defer wipe_bytes(mut seed)
+    key.encrypt_oaep(oaep, secret, seed)?
+}

@@ -1,0 +1,46 @@
+namespace clot
+
+test "random text uses every letter equally often" {
+    provide { std.sys.Random.Live } {
+        let text = random_text(62_000, ALPHANUMERIC)?
+        let counts: [u64; 128] = [0; 128]
+        let bytes: [u8] = text
+        for b in bytes { counts[b.to_u64()] += 1 }
+        let letters: [u8] = ALPHANUMERIC
+        // Each count has mean 1000 and deviation 31. A modulo bias would add 25% to eight letters.
+        for b in letters { assert counts[b.to_u64()] > 800 && counts[b.to_u64()] < 1200 }
+        for bad in ["", "a", "äö"] {
+            let refused = try random_text(5, bad)
+            assert refused.is_err()
+        }
+    }
+}
+
+test "identifiers have the right form and never repeat" {
+    provide { std.sys.Random.Live } {
+        let id = random_uuid()?
+        assert id.len() == 36 && id.byte(14) == '4' && "89ab".contains(id[19..20])
+        assert random_token(18)?.len() == 24
+        let weak = try random_token(8)
+        assert weak.is_err()
+        let seen: Set<str> = Set.new<str>()
+        for _ in 0u64..1000 { assert seen.insert(random_token(16)?) }
+    }
+}
+
+test "a dead random source fails instead of giving weak keys" {
+    provide { DryRandom } {
+        let key = try Thrombin.generate_ec(.P256)
+        if move key is .Ok(made) {
+            made.wipe()
+            assert false
+        }
+        let token = try random_token(16)
+        assert token == .Err(Error.NoEntropy)
+    }
+}
+
+/// An operating system that has no random bytes and says so, or returns too few.
+priv layer DryRandom: std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } { if n > 16 { fail std.os.Errno { code: std.os.EIO } } else { [] } }
+}

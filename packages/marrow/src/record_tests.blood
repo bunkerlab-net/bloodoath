@@ -1,0 +1,154 @@
+namespace marrow.record
+
+@derive(std.Json, Eq, Show)
+priv struct Note { text: str, colors: Vec<str> = [], number: Option<str> = .None }
+
+impl Kept for Note {
+    fn kind() -> str { "Note" }
+    fn tags(x: Self) -> Vec<(str, str)> {
+        let out = [("text", x.text.clone())]
+        for c in x.colors { out.push(("colors", c.clone())) }
+        out
+    }
+    fn uniques(x: Self) -> Vec<(str, str)> { if x.number is .Some(n) { [("number", n.clone())] } else { [] } }
+}
+
+@derive(std.Json, Eq, Show)
+priv struct Other { text: str }
+
+impl Kept for Other {
+    fn kind() -> str { "Other" }
+    fn tags(x: Self) -> Vec<(str, str)> { [("text", x.text.clone())] }
+    fn uniques(_x: Self) -> Vec<(str, str)> { [] }
+}
+
+priv fn tenant(digit: str) -> plasma.Tenant { plasma.Tenant.parse("0000000000000000000000000000000$digit") ?? plasma.Tenant.root() }
+
+priv fn ids(found: Vec<Record<Note>>) -> str {
+    let out: Vec<str> = [r.id.clone() for r in found]
+    out.sort()
+    std.text.join(out, " ")
+}
+
+priv fn note(text: str, colors: Vec<str>, number: Option<str>) -> Note { Note { text: text.clone(), colors: colors.clone(), number: number.clone() } }
+
+priv fn check_changes() needs { sql.Db } fails { sql.Error, marrow.Conflict } {
+    let _ = marrow.migrate()?
+    let own = tenant("1")
+    let made = create(own, "a", note("one", ["red"], .Some("7")))?
+    assert made.version == 1 && made.created_at > 0
+    assert (try create(own, "a", note("again", [], .None))) is .Err(.UniqueViolation)
+    // The unique value is taken, so nothing of the new record stays.
+    assert (try create(own, "b", note("two", [], .Some("7")))) is .Err(.UniqueViolation)
+    assert find<Note>(own, "b")?.is_none()
+
+    // Another tenant or kind sees nothing and may use the same id and value.
+    let theirs = tenant("2")
+    assert find<Note>(theirs, "a")?.is_none() && find<Other>(own, "a")?.is_none() && !delete<Note>(theirs, "a")?
+    assert find_unique<Note>(theirs, "number", "7")?.is_none() && search<Note>(theirs, .Every, Page {})?.is_empty()
+    let _ = create(theirs, "a", note("theirs", [], .Some("7")))?
+
+    let changed = change(own, "a", |mut n: Note| -> () { n.text = "new"; n.colors = ["blue"]; n.number = .Some("8") })?
+    assert changed.version == 2 && changed.body.text == "new" && changed.created_at == made.created_at && changed.updated_at >= made.updated_at
+    assert find_one<Note>(own, Query.tag("colors", "red"))?.is_none() && find_unique<Note>(own, "number", "7")?.is_none()
+    let .Some(read) = find_unique<Note>(own, "number", "8")? else { fail sql.Error.NotFound }
+    assert read.body == changed.body && read.version == 2
+    assert (try change(own, "x", |mut n: Note| -> () { n.text = "" })) is .Err(.NotFound)
+
+    // `made` is older than the change.
+    let late: Option<()> = try save(own, mut made)
+    assert late.is_none()
+    read.body.text = "saved"
+    save(own, mut read)?
+    assert read.version == 3 && (find<Note>(own, "a")?.map({ move r => r.body.text })) == .Some("saved")
+
+    assert delete<Note>(own, "a")? && !delete<Note>(own, "a")? && search<Note>(own, Query.tag("text", "saved"), Page {})?.is_empty()
+    let _ = create(own, "c", note("", [], .Some("8")))?
+    assert find<Note>(theirs, "a")?.is_some()
+}
+
+priv fn check_queries() needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let _ = marrow.migrate()?
+    let own = tenant("1")
+    let _ = create(own, "a", note("x", ["red", "blue"], .None))?
+    let _ = create(own, "b", note("x", ["red"], .None))?
+    let _ = create(own, "c", note("y", ["red", "red"], .None))?
+    let _ = create(own, "d", note("", [], .None))?
+    let _ = create(own, "e", Other { text: "x" })?
+    let red = Query.tag("colors", "red")
+    let blue = Query.tag("colors", "blue")
+    let x = Query.tag("text", "x")
+    let cases: Vec<(Query, str)> = [
+        (.Every, "a b c d"),
+        (red.clone(), "a b c"),
+        (.All([red.clone(), blue.clone()]), "a"),
+        (.All([]), "a b c d"),
+        (.Any([blue.clone(), Query.tag("text", "")]), "a d"),
+        (.Any([]), "a b c d"),
+        (.Not(Box.new(red.clone())), "d"),
+        (.All([x.clone(), .Not(Box.new(blue.clone()))]), "b"),
+        (.Any([.All([x.clone(), blue.clone()]), Query.tag("text", "y")]), "a c"),
+        (Query.tag("text", "x' OR '1'='1"), ""),
+        (Query.tag("Text", "x"), ""),
+    ]
+    for c in cases {
+        let found = search<Note>(own, c.0, Page {})?
+        std.test.assert_eq("${c.1}", ids(found), c.1)
+        assert count<Note>(own, c.0)? == found.len()
+    }
+    assert (try find_one<Note>(own, red)) is .Err(.UniqueViolation)
+    assert find_one<Note>(own, blue)?.is_some() && find_one<Note>(own, Query.tag("text", "z"))?.is_none()
+}
+
+priv fn order(page: Page) -> str needs { sql.Db } fails { sql.Error } { std.text.join([r.id.clone() for r in search<Note>(tenant("1"), .Every, page)?], "") }
+
+priv fn check_pages() needs { sql.Db } fails { sql.Error } {
+    let _ = marrow.migrate()?
+    let own = tenant("1")
+    // Two records have the same time, so the id decides.
+    for at in [("a", 1_000i64), ("b", 3_000), ("c", 3_000), ("d", 4_000), ("e", 5_000)] {
+        let _ = create(own, at.0, note(at.0, [], .None))?
+        let _ = sql"UPDATE record SET created_at = ${at.1} WHERE id = ${at.0}".exec()?
+    }
+    assert order(Page {})? == "edbca" && order(Page { limit: .Some(2) })? == "ed" && order(Page { limit: .Some(2), offset: 2 })? == "bc"
+    assert order(Page { limit: .Some(0) })? == "" && order(Page { offset: 9 })? == ""
+    let .Some(b) = find<Note>(own, "b")? else { fail sql.Error.NotFound }
+    let .Some(e) = find<Note>(own, "e")? else { fail sql.Error.NotFound }
+    assert order(Page { after: .Some(b.cursor()) })? == "ca" && order(Page { before: .Some(b.cursor()) })? == "ed"
+    assert order(Page { before: .Some(b.cursor()), limit: .Some(1) })? == "d" && order(Page { after: .Some(b.cursor()), limit: .Some(1), offset: 1 })? == "c"
+    assert order(Page { after: .Some(e.cursor()), before: .Some(b.cursor()) })? == "d"
+    for bad in ["", "x", "e30", std.enc.base64_str(r#"{"createdAt":"soon","id":"a"}"#, .UrlNoPad)] { assert order(Page { after: .Some(bad.clone()) })? == "" }
+}
+
+test "records are created, changed, saved and deleted" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } { check_changes()? }
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_changes()? }
+        }
+    }
+}
+
+test "queries find what Credo's queries find" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } { check_queries()? }
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_queries()? }
+        }
+    }
+}
+
+test "pages and cursors are in Credo's order" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } { check_pages()? }
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_pages()? }
+        }
+    }
+}

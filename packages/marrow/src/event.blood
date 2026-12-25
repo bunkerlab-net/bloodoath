@@ -1,0 +1,25 @@
+/// Events: what Credo's `EventEmitter` tells its listeners. They are rows, because the listener may talk to
+/// another replica than the one where something happened.
+namespace marrow.event
+
+@derive(sql.Row, Eq, Show)
+pub struct Event {
+    pub id: str,
+    /// The name of the event in Credo, such as `ProofStateChanged`.
+    pub topic: str,
+    pub record_id: str,
+    /// Its payload as JSON.
+    pub body: str,
+    pub created_at: i64,
+}
+
+/// Adds an event. Call it in the transaction of the change that it is about.
+pub fn emit(tenant: plasma.Tenant, topic: str, record_id: str, body: str) needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let _ = sql"INSERT INTO event (id, tenant_id, topic, record_id, body, created_at) VALUES (${plasma.new_id()?}, ${tenant.id()}, $topic, $record_id, $body, ${marrow.clock()})".exec()?
+}
+
+/// Events since a time, the oldest first. A transaction that took long adds its events later than their
+/// time says. So ask again for the last few seconds, and drop the ids that are known.
+pub fn since(tenant: plasma.Tenant, from: i64, limit: i64) -> Vec<Event> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, topic, record_id, body, created_at FROM event WHERE tenant_id = ${tenant.id()} AND created_at >= $from ORDER BY created_at, id LIMIT $limit".query_as<Event>()?
+}

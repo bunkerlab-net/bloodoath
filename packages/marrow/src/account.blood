@@ -1,0 +1,226 @@
+/// The people of the demo: their accounts, passkeys, sessions, and the links that let them in.
+///
+/// `antigen` decides who may do what, and hashes tokens and codes before they come here.
+namespace marrow.account
+
+@derive(Copy, Eq, Show)
+pub enum Role { User, Admin }
+
+pub fn Role.text(r: Role) -> str { match r { .User => "user", .Admin => "admin" } }
+
+priv fn Role.parse(text: str) -> Role { if text == "admin" { .Admin } else { .User } }
+
+@derive(Eq, Show)
+pub struct Account {
+    pub id: str,
+    pub username: str,
+    pub display_name: str,
+    /// The tenant that is this person's wallet: [[plasma.Tenant.parse]].
+    pub tenant_id: str,
+    pub role: Role,
+    pub is_disabled: bool,
+    pub created_at: i64,
+}
+
+@derive(sql.Row)
+priv struct AccountRow { id: str, username: str, display_name: str, tenant_id: str, role: str, is_disabled: bool, created_at: i64 }
+
+priv fn thaw(row: AccountRow) -> Account {
+    Account {
+        id: row.id.clone(), username: row.username.clone(), display_name: row.display_name.clone(), tenant_id: row.tenant_id.clone(),
+        role: Role.parse(row.role), is_disabled: row.is_disabled, created_at: row.created_at,
+    }
+}
+
+priv fn thaw_all(rows: Vec<AccountRow>) -> Vec<Account> { [thaw(row) for row in rows] }
+
+priv fn columns() -> sql.Query { sql.frag("a.id, a.username, a.display_name, a.tenant_id, a.role, a.is_disabled, a.created_at") }
+
+/// Fails with `UniqueViolation` if the username is taken.
+pub fn create(id: str, username: str, display_name: str, tenant: plasma.Tenant, role: Role) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"""
+        INSERT INTO account (id, username, display_name, tenant_id, role, is_disabled, created_at)
+        VALUES ($id, $username, $display_name, ${tenant.id()}, ${role.text()}, ${false}, ${marrow.clock()})
+        """.exec()?
+}
+
+pub fn find(id: str) -> Option<Account> needs { sql.Db } fails { sql.Error } {
+    let row = sql"SELECT ${columns()} FROM account a WHERE a.id = $id".query_opt<AccountRow>()?
+    if row is .Some(found) { .Some(thaw(found)) } else { .None }
+}
+
+pub fn find_by_username(username: str) -> Option<Account> needs { sql.Db } fails { sql.Error } {
+    let row = sql"SELECT ${columns()} FROM account a WHERE a.username = $username".query_opt<AccountRow>()?
+    if row is .Some(found) { .Some(thaw(found)) } else { .None }
+}
+
+/// The accounts whose username contains `text`, in alphabetical order.
+pub fn search(text: str, limit: i64, offset: i64) -> Vec<Account> needs { sql.Db } fails { sql.Error } {
+    let safe = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    let pattern = "%$safe%"
+    thaw_all(sql"SELECT ${columns()} FROM account a WHERE a.username LIKE $pattern ESCAPE '\\' ORDER BY a.username LIMIT $limit OFFSET $offset".query_as<AccountRow>()?)
+}
+
+/// Nobody could manage the accounts after this change.
+@derive(Copy, Eq, Show)
+pub struct LastAdmin {}
+
+/// Fails if `id` is the only administrator who can sign in. The rows stay locked until the transaction ends,
+/// so two administrators can't remove each other at the same moment.
+priv fn guard_admins(tx: sql.Tx, id: str) needs { sql.Db } fails { sql.Error, LastAdmin } {
+    let admins: Vec<str> = []
+    for row in tx.query_as<AdminRow>(sql"SELECT id FROM account WHERE role = 'admin' AND is_disabled = ${false} ORDER BY id ${marrow.locking("FOR UPDATE")}")? { admins.push(row.id.clone()) }
+    if admins.len() == 1 && admins[0] == id { fail LastAdmin {} }
+}
+
+@derive(sql.Row)
+priv struct AdminRow { id: str }
+
+pub fn set_role(id: str, role: Role) needs { sql.Db } fails { sql.Error, LastAdmin } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        if role is .User { guard_admins(tx, id)? }
+        if tx.exec(sql"UPDATE account SET role = ${role.text()} WHERE id = $id")? == 0 { fail sql.Error.NotFound }
+    })?
+}
+
+/// A disabled account has no sessions and can't start one.
+pub fn set_disabled(id: str, is_disabled: bool) needs { sql.Db } fails { sql.Error, LastAdmin } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        if is_disabled { guard_admins(tx, id)? }
+        if tx.exec(sql"UPDATE account SET is_disabled = $is_disabled WHERE id = $id")? == 0 { fail sql.Error.NotFound }
+        if is_disabled { let _ = tx.exec(sql"DELETE FROM session WHERE account_id = $id")? }
+    })?
+}
+
+/// Deletes the account with its passkeys and sessions. Its tenant stays, for a job in the outbox.
+pub fn delete(id: str) needs { sql.Db } fails { sql.Error, LastAdmin } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        guard_admins(tx, id)?
+        if tx.exec(sql"DELETE FROM account WHERE id = $id")? == 0 { fail sql.Error.NotFound }
+    })?
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct Passkey {
+    /// The credential id in base64url.
+    pub id: str,
+    pub account_id: str,
+    pub label: str,
+    /// The public key as `epitope.CoseKey.write` gives it, in base64url.
+    pub cose_key: str,
+    pub sign_count: i64,
+    pub can_have_backup: bool,
+    /// A JSON list, as the browser gave it.
+    pub transports: str,
+    pub created_at: i64,
+    pub used_at: i64,
+}
+
+priv fn passkey_columns() -> sql.Query { sql.frag("id, account_id, label, cose_key, sign_count, can_have_backup, transports, created_at, used_at") }
+
+/// Adds a passkey. Its times are those of the database. Fails with `UniqueViolation` if it is registered.
+pub fn add_passkey(key: Passkey) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"""
+        INSERT INTO passkey (${passkey_columns()}) VALUES (${key.id}, ${key.account_id}, ${key.label}, ${key.cose_key}, ${key.sign_count},
+            ${key.can_have_backup}, ${key.transports}, ${marrow.clock()}, ${marrow.clock()})
+        """.exec()?
+}
+
+pub fn find_passkey(id: str) -> Option<Passkey> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ${passkey_columns()} FROM passkey WHERE id = $id".query_opt<Passkey>()?
+}
+
+pub fn passkeys(account_id: str) -> Vec<Passkey> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ${passkey_columns()} FROM passkey WHERE account_id = $account_id ORDER BY created_at, id".query_as<Passkey>()?
+}
+
+/// Stores the counter of a sign-in, if nobody else signed in with this passkey since it was read.
+/// Returns `false` otherwise, and then the sign-in must be refused.
+pub fn use_passkey(id: str, old_count: i64, new_count: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"UPDATE passkey SET sign_count = $new_count, used_at = ${marrow.clock()} WHERE id = $id AND sign_count = $old_count".exec()? > 0
+}
+
+pub fn rename_passkey(account_id: str, id: str, label: str) needs { sql.Db } fails { sql.Error } {
+    if sql"UPDATE passkey SET label = $label WHERE id = $id AND account_id = $account_id".exec()? == 0 { fail sql.Error.NotFound }
+}
+
+/// Without this passkey, the person could not sign in again.
+@derive(Copy, Eq, Show)
+pub struct LastPasskey {}
+
+pub fn remove_passkey(account_id: str, id: str) needs { sql.Db } fails { sql.Error, LastPasskey } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        // The lock on the account keeps two requests from removing the last two passkeys.
+        let _ = tx.scalar_opt<str>(sql"SELECT id FROM account WHERE id = $account_id ${marrow.locking("FOR UPDATE")}")?
+        if tx.exec(sql"DELETE FROM passkey WHERE id = $id AND account_id = $account_id")? == 0 { fail sql.Error.NotFound }
+        if tx.scalar<i64>(sql"SELECT count(*) FROM passkey WHERE account_id = $account_id")? == 0 { fail LastPasskey {} }
+    })?
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct Session {
+    pub token_hash: str,
+    pub created_at: i64,
+    pub seen_at: i64,
+    pub expires_at: i64,
+}
+
+/// Starts a session that ends after `ttl` milliseconds at the latest.
+pub fn open_session(token_hash: str, account_id: str, ttl: i64) needs { sql.Db } fails { sql.Error } {
+    let now = marrow.clock()
+    let _ = sql"INSERT INTO session (token_hash, account_id, created_at, seen_at, expires_at) VALUES ($token_hash, $account_id, $now, $now, $now + $ttl)".exec()?
+}
+
+/// How old `seen_at` may get before a request writes it again.
+priv const SEEN_MS: i64 = 60_000
+
+/// Whose session this is, unless it ended, was not used for `idle` milliseconds, or the account is disabled.
+pub fn enter(token_hash: str, idle: i64) -> Option<Account> needs { sql.Db } fails { sql.Error } {
+    let now = marrow.clock()
+    let row = sql"""
+        SELECT ${columns()} FROM session s CROSS JOIN account a
+        WHERE s.token_hash = $token_hash AND s.expires_at > $now AND s.seen_at > $now - $idle AND a.id = s.account_id AND a.is_disabled = ${false}
+        """.query_opt<AccountRow>()?
+    let .Some(found) = row else { return .None }
+    let _ = sql"UPDATE session SET seen_at = $now WHERE token_hash = $token_hash AND seen_at < $now - $SEEN_MS".exec()?
+    .Some(thaw(found))
+}
+
+pub fn sessions(account_id: str) -> Vec<Session> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT token_hash, created_at, seen_at, expires_at FROM session WHERE account_id = $account_id AND expires_at > ${marrow.clock()} ORDER BY created_at DESC, token_hash".query_as<Session>()?
+}
+
+/// Ends one session of the account.
+pub fn close_session(account_id: str, token_hash: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM session WHERE account_id = $account_id AND token_hash = $token_hash".exec()?
+}
+
+/// Ends all sessions of the account, except one if `keep` names it.
+pub fn close_sessions(account_id: str, keep: Option<str>) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM session WHERE account_id = $account_id AND token_hash <> ${keep ?? ""}".exec()?
+}
+
+/// What a link gives: a new account with this role, or a new passkey for an account that exists.
+@derive(Eq, Show)
+pub struct Enrollment { pub account_id: Option<str>, pub role: Role }
+
+@derive(sql.Row)
+priv struct EnrollmentRow { account_id: Option<str>, role: str }
+
+pub fn invite(code_hash: str, enrollment: Enrollment, ttl: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO enrollment (code_hash, account_id, role, expires_at) VALUES ($code_hash, ${enrollment.account_id}, ${enrollment.role.text()}, ${marrow.clock()} + $ttl)".exec()?
+}
+
+priv fn thaw_enrollment(row: Option<EnrollmentRow>) -> Option<Enrollment> {
+    if row is .Some(found) { .Some(Enrollment { account_id: found.account_id.clone(), role: Role.parse(found.role) }) } else { .None }
+}
+
+/// Looks at a link and leaves it.
+pub fn peek_enrollment(code_hash: str) -> Option<Enrollment> needs { sql.Db } fails { sql.Error } {
+    thaw_enrollment(sql"SELECT account_id, role FROM enrollment WHERE code_hash = $code_hash AND expires_at > ${marrow.clock()}".query_opt<EnrollmentRow>()?)
+}
+
+/// Uses up a link. Of several callers, exactly one gets it. Call it in the transaction that adds the passkey.
+pub fn redeem(code_hash: str) -> Option<Enrollment> needs { sql.Db } fails { sql.Error } {
+    thaw_enrollment(sql"DELETE FROM enrollment WHERE code_hash = $code_hash AND expires_at > ${marrow.clock()} RETURNING account_id, role".returning_opt<EnrollmentRow>()?)
+}

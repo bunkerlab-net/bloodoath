@@ -1,0 +1,150 @@
+/// base58btc, multibase, varints and multihashes.
+namespace plasma
+
+priv const BASE58: str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+/// Decoding takes time that grows with the square of the length, so long input is refused.
+pub const MAX_BASE58: u64 = 16_384
+
+/// 58^5, the most characters whose product with a digit below 2^32 fits in a `u64`.
+priv const CHUNK: u64 = 656_356_768
+
+pub fn base58(bytes: [u8]) -> str {
+    let zeros: u64 = 0
+    while zeros < bytes.len && bytes[zeros] == 0 { zeros += 1 }
+    // Digits in base 58^5, the lowest first.
+    let digits: Vec<u64> = []
+    for b in bytes[zeros..] {
+        let carry = b.to_u64()
+        for i in 0..digits.len() {
+            carry += digits[i] << 8
+            digits[i] = carry % CHUNK
+            carry = carry / CHUNK
+        }
+        if carry > 0 { digits.push(carry) }
+    }
+    let letters: [u8] = BASE58
+    let out: Vec<u8> = []
+    for i in 0..digits.len() {
+        let rest = digits[i]
+        // The highest digit has no zeros in front of it, and the others are padded.
+        for _ in 0u64..5 {
+            if rest == 0 && i + 1 == digits.len() { break }
+            out.push(letters[rest % 58])
+            rest = rest / 58
+        }
+    }
+    for _ in 0..zeros { out.push('1') }
+    out.reverse()
+    std.bytes.Bytes.from_vec(move out).into_str_lossy()
+}
+
+priv fn base58_value(b: u8) -> Option<u64> {
+    let letters: [u8] = BASE58
+    for i in 0..58u64 { if letters[i] == b { return .Some(i) } }
+    .None
+}
+
+pub fn base58_decode(text: str) -> Vec<u8> fails { std.Malformed } {
+    let from: [u8] = text
+    if from.len > MAX_BASE58 { fail std.Malformed { at: MAX_BASE58 } }
+    let zeros: u64 = 0
+    while zeros < from.len && from[zeros] == '1' { zeros += 1 }
+    // Digits in base 2^32, the lowest first.
+    let digits: Vec<u64> = []
+    for i in zeros..from.len {
+        let .Some(carry) = base58_value(from[i]) else { fail std.Malformed { at: i } }
+        for j in 0..digits.len() {
+            carry += digits[j] * 58
+            digits[j] = carry & 0xffff_ffff
+            carry = carry >> 32
+        }
+        if carry > 0 { digits.push(carry) }
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(zeros + 4 * digits.len())
+    for i in 0..digits.len() {
+        let rest = digits[i]
+        for _ in 0u64..4 {
+            if rest == 0 && i + 1 == digits.len() { break }
+            out.push((rest & 0xff).to_u8())
+            rest = rest >> 8
+        }
+    }
+    for _ in 0..zeros { out.push(0) }
+    out.reverse()
+    out
+}
+
+/// Multibase with base58btc, the only base that Credo writes and reads.
+pub fn multibase(bytes: [u8]) -> str { "z${base58(bytes)}" }
+
+pub fn multibase_decode(text: str) -> Vec<u8> fails { std.Malformed } {
+    if !text.starts_with("z") { fail std.Malformed { at: 0 } }
+    base58_decode(text[1..])?
+}
+
+/// Appends an unsigned varint: seven bits in each byte, the lowest first.
+pub fn push_varint(mut out: Vec<u8>, value: u64) {
+    let rest = value
+    while rest >= 0x80 {
+        out.push((rest & 0x7f | 0x80).to_u8())
+        rest = rest >> 7
+    }
+    out.push(rest.to_u8())
+}
+
+/// Reads a varint at `at`, and moves `at` behind it.
+pub fn read_varint(bytes: [u8], mut at: u64) -> u64 fails { std.Malformed } {
+    let value: u64 = 0
+    // Multiformats allows nine bytes at most.
+    for i in 0..9u64 {
+        if at >= bytes.len { fail std.Malformed { at } }
+        let b = bytes[at].to_u64()
+        at += 1
+        value = value | (b & 0x7f) << (7 * i)
+        if b & 0x80 == 0 { return value }
+    }
+    fail std.Malformed { at }
+}
+
+/// The hashes of `Hasher` in Credo. The numbers of the multicodec table are in [[HashName.code]].
+@derive(Copy, Eq, Show)
+pub enum HashName { Sha1, Sha256, Sha384, Sha512 }
+
+pub fn HashName.text(h: HashName) -> str { match h { .Sha1 => "sha-1", .Sha256 => "sha-256", .Sha384 => "sha-384", .Sha512 => "sha-512" } }
+
+pub fn HashName.parse(text: str) -> Option<HashName> {
+    match text { "sha-1" => .Some(.Sha1), "sha-256" => .Some(.Sha256), "sha-384" => .Some(.Sha384), "sha-512" => .Some(.Sha512), _ => .None }
+}
+
+priv fn HashName.code(h: HashName) -> u64 { match h { .Sha1 => 0x11, .Sha256 => 0x12, .Sha512 => 0x13, .Sha384 => 0x20 } }
+
+pub fn HashName.len(h: HashName) -> u64 { match h { .Sha1 => 20, .Sha256 => 32, .Sha384 => 48, .Sha512 => 64 } }
+
+pub fn HashName.digest(h: HashName, bytes: [u8]) -> Vec<u8> {
+    match h {
+        .Sha1 => std.slice.to_vec(std.crypto.sha1(bytes)),
+        .Sha256 => std.slice.to_vec(std.crypto.sha256(bytes)),
+        .Sha384 => std.slice.to_vec(std.crypto.sha384(bytes)),
+        .Sha512 => std.slice.to_vec(std.crypto.sha512(bytes)),
+    }
+}
+
+/// The hash of `bytes`, behind the number of the hash and its length.
+pub fn multihash(bytes: [u8], hash: HashName) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_varint(mut out, hash.code())
+    push_varint(mut out, hash.len())
+    let digest = hash.digest(bytes)
+    out.append_copy(digest)
+    out
+}
+
+/// The hash inside of a multihash. Unlike Credo, this refuses a length that doesn't fit.
+pub fn multihash_decode(bytes: [u8]) -> (HashName, Vec<u8>) fails { std.Malformed } {
+    let at: u64 = 0
+    let code = read_varint(bytes, mut at)?
+    let hash: HashName = match code { 0x11 => .Sha1, 0x12 => .Sha256, 0x13 => .Sha512, 0x20 => .Sha384, _ => fail std.Malformed { at: 0 } }
+    if read_varint(bytes, mut at)? != hash.len() || bytes.len - at != hash.len() { fail std.Malformed { at } }
+    (hash, std.slice.to_vec(bytes[at..]))
+}

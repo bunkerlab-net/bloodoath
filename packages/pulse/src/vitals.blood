@@ -1,0 +1,100 @@
+/// Metrics and probe state for one replica.
+namespace pulse
+
+/// How long one successful check keeps the replica ready.
+pub const FRESH_NS: u64 = 15_000_000_000
+
+/// Request duration buckets in seconds.
+priv const DURATION_BUCKETS: [f64; 12] = [0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0]
+
+/// What a replica can't work without.
+@derive(Copy, Eq, Show)
+pub enum Organ { Database, OpenBao }
+
+pub shareable service Vitals {
+    /// Records one finished request. `route` must be a route pattern, never a raw path.
+    fn request_finished(method: str, route: str, status: u16, elapsed_ns: u64)
+    /// Records the result of a background check.
+    fn checked(organ: Organ, reachable: bool)
+    /// Records how many errands of the outbox failed for good.
+    fn errands_lost(count: i64)
+    /// Makes the replica unready for good, at the start of a shutdown.
+    fn begin_shutdown()
+    /// Whether everything has answered at least once.
+    fn is_started() -> bool
+    /// Whether a shutdown has begun.
+    fn is_stopping() -> bool
+    /// Whether the replica should receive traffic.
+    fn is_ready() -> bool
+    /// All metrics in the Prometheus text format.
+    fn scrape() -> str
+}
+
+priv struct Instruments {
+    registry: metrics.Registry,
+    durations: metrics.HistogramVec,
+    database_up: metrics.Gauge,
+    openbao_up: metrics.Gauge,
+    lost: metrics.Gauge,
+}
+
+priv fn Instruments.open() -> Instruments fails { metrics.Error } {
+    let registry = metrics.Registry.new()
+    errdefer metrics.Registry.close(move registry)
+    let durations = registry.histogram_vec("http_server_requests_seconds", "Duration of HTTP requests", ["method", "route", "status"], [b for b in DURATION_BUCKETS])?
+    errdefer metrics.HistogramVec.close(move durations)
+    let database_up = registry.gauge("oath_database_up", "Whether the last database check succeeded")?
+    errdefer metrics.Gauge.close(move database_up)
+    let openbao_up = registry.gauge("oath_openbao_up", "Whether the last OpenBao check succeeded")?
+    errdefer metrics.Gauge.close(move openbao_up)
+    let lost = registry.gauge("oath_outbox_lost", "Errands of the outbox that failed for good")?
+    Instruments { registry: move registry, durations: move durations, database_up: move database_up, openbao_up: move openbao_up, lost: move lost }
+}
+
+priv fn Instruments.close(move i: Instruments) {
+    let Instruments { registry, durations, database_up, openbao_up, lost } = move i
+    metrics.Gauge.close(move lost)
+    metrics.Gauge.close(move openbao_up)
+    metrics.Gauge.close(move database_up)
+    metrics.HistogramVec.close(move durations)
+    metrics.Registry.close(move registry)
+}
+
+/// Another thread may record a check after the clock reading, so the subtraction saturates.
+priv fn is_fresh(last_ok_ns: u64, now_ns: u64) -> bool { last_ok_ns != 0 && now_ns.saturating_sub(last_ok_ns) <= FRESH_NS }
+
+pub layer Vitals.Live(): Vitals needs { std.sys.Clock } fails { metrics.Error } {
+    let instruments: Instruments = Instruments.open()?
+    defer Instruments.close(move instruments)
+    // The monotonic time of the last successful check, or 0 before the first one.
+    let database_ns: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let openbao_ns: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let stopping: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+
+    fn request_finished(method: str, route: str, status: u16, elapsed_ns: u64) {
+        instruments.durations.observe([method.clone(), route.clone(), "$status"], elapsed_ns.to_f64() / 1_000_000_000.0) ?? ()
+    }
+
+    fn checked(organ: Organ, reachable: bool) {
+        let now = std.num.max(std.sys.Clock.now(), 1)
+        match organ {
+            .Database => { instruments.database_up.set(if reachable { 1 } else { 0 }); if reachable { database_ns.store(now, .Release) } }
+            .OpenBao => { instruments.openbao_up.set(if reachable { 1 } else { 0 }); if reachable { openbao_ns.store(now, .Release) } }
+        }
+    }
+
+    fn errands_lost(count: i64) { instruments.lost.set(count) }
+
+    fn begin_shutdown() { stopping.store(true, .Release) }
+
+    fn is_started() -> bool { database_ns.load(.Acquire) > 0 && openbao_ns.load(.Acquire) > 0 }
+
+    fn is_stopping() -> bool { stopping.load(.Acquire) }
+
+    fn is_ready() -> bool {
+        let now = std.sys.Clock.now()
+        !stopping.load(.Acquire) && is_fresh(database_ns.load(.Acquire), now) && is_fresh(openbao_ns.load(.Acquire), now)
+    }
+
+    fn scrape() -> str { instruments.registry.export_prometheus() }
+}

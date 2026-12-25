@@ -1,0 +1,259 @@
+/// Records: the one way in which all packages store their state, as Credo's `StorageService` is.
+///
+/// A record is a JSON body, tags to search by, and values that no other record of its kind may have.
+namespace marrow.record
+
+/// A type that can be stored. It also needs `@derive(std.Json)`. `kind` is the name of Credo's record class,
+/// such as `ConnectionRecord`.
+pub trait Kept {
+    fn kind() -> str
+    /// Names and values to search by. A list is one entry for each element, and a boolean is `true` or
+    /// `false`. Leave out what is not set.
+    fn tags(x: Self) -> Vec<(str, str)>
+    /// Names and values that only one record of the tenant and kind may have.
+    fn uniques(x: Self) -> Vec<(str, str)>
+}
+
+pub struct Record<T> {
+    pub id: str,
+    pub body: T,
+    /// Grows with each change. [[save]] compares it.
+    pub version: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// What to look for. For a list tag, [[Query.All]] with one tag for each element finds the records that
+/// have all of them, as a list in a query of Credo does.
+pub enum Query {
+    /// Matches everything.
+    Every,
+    Tag { name: str, value: str },
+    All(Vec<Query>),
+    Any(Vec<Query>),
+    /// Also matches records that lack a tag altogether.
+    Not(Box<Query>),
+}
+
+pub fn Query.tag(name: str, value: str) -> Query { .Tag { name: name.clone(), value: value.clone() } }
+
+/// Which part of a list to return. The newest records come first.
+@derive(Eq, Show)
+pub struct Page {
+    pub limit: Option<u64> = .None,
+    /// Ignored with a cursor.
+    pub offset: u64 = 0,
+    /// Cursors from [[Record.cursor]].
+    pub after: Option<str> = .None,
+    pub before: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct Cursor { createdAt: str, id: str }
+
+/// The place of a record in a list, in the format of Credo's `recordToCursor`.
+pub fn Record.cursor<T>(r: Record<T>) -> str {
+    std.enc.base64_str(std.json.encode(Cursor { createdAt: plasma.iso_time(r.created_at), id: r.id.clone() }), .UrlNoPad)
+}
+
+/// The time and id in a cursor.
+priv fn read_cursor(text: str) -> Option<(i64, str)> {
+    try {
+        let read = std.json.decode<Cursor>(std.enc.base64_decode_vec(text, .UrlNoPad)?.to_str()?)?
+        .Some((std.time.parse_rfc3339(read.createdAt)?.ns / 1_000_000, read.id.clone()))
+    } catch {
+        std.Malformed { .. } => .None
+        std.json.Bad { .. } => .None
+    }
+}
+
+@derive(sql.Row)
+priv struct Row { id: str, body: str, version: i64, created_at: i64, updated_at: i64 }
+
+@derive(sql.Row)
+priv struct Stamp { version: i64, created_at: i64, updated_at: i64 }
+
+priv fn thaw<T: std.Json>(row: Row) -> Record<T> fails { sql.Error } {
+    let body = std.json.decode<T>(row.body) catch { _ => fail sql.Error.Decode }
+    Record { id: row.id.clone(), body, version: row.version, created_at: row.created_at, updated_at: row.updated_at }
+}
+
+priv fn columns() -> sql.Query { sql.frag("r.id, r.body, r.version, r.created_at, r.updated_at") }
+
+priv fn kind_of<T: Kept>() -> str { T.kind() }
+
+/// The condition for the records `r` of one tenant and kind.
+priv fn owned<T: Kept>(tenant: plasma.Tenant) -> sql.Query { sql"r.tenant_id = ${tenant.id()} AND r.kind = ${T.kind()}" }
+
+/// A record in the form that the database takes.
+priv struct Draft { kind: str, id: str, body: str, tags: Vec<(str, str)>, uniques: Vec<(str, str)> }
+
+priv fn draft<T: Kept + std.Json>(id: str, body: T) -> Draft {
+    Draft { kind: kind_of<T>(), id: id.clone(), body: std.json.encode(body), tags: Kept.tags(body), uniques: Kept.uniques(body) }
+}
+
+priv fn put_tags(tenant: plasma.Tenant, d: Draft) needs { sql.Db } fails { sql.Error } {
+    for tag in d.tags {
+        let _ = sql"INSERT INTO record_tag (tenant_id, kind, record_id, name, value) VALUES (${tenant.id()}, ${d.kind}, ${d.id}, ${tag.0}, ${tag.1}) ON CONFLICT DO NOTHING".exec()?
+    }
+    for unique in d.uniques {
+        let _ = sql"INSERT INTO record_unique (tenant_id, kind, name, value, record_id) VALUES (${tenant.id()}, ${d.kind}, ${unique.0}, ${unique.1}, ${d.id})".exec()?
+    }
+}
+
+priv fn insert(tenant: plasma.Tenant, d: Draft) -> Stamp needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> Stamp {
+        provide { sql.InTx(tx.id()) } {
+            let now = marrow.clock()
+            let stamp = sql"""
+                INSERT INTO record (tenant_id, kind, id, body, version, created_at, updated_at)
+                VALUES (${tenant.id()}, ${d.kind}, ${d.id}, ${d.body}, 1, $now, $now) RETURNING version, created_at, updated_at
+                """.returning_one<Stamp>()?
+            put_tags(tenant, d)?
+            stamp
+        }
+    })?
+}
+
+/// Writes the body and tags if the record still has this version.
+priv fn overwrite(tenant: plasma.Tenant, d: Draft, version: i64) -> Option<Stamp> needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> Option<Stamp> {
+        provide { sql.InTx(tx.id()) } {
+            let stamp = sql"""
+                UPDATE record SET body = ${d.body}, version = version + 1, updated_at = ${marrow.clock()}
+                WHERE tenant_id = ${tenant.id()} AND kind = ${d.kind} AND id = ${d.id} AND version = $version
+                RETURNING version, created_at, updated_at
+                """.returning_opt<Stamp>()?
+            if stamp.is_some() {
+                let _ = sql"DELETE FROM record_tag WHERE tenant_id = ${tenant.id()} AND kind = ${d.kind} AND record_id = ${d.id}".exec()?
+                let _ = sql"DELETE FROM record_unique WHERE tenant_id = ${tenant.id()} AND kind = ${d.kind} AND record_id = ${d.id}".exec()?
+                put_tags(tenant, d)?
+            }
+            stamp
+        }
+    })?
+}
+
+/// Stores a new record. Fails with `UniqueViolation` if the id or a unique value is taken.
+pub fn create<T: Kept + std.Json>(tenant: plasma.Tenant, id: str, move body: T) -> Record<T> needs { sql.Db } fails { sql.Error } {
+    let made = insert(tenant, draft(id, body))?
+    Record { id: id.clone(), body, version: made.version, created_at: made.created_at, updated_at: made.updated_at }
+}
+
+pub fn find<T: Kept + std.Json>(tenant: plasma.Tenant, id: str) -> Option<Record<T>> needs { sql.Db } fails { sql.Error } {
+    let row = sql"SELECT ${columns()} FROM record r WHERE ${owned<T>(tenant)} AND r.id = $id".query_opt<Row>()?
+    if row is .Some(found) { .Some(thaw<T>(found)?) } else { .None }
+}
+
+/// The record that has this unique value.
+pub fn find_unique<T: Kept + std.Json>(tenant: plasma.Tenant, name: str, value: str) -> Option<Record<T>> needs { sql.Db } fails { sql.Error } {
+    let row = sql"""
+        SELECT ${columns()} FROM record_unique u CROSS JOIN record r
+        WHERE u.tenant_id = ${tenant.id()} AND u.kind = ${kind_of<T>()} AND u.name = $name AND u.value = $value AND ${owned<T>(tenant)} AND r.id = u.record_id
+        """.query_opt<Row>()?
+    if row is .Some(found) { .Some(thaw<T>(found)?) } else { .None }
+}
+
+/// The only record that matches. Fails with `UniqueViolation` if there are several, as Credo's
+/// `findSingleByQuery` does.
+pub fn find_one<T: Kept + std.Json>(tenant: plasma.Tenant, query: Query) -> Option<Record<T>> needs { sql.Db } fails { sql.Error } {
+    let found = search<T>(tenant, query, Page { limit: .Some(2) })?
+    if found.len() > 1 { fail sql.Error.UniqueViolation }
+    (try found.pop()).ok()
+}
+
+/// The condition for the records `r` of one tenant and kind that match.
+priv fn Query.clause(q: Query, tenant: str, kind: str) -> sql.Query {
+    match q {
+        .Every => sql.frag("1 = 1")
+        .Tag { name, value } => sql"r.id IN (SELECT t.record_id FROM record_tag t WHERE t.tenant_id = $tenant AND t.kind = $kind AND t.name = $name AND t.value = $value)"
+        .All(parts) => if parts.is_empty() { sql.frag("1 = 1") } else { sql"(${sql.and_all([p.clause(tenant, kind) for p in parts])})" }
+        .Any(parts) => if parts.is_empty() { sql.frag("1 = 1") } else { sql"(${sql.or_all([p.clause(tenant, kind) for p in parts])})" }
+        .Not(inner) => sql"NOT ${inner.view().clause(tenant, kind)}"
+    }
+}
+
+/// A tag that every match has, so that the search can start at its index.
+priv fn Query.anchor(q: Query) -> Option<(str, str)> {
+    match q {
+        .Tag { name, value } => .Some((name.clone(), value.clone()))
+        .All(parts) => {
+            for p in parts { if p.anchor() is .Some(found) { return .Some(found.clone()) } }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// `FROM` and `WHERE` for the records that match.
+priv fn source<T: Kept>(tenant: plasma.Tenant, query: Query) -> sql.Query {
+    let own = sql"${owned<T>(tenant)} AND ${query.clause(tenant.id(), kind_of<T>())}"
+    if query.anchor() is .Some(tag) {
+        // SQLite keeps the order of a `CROSS JOIN`. PostgreSQL chooses one itself.
+        sql"""
+            FROM record_tag a CROSS JOIN record r
+            WHERE a.tenant_id = ${tenant.id()} AND a.kind = ${T.kind()} AND a.name = ${tag.0} AND a.value = ${tag.1} AND r.id = a.record_id AND $own
+            """
+    } else {
+        sql"FROM record r WHERE $own"
+    }
+}
+
+/// The records that match, the newest first. A damaged cursor finds nothing, as in Credo.
+pub fn search<T: Kept + std.Json>(tenant: plasma.Tenant, query: Query, page: Page) -> Vec<Record<T>> needs { sql.Db } fails { sql.Error } {
+    let from = source<T>(tenant, query)
+    if page.after is .Some(text) {
+        let .Some(at) = read_cursor(text) else { return [] }
+        from = sql"$from AND (r.created_at < ${at.0} OR (r.created_at = ${at.0} AND r.id > ${at.1}))"
+    }
+    if page.before is .Some(text) {
+        let .Some(at) = read_cursor(text) else { return [] }
+        from = sql"$from AND (r.created_at > ${at.0} OR (r.created_at = ${at.0} AND r.id < ${at.1}))"
+    }
+    let is_backward = page.before.is_some() && page.after.is_none()
+    let has_cursor = page.before.is_some() || page.after.is_some()
+    let order = sql.frag(if is_backward { "r.created_at, r.id DESC" } else { "r.created_at DESC, r.id" })
+    let most: i64 = std.num.min(page.limit ?? 0x7fff_ffff, 0x7fff_ffff).to_i64()
+    let skipped: i64 = if has_cursor { 0 } else { std.num.min(page.offset, 0x7fff_ffff).to_i64() }
+    let rows = sql"SELECT ${columns()} $from ORDER BY $order LIMIT $most OFFSET $skipped".query_as<Row>()?
+    if is_backward { rows.reverse() }
+    let out: Vec<Record<T>> = Vec.with_capacity(rows.len())
+    for row in rows { out.push(thaw<T>(row)?) }
+    out
+}
+
+pub fn count<T: Kept>(tenant: plasma.Tenant, query: Query) -> u64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) ${source<T>(tenant, query)}".scalar<u64>()?
+}
+
+/// Stores a record that the caller read earlier and changed. Fails with [[marrow.Conflict]] if somebody
+/// else changed or deleted it since. Use this when the work in between calls another server.
+pub fn save<T: Kept + std.Json>(tenant: plasma.Tenant, mut record: Record<T>) needs { sql.Db } fails { sql.Error, marrow.Conflict } {
+    let .Some(made) = overwrite(tenant, draft(record.id, record.body), record.version)? else { fail marrow.Conflict {} }
+    record.version = made.version
+    record.updated_at = made.updated_at
+}
+
+/// How often [[change]] starts again. Each time, somebody else got their change through.
+priv const ATTEMPTS: u64 = 50
+
+/// Changes a record, whatever its state is now, as Credo's `updateByIdWithLock` does. If somebody else is
+/// faster, `edit` runs again on the new state, so it must do nothing but edit. If the change depends on the
+/// state, use [[find]] and [[save]]. Fails with `NotFound` if there is no such record.
+pub fn change<T: Kept + std.Json>(tenant: plasma.Tenant, id: str, edit: (mut T) -> ()) -> Record<T> needs { sql.Db } fails { sql.Error } {
+    for _ in 0..ATTEMPTS {
+        let .Some(record) = find<T>(tenant, id)? else { fail sql.Error.NotFound }
+        edit(mut record.body)
+        if overwrite(tenant, draft(record.id, record.body), record.version)? is .Some(made) {
+            record.version = made.version
+            record.updated_at = made.updated_at
+            return record
+        }
+    }
+    fail sql.Error.Busy
+}
+
+/// Deletes a record, and returns whether it was there.
+pub fn delete<T: Kept>(tenant: plasma.Tenant, id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM record WHERE tenant_id = ${tenant.id()} AND kind = ${T.kind()} AND id = $id".exec()? > 0
+}

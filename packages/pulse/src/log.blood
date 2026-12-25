@@ -1,0 +1,70 @@
+/// Logs for machines: one JSON object per line on stderr, in the Elastic Common Schema (ECS).
+///
+/// Field keys are written as given, so callers use ECS names such as `http.request.method`. Never log a
+/// key, a token, a code, a message or a credential.
+namespace pulse
+
+pub const ECS_VERSION: str = "8.17.0"
+
+pub struct LogConfig {
+    pub version: str,
+    /// The replica's name, normally the pod name.
+    pub node: str,
+    pub min_level: std.log.Level = .Info,
+}
+
+/// Reads a level by its name in lower case.
+pub fn level_from_name(name: str) -> Option<std.log.Level> {
+    match name { "error" => .Some(.Error), "warn" => .Some(.Warn), "info" => .Some(.Info), "debug" => .Some(.Debug), "trace" => .Some(.Trace), _ => .None }
+}
+
+priv fn push_text(mut out: std.bytes.Bytes, key: str, value: str) {
+    out.push_str(",\"$key\":")
+    std.json.push_str_bytes(mut out, value)
+}
+
+priv fn push_field(mut out: std.bytes.Bytes, field: std.log.Field) {
+    out.push_byte(',')
+    std.json.push_str_bytes(mut out, field.key())
+    out.push_byte(':')
+    match field {
+        .Str(_, text) => { let bytes: [u8] = text; std.json.push_str_bytes(mut out, bytes) }
+        .Int(_, n) => out.push_i64(n)
+        .Uint(_, n) => out.push_u64(n)
+        .Float(_, x) => out.push_str(if x.is_finite() { "$x" } else { "null" })
+        .Bool(_, b) => out.push_str(if b { "true" } else { "false" })
+    }
+}
+
+/// Appends one log line, including its trailing newline.
+pub fn push_line(mut out: std.bytes.Bytes, config: LogConfig, at: std.time.Timestamp, level: std.log.Level, target: str, message: str, fields: [std.log.Field]) {
+    out.push_str("{\"@timestamp\":\"${std.time.format_rfc3339(at)}\"")
+    push_text(mut out, "log.level", level.as_str())
+    push_text(mut out, "message", message)
+    push_text(mut out, "ecs.version", ECS_VERSION)
+    push_text(mut out, "service.name", "oath")
+    push_text(mut out, "service.version", config.version)
+    push_text(mut out, "service.node.name", config.node)
+    if !target.is_empty() { push_text(mut out, "log.logger", target) }
+    for field in fields { push_field(mut out, field) }
+    out.push_str("}\n")
+}
+
+/// Writes the lines to stderr. A failed write loses that line, because a server must keep running
+/// when its log reader goes away.
+pub layer JsonLog(config: LogConfig): std.Log needs { std.sys.Stdio, std.sys.Clock } {
+    fn enabled(level: std.log.Level, _target: str) -> bool { level >= config.min_level }
+
+    fn emit(level: std.log.Level, target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        if level < config.min_level { return }
+        let line = std.bytes.Bytes.with_capacity(256)
+        push_line(mut line, config, std.sys.Clock.wall(), level, target, msg, fields)
+        std.sys.Stdio.write_err_bytes_no_sigpipe(line) ?? ()
+    }
+
+    /// Spans are not recorded.
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+}

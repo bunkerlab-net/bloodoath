@@ -1,0 +1,27 @@
+namespace clot
+
+test "the name of a certificate as people write it" {
+    provide { std.sys.Host } {
+        let key = Thrombin.generate_ec(.P256)?
+        defer key.wipe()
+        let made = Certificate.self_signed(key, "client")?
+        assert is_name(made.subject_der(), "CN=client") && is_name(made.subject_der(), " cn = client")
+        for other in ["CN=Client", "CN=client,C=DE", "", "client", "CN=client,"] { assert !is_name(made.subject_der(), other) }
+    }
+}
+
+priv fn part(oid: str, text: str) -> NamePart { NamePart { oid: oid.clone(), text: text.clone() } }
+
+test "names with special characters, unknown attributes and quotes" {
+    assert parse_name(r#"cn=a\, b\+c;o="x, y" , 1.2.3 = v"#) == .Some([[part("1.2.3", "v")], [part("2.5.4.10", "x, y")], [part("2.5.4.3", "a, b+c")]])
+    assert parse_name(r"CN=M\C3\BCller\ ") == .Some([[part("2.5.4.3", "Müller ")]])
+    assert parse_name("CN=a+OU=b,C=DE") == .Some([[part("2.5.4.6", "DE")], [part("2.5.4.3", "a"), part("2.5.4.11", "b")]])
+    assert parse_name("OID.2.5.4.3=a") == .Some([[part("2.5.4.3", "a")]])
+    for wrong in ["=a", "XX=a", "CN", r"CN=a\", "CN=\"a", "CN=\"a\"b", ",CN=a"] { assert parse_name(wrong) == .None }
+    assert name_text([[part("2.5.4.3", " a,b ")], [part("1.2.3", "x"), part("2.5.4.11", "é")]]) == r"CN=\ a\,b\ ,1.2.3=x+OU=é"
+}
+
+test "damaged names are refused" {
+    let all: Vec<Vec<u8>> = [[], [0x30], [0x30, 0x02, 0x31, 0x05], [0x30, 0x03, 0x02, 0x01, 0x00]]
+    for bad in all { assert (try name_parts(bad)).is_err() && !is_name(bad, "CN=a") }
+}
