@@ -29,7 +29,32 @@ RUN --mount=type=cache,target=/root/.cache/blood,sharing=locked \
     host=$(find .blood /root/.cache/blood -path '*js/host.js' | sed -n 1p); \
     for file in abi trap host window render editor; do cp "$(dirname "$host")/$file.js" /iris/; done; \
     cp "$(find .blood /root/.cache/blood -path '*linux/shaders.wgsl.inc' | sed -n 1p)" /iris/ui.wgsl; \
-    cp demo/iris/web/* /iris/
+    cp demo/iris/web/* /iris/; \
+    chmod -R a+rX /iris
 
+# Only scripts/build-iris.sh uses this stage, to copy the files out. Nothing runs in it.
 FROM scratch AS iris
 COPY --from=iris-build /iris/ /
+
+FROM tools AS build
+RUN --mount=type=cache,target=/root/.cache/blood,sharing=locked \
+    set -eu; \
+    blood pkg fetch; \
+    blood build heart.main --release --target "$(uname -m)-unknown-linux-musl" -o /oath-demo; \
+    strip /oath-demo; \
+    mkdir /licenses; \
+    for file in $(find packages demo -name NOTICE); do cp "$file" "/licenses/NOTICE-$(basename "$(dirname "$file")")"; done
+
+FROM docker.io/alpine:3@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
+RUN addgroup -g 65532 oath && adduser -D -u 65532 -G oath oath && chmod 700 /home/oath
+COPY --from=build /oath-demo /usr/local/bin/oath-demo
+COPY --from=build /licenses/ /usr/share/licenses/oath-demo/
+COPY LICENSE NOTICE /usr/share/licenses/oath-demo/
+COPY --from=iris-build /iris/ /usr/share/oath-demo/iris/
+ENV OATH_ASSETS_DIR=/usr/share/oath-demo/iris
+# This is the user oath. Kubernetes can only verify that a user is not root by its number.
+USER 65532:65532
+WORKDIR /home/oath
+EXPOSE 8080 9000
+ENTRYPOINT ["oath-demo"]
+CMD ["start"]

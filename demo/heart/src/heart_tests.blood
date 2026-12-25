@@ -1,0 +1,116 @@
+/// Settings, the frontend's files, and a server that starts, loses OpenBao and stops.
+namespace heart
+
+priv const GOOD: [(str, str); 4] = [
+    ("OATH_DB_URL", "postgres://oath:hunter2@db.example/oath"), ("OATH_PUBLIC_URL", "https://oath.example"),
+    ("OATH_BAO_URL", "http://bao.example:8200"), ("OATH_BAO_AUTH", "kubernetes"),
+]
+
+/// Why these variables stop the server, after the good ones. An empty value removes a variable.
+priv fn refusal(changes: [(str, str)]) -> str {
+    provide { std.sys.Env.Test } {
+        for one in GOOD { std.sys.Env.Test.set(one.0, one.1) }
+        for one in changes { if one.1.is_empty() { std.sys.Env.Test.unset(one.0) } else { std.sys.Env.Test.set(one.0, one.1) } }
+        try { let _ = Config.from_env()?; "" } catch { Arrest { message } => message }
+    }
+}
+
+test "the settings have the values of the help page" {
+    provide { std.sys.Env.Test } {
+        for one in GOOD { std.sys.Env.Test.set(one.0, one.1) }
+        std.sys.Env.Test.set("OATH_OUTBOUND_PRIVATE_HOSTS", " issuer.internal, 10.0.0.7 ,")
+        std.sys.Env.Test.set("OATH_LOG_LEVEL", "debug")
+        std.sys.Env.Test.set("HOME", "/root")
+        let config = Config.from_env()?
+        assert config.http_port == 8080 && config.management_port == 9000 && config.shutdown_timeout_ms == 10_000 && config.log_format == .Json
+        assert config.outbound.private_hosts == ["issuer.internal", "10.0.0.7"] && config.outbound.self_url.is_none() && config.assets_dir.is_none()
+        assert config.database is .Postgres(_) && config.log_level == .Debug
+        assert config.openbao.login is .Kubernetes { role, jwt_file, .. } && role == "oath" && jwt_file == "/var/run/secrets/openbao/token"
+    }
+}
+
+test "a mistake in the settings stops the server and says which one" {
+    assert refusal([]) == ""
+    let approle: [(str, str); 3] = [("OATH_BAO_AUTH", "approle"), ("OATH_BAO_ROLE_ID", "r"), ("OATH_BAO_WRAPPED_SECRET_ID_FILE", "/run/wrapped")]
+    assert refusal(approle) == ""
+    for name in ["OATH_DB_URL", "OATH_PUBLIC_URL", "OATH_BAO_URL", "OATH_BAO_AUTH"] { assert refusal([(name.clone(), "")]) == "$name is required" }
+    assert refusal([("OATH_BAO_AUTH", "token")]) == "OATH_BAO_AUTH must be kubernetes or approle"
+    assert refusal([("OATH_BAO_AUTH", "approle")]) == "OATH_BAO_ROLE_ID is required"
+    assert refusal([("OATH_BAO_ROLE_ID", "r")]).contains("no effect with OATH_BAO_AUTH=kubernetes")
+    assert refusal([("OATH_BAO_TOKEN", "s.1")]).starts_with("OATH_BAO_TOKEN is not a setting")
+    for name in ["BAO_TOKEN", "VAULT_TOKEN"] {
+        let why = refusal([(name.clone(), "hvs.secret")])
+        assert why.starts_with("$name is set") && !why.contains("hvs.secret")
+    }
+    for bad in ["x", "-1", "70000"] { assert refusal([("OATH_HTTP_PORT", bad.clone())]).contains("whole number up to 65535") }
+    assert refusal([("OATH_HTTP_PORT", "9000")]).contains("must differ")
+    let database = refusal([("OATH_DB_URL", "mysql://oath:hunter2@db/oath")])
+    assert database.starts_with("OATH_DB_URL must start with") && !database.contains("hunter2")
+    assert refusal([("OATH_LOG_LEVEL", "loud")]).starts_with("OATH_LOG_LEVEL must be")
+}
+
+test "the frontend is served with a policy, and a copy that is still right is not sent again" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir_mode("/web", 0o700)?
+        std.sys.Fs.write("/web/index.html", b"<!doctype html>".to_vec())?
+        std.sys.Fs.write("/web/surface.wasm", b"asm".to_vec())?
+        std.sys.Fs.write("/web/notes.txt", b"private".to_vec())?
+        let assets = read_assets("/web")?
+        assert assets.len() == 2 && !assets.any({ a => a.path.contains("notes") })
+        for asset in assets {
+            let fresh = serve_asset(asset, .None)
+            assert fresh.status == 200 && fresh.body.len() == asset.bytes.len() && fresh.header("X-Content-Type-Options") == .Some("nosniff")
+            assert (fresh.header("Content-Security-Policy") ?? "").contains("frame-ancestors 'none'")
+            assert serve_asset(asset, .Some(asset.etag.clone())).status == 304 && serve_asset(asset, .Some("\"old\"")).status == 200
+        }
+        assert assets.any({ a => a.path == "/" && a.content_type.starts_with("text/html") }) && assets.any({ a => a.content_type == "application/wasm" })
+        std.sys.Fs.create_dir_mode("/empty", 0o700)?
+        assert (try read_assets("/empty")) is .Err(_) && (try read_assets("/missing")) is .Err(_)
+    }
+}
+
+/// An OpenBao that always answers.
+priv layer FakeBao: spleen.Access {
+    fn is_ready() -> bool { true }
+    fn is_reachable() -> bool { true }
+}
+
+/// A database that can or can't take our migrations.
+priv layer FakeStore(can_migrate: bool): Store {
+    fn migrate() -> u64 fails { sql.Error } { if can_migrate { 2 } else { fail sql.Error.MigrationMismatch { version: 7 } } }
+    fn count_lost() -> i64 fails { sql.Error } { 3 }
+    fn sweep() -> i64 fails { sql.Error } { 0 }
+}
+
+/// Asks to stop once the replica was ready.
+priv layer StopWhenReady: StopRequest needs { pulse.Vitals, std.tasks.Tasks } {
+    fn wait(_timeout_ns: u64) -> bool {
+        let is_ready = pulse.Vitals.is_ready()
+        if !is_ready { std.tasks.sleep(std.time.millis(5)) ?? () }
+        is_ready
+    }
+}
+
+priv fn local_config() -> Config fails { Arrest } {
+    provide { std.sys.Env.Test } {
+        for one in GOOD { std.sys.Env.Test.set(one.0, one.1) }
+        std.sys.Env.Test.set("OATH_HTTP_PORT", "0")
+        std.sys.Env.Test.set("OATH_MANAGEMENT_PORT", "0")
+        Config.from_env()?
+    }
+}
+
+test "the server becomes ready, stops when asked, and stops by itself when its database can't fit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        provide { pulse.Vitals.Live } {
+            provide { FakeBao, FakeStore(true), StopWhenReady } { circulate(local_config()?, [])? }
+            assert pulse.Vitals.is_stopping() && !pulse.Vitals.is_ready() && pulse.Vitals.scrape().contains("oath_outbox_lost 3")
+        }
+        provide { pulse.Vitals.Live } {
+            provide { FakeBao, FakeStore(false), StopWhenReady } {
+                let end = try circulate(local_config()?, [])
+                assert end is .Err(why) && why.message.contains("another migration 7")
+            }
+        }
+    }
+}

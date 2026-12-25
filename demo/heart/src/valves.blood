@@ -1,0 +1,78 @@
+/// What the two ports answer. This runs on the reactor, so nothing here waits.
+namespace heart
+
+/// The frontend is WebAssembly, writes styles into the page, and talks to this server only.
+priv const CONTENT_POLICY: str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+
+@derive(std.Json)
+priv struct Refusal { error: str }
+
+priv fn refuse(status: u16) -> http.Response {
+    let error = if status == 405 { "method_not_allowed" } else { "not_found" }
+    http.Response.json(status, Refusal { error }).with_header("Cache-Control", "no-store")
+}
+
+/// The browser asks each time whether its copy is still right, so that a new version counts at once.
+fn serve_asset(asset: view Asset, held: Option<str>) -> http.Response {
+    let is_held = if held is .Some(tag) { tag == asset.etag } else { false }
+    let answer = if is_held { http.Response.empty(304) } else { http.Response.bytes(200, asset.bytes.clone()).with_content_type(asset.content_type) }
+    answer.with_header("ETag", asset.etag).with_header("Cache-Control", "no-cache").with_header("Content-Security-Policy", CONTENT_POLICY)
+        .with_header("X-Content-Type-Options", "nosniff").with_header("Referrer-Policy", "no-referrer").with_header("Cross-Origin-Opener-Policy", "same-origin")
+}
+
+priv const NO_BODY: http.RoutePolicy = http.RoutePolicy { body_plan: http.BodyPlan.Discard }
+
+/// The public port.
+pub layer PublicValves(assets: Vec<Asset>): http.Exchange needs { pulse.Vitals, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        for i in 0..assets.len() { b.add(.Get, assets[i].path, i.to_u32(), NO_BODY)? }
+    }
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        // Nobody reads the body of a request without a route.
+        if meta.match_status != 200 && (req.head.chunked || req.head.content_length > 0) { return .Reply(refuse(meta.match_status)) }
+        .Proceed
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == http.NO_ROUTE { return http.Outcome.Reply(refuse(meta.match_status)) }
+        let .Some(asset) = assets.get_view(meta.route_id.to_u64()) else { return http.Outcome.Reply(refuse(404)) }
+        http.Outcome.Reply(serve_asset(asset, req.header("If-None-Match")))
+    }
+
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        let elapsed = std.sys.Clock.now().saturating_sub(meta.start_ns)
+        let route: str = if meta.route_id == http.NO_ROUTE { "UNMATCHED" } else if assets.get_view(meta.route_id.to_u64()) is .Some(asset) { asset.path.clone() } else { "UNMATCHED" }
+        // A stranger chooses the method, so an unmatched one must not become a label.
+        pulse.Vitals.request_finished(if route == "UNMATCHED" { "UNKNOWN" } else { "GET" }, route, head.status, elapsed)
+    }
+}
+
+priv const LIVE: u32 = 0
+priv const READY: u32 = 1
+priv const STARTED: u32 = 2
+priv const METRICS: u32 = 3
+
+priv fn probe(is_up: bool) -> http.Response {
+    http.Response.text(if is_up { 200 } else { 503 }, if is_up { "up\n" } else { "down\n" }).with_header("Cache-Control", "no-store")
+}
+
+/// The private port. It reads what the background tasks recorded, so it answers even if they hang.
+pub layer ManagementValves(): http.Exchange needs { pulse.Vitals } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health/live", LIVE, NO_BODY)?
+        b.add(.Get, "/health/ready", READY, NO_BODY)?
+        b.add(.Get, "/health/started", STARTED, NO_BODY)?
+        b.add(.Get, "/metrics", METRICS, NO_BODY)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        http.Outcome.Reply(match meta.route_id {
+            LIVE => probe(true)
+            READY => probe(pulse.Vitals.is_ready())
+            STARTED => probe(pulse.Vitals.is_started())
+            METRICS => http.Response.text(200, pulse.Vitals.scrape()).with_content_type("text/plain; version=0.0.4; charset=utf-8")
+            _ => refuse(meta.match_status)
+        })
+    }
+}

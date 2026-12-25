@@ -1,0 +1,218 @@
+/// Runs the listeners and the background tasks together, and stops them in order. The pattern is Hemlock's.
+namespace heart
+
+/// How often the background tasks look at the database and at OpenBao.
+priv const CHECK_INTERVAL_NS: u64 = 2_000_000_000
+priv const SWEEP_INTERVAL_NS: u64 = 60_000_000_000
+/// How often the main task looks for a listener that stopped by itself.
+priv const WATCH_INTERVAL_NS: u64 = 250_000_000
+/// Time to end the background tasks after open requests are done.
+priv const SHUTDOWN_SLACK_MS: u64 = 25_000
+priv const EXIT_SHUTDOWN_OVERRUN: u8 = 70
+/// All addresses of this host.
+priv const EVERYWHERE: u32 = 0
+
+/// Tells tasks to stop.
+priv struct Halt { requested: std.sync.Atomic<bool>, changed: std.sync.WaitFlag }
+
+priv fn Halt.new() -> Halt { Halt { requested: std.sync.Atomic.new(false), changed: std.sync.WaitFlag.new() } }
+priv fn Halt.close(move h: Halt) {
+    let Halt { requested: _, changed } = move h
+    std.sync.WaitFlag.close(move changed)
+}
+priv fn Halt.request(h: Halt) {
+    h.requested.store(true, .Release)
+    h.changed.notify_all()
+}
+priv fn Halt.is_requested(h: Halt) -> bool { h.requested.load(.Acquire) }
+/// Waits for the time or until the stop.
+priv fn Halt.rest(h: Halt, time_ns: u64) { if !h.is_requested() { let _ = h.changed.wait_timeout(time_ns) } }
+
+/// Asks whether the server should stop.
+pub service StopRequest {
+    /// Waits up to `timeout_ns`, and returns whether a stop was requested.
+    fn wait(timeout_ns: u64) -> bool
+}
+
+pub layer StopOnSignals(signals: std.sys.SignalWatcher): StopRequest needs { std.sys.Signals } {
+    fn wait(timeout_ns: u64) -> bool { (std.sys.Signals.wait(signals, .Some(timeout_ns)) ?? .None) is .Some(_) }
+}
+
+/// Migrates, and tries again for as long as the database is away. Returns why that can never work, or `""`.
+priv fn migrate(halt: Halt) -> str needs { Store, pulse.Vitals, std.Log } {
+    let last = ""
+    while !halt.is_requested() {
+        try {
+            let applied = Store.migrate()?
+            if applied > 0 { std.Log.info("migrated the database", [.Uint("oath.migrations", applied)]) }
+            return ""
+        } catch {
+            sql.Error.MigrationMismatch { version } => return "the database has another migration $version than this version"
+            sql.Error.Usage => return "the database lacks a migration that is older than its newest one"
+            problem => {
+                pulse.Vitals.checked(.Database, false)
+                let reason = "$problem"
+                if reason != last { std.Log.warn("the database is not ready, trying again", [.Str("error.type", reason)]) }
+                last = reason
+            }
+        }
+        halt.rest(CHECK_INTERVAL_NS)
+    }
+    ""
+}
+
+priv fn tell_change(what: str, is_up: bool, was_up: bool) needs { std.Log } {
+    if is_up && !was_up { std.Log.info("$what is reachable again") }
+    if !is_up && was_up { std.Log.warn("$what is unreachable") }
+}
+
+/// Migrates and then checks the database until `halt`. The database counts as reachable only once its tables
+/// exist, so the replica gets no traffic before. Returns why the server must stop, or `""`, and requests
+/// `doomed` in the first case.
+priv fn watch_database(halt: Halt, doomed: Halt) -> str needs { Store, pulse.Vitals, std.Log } {
+    let fault = migrate(halt)
+    if !fault.is_empty() {
+        doomed.request()
+        return fault
+    }
+    let was_up = true
+    while !halt.is_requested() {
+        let lost: Option<i64> = try Store.count_lost()
+        let is_up = lost.is_some()
+        if lost is .Some(count) { pulse.Vitals.errands_lost(count) }
+        pulse.Vitals.checked(.Database, is_up)
+        tell_change("the database", is_up, was_up)
+        was_up = is_up
+        halt.rest(CHECK_INTERVAL_NS)
+    }
+    ""
+}
+
+/// Checks OpenBao until `halt`. This also logs in and renews the token in time.
+priv fn watch_openbao(halt: Halt) needs { spleen.Access, pulse.Vitals, std.Log } {
+    let was_up = true
+    while !halt.is_requested() {
+        let is_up = spleen.Access.is_ready() && spleen.Access.is_reachable()
+        pulse.Vitals.checked(.OpenBao, is_up)
+        tell_change("OpenBao", is_up, was_up)
+        was_up = is_up
+        halt.rest(CHECK_INTERVAL_NS)
+    }
+}
+
+/// Removes what has expired, once a minute. Several replicas may do so at once.
+priv fn sweep_regularly(halt: Halt) needs { Store, pulse.Vitals, std.Log } {
+    while !halt.is_requested() {
+        halt.rest(SWEEP_INTERVAL_NS)
+        while !halt.is_requested() && pulse.Vitals.is_started() {
+            let gone: Option<i64> = try Store.sweep()
+            if gone is .Some(count) && count > 0 { std.Log.debug("removed what has expired", [.Int("oath.rows", count)]) } else { break }
+        }
+    }
+}
+
+/// A bound port. Blood can't move a linear value into a forked task, so the server waits in `berth` for the task
+/// that runs it.
+priv struct Listener { berth: std.sync.Channel<http.BoundServer>, handle: http.ServerHandle }
+
+priv fn Listener.bind(port: u16, drain_ms: u64) -> Listener needs { std.sys.Net } fails { Arrest } {
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr: EVERYWHERE, port, drain_ms }) catch {
+        std.sys.IoError { kind, .. } => fail arrest("could not listen on port $port: ${kind.message()}")
+    }
+    let berth = std.sync.Channel.new<http.BoundServer>(1)
+    if move berth.try_send(move server) is .Err(refused) {
+        match move refused { .Full { item } | .Closed { item } => item.close() }
+    }
+    Listener { berth: move berth, handle: move handle }
+}
+
+/// Serves until the handle shuts it down. Returns why it stopped, or `""`.
+priv fn Listener.run(l: Listener) -> str needs { http.Exchange, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let server = match move l.berth.try_recv() {
+        .Ok(server) => move server
+        .Err(_) => return "the listener already ran"
+    }
+    provide { http.WorkerLane.None, http.SseHub.None, http.Ticker.None, http.PipeLane.None } {
+        try {
+            server.run()?
+            ""
+        } catch {
+            std.sys.IoError { kind, .. } => "input or output failed: ${kind.message()}"
+            conflict => "two routes conflict: $conflict"
+        }
+    }
+}
+
+priv fn Listener.close(move l: Listener) needs { std.sys.Net } {
+    let Listener { berth, handle } = move l
+    std.sync.Channel.close_drain(move berth) { move server => server.close() }
+    handle.release()
+}
+
+/// Ends the process if `stopped` is not requested in time, because a replica that hangs while it stops blocks a
+/// rollout.
+priv fn guard_shutdown(stopped: Halt, limit_ms: u64) needs { std.sys.Clock, std.sys.Process, std.Log } {
+    let deadline = std.sys.Clock.now().saturating_add(limit_ms * 1_000_000)
+    while !stopped.is_requested() {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            std.Log.error("stopping took too long, ending the process")
+            std.sys.Process.exit(EXIT_SHUTDOWN_OVERRUN)
+            return
+        }
+        stopped.rest(std.num.min(deadline - now, WATCH_INTERVAL_NS))
+    }
+}
+
+/// Serves until a stop is requested. Then the replica says that it is not ready, waits until no new traffic comes,
+/// finishes the open requests, and ends the background tasks. The management port closes last.
+pub fn circulate(config: Config, assets: Vec<Asset>)
+    needs {
+        Store, spleen.Access, StopRequest, pulse.Vitals, std.Log, std.tasks.Tasks,
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process,
+    }
+    fails { Arrest }
+{
+    let public = Listener.bind(config.http_port, config.shutdown_timeout_ms)?
+    defer public.close()
+    let management = Listener.bind(config.management_port, 1_000)?
+    defer management.close()
+    let halt = Halt.new()
+    defer Halt.close(move halt)
+    let doomed = Halt.new()
+    defer Halt.close(move doomed)
+    let stopped = Halt.new()
+    defer Halt.close(move stopped)
+
+    let faults: Vec<str> = scope {
+        let managing = fork { provide { ManagementValves } { management.run() } }
+        let database = fork { watch_database(halt, doomed) }
+        let openbao = fork { watch_openbao(halt) }
+        let sweeping = fork { sweep_regularly(halt) }
+        let serving = fork { provide { PublicValves(assets) } { public.run() } }
+        std.Log.info("serving", [.Uint("server.port", public.handle.port().to_u64()), .Uint("oath.management.port", management.handle.port().to_u64())])
+
+        while !management.handle.is_done() && !public.handle.is_done() && !doomed.is_requested() {
+            if StopRequest.wait(WATCH_INTERVAL_NS) {
+                std.Log.info("stop requested")
+                break
+            }
+        }
+        pulse.Vitals.begin_shutdown()
+        let guarding = fork { guard_shutdown(stopped, config.shutdown_delay_ms + config.shutdown_timeout_ms + SHUTDOWN_SLACK_MS) }
+        if !public.handle.is_done() && !doomed.is_requested() { std.tasks.sleep(std.time.millis(config.shutdown_delay_ms.to_i64())) ?? () }
+        public.handle.shutdown()
+        let public_fault = serving.join_ok()
+        halt.request()
+        sweeping.join_ok()
+        openbao.join_ok()
+        let database_fault = database.join_ok()
+        management.handle.shutdown()
+        let management_fault = managing.join_ok()
+        stopped.request()
+        guarding.join_ok()
+        std.Log.info("stopped")
+        [database_fault, public_fault, management_fault]
+    }
+    for fault in faults { if !fault.is_empty() { fail arrest(fault) } }
+}

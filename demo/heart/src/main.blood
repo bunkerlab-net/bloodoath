@@ -1,0 +1,84 @@
+/// The program `oath-demo`: an application that uses Oath.
+namespace heart
+
+pub const VERSION: str = "0.1.0"
+
+/// What the server needs from its host.
+bundle Host = {
+    StopRequest, std.Log, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, std.sys.Process, marrow.SocketOptions,
+}
+
+fn help() -> str {
+    let page: str = "Oath demo $VERSION\n\nUsage: oath-demo start\n\nSettings, read from environment variables:\n"
+    for own in settings() {
+        let fallback = match own.fallback { .None => "required", .Some("") => "optional", .Some(value) => "default $value" }
+        page.push("  ${own.name}\n      ${own.help} [$fallback]\n")
+    }
+    page
+}
+
+/// Serves with the log already chosen.
+priv fn serve(config: Config) needs { Host } fails { Arrest } {
+    let assets: Vec<Asset> = if config.assets_dir is .Some(dir) { read_assets(dir)? } else { [] }
+    try {
+        provide { cannula.Cannula.Live(config.outbound), pulse.Vitals.Live } {
+            provide { spleen.Keys.Bao(config.openbao) } { serve_stored(config, assets)? }
+        }
+    } catch {
+        Arrest { message } => fail Arrest { message }
+        cannula.BadConfig.PublicUrl => fail arrest("OATH_PUBLIC_URL is not a URL that this server can have")
+        cannula.BadConfig.SelfUrl => fail arrest("OATH_SELF_URL is not a URL that this server can have")
+        cannula.BadConfig.Authority => fail arrest("a certificate authority can't be used")
+        cannula.BadConfig.SystemRoots => fail arrest("the system's certificate authorities can't be read")
+        spleen.BadConfig.Url => fail arrest("OATH_BAO_URL is not an http or https URL")
+        spleen.BadConfig.Mount => fail arrest("the mount of the OpenBao login has characters that are not allowed")
+        _ => fail arrest("the metrics could not be registered")
+    }
+}
+
+priv fn serve_stored(config: Config, assets: Vec<Asset>) needs { Host, pulse.Vitals, spleen.Access } fails { Arrest } {
+    match config.database {
+        .Sqlite(path) => {
+            std.Log.warn("SQLite supports one replica only, use PostgreSQL for high availability")
+            prepare_file(path)?
+            provide { Store.Sqlite(path) } { circulate(config, assets)? }
+        }
+        .Postgres(url) => {
+            let pool = sql.pg.Pool.open_url(url) catch { _ => fail arrest("OATH_DB_URL is not a valid PostgreSQL URL") }
+            defer pool.close()
+            provide { Store.Postgres(url, pool) } { circulate(config, assets)? }
+        }
+    }
+}
+
+priv fn start() needs { std.sys.Host, std.tasks.Tasks, std.sys.Signals, marrow.SocketOptions } fails { Arrest } {
+    let config = Config.from_env()?
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { _ => fail arrest("the signals of the system can't be watched") }
+    defer signals.close() ?? ()
+    provide { StopOnSignals(signals) } {
+        match config.log_format {
+            .Json => {
+                let node = std.sys.Env.var("HOSTNAME") ?? "localhost"
+                provide { pulse.JsonLog(pulse.LogConfig { version: VERSION, node, min_level: config.log_level }) } { serve(config)? }
+            }
+            .Pretty => provide { std.Log.Null, log.Stderr(log.Stderr.Config { format: .Auto, min_level: config.log_level }) } { serve(config)? }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.SocketOptions } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "start" {
+            try { start()?; return 0 } catch { Arrest { message } => { std.sys.Stdio.eprintln("oath-demo: $message"); return 1 } }
+        }
+        let is_help = args.len() == 1 && (args[0] == "--help" || args[0] == "help")
+        if !is_help {
+            std.sys.Stdio.eprintln(help())
+            return 2
+        }
+        std.sys.Stdio.write_out(help()) catch { std.sys.IoError { .. } => return 1 }
+        0
+    }
+}

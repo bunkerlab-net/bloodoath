@@ -1,0 +1,55 @@
+/// The database for the background tasks. Blood does not let threads share `sql.Db`, so each use has its own.
+namespace heart
+
+pub shareable service Store {
+    /// Applies the pending migrations of Oath and then those of the demo, and returns how many there were.
+    /// While another replica migrates, it waits.
+    fn migrate() -> u64 fails { sql.Error }
+    /// How many errands failed for good. It also shows that the database answers and has its tables.
+    fn count_lost() -> i64 fails { sql.Error }
+    /// Removes some of what has expired, and returns how many rows went.
+    fn sweep() -> i64 fails { sql.Error }
+}
+
+priv const SWEEP_BATCH: i64 = 500
+
+/// A query that waits longer than this fails, so that a frozen database can't hold a task.
+priv const READ_TIMEOUT_MS: u64 = 10_000
+
+/// Creates the file for its owner only, because the database holds credentials.
+priv fn create_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+        std.sys.Fs.close(move file)?
+    } catch { std.sys.IoError { kind, path: at } => if !(kind is .Exists) { fail std.sys.IoError { kind, path: at } } }
+}
+
+/// Makes sure that the SQLite file is there and can be opened. A problem here can't go away by itself.
+fn prepare_file(path: str) needs { std.sys.Fs, std.sys.Clock } fails { Arrest } {
+    create_file(path) catch { std.sys.IoError { kind, .. } => fail arrest("could not create the SQLite file $path: ${kind.message()}") }
+    try {
+        provide { sql.sqlite.Open(path, trusted: true) } { let _ = sql"SELECT count(*) FROM sqlite_master".scalar<i64>()? }
+    } catch { e => fail arrest("could not open the SQLite file $path: $e") }
+}
+
+pub layer Store.Sqlite(path: str): Store needs { std.sys.Fs, std.sys.Clock } {
+    fn migrate() -> u64 fails { sql.Error } { provide { sql.sqlite.Open(path, trusted: true) } { marrow.migrate()? + antigen.migrate()? } }
+    fn count_lost() -> i64 fails { sql.Error } { provide { sql.sqlite.Open(path, trusted: true) } { marrow.outbox.count_lost()? } }
+    fn sweep() -> i64 fails { sql.Error } { provide { sql.sqlite.Open(path, trusted: true) } { marrow.sweep.run(SWEEP_BATCH)? } }
+}
+
+/// `url` is for the migrations of Oath, which take a connection of their own without a time limit.
+pub layer Store.Postgres(url: str, pool: sql.pg.Pool): Store
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, marrow.SocketOptions }
+{
+    fn migrate() -> u64 fails { sql.Error } {
+        let applied = marrow.migrate_postgres(url)?
+        applied + provide { sql.pg.Pooled(pool) } { antigen.migrate()? }
+    }
+    fn count_lost() -> i64 fails { sql.Error } {
+        provide { marrow.Tourniquet.Net(READ_TIMEOUT_MS), marrow.Tourniquet.Poll(READ_TIMEOUT_MS), sql.pg.Pooled(pool) } { marrow.outbox.count_lost()? }
+    }
+    fn sweep() -> i64 fails { sql.Error } {
+        provide { marrow.Tourniquet.Net(READ_TIMEOUT_MS), marrow.Tourniquet.Poll(READ_TIMEOUT_MS), sql.pg.Pooled(pool) } { marrow.sweep.run(SWEEP_BATCH)? }
+    }
+}

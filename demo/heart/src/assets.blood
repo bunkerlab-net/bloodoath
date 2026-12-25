@@ -1,0 +1,41 @@
+/// The files of the frontend. They are read once at the start, and never change while the server runs.
+namespace heart
+
+pub struct Asset {
+    /// Where the file is served, such as `/host.js`. `index.html` is at `/`.
+    pub path: str,
+    pub content_type: str,
+    pub etag: str,
+    pub bytes: Vec<u8>,
+}
+
+/// The type of a file that the frontend may have. Files with another ending are not served.
+priv fn content_type_of(name: str) -> Option<str> {
+    if name.ends_with(".html") { return .Some("text/html; charset=utf-8") }
+    if name.ends_with(".js") { return .Some("text/javascript; charset=utf-8") }
+    if name.ends_with(".wasm") { return .Some("application/wasm") }
+    if name.ends_with(".wgsl") { return .Some("text/plain; charset=utf-8") }
+    if name.ends_with(".woff2") { return .Some("font/woff2") }
+    if name.ends_with(".svg") { return .Some("image/svg+xml") }
+    .None
+}
+
+fn Asset.new(name: str, move bytes: Vec<u8>) -> Option<Asset> {
+    let .Some(content_type) = content_type_of(name) else { return .None }
+    let hash = ""
+    std.enc.push_hex(mut hash, std.crypto.sha256(bytes), 32)
+    .Some(Asset { path: if name == "index.html" { "/" } else { "/$name" }, content_type, etag: "\"$hash\"", bytes })
+}
+
+/// Reads the folder. Folders inside of it are left out.
+pub fn read_assets(dir: str) -> Vec<Asset> needs { std.sys.Fs } fails { Arrest } {
+    let out: Vec<Asset> = []
+    try {
+        for entry in std.sys.Fs.list(dir)? {
+            if content_type_of(entry.name).is_none() { continue }
+            if Asset.new(entry.name, std.sys.Fs.read("$dir/${entry.name}")?) is .Some(asset) { out.push(asset) }
+        }
+    } catch { std.sys.IoError { kind, .. } => fail arrest("could not read OATH_ASSETS_DIR: ${kind.message()}") }
+    if !out.any({ a => a.path == "/" }) { fail arrest("OATH_ASSETS_DIR has no index.html") }
+    out
+}

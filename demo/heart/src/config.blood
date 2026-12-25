@@ -1,0 +1,144 @@
+/// The settings. They come from environment variables named `OATH_*` and from nowhere else.
+namespace heart
+
+/// Why the server can't start, in words for its administrator. It never quotes a URL, which can hold a password.
+pub struct Arrest { pub message: str }
+
+fn arrest(message: str) -> Arrest { Arrest { message: message.clone() } }
+
+/// One variable, for the help page.
+pub struct Setting {
+    pub name: str,
+    pub help: str,
+    /// `.None` for a variable that must be set, and `""` for one that may be missing.
+    pub fallback: Option<str>,
+}
+
+priv fn setting(name: str, fallback: Option<str>, help: str) -> Setting { Setting { name: name.clone(), help: help.clone(), fallback: fallback.clone() } }
+
+/// Every variable that [[Config.from_env]] reads. Another name with `OATH_` stops the server.
+pub fn settings() -> Vec<Setting> {
+    [
+        setting("OATH_DB_URL", .None, "postgres://.. or sqlite:<path>. SQLite supports one replica only"),
+        setting("OATH_PUBLIC_URL", .None, "The URL under which browsers and wallets reach this server"),
+        setting("OATH_SELF_URL", .Some(""), "Where this server reaches itself instead of OATH_PUBLIC_URL"),
+        setting("OATH_BAO_URL", .None, "Where OpenBao is"),
+        setting("OATH_BAO_AUTH", .None, "kubernetes or approle"),
+        setting("OATH_BAO_ROLE", .Some("oath"), "kubernetes: the role"),
+        setting("OATH_BAO_JWT_FILE", .Some("/var/run/secrets/openbao/token"), "kubernetes: the file with the service account token"),
+        setting("OATH_BAO_ROLE_ID", .Some(""), "approle: the RoleID"),
+        setting("OATH_BAO_WRAPPED_SECRET_ID_FILE", .Some(""), "approle: the file with a wrapped SecretID. Each replica needs its own"),
+        setting("OATH_HTTP_PORT", .Some("8080"), "The public port"),
+        setting("OATH_MANAGEMENT_PORT", .Some("9000"), "The port for health checks and metrics. Don't make it public"),
+        setting("OATH_ASSETS_DIR", .Some(""), "The folder with the frontend"),
+        setting("OATH_OUTBOUND_PRIVATE_HOSTS", .Some(""), "Hosts on private addresses that may be called, separated by commas"),
+        setting("OATH_LOG_FORMAT", .Some("json"), "json or pretty"),
+        setting("OATH_LOG_LEVEL", .Some("info"), "error, warn, info, debug or trace"),
+        setting("OATH_SHUTDOWN_DELAY_MS", .Some("0"), "How long to serve on after a stop is requested, until no traffic comes"),
+        setting("OATH_SHUTDOWN_TIMEOUT_MS", .Some("10000"), "How long open requests may take after that"),
+    ]
+}
+
+/// Tokens from outside would live long, so there is no setting for one, and one that lies around is refused.
+priv const TOKENS: [str; 2] = ["BAO_TOKEN", "VAULT_TOKEN"]
+
+pub enum Database { Sqlite(str), Postgres(str) }
+
+@derive(Copy, Eq, Show)
+pub enum LogFormat { Json, Pretty }
+
+pub struct Config {
+    pub database: Database,
+    pub outbound: cannula.Config,
+    pub openbao: spleen.Config,
+    pub http_port: u16,
+    pub management_port: u16,
+    pub assets_dir: Option<str>,
+    pub log_format: LogFormat,
+    pub log_level: std.log.Level,
+    pub shutdown_delay_ms: u64,
+    pub shutdown_timeout_ms: u64,
+}
+
+priv fn refuse_unknown_names() needs { std.sys.Env } fails { Arrest } {
+    let known = settings()
+    for entry in std.sys.Env.vars() {
+        let name = entry.0
+        if TOKENS.to_vec().contains(name) { fail arrest("$name is set, but this server only logs in to OpenBao by itself. Remove it") }
+        if name.starts_with("OATH_") && !known.any({ s => s.name == name }) { fail arrest("$name is not a setting. See `oath-demo --help`") }
+    }
+}
+
+/// The value, or the fallback of the setting. An empty variable counts as missing.
+priv fn text(name: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(value) {
+        let trimmed = value.trim()
+        if !trimmed.is_empty() { return .Some(trimmed) }
+    }
+    for own in settings() { if own.name == name && own.fallback is .Some(fallback) { return if fallback.is_empty() { .None } else { .Some(fallback.clone()) } } }
+    .None
+}
+
+priv fn required(name: str) -> str needs { std.sys.Env } fails { Arrest } { text(name) ?? fail arrest("$name is required") }
+
+priv fn number(name: str, max: u64) -> u64 needs { std.sys.Env } fails { Arrest } {
+    let value = required(name)?
+    let n = std.num.parse_u64(value) catch { _ => fail arrest("$name must be a whole number up to $max") }
+    if n > max { fail arrest("$name must be a whole number up to $max") }
+    n
+}
+
+priv fn port(name: str) -> u16 needs { std.sys.Env } fails { Arrest } { number(name, 65_535)?.to_u16() }
+
+priv fn read_database() -> Database needs { std.sys.Env } fails { Arrest } {
+    let url = required("OATH_DB_URL")?
+    if url.starts_with("postgres://") || url.starts_with("postgresql://") { return .Postgres(url) }
+    if url.starts_with("sqlite:") && url.len() > 7 { return .Sqlite(url[7..].clone()) }
+    fail arrest("OATH_DB_URL must start with postgres:// or be sqlite:<path>")
+}
+
+/// A setting of one login has no effect with the other, so it is a mistake.
+priv fn refuse_leftovers(names: [str], method: str) needs { std.sys.Env } fails { Arrest } {
+    for name in names { if std.sys.Env.var(name) is .Some(_) { fail arrest("$name has no effect with OATH_BAO_AUTH=$method") } }
+}
+
+priv fn read_login() -> spleen.Login needs { std.sys.Env } fails { Arrest } {
+    match required("OATH_BAO_AUTH")? {
+        "kubernetes" => {
+            refuse_leftovers(["OATH_BAO_ROLE_ID", "OATH_BAO_WRAPPED_SECRET_ID_FILE"], "kubernetes")?
+            spleen.Login.kubernetes(required("OATH_BAO_ROLE")?, required("OATH_BAO_JWT_FILE")?)
+        }
+        "approle" => {
+            refuse_leftovers(["OATH_BAO_ROLE", "OATH_BAO_JWT_FILE"], "approle")?
+            spleen.Login.app_role(required("OATH_BAO_ROLE_ID")?, required("OATH_BAO_WRAPPED_SECRET_ID_FILE")?)
+        }
+        _ => fail arrest("OATH_BAO_AUTH must be kubernetes or approle")
+    }
+}
+
+priv fn read_hosts() -> Vec<str> needs { std.sys.Env } {
+    let .Some(list) = text("OATH_OUTBOUND_PRIVATE_HOSTS") else { return [] }
+    [part.trim() for part in list.split(",") if !part.trim().is_empty()]
+}
+
+pub fn Config.from_env() -> Config needs { std.sys.Env } fails { Arrest } {
+    refuse_unknown_names()?
+    let config = Config {
+        database: read_database()?,
+        outbound: cannula.Config { private_hosts: read_hosts(), public_url: .Some(required("OATH_PUBLIC_URL")?), self_url: text("OATH_SELF_URL") },
+        openbao: spleen.Config { url: required("OATH_BAO_URL")?, login: read_login()? },
+        http_port: port("OATH_HTTP_PORT")?,
+        management_port: port("OATH_MANAGEMENT_PORT")?,
+        assets_dir: text("OATH_ASSETS_DIR"),
+        log_format: match required("OATH_LOG_FORMAT")? {
+            "json" => .Json
+            "pretty" => .Pretty
+            _ => fail arrest("OATH_LOG_FORMAT must be json or pretty")
+        },
+        log_level: pulse.level_from_name(required("OATH_LOG_LEVEL")?) ?? fail arrest("OATH_LOG_LEVEL must be error, warn, info, debug or trace"),
+        shutdown_delay_ms: number("OATH_SHUTDOWN_DELAY_MS", 600_000)?,
+        shutdown_timeout_ms: number("OATH_SHUTDOWN_TIMEOUT_MS", 600_000)?,
+    }
+    if config.http_port == config.management_port && config.http_port != 0 { fail arrest("OATH_HTTP_PORT and OATH_MANAGEMENT_PORT must differ") }
+    config
+}
