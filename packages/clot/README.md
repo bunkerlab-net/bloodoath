@@ -37,6 +37,7 @@ Nobody has audited this package. Do not protect anything real with it until an i
 - `Thrombin.sign` and `Platelet.verify`, with ECDSA as `r || s`. `verify_der` takes the form of X.509. `Factor.mac` and `Factor.verify` are for HMAC.
 - `JwsHeader.sign`, `sign_shared`, `Jws.parse`, `verify`, `verify_shared`. The caller names the allowed algorithms on every check, and `none` does not exist.
 - `JweHeader.encrypt`, `encrypt_shared`, `Jwe.parse`, `decrypt`, `decrypt_shared`: `dir`, `A128KW`, `A192KW`, `A256KW`, `RSA-OAEP`, `RSA-OAEP-256` and the `ECDH-ES` family, with AES-GCM, AES-CBC-HMAC, `C20P` and `XC20P`.
+- `JweHeader.encrypt_to`, `encrypt_from`, `Parcel.parse` and `Parcel.decrypt`: JWE for several recipients in the general JSON form, for DIDComm v2. `encrypt_from` uses `ECDH-1PU+A256KW` with a CBC cipher, which proves to the recipients who sent it. `encrypt_to` is anonymous. The flattened JSON form is not supported.
 
 ### Encryption without a token
 
@@ -55,7 +56,7 @@ A service that can only sign or calculate ECDH is enough for everything:
 | Open an HPKE message from `Hpke.encapsulated` | `Hpke.open_agreed` or `recipient_agreed` |
 | Open a box, or a sealed box from `sealed_box_key` | `Factor.for_box`, then `Factor.open_box` or `open_sealed_box` |
 
-`Thrombin.shared_secret` calculates that result here. `Certificate.build`, `CertificateRequest.build` and `Crl.build` get the signature from a function that may use services and fail:
+`Thrombin.shared_secret` calculates that result here. `JweHeader.encrypt_from` and `Parcel.decrypt` ask a function for it. In the same way, `Certificate.build`, `CertificateRequest.build` and `Crl.build` get the signature from a function. It may use services and fail:
 
 ```blood
 let made = Certificate.build(draft, issuer_key, .ES256) { message => Keys.sign(tenant, key, .ES256, message)? }?
@@ -145,8 +146,9 @@ The vectors in `src/vectors_tests.blood` are from Wycheproof and the RFCs. The k
 | `src/curve_vectors_tests.blood` | Wycheproof for secp256k1 and for compressed points, and signatures from `tiny-secp256k1` |
 | `src/cipher_vectors_tests.blood` | Wycheproof for ChaCha20, XChaCha20 and AES-KWP. The authors' vectors for RFC 9180. libsodium's test `box_easy`. Sealed boxes and converted keys from libsodium 1.0.22, called through Bun's FFI |
 | `src/x509_fixtures_tests.blood` | OpenSSL 4.1.1, and the certificates in Credo's tests |
+| `src/parcel_vectors_tests.blood` | DIDComm v2 messages from the tests of `didcomm-python` |
 
-Vectors that are only in a test name their source there. Wycheproof and Credo have the Apache License 2.0, libsodium the ISC License, and `tiny-secp256k1` the MIT License.
+Vectors that are only in a test name their source there. Wycheproof, `didcomm-python` and Credo have the Apache License 2.0, libsodium the ISC License, and `tiny-secp256k1` the MIT License.
 
 ```sh
 blood test packages/clot

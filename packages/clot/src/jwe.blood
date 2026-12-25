@@ -4,9 +4,9 @@
 /// (Bleichenbacher 1998), and the known countermeasures are easy to get wrong. Credo does not have it either.
 namespace clot
 
-/// How the content key travels.
+/// How the content key travels. `Ecdh1PuA256KW` is only for a [[Parcel]].
 @derive(Copy, Eq, Show)
-pub enum Wrapping { Dir, A128KW, A192KW, A256KW, RsaOaep, RsaOaep256, EcdhEs, EcdhEsA128KW, EcdhEsA192KW, EcdhEsA256KW }
+pub enum Wrapping { Dir, A128KW, A192KW, A256KW, RsaOaep, RsaOaep256, EcdhEs, EcdhEsA128KW, EcdhEsA192KW, EcdhEsA256KW, Ecdh1PuA256KW }
 
 pub fn Wrapping.name(w: Wrapping) -> str {
     match w {
@@ -20,11 +20,12 @@ pub fn Wrapping.name(w: Wrapping) -> str {
         .EcdhEsA128KW => "ECDH-ES+A128KW"
         .EcdhEsA192KW => "ECDH-ES+A192KW"
         .EcdhEsA256KW => "ECDH-ES+A256KW"
+        .Ecdh1PuA256KW => "ECDH-1PU+A256KW"
     }
 }
 
 pub fn Wrapping.from_name(name: str) -> Option<Wrapping> {
-    let all: [Wrapping; 10] = [.Dir, .A128KW, .A192KW, .A256KW, .RsaOaep, .RsaOaep256, .EcdhEs, .EcdhEsA128KW, .EcdhEsA192KW, .EcdhEsA256KW]
+    let all: [Wrapping; 11] = [.Dir, .A128KW, .A192KW, .A256KW, .RsaOaep, .RsaOaep256, .EcdhEs, .EcdhEsA128KW, .EcdhEsA192KW, .EcdhEsA256KW, .Ecdh1PuA256KW]
     for w in all { if w.name() == name { return .Some(w) } }
     .None
 }
@@ -34,12 +35,13 @@ priv fn Wrapping.wrap_len(w: Wrapping) -> u64 {
     match w {
         .A128KW | .EcdhEsA128KW => 16
         .A192KW | .EcdhEsA192KW => 24
-        .A256KW | .EcdhEsA256KW => 32
+        .A256KW | .EcdhEsA256KW | .Ecdh1PuA256KW => 32
         .Dir | .RsaOaep | .RsaOaep256 | .EcdhEs => 0
     }
 }
 
-priv fn Wrapping.agrees(w: Wrapping) -> bool { w is .EcdhEs | .EcdhEsA128KW | .EcdhEsA192KW | .EcdhEsA256KW }
+/// Whether this is ECDH-ES, which proves nothing about the sender.
+fn Wrapping.agrees(w: Wrapping) -> bool { w is .EcdhEs | .EcdhEsA128KW | .EcdhEsA192KW | .EcdhEsA256KW }
 
 /// How the content is encrypted. `C20P` and `XC20P` are the names of draft-amringer-jose-chacha.
 @derive(Copy, Eq, Show)
@@ -70,7 +72,7 @@ pub fn Cipher.key_len(c: Cipher) -> u64 {
 }
 
 /// The hash of a CBC cipher, whose tag is half as long as the hash. The others have none.
-priv fn Cipher.mac(c: Cipher) -> Option<tls.HashAlg> {
+fn Cipher.mac(c: Cipher) -> Option<tls.HashAlg> {
     match c { .A128CbcHs256 => .Some(.Sha256), .A192CbcHs384 => .Some(.Sha384), .A256CbcHs512 => .Some(.Sha512), _ => .None }
 }
 
@@ -170,6 +172,8 @@ pub struct JweHeader {
     pub wrapping: Wrapping,
     pub cipher: Cipher,
     pub kid: Option<str> = .None,
+    /// The key of the sender, for `ECDH-1PU+A256KW`.
+    pub skid: Option<str> = .None,
     pub typ: Option<str> = .None,
     pub cty: Option<str> = .None,
     /// `apu` and `apv`: names that both sides mix into an ECDH-ES key, already decoded.
@@ -179,7 +183,7 @@ pub struct JweHeader {
     pub epk: Option<Platelet> = .None,
 }
 
-priv fn header_text_jwe(h: JweHeader) -> std.bytes.Bytes {
+fn header_text_jwe(h: JweHeader) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     out.push_str("{\"alg\":")
     std.json.push_str(mut out, h.wrapping.name())
@@ -187,6 +191,7 @@ priv fn header_text_jwe(h: JweHeader) -> std.bytes.Bytes {
     if h.typ is .Some(v) { push_member(mut out, "typ", v) }
     if h.cty is .Some(v) { push_member(mut out, "cty", v) }
     if h.kid is .Some(v) { push_member(mut out, "kid", v) }
+    if h.skid is .Some(v) { push_member(mut out, "skid", v) }
     if h.epk is .Some(v) { out.push_str(",\"epk\":"); push_key(mut out, v) }
     if !h.party_u.is_empty() { push_member(mut out, "apu", base64url_text(h.party_u)) }
     if !h.party_v.is_empty() { push_member(mut out, "apv", base64url_text(h.party_v)) }
@@ -199,16 +204,22 @@ priv fn push_counted(mut out: Vec<u8>, data: [u8]) {
     out.push_bytes(data)
 }
 
-/// The Concat KDF with SHA-256 (RFC 7518, section 4.6.2). It turns the ECDH result into the content
-/// key itself, or into the key that wraps it.
-priv fn concat_kdf(z: [u8], h: JweHeader) -> Vec<u8> {
-    let direct = h.wrapping is .EcdhEs
-    let len = if direct { h.cipher.key_len() } else { h.wrapping.wrap_len() }
+/// The key that the header's algorithm makes from the ECDH result: the content key itself, or the key that
+/// wraps it. Only ECDH-1PU uses the tag.
+fn concat_kdf(z: [u8], h: JweHeader, tag: [u8]) -> Vec<u8> {
+    if h.wrapping is .EcdhEs { return derive_bits(z, h.cipher.name(), h.cipher.key_len(), h.party_u, h.party_v, []) }
+    let covered = if h.wrapping is .Ecdh1PuA256KW { tag.len } else { 0 }
+    derive_bits(z, h.wrapping.name(), h.wrapping.wrap_len(), h.party_u, h.party_v, tag[0..covered])
+}
+
+/// The Concat KDF with SHA-256 (RFC 7518, section 4.6.2; for `tag`, draft-madden-jose-ecdh-1pu-04, section 2.3).
+fn derive_bits(z: [u8], algorithm: str, len: u64, party_u: [u8], party_v: [u8], tag: [u8]) -> Vec<u8> {
     let info: Vec<u8> = []
-    push_counted(mut info, if direct { h.cipher.name() } else { h.wrapping.name() })
-    push_counted(mut info, h.party_u)
-    push_counted(mut info, h.party_v)
+    push_counted(mut info, algorithm)
+    push_counted(mut info, party_u)
+    push_counted(mut info, party_v)
     info.push_u32_be((8 * len).to_u32())
+    if tag.len > 0 { push_counted(mut info, tag) }
     let out: Vec<u8> = Vec.with_capacity<u8>(len + 32)
     let round: u32 = 1
     while out.len() < len {
@@ -235,17 +246,17 @@ priv fn concat_kdf(z: [u8], h: JweHeader) -> Vec<u8> {
 pub fn JweHeader.derive_key(h: JweHeader, z: [u8]) -> Factor fails { Error } {
     if !h.wrapping.agrees() { fail Error.Unsupported { what: "key agreement for this key management" } }
     if z.len == 0 { fail Error.BadKey { why: "a secret must not be empty" } }
-    Factor { bytes: concat_kdf(z, h) }
+    Factor { bytes: concat_kdf(z, h, []) }
 }
 
-priv fn wrap_key(kek: [u8], cek: [u8]) -> Vec<u8> {
+fn wrap_key(kek: [u8], cek: [u8]) -> Vec<u8> {
     let aes = Aes.new(kek)
     let out = aes.wrap(cek)
     aes.wipe()
     out
 }
 
-priv fn unwrap_key(kek: [u8], wrapped: [u8]) -> Vec<u8> fails { Error } {
+fn unwrap_key(kek: [u8], wrapped: [u8]) -> Vec<u8> fails { Error } {
     let aes = Aes.new(kek)
     let cek = aes.unwrap(wrapped)
     aes.wipe()
@@ -271,7 +282,7 @@ priv fn assemble(h: JweHeader, cek: [u8], wrapped: [u8], plain: [u8]) -> str nee
 }
 
 /// A new content key. AES-CBC ciphers need independent halves, and random bytes are.
-priv fn new_content_key(c: Cipher) -> Vec<u8> needs { std.sys.Random } fails { Error } { entropy(c.key_len())? }
+fn new_content_key(c: Cipher) -> Vec<u8> needs { std.sys.Random } fails { Error } { entropy(c.key_len())? }
 
 /// Encrypts to a public key, with RSA-OAEP or ECDH-ES.
 pub fn JweHeader.encrypt(h: JweHeader, plain: [u8], key: Platelet) -> str needs { std.sys.Random } fails { Error } {
@@ -292,7 +303,7 @@ pub fn JweHeader.encrypt(h: JweHeader, plain: [u8], key: Platelet) -> str needs 
     let z = once.agree(key)?
     defer wipe_bytes(mut z)
     head.epk = .Some(once.public().to_owned())
-    let derived = concat_kdf(z, head)
+    let derived = concat_kdf(z, head, [])
     defer wipe_bytes(mut derived)
     if h.wrapping is .EcdhEs { return assemble(head, derived, "", plain)? }
     let cek = new_content_key(h.cipher)?
@@ -341,7 +352,7 @@ pub fn Jwe.parse(token: str) -> Jwe fails { Error } {
     }
 }
 
-priv fn read_header_jwe(text: [u8]) -> JweHeader fails { Error } {
+fn read_header_jwe(text: [u8]) -> JweHeader fails { Error } {
     let doc = strict_json(text)?
     let n = doc.root()
     if !n.is_object() { fail Error.BadToken { why: "its header is not a JSON object" } }
@@ -351,17 +362,17 @@ priv fn read_header_jwe(text: [u8]) -> JweHeader fails { Error } {
     let .Some(wrapping) = Wrapping.from_name(json_text(n, "alg")? ?? "") else { fail Error.BadToken { why: "it has no supported key management algorithm" } }
     let .Some(cipher) = Cipher.from_name(json_text(n, "enc")? ?? "") else { fail Error.BadToken { why: "it has no supported content encryption" } }
     let epk: Option<Platelet> = .None
-    if wrapping.agrees() {
+    if wrapping.agrees() || wrapping is .Ecdh1PuA256KW {
         let .Some(inner) = n.get("epk") else { fail Error.BadToken { why: "it lacks the sender's one-time key" } }
         epk = .Some(read_key(inner)?)
     }
     JweHeader {
-        wrapping, cipher, kid: json_text(n, "kid")?, typ: json_text(n, "typ")?, cty: json_text(n, "cty")?,
+        wrapping, cipher, kid: json_text(n, "kid")?, skid: json_text(n, "skid")?, typ: json_text(n, "typ")?, cty: json_text(n, "cty")?,
         party_u: base64url(json_text(n, "apu")? ?? "")?, party_v: base64url(json_text(n, "apv")? ?? "")?, epk,
     }
 }
 
-priv fn check_allowed(h: JweHeader, wrappings: [Wrapping], ciphers: [Cipher]) fails { Error } {
+fn check_allowed(h: JweHeader, wrappings: [Wrapping], ciphers: [Cipher]) fails { Error } {
     let known = false
     for w in wrappings { if w == h.wrapping { known = true } }
     let safe = false
@@ -394,6 +405,7 @@ pub fn Jwe.decrypt_derived(t: Jwe, key: Factor, wrappings: [Wrapping], ciphers: 
         if !t.wrapped.is_empty() { fail Error.Undecryptable }
         return h.cipher.open(key.bytes, t.iv, t.aad, t.sealed, t.tag)?
     }
+    // This also refuses ECDH-1PU, which needs [[Parcel.decrypt]].
     if !h.wrapping.agrees() || key.bytes.len() != h.wrapping.wrap_len() { fail Error.Undecryptable }
     let cek = unwrap_key(key.bytes, t.wrapped)?
     defer wipe_bytes(mut cek)

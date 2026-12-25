@@ -2,6 +2,8 @@
 
 Oath is a reimplementation of Credo 0.7.5 in Blood, as a library for other applications. This repository also has a demo, which is one of them. Names on the wire are Credo's. The blood names are for our own code.
 
+DIDComm v2 is the one part that 0.7.5 does not have. It follows Credo `v0.8.0-alpha-20261224071842` and [DIDComm Messaging v2.1](https://identity.foundation/didcomm-messaging/spec/v2.1/), next to v1. As in Credo, an application has to turn it on, and each connection keeps the version that it started with.
+
 This page describes the target design. It does not report what works today.
 
 ## Rules
@@ -85,7 +87,7 @@ Replicas may start, stop and fail in any order. One at a time migrates, under a 
 
 Private keys live in OpenBao. A key that its transit engine can use never leaves it. OpenBao can't calculate with X25519, secp256k1, symmetric JOSE keys and AnonCreds keys, so they are in its KV engine. Oath reads one of them for one operation and wipes it.
 
-DIDComm v1 addresses people by Ed25519 key and encrypts to that same key converted to X25519, which transit can't do. Those keys are in KV too. Ed25519 keys that sign credentials are in transit.
+DIDComm v1 addresses people by Ed25519 key and encrypts to that same key converted to X25519, which transit can't do. Those keys are in KV too. DIDComm v2 has separate keys, so its signing keys are in transit and only its agreement keys are in KV. Ed25519 keys that sign credentials are in transit.
 
 A record stores a key as `plasma.KeyRef`, whose text says which engine has it: `t:<id>` or `k:<id>`.
 

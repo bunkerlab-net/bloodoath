@@ -1,0 +1,104 @@
+namespace clot
+
+priv fn open_with(p: Parcel, place: u64, key: Thrombin, sender: Option<Platelet>) -> Vec<u8> fails { Error } {
+    p.decrypt(place, sender, ALL_WRAPPINGS, ALL_CIPHERS, |peer: Platelet| -> std.crypto.Secret<Vec<u8>> { key.shared_secret(peer)? })?
+}
+
+test "the ECDH-1PU key derivation matches appendix B of the draft" {
+    let alice = Thrombin.from_jwk(r#"{"kty":"OKP","crv":"X25519","x":"Knbm_BcdQr7WIoz-uqit9M0wbcfEr6y-9UfIZ8QnBD4","d":"i9KuFhSzEBsiv3PKVL5115OCdsqQai5nj_Flzfkw5jU"}"#)?
+    defer alice.wipe()
+    let once = Thrombin.from_jwk(r#"{"kty":"OKP","crv":"X25519","x":"k9of_cpAajy0poW5gaixXGs9nHkwg1AFqUAFa39dyBc","d":"x8EVZH4Fwk673_mUujnliJoSrLz0zYzzCWp5GUX2fc8"}"#)?
+    defer once.wipe()
+    let bob = Jwk.from_json(r#"{"kty":"OKP","crv":"X25519","x":"BT7aR0ItXfeDAldeeOlXL_wXqp-j5FltT0vRSG16kRw"}"#)?
+    let z = once.agree(bob.key)?
+    z.push_bytes(alice.agree(bob.key)?)
+    let tag = base64url("HLb4fTlm8spGmij3RyOs2gJ4DpHM4hhVRwdF_hGb3WQ")?
+    let key = derive_bits(z, "ECDH-1PU+A128KW", 16, "Alice", "Bob and Charlie", tag)
+    assert std.enc.hex_str(key) == "df4c37a0668306a11e3d6b0074b5d8df"
+}
+
+test "messages of didcomm-python open, for the right recipient and sender only" {
+    for sent in [AUTH_X25519, AUTH_P256, ANON_X25519] {
+        let key = Thrombin.from_jwk(sent.recipient)?
+        defer key.wipe()
+        let sender: Option<Platelet> = if sent.sender.is_empty() { .None } else { .Some(Jwk.from_json(sent.sender)?.key) }
+        let p = Parcel.parse(sent.message)?
+        assert p.kids[0].starts_with("did:example:bob#key-")
+        assert p.header.skid.is_some() == sender.is_some()
+        let plain = std.bytes.to_str(open_with(p, 0, key, sender)?)?
+        assert plain.contains("lets_do_lunch") || plain.contains("signatures")
+
+        // The key of another recipient, and a place that does not exist.
+        assert (try open_with(p, 1, key, sender)) == .Err(Error.Undecryptable)
+        assert (try open_with(p, 99, key, sender)) == .Err(Error.Undecryptable)
+        if sender.is_some() {
+            // The recipient is no sender, and a known sender can't be left out.
+            assert (try open_with(p, 0, key, .Some(key.public().to_owned()))) == .Err(Error.Undecryptable)
+            assert (try open_with(p, 0, key, .None)).is_err()
+        } else {
+            assert (try open_with(p, 0, key, .Some(key.public().to_owned()))) is .Err(.BadToken { .. })
+        }
+    }
+}
+
+test "what one side encrypts, each recipient opens" {
+    provide { std.sys.Random.Live } {
+        for is_ec in [false, true] {
+            let alice = if is_ec { Thrombin.generate_ec(.P384)? } else { Thrombin.generate_x25519()? }
+            defer alice.wipe()
+            let bob = if is_ec { Thrombin.generate_ec(.P384)? } else { Thrombin.generate_x25519()? }
+            defer bob.wipe()
+            let carol = if is_ec { Thrombin.generate_ec(.P384)? } else { Thrombin.generate_x25519()? }
+            defer carol.wipe()
+            let to: [Addressee; 2] = [Addressee { kid: "did:x:b#1", key: bob.public().to_owned() }, Addressee { kid: "did:x:c#\"1", key: carol.public().to_owned() }]
+            let head = JweHeader { wrapping: .Ecdh1PuA256KW, cipher: .A256CbcHs512, skid: .Some("did:x:a#1"), party_u: std.bytes.of_str("did:x:a#1"), party_v: [1, 2] }
+            let known = Parcel.parse(head.encrypt_from("hi", to, |peer: Platelet| -> std.crypto.Secret<Vec<u8>> { alice.shared_secret(peer)? })?)?
+            assert known.kids == ["did:x:b#1", "did:x:c#\"1"] && known.header.skid == .Some("did:x:a#1")
+            assert std.bytes.eq(open_with(known, 0, bob, .Some(alice.public().to_owned()))?, "hi")
+            assert std.bytes.eq(open_with(known, 1, carol, .Some(alice.public().to_owned()))?, "hi")
+            assert (try open_with(known, 0, bob, .Some(carol.public().to_owned()))) == .Err(Error.Undecryptable)
+
+            for cipher in [Cipher.A256CbcHs512, .A256GCM, .XC20P] {
+                let nobody = Parcel.parse(JweHeader { wrapping: .EcdhEsA256KW, cipher }.encrypt_to("hi", to)?)?
+                assert std.bytes.eq(open_with(nobody, 1, carol, .None)?, "hi")
+            }
+        }
+    }
+}
+
+test "a message with a known sender needs a cipher with CBC, and its own functions" {
+    provide { std.sys.Random.Live } {
+        let key = Thrombin.generate_x25519()?
+        defer key.wipe()
+        let to: [Addressee; 1] = [Addressee { kid: "1", key: key.public().to_owned() }]
+        let head = JweHeader { wrapping: .Ecdh1PuA256KW, cipher: .A256GCM }
+        assert (try head.encrypt_from("hi", to, |peer: Platelet| -> std.crypto.Secret<Vec<u8>> { key.shared_secret(peer)? })) is .Err(.Unsupported { .. })
+        // The calls for one recipient or an anonymous sender would leave the proof out.
+        assert (try head.encrypt("hi", key.public())) is .Err(.Unsupported { .. })
+        assert (try head.encrypt_to("hi", to)) is .Err(.Unsupported { .. })
+        let other = Thrombin.generate_ec(.P256)?
+        defer other.wipe()
+        let mixed: [Addressee; 2] = [Addressee { kid: "1", key: key.public().to_owned() }, Addressee { kid: "2", key: other.public().to_owned() }]
+        let anonymous = JweHeader { wrapping: .EcdhEsA256KW, cipher: .A256GCM }
+        assert (try anonymous.encrypt_to("hi", mixed)) is .Err(.BadKey { .. })
+        assert (try anonymous.encrypt_to("hi", [])) is .Err(.Unsupported { .. })
+    }
+}
+
+test "damaged messages for several recipients never trap or open" {
+    let key = Thrombin.from_jwk(ANON_X25519.recipient)?
+    defer key.wipe()
+    let whole: [u8] = ANON_X25519.message
+    for turn in 0..whole.len / 23 {
+        let at = 23 * turn
+        assert (try Parcel.parse(whole[0..at])).is_err()
+        let bent = std.slice.to_vec(whole)
+        bent[at] = bent[at] ^ 1
+        let read = try Parcel.parse(bent)
+        // A change in the name of a recipient does no harm, and neither does one in another recipient's key.
+        if read is .Ok(p) && (try open_with(p, 0, key, .None)) is .Ok(plain) { assert std.bytes.to_str(plain)?.contains("lets_do_lunch") }
+    }
+    for text in ["", "[]", "{}", r#"{"protected":"e30","recipients":[],"iv":"","ciphertext":"","tag":""}"#, r#"{"protected":"e30","recipients":{},"iv":"","ciphertext":"","tag":""}"#] {
+        assert (try Parcel.parse(text)).is_err()
+    }
+}

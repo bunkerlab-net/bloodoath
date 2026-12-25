@@ -1,0 +1,160 @@
+/// JWE for several recipients: the general JSON form (RFC 7516, section 7.2.1), as DIDComm v2 sends it.
+///
+/// All recipients need keys of the same kind, because they share the sender's one-time key.
+///
+/// `ECDH-1PU+A256KW` (draft-madden-jose-ecdh-1pu-04) also proves to a recipient which key sent the message. It
+/// proves this to nobody else, because each recipient could have made the message too.
+namespace clot
+
+/// More than any real message has.
+priv const MAX_RECIPIENTS: u64 = 100
+
+/// Whom a message is for. `kid` is not secret.
+pub struct Addressee { pub kid: str, pub key: Platelet }
+
+/// Encrypts for everybody in `to`, with `ECDH-ES+A128KW`, `A192KW` or `A256KW`. Nothing says who sent it.
+pub fn JweHeader.encrypt_to(h: JweHeader, plain: [u8], to: [Addressee]) -> str needs { std.sys.Random } fails { Error } {
+    if !h.wrapping.agrees() || h.wrapping is .EcdhEs { fail Error.Unsupported { what: "this key management for several recipients" } }
+    seal_parcel(h, plain, to, [])?
+}
+
+/// Encrypts for everybody in `to`, with `ECDH-1PU+A256KW`. `agree` gets the key of a recipient and returns what
+/// [[Thrombin.shared_secret]] of the sender's long-term key would. It can ask a key service.
+///
+/// The cipher must be one with CBC. The draft allows no other, because a recipient could otherwise forge a
+/// message from the sender to another recipient.
+pub fn JweHeader.encrypt_from(h: JweHeader, plain: [u8], to: [Addressee], agree: |Platelet| -> std.crypto.Secret<Vec<u8>> fails E) -> str
+    needs { std.sys.Random } fails { Error, E }
+{
+    if !(h.wrapping is .Ecdh1PuA256KW) || h.cipher.mac().is_none() { fail Error.Unsupported { what: "this key management or cipher with a known sender" } }
+    let long_term: Vec<Vec<u8>> = []
+    defer wipe_all(mut long_term)
+    for one in to {
+        let z = agree(one.key)?
+        long_term.push(std.slice.to_vec(z.expose_bytes()))
+        z.wipe()
+    }
+    seal_parcel(h, plain, to, long_term)?
+}
+
+priv fn wipe_all(mut secrets: Vec<Vec<u8>>) { for secret in mut secrets { wipe_bytes(mut secret) } }
+
+/// `long_term` has the second half of each shared secret, or nothing for an anonymous sender.
+priv fn seal_parcel(h: JweHeader, plain: [u8], to: [Addressee], long_term: [Vec<u8>]) -> str needs { std.sys.Random } fails { Error } {
+    if to.len == 0 || to.len > MAX_RECIPIENTS { fail Error.Unsupported { what: "this number of recipients" } }
+    let kind = to[0].key.kind()
+    for one in to { if one.key.kind() != kind { fail Error.BadKey { why: "the recipients have keys of different kinds" } } }
+    let once: Thrombin = match kind {
+        .Ec { curve } => Thrombin.generate_ec(curve)?
+        .X25519 => Thrombin.generate_x25519()?
+        _ => fail Error.Unsupported { what: "key agreement with this kind of key" }
+    }
+    defer once.wipe()
+    let head = h.clone()
+    head.epk = .Some(once.public().to_owned())
+    let aad = base64url_text(header_text_jwe(head))
+    let cek = new_content_key(h.cipher)?
+    defer wipe_bytes(mut cek)
+    let iv = entropy(h.cipher.iv_len())?
+    // The key derivation of ECDH-1PU covers the tag, so the content comes first.
+    let (sealed, tag) = h.cipher.encrypt(cek, iv, aad, plain)?
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"protected\":")
+    std.json.push_str(mut out, aad)
+    out.push_str(",\"recipients\":[")
+    for i in 0..to.len {
+        let z = once.agree(to[i].key)?
+        defer wipe_bytes(mut z)
+        if long_term.len > 0 { z.push_bytes(long_term[i]) }
+        let derived = concat_kdf(z, head, tag)
+        defer wipe_bytes(mut derived)
+        out.push_str(if i == 0 { "{\"header\":{\"kid\":" } else { ",{\"header\":{\"kid\":" })
+        std.json.push_str(mut out, to[i].kid)
+        out.push_byte('}')
+        push_member(mut out, "encrypted_key", base64url_text(wrap_key(derived, cek)))
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    push_member(mut out, "iv", base64url_text(iv))
+    push_member(mut out, "ciphertext", base64url_text(sealed))
+    push_member(mut out, "tag", base64url_text(tag))
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// A message that was read but not yet decrypted. Nothing in it is trustworthy until then, and the names of
+/// the recipients are never authenticated.
+pub struct Parcel {
+    pub header: JweHeader,
+    /// The `kid` of each recipient.
+    pub kids: Vec<str>,
+    priv wrapped: Vec<Vec<u8>>,
+    priv iv: Vec<u8>,
+    priv sealed: Vec<u8>,
+    priv tag: Vec<u8>,
+    priv aad: str,
+}
+
+/// Reads a message in the general JSON form. Every algorithm must be in the protected header, and headers
+/// outside of it are ignored, except for the `kid` that each recipient needs.
+pub fn Parcel.parse(text: [u8]) -> Parcel fails { Error } {
+    let doc = strict_json(text)?
+    let n = doc.root()
+    if !n.is_object() { fail Error.BadToken { why: "it is not a JSON object" } }
+    if n.get("aad").is_some() { fail Error.Unsupported { what: "extra authenticated data in a JWE" } }
+    let aad = member(n, "protected")?
+    let .Some(list) = n.get("recipients") else { fail Error.BadToken { why: "it lacks its recipients" } }
+    if !list.is_array() { fail Error.BadToken { why: "it lacks its recipients" } }
+    let kids: Vec<str> = []
+    let wrapped: Vec<Vec<u8>> = []
+    let elems = list.elems()
+    while elems.next(list) is .Some(one) {
+        if kids.len() == MAX_RECIPIENTS { fail Error.Unsupported { what: "this number of recipients" } }
+        let .Some(own) = one.get("header") else { fail Error.BadToken { why: "a recipient has no key id" } }
+        kids.push(member(own, "kid")?)
+        wrapped.push(base64url(member(one, "encrypted_key")?)?)
+    }
+    if kids.is_empty() { fail Error.BadToken { why: "it lacks its recipients" } }
+    Parcel {
+        header: read_header_jwe(base64url(aad)?)?, kids, wrapped, aad,
+        iv: base64url(member(n, "iv")?)?, sealed: base64url(member(n, "ciphertext")?)?, tag: base64url(member(n, "tag")?)?,
+    }
+}
+
+priv fn member(n: std.json.DocNode, name: str) -> str fails { Error } {
+    json_text(n, name)? ?? fail Error.BadToken { why: "a JSON member is missing" }
+}
+
+/// Decrypts for the recipient at `place` in `kids`. `agree` gets a public key and returns what
+/// [[Thrombin.shared_secret]] of that recipient's key would. It can ask a key service.
+///
+/// `sender` is the long-term key of the sender for `ECDH-1PU+A256KW`, which the caller finds with
+/// `header.skid`. Success proves that the owner of this key sent the message. Every other algorithm is
+/// anonymous and must have `None`, so that nobody takes an anonymous message for a signed one.
+pub fn Parcel.decrypt(p: Parcel, place: u64, sender: Option<Platelet>, wrappings: [Wrapping], ciphers: [Cipher], agree: |Platelet| -> std.crypto.Secret<Vec<u8>> fails E) -> Vec<u8>
+    fails { Error, E }
+{
+    let h: JweHeader = p.header
+    check_allowed(h, wrappings, ciphers)?
+    let names_sender = h.wrapping is .Ecdh1PuA256KW
+    if (!names_sender && !h.wrapping.agrees()) || h.wrapping is .EcdhEs { fail Error.Unsupported { what: "this key management for several recipients" } }
+    if names_sender != sender.is_some() { fail Error.BadToken { why: "it names a sender when it should not, or the other way round" } }
+    if names_sender && h.cipher.mac().is_none() { fail Error.BadToken { why: "its cipher does not go with a known sender" } }
+    let .Some(epk) = h.epk else { fail Error.BadToken { why: "it lacks the sender's one-time key" } }
+    if place >= p.wrapped.len() { fail Error.Undecryptable }
+    let first = agree(epk)?
+    let z = std.slice.to_vec(first.expose_bytes())
+    first.wipe()
+    defer wipe_bytes(mut z)
+    if sender is .Some(key) {
+        let second = agree(key)?
+        z.push_bytes(second.expose_bytes())
+        second.wipe()
+    }
+    let derived = concat_kdf(z, h, p.tag)
+    defer wipe_bytes(mut derived)
+    let cek = unwrap_key(derived, p.wrapped[place])?
+    defer wipe_bytes(mut cek)
+    h.cipher.open(cek, p.iv, p.aad, p.sealed, p.tag)?
+}
