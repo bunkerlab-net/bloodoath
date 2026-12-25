@@ -9,6 +9,9 @@ const MIGRATION_LOCK: i64 = 0x6f_61_74_68
 
 /// Applies the pending migrations and returns how many there were.
 ///
+/// The application has migrations of its own in the same database, and `sql.migrate` can keep only one
+/// list. So the tables of Oath start with `oath_`, and `oath_migration` remembers which of ours ran.
+///
 /// On PostgreSQL one replica does this at a time, and the others wait here. The lock and all
 /// migrations share one transaction, so a replica that dies halfway leaves nothing behind.
 ///
@@ -18,9 +21,24 @@ const MIGRATION_LOCK: i64 = 0x6f_61_74_68
 pub fn migrate() -> u64 needs { sql.Db } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> u64 {
         if sql.Db.dialect() is .Postgres { let _ = tx.exec(sql"SELECT pg_advisory_xact_lock($MIGRATION_LOCK)")? }
-        provide { sql.InTx(tx.id()) } { sql.migrate(migrations())? }
+        let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS oath_migration (version BIGINT PRIMARY KEY, checksum TEXT NOT NULL)")?
+        let applied: u64 = 0
+        for step in migrations() {
+            let print = sql.Migration.checksum(step.up)
+            if tx.scalar_opt<str>(sql"SELECT checksum FROM oath_migration WHERE version = ${step.version}")? is .Some(known) {
+                if known != print { fail sql.Error.MigrationMismatch { version: step.version } }
+                continue
+            }
+            for statement in statements(step.up) { let _ = tx.exec(sql.unsafe_raw(statement))? }
+            let _ = tx.exec(sql"INSERT INTO oath_migration (version, checksum) VALUES (${step.version}, $print)")?
+            applied += 1
+        }
+        applied
     })?
 }
+
+/// The statements of a migration. Ours have a semicolon only at the end of each.
+priv fn statements(script: str) -> Vec<str> { [part.clone() for part in script.split(";\n") if !part.trim().is_empty()] }
 
 /// [[migrate]] on a connection of its own that no socket limit applies to, as long as the caller
 /// provides no tourniquet. Use this at startup, before the pool that serves requests exists.
@@ -38,7 +56,7 @@ pub fn migrate_postgres(url: str) -> u64
 pub fn database_time() -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT ${clock()}".scalar<i64>()? }
 
 /// [[database_time]] as an SQL expression.
-fn clock() -> sql.Query needs { sql.Db } {
+pub fn clock() -> sql.Query needs { sql.Db } {
     if sql.Db.dialect() is .Postgres {
         sql.frag("CAST(extract(epoch FROM clock_timestamp()) * 1000 AS BIGINT)")
     } else {
@@ -49,7 +67,7 @@ fn clock() -> sql.Query needs { sql.Db } {
 
 /// The end of a `SELECT` that locks its rows until the transaction ends. SQLite has one writer at a
 /// time, so it needs no such clause and has none.
-fn locking(clause: str) -> sql.Query needs { sql.Db } { sql.frag(if sql.Db.dialect() is .Postgres { clause } else { "" }) }
+pub fn locking(clause: str) -> sql.Query needs { sql.Db } { sql.frag(if sql.Db.dialect() is .Postgres { clause } else { "" }) }
 
 /// A condition that `column` is one of any number of texts. No text matches nothing.
 fn among(column: sql.Query, texts: [str]) -> sql.Query needs { sql.Db } {

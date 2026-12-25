@@ -1,0 +1,55 @@
+/// Requests to the browser, and its replies. `web/bridge.js` is the other end.
+///
+/// The bridge takes requests right after the step that made them. For a click that is inside of the click, and
+/// browsers ask for a passkey only then.
+namespace iris
+
+/// The requests that wait for the bridge, and the number of those that wait for a reply.
+pub struct Outbox { priv waiting: Vec<str> = [], priv next: u32 = 1, pub open: u32 = 0 }
+
+/// Adds a request, and returns the id that its reply will have. `kind` and `options` are those that
+/// `web/bridge.js` lists, and `options` is JSON.
+pub fn Outbox.ask(mut o: Outbox, kind: str, options: str) -> u32 {
+    let id = o.next
+    o.next += 1
+    o.open += 1
+    o.waiting.push("{\"id\":$id,\"kind\":\"$kind\",\"options\":$options}")
+    id
+}
+
+/// What the browser answered.
+@derive(std.Json, Eq, Show)
+pub struct Reply {
+    pub id: u32,
+    /// The status of a `fetch`. 200 for the other kinds if they worked, and 0 if the browser refused.
+    pub status: u32,
+    /// The answer: a text, which is JSON for most requests, or the name of the browser's error.
+    pub body: str,
+}
+
+/// Copies the next request and removes it. Returns 0 if there is none, and the length that it needs if
+/// `out` is too small.
+@export("take_request")
+pub fn take_request(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    if s.model.outbox.waiting.is_empty() { return 0u32 }
+    let len = s.model.outbox.waiting[0].len()
+    if len <= out.len() {
+        let bytes: Vec<u8> = std.bytes.of_str(s.model.outbox.waiting[0])
+        for i in 0..len { out[i] = bytes[i] }
+        let _ = try s.model.outbox.waiting.remove(0)
+    }
+    len.to_u32()
+}
+
+/// Hands a [[Reply]] to the view as an ordinary message.
+@export("give_reply")
+pub fn give_reply(handle: u64, data: [u8]) -> bool {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return false }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let reply = std.json.decode_bytes<Reply>(data) catch { _ => return false }
+    if s.model.outbox.open > 0 { s.model.outbox.open -= 1 }
+    ui.dispatch_with(mut s.surface.win, mut s.model, Msg.Reply(move reply), draw, on)
+    true
+}

@@ -4,17 +4,17 @@ namespace marrow.cache
 
 /// The value, unless it is older than its writer allowed.
 pub fn get(tenant: plasma.Tenant, scope: str, key: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT body FROM cache WHERE digest = ${marrow.digest(tenant, scope, key)} AND expires_at > ${marrow.clock()}".scalar_opt<str>()?
+    sql"SELECT body FROM oath_cache WHERE digest = ${marrow.digest(tenant, scope, key)} AND expires_at > ${marrow.clock()}".scalar_opt<str>()?
 }
 
 /// Keeps a value for `ttl` milliseconds. The last writer wins.
 pub fn set(tenant: plasma.Tenant, scope: str, key: str, body: str, ttl: i64) needs { sql.Db } fails { sql.Error } {
     let _ = sql"""
-        INSERT INTO cache (digest, body, expires_at) VALUES (${marrow.digest(tenant, scope, key)}, $body, ${marrow.clock()} + $ttl)
+        INSERT INTO oath_cache (digest, body, expires_at) VALUES (${marrow.digest(tenant, scope, key)}, $body, ${marrow.clock()} + $ttl)
         ON CONFLICT (digest) DO UPDATE SET body = excluded.body, expires_at = excluded.expires_at
         """.exec()?
 }
 
 pub fn remove(tenant: plasma.Tenant, scope: str, key: str) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"DELETE FROM cache WHERE digest = ${marrow.digest(tenant, scope, key)}".exec()?
+    let _ = sql"DELETE FROM oath_cache WHERE digest = ${marrow.digest(tenant, scope, key)}".exec()?
 }

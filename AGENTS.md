@@ -2,7 +2,8 @@
 
 Oath is Credo 0.7.5 reimplemented in Blood. Read `docs/architecture.md` before you change code: its rules are requirements.
 
-- This is a Blood workspace (`workspace.blood`, with packages in `packages/*`). Run `blood guide` for syntax, `blood guide std` for the standard library, and `blood guide list` for all topics.
+- Oath is a library in `packages/*`. `demo/*` is an application that uses it, and nothing in `packages/` may depend on it. A library package has no `main`, opens no port, reads no environment variable and sets up no logs.
+- This is a Blood workspace (`workspace.blood`). Run `blood guide` for syntax, `blood guide std` for the standard library, and `blood guide list` for all topics.
 - After edits, run `blood check` and `scripts/test-changed.sh FILE...`, which runs the tests of the packages that those files belong to. The commit hook does the same. CI runs all tests, and so does `blood test`.
 - A test takes less than a second on an idle machine, and `blood test PACKAGE --slowest 10` shows which ones don't. A test build is not optimized, so one new RSA key costs 2 seconds. Use a stored key or ES256, and `vial.sqlite`. If a check really needs more, give its test `@tag("slow")`: the commit hook skips it, and CI runs it.
 - Credo's source is the specification. Clone tag `v0.7.5` of `https://github.com/digital-credential-frameworks/credo-ts` into `.tmp/ref/credo-ts` and read the TypeScript before you write its Blood equivalent. Never use its `main` branch.

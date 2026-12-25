@@ -30,11 +30,6 @@ priv fn act(pool: sql.pg.Pool, what: str, worker: u64) -> Option<bool>
                     for _ in 0..5u64 { let _ = marrow.record.change(one(), "t", |mut t: Tally| -> () { t.count += 1 })? }
                     true
                 }
-                "demote" => {
-                    // Each administrator removes itself.
-                    let demoted: Option<()> = try marrow.account.set_role("admin-$worker", .User)
-                    demoted.is_some()
-                }
                 _ => false
             }
         } catch { _ => return .None }
@@ -64,18 +59,16 @@ test "of many replicas, one wins" {
                 let _ = marrow.outbox.put(one(), "send", "", 0)?
                 let _ = marrow.pickup.add(one(), "c", [], "")?
                 let _ = marrow.record.create(one(), "t", Tally { count: 0 })?
-                for i in 0..REPLICAS { marrow.account.create("admin-$i", "admin-$i", "", plasma.Tenant.random()?, .Admin)? }
             }
             for what in ["lease", "put", "take", "outbox", "pickup"] {
                 let won = winners(pool, what)
                 std.test.assert_eq("$what", "$won", "1")
             }
-            assert winners(pool, "count") == REPLICAS && winners(pool, "demote") == REPLICAS - 1
+            assert winners(pool, "count") == REPLICAS
             provide { sql.pg.Pooled(pool) } {
-                // No change is lost, and one administrator is left.
+                // No change is lost.
                 let count = (REPLICAS * 5).to_i64()
                 assert marrow.record.find_one<Tally>(one(), marrow.record.Query.tag("count", "$count"))?.is_some()
-                assert sql"SELECT count(*) FROM account WHERE role = 'admin'".scalar<i64>()? == 1
             }
         }
     }

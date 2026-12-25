@@ -1,7 +1,7 @@
 # marrow
 
-Storage. All state is in the database, so any replica can serve any request. The same code and the same
-migrations run on SQLite and PostgreSQL.
+Storage. All state is in the database of the application, so any replica can serve any request. The same code and the
+same migrations run on SQLite and PostgreSQL.
 
 Functions declare `needs { sql.Db }` and take the tenant first. An id of another tenant finds nothing.
 
@@ -16,7 +16,6 @@ Functions declare `needs { sql.Db }` and take the tenant first. An id of another
 | `marrow.lease` | Jobs that one replica at a time may do |
 | `marrow.tails` | Tails files of revocation registries |
 | `marrow.tenant` | The list of tenants, and which tenant has a key |
-| `marrow.account` | People of the demo, their passkeys and sessions |
 | `marrow.sweep` | Removes what has expired |
 
 ## Records
@@ -78,9 +77,12 @@ must remember ids with `once.put`.
 replica migrates and the others wait, however long that takes. So don't call them under `Tourniquet`, which limits how
 long a database may take to answer.
 
-To add one, append it to `migrations()` in `src/schema.blood`. Never change one that was released: `sql.migrate`
-compares checksums and refuses to start. During a rolling update the old replicas still run on the new schema, so add
-first, and remove in a later release.
+The application has migrations of its own in the same database. So all tables here start with `oath_`, and
+`oath_migration` remembers which of these migrations ran. `sql.migrate` is free for the application.
+
+To add one, append it to `migrations()` in `src/schema.blood`. Each statement ends with a semicolon at the end of a line,
+and no other line ends with one. Never change a migration that was released: `migrate` compares checksums and fails.
+During a rolling update the old replicas still run on the new schema, so add first, and remove in a later release.
 
 - One text for both databases: `TEXT`, `BIGINT` and `BOOLEAN`.
 - Times are milliseconds since 1970 by the database's clock.

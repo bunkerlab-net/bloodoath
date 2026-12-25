@@ -39,7 +39,7 @@ echo "Testing on $(docker exec "$container" postgres --version), port $port"
 uses='let pool = vial\.postgres(url)?'
 # GitHub runs all tests here, so that none runs twice. Other tools set `CI` too.
 packages=()
-if [ -z "${GITHUB_ACTIONS:-}" ]; then mapfile -t packages < <(grep -l "$uses" packages/*/src/*_tests.blood | cut -d / -f 1,2 | sort -u); fi
+if [ -z "${GITHUB_ACTIONS:-}" ]; then mapfile -t packages < <(grep -l "$uses" packages/*/src/*_tests.blood demo/*/src/*_tests.blood | cut -d / -f 1,2 | sort -u); fi
 
 # Blood would otherwise repeat the verdict of a run without a database.
 BLOOD_NO_VERDICT_CACHE=1 \
@@ -51,7 +51,7 @@ used="$(docker exec "$container" psql --username postgres --tuples-only --no-ali
     --command "SELECT count(*) FROM pg_namespace WHERE nspname LIKE 't\_%'")"
 expected=1
 if [ "$#" -eq 0 ]; then
-    expected="$(cat packages/*/src/*_tests.blood | grep -c "$uses")"
+    expected="$(cat packages/*/src/*_tests.blood demo/*/src/*_tests.blood | grep -c "$uses")"
 fi
 if [ "$used" -lt "$expected" ]; then
     echo "PostgreSQL WAS NOT TESTED: $used of $expected tests used it" >&2

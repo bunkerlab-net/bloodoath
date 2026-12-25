@@ -16,7 +16,7 @@ for file in "$@" "${deleted[@]}"; do
     case "$file" in
         *.md | */NOTICE) ;;
         package.lock | workspace.blood) compile=true ;;
-        packages/*)
+        packages/* | demo/*)
             compile=true
             package=$(cut -d/ -f1,2 <<< "$file")
             if [ -d "$package" ]; then packages[$package]=1; fi

@@ -4,23 +4,24 @@
 /// our tables takes long in a test build. Copying a finished file takes milliseconds.
 namespace vial
 
-/// Fills a new SQLite file with the tables of `steps`, and returns its path. The file is in the
-/// folder that `blood test` gives each test and removes afterwards.
+/// Fills a new SQLite file by running `scripts`, and returns its path. For the tables of Oath, pass
+/// `[m.up.clone() for m in marrow.migrations()]`. The file is in the folder that `blood test` gives each
+/// test and removes afterwards.
 ///
-/// The first call for a schema creates the tables once, in `target/`. The name there has a checksum
-/// of the steps, so a changed schema never meets an old file.
-pub fn sqlite(steps: Vec<sql.Migration>) -> str
+/// The first call creates the tables once, in `target/`. The name there has a checksum of the scripts, so
+/// a changed schema never meets an old file.
+pub fn sqlite(scripts: [str]) -> str
     needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random }
     fails { sql.Error, std.sys.IoError, std.os.Errno }
 {
     // Several tests can share the folder, so every file gets a name of its own.
     let own = "${std.sys.temp_dir()}/vial-${std.enc.hex_str(std.sys.Random.bytes(16)?)}"
     let print = std.crypto.Sha256.new()
-    for step in steps { print.update("${step.version} ${step.name} ${step.up}\n") }
+    for script in scripts { print.update("${script.len()}:$script") }
     let master = "target/vial-${std.enc.hex_str(print.finish())}.sqlite"
     if !std.sys.Fs.exists(master)? {
         let draft = "$own.draft"
-        provide { sql.sqlite.Open(draft, trusted: true) } { let _ = sql.migrate(steps)? }
+        provide { sql.sqlite.Open(draft, trusted: true) } { for script in scripts { sql.exec_script(script)? } }
         // Tests that get here at the same time each write a whole file, and any of them will do.
         std.sys.Fs.make_dir_all("target")?
         std.sys.Fs.write_atomic(master, std.sys.Fs.read(draft)?)?

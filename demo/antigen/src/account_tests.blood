@@ -1,4 +1,4 @@
-namespace marrow.account
+namespace antigen.account
 
 priv fn person(id: str, role: Role) needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } { create(id, "$id.name", id, plasma.Tenant.random()?, role)? }
 
@@ -12,6 +12,7 @@ priv fn can_delete(id: str) -> bool needs { sql.Db } fails { sql.Error } { try {
 
 priv fn check_accounts() needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, LastAdmin, LastPasskey } {
     let _ = marrow.migrate()?
+    assert antigen.migrate()? == 1 && antigen.migrate()? == 0
     person("ann", .Admin)?
     person("bob", .User)?
     assert (try create("other", "ann.name", "x", plasma.Tenant.random()?, .User)) is .Err(.UniqueViolation)
@@ -66,6 +67,34 @@ priv fn check_accounts() needs { sql.Db, std.sys.Random } fails { sql.Error, std
     set_role("bob", .Admin)?
     delete("ann")?
     assert find("ann")?.is_none() && find_passkey("p1")?.is_none()
+    open_session("gone", "bob", 60_000)?
+    let _ = sql"UPDATE session SET expires_at = 1".exec()?
+    assert sweep(10)? == 1 && sweep(10)? == 0
+}
+
+/// Removes administrator rights from one of the accounts, as twelve replicas do at once.
+priv fn step_down(pool: sql.pg.Pool, worker: u64) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    provide { sql.pg.Pooled(pool) } {
+        let done: Option<()> = try set_role("admin-$worker", .User)
+        done.is_some()
+    }
+}
+
+test "administrators who all step down at once leave one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } {
+                let _ = antigen.migrate()?
+                for i in 0u64..12 { person("admin-$i", .Admin)? }
+            }
+            let gone = std.tasks.run_workers(12, |w: u64| -> bool { step_down(pool, w) })
+            assert gone.filter({ x => x }).len() == 11
+        }
+    }
 }
 
 test "accounts, passkeys, sessions and links" {

@@ -23,7 +23,7 @@ priv fn check_values() needs { sql.Db } fails { sql.Error, marrow.lease.Lost } {
     assert marrow.once.take(two(), "nonce", "k")?.is_none() && marrow.once.take(one(), "nonc", "ek")?.is_none()
     assert marrow.once.peek(one(), "nonce", "k")? == .Some("v") && marrow.once.take(one(), "nonce", "k")? == .Some("v") && marrow.once.take(one(), "nonce", "k")?.is_none()
     assert marrow.once.put(one(), "nonce", "old", "v", 60_000)?
-    age("once", "expires_at")?
+    age("oath_once", "expires_at")?
     assert marrow.once.take(one(), "nonce", "old")?.is_none() && marrow.once.put(one(), "nonce", "old", "w", 60_000)?
 
     marrow.cache.set(one(), "did", "k", "v", 60_000)?
@@ -47,18 +47,18 @@ priv fn check_outbox() needs { sql.Db, std.sys.Random } fails { sql.Error, std.o
     assert marrow.outbox.take(["send"], 60_000)?.is_none()
 
     // The first worker takes too long, and a second one gets the errand. Then the first must not end it.
-    age("outbox", "run_at")?
+    age("oath_outbox", "run_at")?
     let .Some(again) = marrow.outbox.take(["send"], 60_000)? else { fail sql.Error.NotFound }
     assert again.attempts == 2 && !marrow.outbox.finish(errand)?
     marrow.outbox.fail_errand(errand)?
     assert marrow.outbox.take(["send"], 60_000)?.is_none()
     let before = database_time()?
     marrow.outbox.fail_errand(again)?
-    let wait = sql"SELECT run_at FROM outbox WHERE id = $id".scalar<i64>()? - before
+    let wait = sql"SELECT run_at FROM oath_outbox WHERE id = $id".scalar<i64>()? - before
     assert wait >= 5_000 && wait < 15_000
 
     for n in 3..7i64 {
-        age("outbox", "run_at")?
+        age("oath_outbox", "run_at")?
         let .Some(next) = marrow.outbox.take(["send"], 60_000)? else { fail sql.Error.NotFound }
         assert next.attempts == n
         marrow.outbox.fail_errand(next)?
@@ -87,7 +87,7 @@ priv fn check_messages() needs { sql.Db, std.sys.Random } fails { sql.Error, std
     assert marrow.pickup.count(one(), "c1", .None)? == 1
     marrow.pickup.put_back(one(), "c1", [a.clone()])?
     assert marrow.pickup.take(one(), "c1", .None, 10)?.len() == 2 && marrow.pickup.take(one(), "c1", .None, 10)?.is_empty()
-    age("pickup", "lease_until")?
+    age("oath_pickup", "lease_until")?
     marrow.pickup.remove(one(), "c2", [a.clone(), b.clone()])?
     marrow.pickup.remove(two(), "c1", [a.clone(), b])?
     assert marrow.pickup.count(one(), "c1", .None)? == 2
@@ -122,7 +122,7 @@ priv fn check_tenants() needs { sql.Db, std.sys.Random } fails { sql.Error, std.
     let _ = marrow.pickup.add(made, "c", [], "")?
     marrow.tenant.delete(made)?
     assert marrow.tenant.open(id)?.is_none() && marrow.tenant.find_by_key("z6Mk1")?.is_none() && marrow.tenant.find_by_key("z6Mk2")?.is_some()
-    for table in ["record", "record_tag", "record_unique", "outbox", "event", "pickup"] { assert sql"SELECT count(*) FROM ${sql.ident(table)} WHERE tenant_id = $id".scalar<i64>()? == 0 }
+    for table in ["oath_record", "oath_record_tag", "oath_record_unique", "oath_outbox", "oath_event", "oath_pickup"] { assert sql"SELECT count(*) FROM ${sql.ident(table)} WHERE tenant_id = $id".scalar<i64>()? == 0 }
     assert marrow.record.find<marrow.tenant.TenantRoutingRecord>(other, "x")?.is_some()
     assert (try marrow.tenant.delete(plasma.Tenant.root())) is .Err(.Usage)
 }
@@ -135,8 +135,8 @@ priv fn check_sweep() needs { sql.Db, std.sys.Random } fails { sql.Error, std.os
         marrow.event.emit(one(), "t", "$i", "")?
     }
     assert marrow.sweep.run(10)? == 0
-    age("once", "expires_at")?
-    age("event", "created_at")?
+    age("oath_once", "expires_at")?
+    age("oath_event", "created_at")?
     assert marrow.sweep.run(2)? == 4 && marrow.sweep.run(2)? == 2 && marrow.sweep.run(2)? == 0
     assert marrow.cache.get(one(), "s", "1")?.is_some()
 }

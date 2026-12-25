@@ -1,0 +1,35 @@
+/// The proof that a passkey works from a view: two buttons and what came of them. The screens replace it.
+namespace iris
+
+pub enum Msg { Register, SignIn, Tick, Reply(Reply) }
+
+pub struct Model { outbox: Outbox = Outbox {}, status: str = "Nothing yet", credential: str = "" }
+
+/// While a request is open, the view asks to be woken, because the host sleeps between frames.
+priv const TICK_MS: i64 = 50
+
+priv const CREATE: str = r#"{"challenge":"AAAAAAAAAAAAAAAAAAAAAA","rp":{"name":"Oath"},"user":{"id":"AQ","name":"ann","displayName":"Ann"},"pubKeyCredParams":[{"type":"public-key","alg":-7}],"authenticatorSelection":{"residentKey":"required","userVerification":"required"}}"#
+priv const GET: str = r#"{"challenge":"AAAAAAAAAAAAAAAAAAAAAA","userVerification":"required"}"#
+
+pub fn draw(s: Model, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(24.0) })
+    v.col("root", ui.Box { h: .Fill, gap: 12.0, style: root }) { mut v =>
+        v.text("title", "Oath", ui.StyleId.none())
+        ui.kit.button(mut v, "register", "Register", ui.kit.ButtonStyle { kind: .Primary }, .Dark, Msg.Register)
+        ui.kit.button(mut v, "sign-in", "Sign in", ui.kit.ButtonStyle {}, .Dark, Msg.SignIn)
+        v.text("status", s.status, ui.StyleId.none())
+    }
+}
+
+pub fn on(mut s: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Register => { let _ = s.outbox.ask("passkey_create", CREATE); cmds.after(std.time.millis(TICK_MS), Msg.Tick) }
+        .SignIn => { let _ = s.outbox.ask("passkey_get", GET); cmds.after(std.time.millis(TICK_MS), Msg.Tick) }
+        .Tick => if s.outbox.open > 0 { cmds.after(std.time.millis(TICK_MS), Msg.Tick) }
+        .Reply(reply) => {
+            s.status = "${reply.id}: ${reply.status} ${reply.body}"
+        }
+    }
+    move cmds
+}

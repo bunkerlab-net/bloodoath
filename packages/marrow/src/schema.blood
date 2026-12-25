@@ -6,7 +6,7 @@ namespace marrow
 
 /// The records of all packages, which `marrow.record` reads and writes.
 priv const RECORDS: str = """
-CREATE TABLE record (
+CREATE TABLE oath_record (
     tenant_id TEXT NOT NULL,
     kind TEXT NOT NULL,
     id TEXT NOT NULL,
@@ -16,55 +16,55 @@ CREATE TABLE record (
     updated_at BIGINT NOT NULL,
     PRIMARY KEY (tenant_id, kind, id)
 );
-CREATE INDEX record_age ON record (tenant_id, kind, created_at, id);
+CREATE INDEX oath_record_age ON oath_record (tenant_id, kind, created_at, id);
 
-CREATE TABLE record_tag (
+CREATE TABLE oath_record_tag (
     tenant_id TEXT NOT NULL,
     kind TEXT NOT NULL,
     record_id TEXT NOT NULL,
     name TEXT NOT NULL,
     value TEXT NOT NULL,
     PRIMARY KEY (tenant_id, kind, record_id, name, value),
-    FOREIGN KEY (tenant_id, kind, record_id) REFERENCES record (tenant_id, kind, id) ON DELETE CASCADE
+    FOREIGN KEY (tenant_id, kind, record_id) REFERENCES oath_record (tenant_id, kind, id) ON DELETE CASCADE
 );
-CREATE INDEX record_tag_value ON record_tag (tenant_id, kind, name, value, record_id);
+CREATE INDEX oath_record_tag_value ON oath_record_tag (tenant_id, kind, name, value, record_id);
 
-CREATE TABLE record_unique (
+CREATE TABLE oath_record_unique (
     tenant_id TEXT NOT NULL,
     kind TEXT NOT NULL,
     name TEXT NOT NULL,
     value TEXT NOT NULL,
     record_id TEXT NOT NULL,
     PRIMARY KEY (tenant_id, kind, name, value),
-    FOREIGN KEY (tenant_id, kind, record_id) REFERENCES record (tenant_id, kind, id) ON DELETE CASCADE
+    FOREIGN KEY (tenant_id, kind, record_id) REFERENCES oath_record (tenant_id, kind, id) ON DELETE CASCADE
 );
-CREATE INDEX record_unique_record ON record_unique (tenant_id, kind, record_id);
+CREATE INDEX oath_record_unique_record ON oath_record_unique (tenant_id, kind, record_id);
 """
 
 /// What the replicas share while they work.
 priv const RUNTIME: str = """
-CREATE TABLE job_lease (
+CREATE TABLE oath_job_lease (
     name TEXT PRIMARY KEY,
     holder TEXT NOT NULL,
     fence BIGINT NOT NULL,
     expires_at BIGINT NOT NULL
 );
 
-CREATE TABLE once (
+CREATE TABLE oath_once (
     digest TEXT PRIMARY KEY,
     body TEXT NOT NULL,
     expires_at BIGINT NOT NULL
 );
-CREATE INDEX once_end ON once (expires_at);
+CREATE INDEX oath_once_end ON oath_once (expires_at);
 
-CREATE TABLE cache (
+CREATE TABLE oath_cache (
     digest TEXT PRIMARY KEY,
     body TEXT NOT NULL,
     expires_at BIGINT NOT NULL
 );
-CREATE INDEX cache_end ON cache (expires_at);
+CREATE INDEX oath_cache_end ON oath_cache (expires_at);
 
-CREATE TABLE outbox (
+CREATE TABLE oath_outbox (
     id TEXT PRIMARY KEY,
     tenant_id TEXT NOT NULL,
     kind TEXT NOT NULL,
@@ -72,10 +72,10 @@ CREATE TABLE outbox (
     attempts BIGINT NOT NULL,
     run_at BIGINT NOT NULL
 );
-CREATE INDEX outbox_next ON outbox (kind, run_at);
-CREATE INDEX outbox_tenant ON outbox (tenant_id);
+CREATE INDEX oath_outbox_next ON oath_outbox (kind, run_at);
+CREATE INDEX oath_outbox_tenant ON oath_outbox (tenant_id);
 
-CREATE TABLE event (
+CREATE TABLE oath_event (
     id TEXT PRIMARY KEY,
     tenant_id TEXT NOT NULL,
     topic TEXT NOT NULL,
@@ -83,10 +83,10 @@ CREATE TABLE event (
     body TEXT NOT NULL,
     created_at BIGINT NOT NULL
 );
-CREATE INDEX event_tenant ON event (tenant_id, created_at, id);
-CREATE INDEX event_age ON event (created_at);
+CREATE INDEX oath_event_tenant ON oath_event (tenant_id, created_at, id);
+CREATE INDEX oath_event_age ON oath_event (created_at);
 
-CREATE TABLE pickup (
+CREATE TABLE oath_pickup (
     id TEXT PRIMARY KEY,
     tenant_id TEXT NOT NULL,
     connection_id TEXT NOT NULL,
@@ -95,57 +95,12 @@ CREATE TABLE pickup (
     received_at BIGINT NOT NULL,
     lease_until BIGINT NOT NULL
 );
-CREATE INDEX pickup_connection ON pickup (tenant_id, connection_id, received_at, id);
+CREATE INDEX oath_pickup_connection ON oath_pickup (tenant_id, connection_id, received_at, id);
 
-CREATE TABLE tails (
+CREATE TABLE oath_tails (
     hash TEXT PRIMARY KEY,
     body TEXT NOT NULL
 );
-"""
-
-/// The people of the demo, which `marrow.account` reads and writes.
-priv const ACCOUNTS: str = """
-CREATE TABLE account (
-    id TEXT PRIMARY KEY,
-    username TEXT NOT NULL UNIQUE,
-    display_name TEXT NOT NULL,
-    tenant_id TEXT NOT NULL UNIQUE,
-    role TEXT NOT NULL,
-    is_disabled BOOLEAN NOT NULL,
-    created_at BIGINT NOT NULL
-);
-
-CREATE TABLE passkey (
-    id TEXT PRIMARY KEY,
-    account_id TEXT NOT NULL REFERENCES account (id) ON DELETE CASCADE,
-    label TEXT NOT NULL,
-    cose_key TEXT NOT NULL,
-    sign_count BIGINT NOT NULL,
-    can_have_backup BOOLEAN NOT NULL,
-    transports TEXT NOT NULL,
-    created_at BIGINT NOT NULL,
-    used_at BIGINT NOT NULL
-);
-CREATE INDEX passkey_account ON passkey (account_id);
-
-CREATE TABLE session (
-    token_hash TEXT PRIMARY KEY,
-    account_id TEXT NOT NULL REFERENCES account (id) ON DELETE CASCADE,
-    created_at BIGINT NOT NULL,
-    seen_at BIGINT NOT NULL,
-    expires_at BIGINT NOT NULL
-);
-CREATE INDEX session_account ON session (account_id);
-CREATE INDEX session_end ON session (expires_at);
-
-CREATE TABLE enrollment (
-    code_hash TEXT PRIMARY KEY,
-    account_id TEXT REFERENCES account (id) ON DELETE CASCADE,
-    role TEXT NOT NULL,
-    expires_at BIGINT NOT NULL
-);
-CREATE INDEX enrollment_account ON enrollment (account_id);
-CREATE INDEX enrollment_end ON enrollment (expires_at);
 """
 
 /// Every migration, oldest first.
@@ -153,6 +108,5 @@ pub fn migrations() -> Vec<sql.Migration> {
     [
         sql.Migration { version: 1, name: "records", up: RECORDS },
         sql.Migration { version: 2, name: "runtime", up: RUNTIME },
-        sql.Migration { version: 3, name: "accounts", up: ACCOUNTS },
     ]
 }

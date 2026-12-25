@@ -1,7 +1,7 @@
 /// The people of the demo: their accounts, passkeys, sessions, and the links that let them in.
 ///
 /// `antigen` decides who may do what, and hashes tokens and codes before they come here.
-namespace marrow.account
+namespace antigen.account
 
 @derive(Copy, Eq, Show)
 pub enum Role { User, Admin }
@@ -223,4 +223,13 @@ pub fn peek_enrollment(code_hash: str) -> Option<Enrollment> needs { sql.Db } fa
 /// Uses up a link. Of several callers, exactly one gets it. Call it in the transaction that adds the passkey.
 pub fn redeem(code_hash: str) -> Option<Enrollment> needs { sql.Db } fails { sql.Error } {
     thaw_enrollment(sql"DELETE FROM enrollment WHERE code_hash = $code_hash AND expires_at > ${marrow.clock()} RETURNING account_id, role".returning_opt<EnrollmentRow>()?)
+}
+
+/// Removes at most `batch` sessions and links each that have expired, and returns how many went.
+pub fn sweep(batch: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let now = marrow.database_time()?
+    let gone: i64 = 0
+    gone += sql"DELETE FROM session WHERE token_hash IN (SELECT token_hash FROM session WHERE expires_at <= $now ORDER BY expires_at LIMIT $batch)".exec()?
+    gone += sql"DELETE FROM enrollment WHERE code_hash IN (SELECT code_hash FROM enrollment WHERE expires_at <= $now ORDER BY expires_at LIMIT $batch)".exec()?
+    gone
 }

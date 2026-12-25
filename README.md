@@ -2,9 +2,12 @@
 
 Trust in Blood.
 
-Oath issues, holds and verifies digital credentials. It is [Credo](https://github.com/digital-credential-frameworks/credo-ts) 0.7.5, rewritten in [Blood](https://github.com/anomalyco/blood), with its keys in [OpenBao](https://openbao.org).
+Oath is a library for applications that issue, hold and verify digital credentials. It is [Credo](https://github.com/digital-credential-frameworks/credo-ts) 0.7.5, rewritten in [Blood](https://github.com/anomalyco/blood), with its keys in [OpenBao](https://openbao.org).
 
 **Do not protect anything real with it.** Oath is unfinished, and nobody has audited its cryptography or Blood's.
+
+- `packages/` is the library. [Library and application](docs/architecture.md#library-and-application) says what it does and what is left to you.
+- `demo/` is an application that uses it, with a server, passkeys and a frontend.
 
 ## Develop
 

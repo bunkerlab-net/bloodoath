@@ -94,10 +94,10 @@ priv fn draft<T: Kept + std.Json>(id: str, body: T) -> Draft {
 
 priv fn put_tags(tenant: plasma.Tenant, d: Draft) needs { sql.Db } fails { sql.Error } {
     for tag in d.tags {
-        let _ = sql"INSERT INTO record_tag (tenant_id, kind, record_id, name, value) VALUES (${tenant.id()}, ${d.kind}, ${d.id}, ${tag.0}, ${tag.1}) ON CONFLICT DO NOTHING".exec()?
+        let _ = sql"INSERT INTO oath_record_tag (tenant_id, kind, record_id, name, value) VALUES (${tenant.id()}, ${d.kind}, ${d.id}, ${tag.0}, ${tag.1}) ON CONFLICT DO NOTHING".exec()?
     }
     for unique in d.uniques {
-        let _ = sql"INSERT INTO record_unique (tenant_id, kind, name, value, record_id) VALUES (${tenant.id()}, ${d.kind}, ${unique.0}, ${unique.1}, ${d.id})".exec()?
+        let _ = sql"INSERT INTO oath_record_unique (tenant_id, kind, name, value, record_id) VALUES (${tenant.id()}, ${d.kind}, ${unique.0}, ${unique.1}, ${d.id})".exec()?
     }
 }
 
@@ -106,7 +106,7 @@ priv fn insert(tenant: plasma.Tenant, d: Draft) -> Stamp needs { sql.Db } fails 
         provide { sql.InTx(tx.id()) } {
             let now = marrow.clock()
             let stamp = sql"""
-                INSERT INTO record (tenant_id, kind, id, body, version, created_at, updated_at)
+                INSERT INTO oath_record (tenant_id, kind, id, body, version, created_at, updated_at)
                 VALUES (${tenant.id()}, ${d.kind}, ${d.id}, ${d.body}, 1, $now, $now) RETURNING version, created_at, updated_at
                 """.returning_one<Stamp>()?
             put_tags(tenant, d)?
@@ -120,13 +120,13 @@ priv fn overwrite(tenant: plasma.Tenant, d: Draft, version: i64) -> Option<Stamp
     sql.tx_write(|mut tx: sql.Tx| -> Option<Stamp> {
         provide { sql.InTx(tx.id()) } {
             let stamp = sql"""
-                UPDATE record SET body = ${d.body}, version = version + 1, updated_at = ${marrow.clock()}
+                UPDATE oath_record SET body = ${d.body}, version = version + 1, updated_at = ${marrow.clock()}
                 WHERE tenant_id = ${tenant.id()} AND kind = ${d.kind} AND id = ${d.id} AND version = $version
                 RETURNING version, created_at, updated_at
                 """.returning_opt<Stamp>()?
             if stamp.is_some() {
-                let _ = sql"DELETE FROM record_tag WHERE tenant_id = ${tenant.id()} AND kind = ${d.kind} AND record_id = ${d.id}".exec()?
-                let _ = sql"DELETE FROM record_unique WHERE tenant_id = ${tenant.id()} AND kind = ${d.kind} AND record_id = ${d.id}".exec()?
+                let _ = sql"DELETE FROM oath_record_tag WHERE tenant_id = ${tenant.id()} AND kind = ${d.kind} AND record_id = ${d.id}".exec()?
+                let _ = sql"DELETE FROM oath_record_unique WHERE tenant_id = ${tenant.id()} AND kind = ${d.kind} AND record_id = ${d.id}".exec()?
                 put_tags(tenant, d)?
             }
             stamp
@@ -141,14 +141,14 @@ pub fn create<T: Kept + std.Json>(tenant: plasma.Tenant, id: str, move body: T) 
 }
 
 pub fn find<T: Kept + std.Json>(tenant: plasma.Tenant, id: str) -> Option<Record<T>> needs { sql.Db } fails { sql.Error } {
-    let row = sql"SELECT ${columns()} FROM record r WHERE ${owned<T>(tenant)} AND r.id = $id".query_opt<Row>()?
+    let row = sql"SELECT ${columns()} FROM oath_record r WHERE ${owned<T>(tenant)} AND r.id = $id".query_opt<Row>()?
     if row is .Some(found) { .Some(thaw<T>(found)?) } else { .None }
 }
 
 /// The record that has this unique value.
 pub fn find_unique<T: Kept + std.Json>(tenant: plasma.Tenant, name: str, value: str) -> Option<Record<T>> needs { sql.Db } fails { sql.Error } {
     let row = sql"""
-        SELECT ${columns()} FROM record_unique u CROSS JOIN record r
+        SELECT ${columns()} FROM oath_record_unique u CROSS JOIN oath_record r
         WHERE u.tenant_id = ${tenant.id()} AND u.kind = ${kind_of<T>()} AND u.name = $name AND u.value = $value AND ${owned<T>(tenant)} AND r.id = u.record_id
         """.query_opt<Row>()?
     if row is .Some(found) { .Some(thaw<T>(found)?) } else { .None }
@@ -166,7 +166,7 @@ pub fn find_one<T: Kept + std.Json>(tenant: plasma.Tenant, query: Query) -> Opti
 priv fn Query.clause(q: Query, tenant: str, kind: str) -> sql.Query {
     match q {
         .Every => sql.frag("1 = 1")
-        .Tag { name, value } => sql"r.id IN (SELECT t.record_id FROM record_tag t WHERE t.tenant_id = $tenant AND t.kind = $kind AND t.name = $name AND t.value = $value)"
+        .Tag { name, value } => sql"r.id IN (SELECT t.record_id FROM oath_record_tag t WHERE t.tenant_id = $tenant AND t.kind = $kind AND t.name = $name AND t.value = $value)"
         .All(parts) => if parts.is_empty() { sql.frag("1 = 1") } else { sql"(${sql.and_all([p.clause(tenant, kind) for p in parts])})" }
         .Any(parts) => if parts.is_empty() { sql.frag("1 = 1") } else { sql"(${sql.or_all([p.clause(tenant, kind) for p in parts])})" }
         .Not(inner) => sql"NOT ${inner.view().clause(tenant, kind)}"
@@ -191,11 +191,11 @@ priv fn source<T: Kept>(tenant: plasma.Tenant, query: Query) -> sql.Query {
     if query.anchor() is .Some(tag) {
         // SQLite keeps the order of a `CROSS JOIN`. PostgreSQL chooses one itself.
         sql"""
-            FROM record_tag a CROSS JOIN record r
+            FROM oath_record_tag a CROSS JOIN oath_record r
             WHERE a.tenant_id = ${tenant.id()} AND a.kind = ${T.kind()} AND a.name = ${tag.0} AND a.value = ${tag.1} AND r.id = a.record_id AND $own
             """
     } else {
-        sql"FROM record r WHERE $own"
+        sql"FROM oath_record r WHERE $own"
     }
 }
 
@@ -255,5 +255,5 @@ pub fn change<T: Kept + std.Json>(tenant: plasma.Tenant, id: str, edit: (mut T) 
 
 /// Deletes a record, and returns whether it was there.
 pub fn delete<T: Kept>(tenant: plasma.Tenant, id: str) -> bool needs { sql.Db } fails { sql.Error } {
-    sql"DELETE FROM record WHERE tenant_id = ${tenant.id()} AND kind = ${T.kind()} AND id = $id".exec()? > 0
+    sql"DELETE FROM oath_record WHERE tenant_id = ${tenant.id()} AND kind = ${T.kind()} AND id = $id".exec()? > 0
 }

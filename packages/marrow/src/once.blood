@@ -10,8 +10,8 @@ namespace marrow.once
 pub fn put(tenant: plasma.Tenant, scope: str, key: str, body: str, ttl: i64) -> bool needs { sql.Db } fails { sql.Error } {
     let now = marrow.clock()
     sql"""
-        INSERT INTO once (digest, body, expires_at) VALUES (${marrow.digest(tenant, scope, key)}, $body, $now + $ttl)
-        ON CONFLICT (digest) DO UPDATE SET body = excluded.body, expires_at = excluded.expires_at WHERE once.expires_at <= $now
+        INSERT INTO oath_once (digest, body, expires_at) VALUES (${marrow.digest(tenant, scope, key)}, $body, $now + $ttl)
+        ON CONFLICT (digest) DO UPDATE SET body = excluded.body, expires_at = excluded.expires_at WHERE oath_once.expires_at <= $now
         """.exec()? > 0
 }
 
@@ -20,10 +20,10 @@ pub fn put(tenant: plasma.Tenant, scope: str, key: str, body: str, ttl: i64) -> 
 /// Inside a transaction the value comes back if the transaction rolls back. If a failure must use up
 /// the value, call this in a transaction of its own.
 pub fn take(tenant: plasma.Tenant, scope: str, key: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
-    sql"DELETE FROM once WHERE digest = ${marrow.digest(tenant, scope, key)} AND expires_at > ${marrow.clock()} RETURNING body".scalar_opt<str>()?
+    sql"DELETE FROM oath_once WHERE digest = ${marrow.digest(tenant, scope, key)} AND expires_at > ${marrow.clock()} RETURNING body".scalar_opt<str>()?
 }
 
 /// Looks at the value and leaves it.
 pub fn peek(tenant: plasma.Tenant, scope: str, key: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT body FROM once WHERE digest = ${marrow.digest(tenant, scope, key)} AND expires_at > ${marrow.clock()}".scalar_opt<str>()?
+    sql"SELECT body FROM oath_once WHERE digest = ${marrow.digest(tenant, scope, key)} AND expires_at > ${marrow.clock()}".scalar_opt<str>()?
 }

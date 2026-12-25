@@ -22,9 +22,9 @@ pub struct Lost {}
 pub fn acquire(name: str, holder: str, ttl: i64) -> Option<Lease> needs { sql.Db } fails { sql.Error } {
     let now = marrow.clock()
     let fence = sql"""
-        INSERT INTO job_lease (name, holder, fence, expires_at) VALUES ($name, $holder, 1, $now + $ttl)
-        ON CONFLICT (name) DO UPDATE SET holder = excluded.holder, fence = job_lease.fence + 1, expires_at = $now + $ttl
-        WHERE job_lease.expires_at <= $now OR job_lease.holder = excluded.holder RETURNING fence
+        INSERT INTO oath_job_lease (name, holder, fence, expires_at) VALUES ($name, $holder, 1, $now + $ttl)
+        ON CONFLICT (name) DO UPDATE SET holder = excluded.holder, fence = oath_job_lease.fence + 1, expires_at = $now + $ttl
+        WHERE oath_job_lease.expires_at <= $now OR oath_job_lease.holder = excluded.holder RETURNING fence
         """.scalar_opt<i64>()?
     if fence is .Some(n) { .Some(Lease { name: name.clone(), holder: holder.clone(), fence: n }) } else { .None }
 }
@@ -37,17 +37,17 @@ priv fn is_held(lease: Lease) -> sql.Query needs { sql.Db } {
 /// Keeps the lease for another `ttl` milliseconds from now. A lease that ran out is lost, even if
 /// nobody took it.
 pub fn renew(lease: Lease, ttl: i64) needs { sql.Db } fails { sql.Error, Lost } {
-    if sql"UPDATE job_lease SET expires_at = ${marrow.clock()} + $ttl WHERE ${is_held(lease)}".exec()? == 0 { fail Lost {} }
+    if sql"UPDATE oath_job_lease SET expires_at = ${marrow.clock()} + $ttl WHERE ${is_held(lease)}".exec()? == 0 { fail Lost {} }
 }
 
 /// Lets someone else have the lease now. It does nothing if the lease is lost.
 pub fn release(lease: Lease) needs { sql.Db } fails { sql.Error } {
     // The row stays, because its fence must keep growing.
-    let _ = sql"UPDATE job_lease SET expires_at = 0 WHERE ${is_held(lease)}".exec()?
+    let _ = sql"UPDATE oath_job_lease SET expires_at = 0 WHERE ${is_held(lease)}".exec()?
 }
 
 /// Checks the lease inside the transaction of the work that it protects. Until that transaction
 /// ends, nobody can take the lease, so the work and the lease cannot separate.
 pub fn guard(tx: sql.Tx, lease: Lease) needs { sql.Db } fails { sql.Error, Lost } {
-    if tx.scalar_opt<i64>(sql"SELECT fence FROM job_lease WHERE ${is_held(lease)} ${marrow.locking("FOR UPDATE")}")?.is_none() { fail Lost {} }
+    if tx.scalar_opt<i64>(sql"SELECT fence FROM oath_job_lease WHERE ${is_held(lease)} ${marrow.locking("FOR UPDATE")}")?.is_none() { fail Lost {} }
 }
