@@ -1,18 +1,18 @@
-/// Encrypted tokens: JWE in its compact form (RFC 7516), with the algorithms of Keycloak's
-/// `JWEConstants` except `RSA1_5`.
+/// Encrypted tokens: JWE in its compact form (RFC 7516).
 ///
 /// `RSA1_5` is missing on purpose. Its padding check is an oracle that decrypts captured tokens
-/// (Bleichenbacher 1998), and the known countermeasures are easy to get wrong.
+/// (Bleichenbacher 1998), and the known countermeasures are easy to get wrong. Credo does not have it either.
 namespace clot
 
 /// How the content key travels.
 @derive(Copy, Eq, Show)
-pub enum Wrapping { Dir, A128KW, A256KW, RsaOaep, RsaOaep256, EcdhEs, EcdhEsA128KW, EcdhEsA192KW, EcdhEsA256KW }
+pub enum Wrapping { Dir, A128KW, A192KW, A256KW, RsaOaep, RsaOaep256, EcdhEs, EcdhEsA128KW, EcdhEsA192KW, EcdhEsA256KW }
 
 pub fn Wrapping.name(w: Wrapping) -> str {
     match w {
         .Dir => "dir"
         .A128KW => "A128KW"
+        .A192KW => "A192KW"
         .A256KW => "A256KW"
         .RsaOaep => "RSA-OAEP"
         .RsaOaep256 => "RSA-OAEP-256"
@@ -24,7 +24,7 @@ pub fn Wrapping.name(w: Wrapping) -> str {
 }
 
 pub fn Wrapping.from_name(name: str) -> Option<Wrapping> {
-    let all: [Wrapping; 9] = [.Dir, .A128KW, .A256KW, .RsaOaep, .RsaOaep256, .EcdhEs, .EcdhEsA128KW, .EcdhEsA192KW, .EcdhEsA256KW]
+    let all: [Wrapping; 10] = [.Dir, .A128KW, .A192KW, .A256KW, .RsaOaep, .RsaOaep256, .EcdhEs, .EcdhEsA128KW, .EcdhEsA192KW, .EcdhEsA256KW]
     for w in all { if w.name() == name { return .Some(w) } }
     .None
 }
@@ -33,7 +33,7 @@ pub fn Wrapping.from_name(name: str) -> Option<Wrapping> {
 priv fn Wrapping.wrap_len(w: Wrapping) -> u64 {
     match w {
         .A128KW | .EcdhEsA128KW => 16
-        .EcdhEsA192KW => 24
+        .A192KW | .EcdhEsA192KW => 24
         .A256KW | .EcdhEsA256KW => 32
         .Dir | .RsaOaep | .RsaOaep256 | .EcdhEs => 0
     }
@@ -41,9 +41,9 @@ priv fn Wrapping.wrap_len(w: Wrapping) -> u64 {
 
 priv fn Wrapping.agrees(w: Wrapping) -> bool { w is .EcdhEs | .EcdhEsA128KW | .EcdhEsA192KW | .EcdhEsA256KW }
 
-/// How the content is encrypted.
+/// How the content is encrypted. `C20P` and `XC20P` are the names of draft-amringer-jose-chacha.
 @derive(Copy, Eq, Show)
-pub enum Cipher { A128GCM, A192GCM, A256GCM, A128CbcHs256, A192CbcHs384, A256CbcHs512 }
+pub enum Cipher { A128GCM, A192GCM, A256GCM, A128CbcHs256, A192CbcHs384, A256CbcHs512, C20P, XC20P }
 
 pub fn Cipher.name(c: Cipher) -> str {
     match c {
@@ -53,28 +53,49 @@ pub fn Cipher.name(c: Cipher) -> str {
         .A128CbcHs256 => "A128CBC-HS256"
         .A192CbcHs384 => "A192CBC-HS384"
         .A256CbcHs512 => "A256CBC-HS512"
+        .C20P => "C20P"
+        .XC20P => "XC20P"
     }
 }
 
 pub fn Cipher.from_name(name: str) -> Option<Cipher> {
-    let all: [Cipher; 6] = [.A128GCM, .A192GCM, .A256GCM, .A128CbcHs256, .A192CbcHs384, .A256CbcHs512]
+    let all: [Cipher; 8] = [.A128GCM, .A192GCM, .A256GCM, .A128CbcHs256, .A192CbcHs384, .A256CbcHs512, .C20P, .XC20P]
     for c in all { if c.name() == name { return .Some(c) } }
     .None
 }
 
 /// Bytes in the content key.
 pub fn Cipher.key_len(c: Cipher) -> u64 {
-    match c { .A128GCM => 16, .A192GCM => 24, .A256GCM | .A128CbcHs256 => 32, .A192CbcHs384 => 48, .A256CbcHs512 => 64 }
+    match c { .A128GCM => 16, .A192GCM => 24, .A256GCM | .A128CbcHs256 | .C20P | .XC20P => 32, .A192CbcHs384 => 48, .A256CbcHs512 => 64 }
 }
 
-/// The hash of a CBC cipher, whose tag is half as long as the hash. GCM has none.
+/// The hash of a CBC cipher, whose tag is half as long as the hash. The others have none.
 priv fn Cipher.mac(c: Cipher) -> Option<tls.HashAlg> {
     match c { .A128CbcHs256 => .Some(.Sha256), .A192CbcHs384 => .Some(.Sha384), .A256CbcHs512 => .Some(.Sha512), _ => .None }
 }
 
-priv fn Cipher.iv_len(c: Cipher) -> u64 { if c.mac() is .Some(_) { 16 } else { 12 } }
+/// Bytes in the initialization vector.
+pub fn Cipher.iv_len(c: Cipher) -> u64 {
+    match c { .A128CbcHs256 | .A192CbcHs384 | .A256CbcHs512 => 16, .XC20P => XCHACHA_NONCE_LEN, .A128GCM | .A192GCM | .A256GCM | .C20P => 12 }
+}
 
-priv fn Cipher.tag_len(c: Cipher) -> u64 { if c.mac() is .Some(hash) { hash.len() / 2 } else { 16 } }
+/// Bytes in the authentication tag.
+pub fn Cipher.tag_len(c: Cipher) -> u64 { if c.mac() is .Some(hash) { hash.len() / 2 } else { 16 } }
+
+/// Encrypts `plain` and returns the ciphertext and the tag. Never use an `iv` twice with one key. Random
+/// ones are fine, except that AES-GCM and C20P allow no more than 2^32 of them for one key.
+pub fn Cipher.encrypt(c: Cipher, key: [u8], iv: [u8], aad: [u8], plain: [u8]) -> (Vec<u8>, Vec<u8>) fails { Error } {
+    if key.len != c.key_len() { fail Error.BadKey { why: "the secret does not have the length this cipher needs" } }
+    if iv.len != c.iv_len() { fail Error.Unsupported { what: "an initialization vector of this length" } }
+    let sealed = c.seal(key, iv, aad, plain)?
+    let body = sealed.len() - c.tag_len()
+    let tag = std.slice.to_vec(sealed[body..sealed.len()])
+    sealed.truncate(body);
+    (sealed, tag)
+}
+
+/// Checks the tag and decrypts. Every failure is the same.
+pub fn Cipher.decrypt(c: Cipher, key: [u8], iv: [u8], aad: [u8], sealed: [u8], tag: [u8]) -> Vec<u8> fails { Error } { c.open(key, iv, aad, sealed, tag)? }
 
 /// The tag of RFC 7518, section 5.2.2.1. The first half of the content key is the HMAC key.
 priv fn cbc_tag(hash: tls.HashAlg, key: [u8], iv: [u8], aad: [u8], sealed: [u8], mut tag: [u8]) requires tag.len <= 64 {
@@ -108,6 +129,8 @@ fn Cipher.seal(c: Cipher, key: [u8], iv: [u8], aad: [u8], plain: [u8]) -> Vec<u8
         let out = aes.seal_gcm(iv, aad, plain)
         aes.wipe()
         out
+    } else if c is .C20P | .XC20P {
+        seal_chacha(key, iv, aad, plain)?
     } else {
         let out = std.bytes.Bytes.with_capacity(plain.len + 16)
         try { std.crypto.aes_gcm_seal(key, iv, aad, plain, mut out)? } catch { _ => fail Error.Unsupported { what: "content that long" } }
@@ -137,6 +160,7 @@ fn Cipher.open(c: Cipher, key: [u8], iv: [u8], aad: [u8], sealed: [u8], tag: [u8
         let .Some(out) = move plain else { fail Error.Undecryptable }
         return out
     }
+    if c is .C20P | .XC20P { return open_chacha(key, iv, aad, whole)? }
     let out = std.bytes.Bytes.with_capacity(sealed.len)
     try { std.crypto.aes_gcm_open(key, iv, aad, whole, mut out)? } catch { _ => fail Error.Undecryptable }
     out.into_vec()
@@ -202,6 +226,16 @@ priv fn concat_kdf(z: [u8], h: JweHeader) -> Vec<u8> {
     }
     out.truncate_zeroize(len)
     out
+}
+
+/// The key that ECDH-ES makes from the raw result `z` of the key agreement. With `ECDH-ES` it encrypts the
+/// content, and otherwise it wraps the content key. Pass it to [[Jwe.decrypt_derived]].
+///
+/// This is for a private key that another service holds: it calculates `z` with `Jwe.header.epk`.
+pub fn JweHeader.derive_key(h: JweHeader, z: [u8]) -> Factor fails { Error } {
+    if !h.wrapping.agrees() { fail Error.Unsupported { what: "key agreement for this key management" } }
+    if z.len == 0 { fail Error.BadKey { why: "a secret must not be empty" } }
+    Factor { bytes: concat_kdf(z, h) }
 }
 
 priv fn wrap_key(kek: [u8], cek: [u8]) -> Vec<u8> {
@@ -272,7 +306,7 @@ pub fn JweHeader.encrypt_shared(h: JweHeader, plain: [u8], key: Factor) -> str n
         if key.bytes.len() != h.cipher.key_len() { fail Error.BadKey { why: "the secret does not have the length this cipher needs" } }
         return assemble(h, key.bytes, "", plain)?
     }
-    if !(h.wrapping is .A128KW | .A256KW) { fail Error.Unsupported { what: "this key management with a shared secret" } }
+    if !(h.wrapping is .A128KW | .A192KW | .A256KW) { fail Error.Unsupported { what: "this key management with a shared secret" } }
     if key.bytes.len() != h.wrapping.wrap_len() { fail Error.BadKey { why: "the secret does not have the length this key wrap needs" } }
     let cek = new_content_key(h.cipher)?
     defer wipe_bytes(mut cek)
@@ -312,7 +346,7 @@ priv fn read_header_jwe(text: [u8]) -> JweHeader fails { Error } {
     let n = doc.root()
     if !n.is_object() { fail Error.BadToken { why: "its header is not a JSON object" } }
     if n.get("crit").is_some() { fail Error.BadToken { why: "it has critical header extensions" } }
-    // Compression before encryption leaks the content through its length, and Keycloak has none.
+    // Compression before encryption leaks the content through its length, and Credo has none.
     if n.get("zip").is_some() { fail Error.Unsupported { what: "compressed tokens" } }
     let .Some(wrapping) = Wrapping.from_name(json_text(n, "alg")? ?? "") else { fail Error.BadToken { why: "it has no supported key management algorithm" } }
     let .Some(cipher) = Cipher.from_name(json_text(n, "enc")? ?? "") else { fail Error.BadToken { why: "it has no supported content encryption" } }
@@ -347,13 +381,21 @@ pub fn Jwe.decrypt(t: Jwe, key: Thrombin, wrappings: [Wrapping], ciphers: [Ciphe
     let .Some(epk) = h.epk else { fail Error.Unsupported { what: "this key management with a private key" } }
     let z = key.agree(epk)?
     defer wipe_bytes(mut z)
-    let derived = concat_kdf(z, h)
-    defer wipe_bytes(mut derived)
+    let derived = h.derive_key(z)?
+    defer derived.wipe()
+    t.decrypt_derived(derived, wrappings, ciphers)?
+}
+
+/// Decrypts with the key from [[JweHeader.derive_key]]. The caller names the algorithms it expects.
+pub fn Jwe.decrypt_derived(t: Jwe, key: Factor, wrappings: [Wrapping], ciphers: [Cipher]) -> Vec<u8> fails { Error } {
+    let h: JweHeader = t.header
+    check_allowed(h, wrappings, ciphers)?
     if h.wrapping is .EcdhEs {
         if !t.wrapped.is_empty() { fail Error.Undecryptable }
-        return h.cipher.open(derived, t.iv, t.aad, t.sealed, t.tag)?
+        return h.cipher.open(key.bytes, t.iv, t.aad, t.sealed, t.tag)?
     }
-    let cek = unwrap_key(derived, t.wrapped)?
+    if !h.wrapping.agrees() || key.bytes.len() != h.wrapping.wrap_len() { fail Error.Undecryptable }
+    let cek = unwrap_key(key.bytes, t.wrapped)?
     defer wipe_bytes(mut cek)
     h.cipher.open(cek, t.iv, t.aad, t.sealed, t.tag)?
 }
@@ -366,7 +408,7 @@ pub fn Jwe.decrypt_shared(t: Jwe, key: Factor, wrappings: [Wrapping], ciphers: [
         if !t.wrapped.is_empty() { fail Error.Undecryptable }
         return h.cipher.open(key.bytes, t.iv, t.aad, t.sealed, t.tag)?
     }
-    if !(h.wrapping is .A128KW | .A256KW) || key.bytes.len() != h.wrapping.wrap_len() { fail Error.Undecryptable }
+    if !(h.wrapping is .A128KW | .A192KW | .A256KW) || key.bytes.len() != h.wrapping.wrap_len() { fail Error.Undecryptable }
     let cek = unwrap_key(key.bytes, t.wrapped)?
     defer wipe_bytes(mut cek)
     h.cipher.open(cek, t.iv, t.aad, t.sealed, t.tag)?

@@ -1,0 +1,51 @@
+/// Public keys as multikeys: base58 of a number for the kind of key, and then the key. `did:key` is made of
+/// them.
+///
+/// The numbers are from the multicodec table. Credo has none for Ed448 and ML-DSA keys, and refuses to write
+/// an RSA key like this, although it knows the number.
+namespace clot
+
+priv fn Platelet.multicodec(p: Platelet) -> u64 {
+    match p.kind() {
+        .Ec { curve } => match curve { .Secp256k1 => 0xe7, .P256 => 0x1200, .P384 => 0x1201, .P521 => 0x1202 }
+        .X25519 => 0xec
+        .Ed25519 => 0xed
+        .Ed448 => 0x1203
+        .Rsa { .. } => 0x1205
+        .MlDsa { set } => match set { .Dsa44 => 0x1210, .Dsa65 => 0x1211, .Dsa87 => 0x1212 }
+    }
+}
+
+/// The key as `z...`. Points are compressed, and an RSA key is an `RSAPublicKey` in DER.
+pub fn Platelet.to_multikey(p: Platelet) -> str {
+    let out: Vec<u8> = []
+    plasma.push_varint(mut out, p.multicodec())
+    out.push_bytes(p.compressed_point() ?? public_bits(p))
+    plasma.multibase(out)
+}
+
+/// Reads what [[Platelet.to_multikey]] writes. A point that is not compressed is refused.
+pub fn Platelet.from_multikey(text: str) -> Platelet fails { Error } {
+    let bad = Error.BadKey { why: "this is no multikey" }
+    let bytes = plasma.multibase_decode(text) catch { std.Malformed { .. } => fail bad }
+    let at: u64 = 0
+    let code = plasma.read_varint(bytes, mut at) catch { std.Malformed { .. } => fail bad }
+    // A longer way to write the same number.
+    if at > 1 && bytes[at - 1] == 0 { fail bad }
+    let key: [u8] = bytes[at..bytes.len()]
+    let curve: Option<Curve> = match code { 0xe7 => .Some(.Secp256k1), 0x1200 => .Some(.P256), 0x1201 => .Some(.P384), 0x1202 => .Some(.P521), _ => .None }
+    if curve is .Some(own) {
+        if key.len != 1 + own.len() { fail bad }
+        return Platelet.ec(own, key)?
+    }
+    match code {
+        0xec => Platelet.x25519(key)?
+        0xed => Platelet.ed25519(key)?
+        0x1203 => Platelet.ed448(key)?
+        0x1205 => rsa_from_der(key)?
+        0x1210 => Platelet.ml_dsa(.Dsa44, key)?
+        0x1211 => Platelet.ml_dsa(.Dsa65, key)?
+        0x1212 => Platelet.ml_dsa(.Dsa87, key)?
+        _ => fail Error.Unsupported { what: "this kind of multikey" }
+    }
+}

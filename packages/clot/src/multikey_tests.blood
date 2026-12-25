@@ -1,0 +1,101 @@
+namespace clot
+
+test "multikeys and JWKs are those of Credo's tests for Ed25519PublicJwk and X25519PublicJwk" {
+    for (base58, multikey, crv) in [
+        ("8HH5gYEeNc3z7PYXmd54d4x6qAfCNrqQqEB3nS7Zfu7K", "z6MkmjY8GnV5i9YTDtPETC2uUAW6ejw3nk5mXF5yci5ab7th", "Ed25519"),
+        ("6fUMuABnqSDsaGKojbUF3P7ZkEL3wi2njsDdUWZGNgCU", "z6LShLeXRTzevtwcfehaGEzCMyL3bNsAeKCwcqwJxyCo63yE", "X25519"),
+    ] {
+        let bytes = plasma.base58_decode(base58)?
+        let key = if crv == "X25519" { Platelet.x25519(bytes)? } else { Platelet.ed25519(bytes)? }
+        assert key.to_multikey() == multikey
+        assert Platelet.from_multikey(multikey)?.equals(key)
+        assert Jwk { key: key.clone() }.to_json() == "{\"kty\":\"OKP\",\"crv\":\"$crv\",\"x\":\"${base64url_text(bytes)}\"}"
+    }
+}
+
+test "multikeys on the other curves are those of Credo's fixtures for did:key" {
+    // `packages/core/src/modules/dids/__tests__/__fixtures__/didKey*.json`.
+    for (multikey, jwk) in [
+        (
+            "zQ3shjRPgHQQbTtXyofk1ygghRJ75RZpXmWBMY1BKnhyz7zKp",
+            r#"{"kty":"EC","crv":"secp256k1","x":"RwiZITTa2Dcmq-V1j-5tgPUshOLO31FbsnhVS-7lskc","y":"3o1-UCc3ABh757P58gDISSc4hOj9qyfSGl3SGGA7xdc"}"#,
+        ),
+        (
+            "zDnaerx9CtbPJ1q36T5Ln5wYt3MQYeGRG5ehnPAmxcf5mDZpv",
+            r#"{"kty":"EC","crv":"P-256","x":"igrFmi0whuihKnj9R3Om1SoMph72wUGeFaBbzG2vzns","y":"efsX5b10x8yjyrj4ny3pGfLcY7Xby1KzgqOdqnsrJIM"}"#,
+        ),
+        (
+            "z82Lm1MpAkeJcix9K8TMiLd5NMAhnwkjjCBeWHXyu3U4oT2MVJJKXkcVBgjGhnLBn2Kaau9",
+            r#"{"kty":"EC","crv":"P-384","x":"lInTxl8fjLKp_UCrxI0WDklahi-7-_6JbtiHjiRvMvhedhKVdHBfi2HCY8t_QJyc","y":"y6N1IC-2mXxHreETBW7K3mBcw0qGr3CWHCs-yl09yCQRLcyfGv7XhqAngHOu51Zv"}"#,
+        ),
+        (
+            "z2J9gaYxrKVpdoG9A4gRnmpnRCcxU6agDtFVVBVdn1JedouoZN7SzcyREXXzWgt3gGiwpoHq7K68X4m32D8HgzG8wv3sY5j7",
+            r#"{"kty":"EC","crv":"P-521","x":"ASUHPMyichQ0QbHZ9ofNx_l4y7luncn5feKLo3OpJ2nSbZoC7mffolj5uy7s6KSKXFmnNWxGJ42IOrjZ47qqwqyS","y":"AW9ziIC4ZQQVSNmLlp59yYKrjRY0_VqO-GOIYQ9tYpPraBKUloEId6cI_vynCzlZWZtWpgOM3HPhYEgawQ703RjC"}"#,
+        ),
+    ] {
+        let key = Platelet.from_multikey(multikey)?
+        assert key.to_multikey() == multikey && Jwk { key: key.clone() }.to_json() == jwk
+    }
+}
+
+test "every kind of key reads back from its multikey" {
+    let all: Vec<Platelet> = [Platelet.from_pem(f.spki)? for f in all_fixtures()]
+    for text in [ED448_PUBLIC, RFC9881_PUBLIC] { all.push(Platelet.from_pem(text)?) }
+    for text in RFC9964 { all.push(Jwk.from_json(text.0)?.key.clone()) }
+    for key in all {
+        let text = key.to_multikey()
+        assert text.starts_with("z") && Platelet.from_multikey(text)?.equals(key)
+    }
+}
+
+/// A multikey with this number, and with these bytes as the key.
+priv fn odd(code: u64, key: [u8]) -> str {
+    let out: Vec<u8> = []
+    plasma.push_varint(mut out, code)
+    out.push_bytes(key)
+    plasma.multibase(out)
+}
+
+test "malformed multikeys are refused" {
+    let p256 = Platelet.from_pem(KEY_FIXTURES[1].spki)?
+    let seed = std.rand.stream_bytes(1, 33)
+    let long: Vec<u8> = [0xed, 0x81, 0x00]
+    long.push_bytes(seed[0..32])
+    for text in [
+        // An empty one, another base, bytes outside of base58, a number alone, and an unknown number.
+        "", "z", "m7QE", "z0OIl", odd(0xed, ""), odd(0x1234, seed),
+        // Keys that are too long or too short.
+        odd(0xed, seed), odd(0xec, seed[0..31]), odd(0x1210, seed),
+        // A point that is not compressed, one on another curve, and a number that is longer than needed.
+        odd(0x1200, p256.point() ?? []), odd(0xe7, p256.point() ?? []), plasma.multibase(long),
+        // An RSA key without its DER.
+        odd(0x1205, seed),
+    ] {
+        if (try Platelet.from_multikey(text)).is_ok() { std.test.fail_msg(text) }
+    }
+}
+
+test "thumbprints cover the members of RFC 7638 for the other kinds of key" {
+    // The members in alphabetical order, with coordinates from OpenSSL.
+    let key = Platelet.from_pem(K256_FIXTURE.spki)?
+    let text = r#"{"crv":"secp256k1","kty":"EC","x":"r_lQBgaSuqRE98WeV4uIvStTJPBDGVoSDmQZw7LgHL8","y":"6NaUzJ9Xmorc2Wy6Vg1pfQlOuNHB8WZ7c8JpX7c_0b8"}"#
+    assert key.thumbprint() == base64url_text(std.crypto.sha256(text))
+    // RFC 7638 for `oct`, with the key of RFC 7515, appendix A.1.
+    let shared = Factor.from_jwk(RFC7515_A1_KEY)?
+    defer shared.wipe()
+    assert shared.thumbprint() == base64url_text(std.crypto.sha256(r#"{"k":"AyM1SysPpbyDfgZld3umj1qzKObwVMkoqQ-EstJQLr_T-1qS0gZH75aKtMN3Yj0iPS4hcgUuTwjAzZr1Z9CAow","kty":"oct"}"#))
+}
+
+test "keys name the algorithms that Credo signs with, the preferred one first" {
+    // `supportedSignatureAlgorithms` of each class in `packages/core/src/modules/kms/jwk/kty`.
+    assert Platelet.from_pem(KEY_FIXTURES[0].spki)?.seals() == [Seal.PS256, .RS256]
+    assert Certificate.from_pem(CREDO_EU[0])?.key.seals() == [Seal.PS256, .RS256, .RS384, .PS384, .RS512, .PS512]
+    assert Platelet.from_pem(K256_FIXTURE.spki)?.seals() == [Seal.ES256K]
+    assert Platelet.from_multikey("z6MkmjY8GnV5i9YTDtPETC2uUAW6ejw3nk5mXF5yci5ab7th")?.seals() == [Seal.EdDSA, .Ed25519]
+    assert Platelet.from_multikey("z6LShLeXRTzevtwcfehaGEzCMyL3bNsAeKCwcqwJxyCo63yE")?.seals().is_empty()
+    for (len, count) in [(31u64, 0u64), (32, 1), (48, 2), (64, 3)] {
+        let secret = Factor.new(std.rand.stream_bytes(len, len))?
+        defer secret.wipe()
+        assert secret.seals().len() == count
+    }
+}

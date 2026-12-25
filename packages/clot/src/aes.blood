@@ -273,13 +273,14 @@ fn Aes.open_gcm(c: Aes, nonce: [u8], aad: [u8], sealed: [u8]) -> Option<Vec<u8>>
 
 priv const WRAP_IV: u64 = 0xa6a6_a6a6_a6a6_a6a6
 
-/// AES key wrap (RFC 3394) of at least two 8-byte words.
-fn Aes.wrap(c: Aes, key: [u8]) -> Vec<u8> requires key.len >= 16 && key.len % 8 == 0 {
-    let n = key.len / 8
-    let out: Vec<u8> = Vec.zeroed_u8(key.len + 8)
-    for i in 0..key.len { out[8 + i] = key[i] }
+/// The six rounds of RFC 3394 over `first` and `data`. The first eight bytes of the result are what
+/// `first` became.
+priv fn wrap_rounds(c: Aes, first: u64, data: [u8]) -> Vec<u8> requires data.len >= 16 && data.len % 8 == 0 {
+    let n = data.len / 8
+    let out: Vec<u8> = Vec.zeroed_u8(data.len + 8)
+    for i in 0..data.len { out[8 + i] = data[i] }
     let block: [u8; 16] = [0; 16]
-    let a = WRAP_IV
+    let a = first
     for j: u64 in 0..6 {
         for i in 1..=n {
             std.bytes.store_u64_be_slice(mut block, 0, a)
@@ -294,8 +295,8 @@ fn Aes.wrap(c: Aes, key: [u8]) -> Vec<u8> requires key.len >= 16 && key.len % 8 
     out
 }
 
-fn Aes.unwrap(c: Aes, wrapped: [u8]) -> Option<Vec<u8>> {
-    if wrapped.len < 24 || wrapped.len % 8 != 0 { return .None }
+/// The same backwards: what `first` was, and the data.
+priv fn unwrap_rounds(c: Aes, wrapped: [u8]) -> (u64, Vec<u8>) requires wrapped.len >= 24 && wrapped.len % 8 == 0 {
     let n = wrapped.len / 8 - 1
     let out = std.slice.to_vec(wrapped[8..wrapped.len])
     let block: [u8; 16] = [0; 16]
@@ -310,10 +311,66 @@ fn Aes.unwrap(c: Aes, wrapped: [u8]) -> Option<Vec<u8>> {
             for b: u64 in 0..8 { out[8 * (i - 1) + b] = block[8 + b] }
         }
     }
-    std.mem.volatile_zero(mut block)
+    std.mem.volatile_zero(mut block);
+    (a, out)
+}
+
+/// AES key wrap (RFC 3394) of at least two 8-byte words.
+fn Aes.wrap(c: Aes, key: [u8]) -> Vec<u8> requires key.len >= 16 && key.len % 8 == 0 { wrap_rounds(c, WRAP_IV, key) }
+
+fn Aes.unwrap(c: Aes, wrapped: [u8]) -> Option<Vec<u8>> {
+    if wrapped.len < 24 || wrapped.len % 8 != 0 { return .None }
+    let (a, out) = unwrap_rounds(c, wrapped)
     if std.crypto.ct_is_zero_u64(a ^ WRAP_IV) != 1 {
         wipe_bytes(mut out)
         return .None
     }
+    .Some(move out)
+}
+
+/// The upper half of the first word of RFC 5649. The lower half is the length.
+priv const PAD_IV: u64 = 0xa659_59a6_0000_0000
+
+/// AES key wrap with padding (RFC 5649), for a secret of any length from 1 byte to 4 GB.
+fn Aes.wrap_padded(c: Aes, key: [u8]) -> Vec<u8> requires key.len >= 1 && key.len <= 0xffff_ffff {
+    let first = PAD_IV | key.len
+    let data: Vec<u8> = Vec.zeroed_u8((key.len + 7) / 8 * 8)
+    for i in 0..key.len { data[i] = key[i] }
+    let out: Vec<u8> = []
+    if data.len() == 8 {
+        out = Vec.zeroed_u8(16)
+        std.bytes.store_u64_be_slice(mut out, 0, first)
+        for i: u64 in 0..8 { out[8 + i] = data[i] }
+        c.encrypt(mut out, 0)
+    } else { out = wrap_rounds(c, first, data) }
+    wipe_bytes(mut data)
+    out
+}
+
+fn Aes.unwrap_padded(c: Aes, wrapped: [u8]) -> Option<Vec<u8>> {
+    if wrapped.len < 16 || wrapped.len % 8 != 0 || wrapped.len > 0x1_0000_0000 { return .None }
+    let a: u64 = 0
+    let out: Vec<u8> = []
+    if wrapped.len == 16 {
+        let block = std.slice.to_vec(wrapped)
+        c.decrypt(mut block, 0)
+        a = std.bytes.load_u64_be(block, 0)
+        out.push_bytes(block[8..16])
+        wipe_bytes(mut block)
+    } else {
+        let (first, data) = unwrap_rounds(c, wrapped)
+        a = first
+        out = move data
+    }
+    // The three checks of section 3: the constant, the length, and zeros behind it. A wrong key gives
+    // random numbers here, so which check fails says nothing about the secret.
+    let len = a & 0xffff_ffff
+    let good = a ^ len == PAD_IV && len > 0 && len <= out.len() && out.len() - len < 8
+    if good { for i in len..out.len() { if out[i] != 0 { good = false } } }
+    if !good {
+        wipe_bytes(mut out)
+        return .None
+    }
+    out.truncate_zeroize(len)
     .Some(move out)
 }

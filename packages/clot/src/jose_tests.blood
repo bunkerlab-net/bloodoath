@@ -1,10 +1,10 @@
 namespace clot
 
-priv const ALL_SEALS: [Seal; 16] = [
-    .HS256, .HS384, .HS512, .RS256, .RS384, .RS512, .PS256, .PS384, .PS512, .ES256, .ES384, .ES512, .EdDSA, .MlDsa(.Dsa44), .MlDsa(.Dsa65), .MlDsa(.Dsa87),
+const ALL_SEALS: [Seal; 18] = [
+    .HS256, .HS384, .HS512, .RS256, .RS384, .RS512, .PS256, .PS384, .PS512, .ES256, .ES384, .ES512, .ES256K, .EdDSA, .Ed25519, .MlDsa(.Dsa44), .MlDsa(.Dsa65), .MlDsa(.Dsa87),
 ]
-priv const ALL_WRAPPINGS: [Wrapping; 9] = [.Dir, .A128KW, .A256KW, .RsaOaep, .RsaOaep256, .EcdhEs, .EcdhEsA128KW, .EcdhEsA192KW, .EcdhEsA256KW]
-priv const ALL_CIPHERS: [Cipher; 6] = [.A128GCM, .A192GCM, .A256GCM, .A128CbcHs256, .A192CbcHs384, .A256CbcHs512]
+const ALL_WRAPPINGS: [Wrapping; 10] = [.Dir, .A128KW, .A192KW, .A256KW, .RsaOaep, .RsaOaep256, .EcdhEs, .EcdhEsA128KW, .EcdhEsA192KW, .EcdhEsA256KW]
+const ALL_CIPHERS: [Cipher; 8] = [.A128GCM, .A192GCM, .A256GCM, .A128CbcHs256, .A192CbcHs384, .A256CbcHs512, .C20P, .XC20P]
 
 /// A token with this header and payload, signed with HS256 under the key `secret`.
 priv fn forged(header: str, payload: str) -> str fails { Error } {
@@ -41,17 +41,17 @@ test "keys and tokens of RFC 9964, appendix A.1, read, verify and come out the s
     }
 }
 
-test "an ML-DSA key writes its own algorithm, as Keycloak's AKPPublicJWK does" {
+test "an ML-DSA key writes its own algorithm" {
     let key = Jwk.from_json(RFC9964[1].0)?.key
     // The caller is wrong about the algorithm.
-    let text = Jwk.new(key.clone(), .None, "RS256", "sig", []).to_json()
-    assert text.starts_with("{\"kty\":\"AKP\",\"kid\":\"${key.key_id()}\",\"alg\":\"ML-DSA-65\",\"use\":\"sig\",\"pub\":\"")
+    let text = Jwk { key: key.clone(), kid: .Some("k"), alg: .Some("RS256"), usage: .Some("sig") }.to_json()
+    assert text.starts_with("{\"kty\":\"AKP\",\"kid\":\"k\",\"alg\":\"ML-DSA-65\",\"use\":\"sig\",\"pub\":\"")
     assert Jwk.from_json(text)?.key.equals(key) && !text.contains("RS256")
 }
 
 test "an Ed448 key is an OKP key with 57 bytes" {
     let key = Platelet.from_pem(ED448_PUBLIC)?
-    let text = Jwk.new(key.clone(), .None, "EdDSA", "sig", []).to_json()
+    let text = Jwk { key: key.clone(), alg: .Some("EdDSA"), usage: .Some("sig") }.to_json()
     assert text.contains(",\"alg\":\"EdDSA\",\"use\":\"sig\",\"crv\":\"Ed448\",\"x\":\"${base64url_text(key.point() ?? [])}\"}")
     assert Jwk.from_json(text)?.key.equals(key)
     // The same bytes under another curve, and a curve in place of the algorithm.
@@ -59,31 +59,24 @@ test "an Ed448 key is an OKP key with 57 bytes" {
     assert Seal.from_name("Ed448").is_none()
 }
 
-test "claims like at_hash use the hash that Keycloak uses" {
-    // OpenID Connect Core, appendix A.3, and the same text with the other hashes, by Python's hashlib.
-    let text = "jHkWEdUXMU1BwAsC4vtUsZwnNvTIxEl0z9K3vx5KF0Y"
-    assert Seal.RS256.half_hash(.None, text) == "77QmUPtjPfzWtF2AnpK9RQ"
-    assert Seal.EdDSA.half_hash(.Some(.Ed25519), text) == "q7nS86GgvvFaZkzALLWqJYaJIKw2wCDAVfCAsm5CrBM"
-    let shake = "W6Ie3EoycJT-JESJ2WSAWX7LRP3FuHvmvNycBMeL-Nk"
-    assert Seal.EdDSA.half_hash(.Some(.Ed448), text) == shake
-    assert Seal.MlDsa(.Dsa44).half_hash(.Some(.MlDsa { set: .Dsa44 }), text) == shake
-}
-
-test "a JWK reads back as it was written, with Keycloak's defaults" {
-    let c = Certificate.from_pem(KEY_FIXTURES[0].certificate)?
-    let jwk = Jwk.new(c.key.clone(), .None, "RS256", "sig", [c.clone()])
-    assert jwk.kid == .Some(KEY_FIXTURES[0].key_id)
+test "a JWK reads back as it was written" {
+    let f = KEY_FIXTURES[0]
+    let c = Certificate.from_pem(f.certificate)?
+    let jwk = Jwk { key: c.key.clone(), kid: .Some("k"), alg: .Some("RS256"), usage: .Some("sig"), x5c: [c.to_base64()], x5t: .Some(c.x5t()), x5t_s256: .Some(c.x5t_s256()) }
     let text = jwk.to_json()
-    assert text.starts_with("{\"kty\":\"RSA\",\"kid\":\"${KEY_FIXTURES[0].key_id}\",\"alg\":\"RS256\",\"use\":\"sig\",\"x5c\":[\"MII")
-    assert text.contains("\"x5t#S256\":\"${KEY_FIXTURES[0].x5t_s256}\"") && text.contains(",\"e\":\"AQAB\",\"n\":\"")
+    assert text.starts_with("{\"kty\":\"RSA\",\"kid\":\"k\",\"alg\":\"RS256\",\"use\":\"sig\",\"x5c\":[\"MII")
+    assert text.contains("\"x5t#S256\":\"${f.x5t_s256}\"") && text.contains(",\"e\":\"AQAB\",\"n\":\"")
     let again = Jwk.from_json(text)?
     assert again.key.equals(c.key) && again.kid == jwk.kid && again.alg == jwk.alg && again.usage == jwk.usage
-    assert again.x5c == [KEY_FIXTURES[0].certificate] && again.x5t == .Some(KEY_FIXTURES[0].x5t)
+    assert again.x5c == [f.certificate] && again.x5t == .Some(f.x5t)
+    // Without anything else, only the key is there.
+    assert Jwk { key: Platelet.from_pem(K256_FIXTURE.spki)? }.to_json()
+        == r#"{"kty":"EC","crv":"secp256k1","x":"r_lQBgaSuqRE98WeV4uIvStTJPBDGVoSDmQZw7LgHL8","y":"6NaUzJ9Xmorc2Wy6Vg1pfQlOuNHB8WZ7c8JpX7c_0b8"}"#
 }
 
 test "a key set skips keys it cannot use and keeps the others" {
-    let good = Jwk.new(Platelet.from_pem(KEY_FIXTURES[3].spki)?, .Some("a\"b"), "ES512", "sig", [])
-    let foreign = r#"{"kty":"EC","crv":"secp256k1","x":"AA","y":"AA"},{"kty":"AKP","alg":"ML-DSA-65","pub":"AA"},{"kty":"oct","k":"AA"},7"#
+    let good = Jwk { key: Platelet.from_pem(KEY_FIXTURES[3].spki)?, kid: .Some("a\"b"), alg: .Some("ES512") }
+    let foreign = r#"{"kty":"EC","crv":"brainpoolP256r1","x":"AA","y":"AA"},{"kty":"AKP","alg":"ML-DSA-65","pub":"AA"},{"kty":"oct","k":"AA"},7"#
     let set = jwks_to_json([good.clone(), good.clone()]).replace("{\"keys\":[", "{\"keys\":[$foreign,")
     let keys = jwks_from_json(set)?
     assert keys.len() == 2
@@ -216,7 +209,7 @@ test "encrypted tokens agree with Wycheproof" {
                     got = (try token.decrypt(key, ALL_WRAPPINGS, ALL_CIPHERS)).ok()
                 }
             }
-            // Refused on purpose: the padding check of RSA1_5 leaks (Bleichenbacher), and Keycloak has
+            // Refused on purpose: the padding check of RSA1_5 leaks (Bleichenbacher), and Credo has
             // no GCM key wrapping.
             let want = t.valid && !t.a.contains("RSA1_5") && !t.a.contains("GCMKW")
             assert (t.id, got.is_some()) == (t.id, want)
@@ -243,7 +236,42 @@ test "the ECDH-ES key derivation matches RFC 7518, appendix C" {
     defer bob.wipe()
     let once = Jwk.from_json(r#"{"kty":"EC","crv":"P-256","x":"gI0GAILBdu7T53akrFmMyGcsF3n5dO7MmwNBHKW5SV0","y":"SLW_xSffzlPWrHEVI30DHM_4egVwt3NQqeUD7nMFpps"}"#)?
     let head = JweHeader { wrapping: .EcdhEs, cipher: .A128GCM, party_u: std.bytes.of_str("Alice"), party_v: std.bytes.of_str("Bob") }
-    assert base64url_text(concat_kdf(bob.agree(once.key)?, head)) == "VqqN6vgjbSBcIijNcacQGg"
+    let derived = head.derive_key(bob.agree(once.key)?)?
+    defer derived.wipe()
+    assert base64url_text(derived.expose()) == "VqqN6vgjbSBcIijNcacQGg"
+}
+
+test "a token opens with the raw result of a key agreement that somebody else calculated" {
+    provide { std.sys.Random.Live } {
+        let x = Thrombin.generate_x25519()?
+        defer x.wipe()
+        let ec = Thrombin.from_pem(KEY_FIXTURES[1].pkcs8)?
+        defer ec.wipe()
+        for wrapping in [Wrapping.EcdhEs, .EcdhEsA128KW, .EcdhEsA192KW, .EcdhEsA256KW] {
+            for cipher in [Cipher.A256GCM, .XC20P] {
+                for is_ec in [false, true] {
+                    let head = JweHeader { wrapping, cipher, party_u: [1], party_v: [2] }
+                    let token = Jwe.parse(head.encrypt("hi", if is_ec { ec.public() } else { x.public() })?)?
+                    let .Some(epk) = token.header.epk else { fail Error.Fault }
+                    let z = if is_ec { ec.shared_secret(epk)? } else { x.shared_secret(epk)? }
+                    defer std.crypto.Secret.wipe(move z)
+                    let key = token.header.derive_key(z.expose_bytes())?
+                    defer key.wipe()
+                    assert std.bytes.eq(token.decrypt_derived(key, [wrapping], [cipher])?, "hi")
+                    assert (try token.decrypt_derived(key, [.Dir], [cipher])).is_err() && (try token.decrypt_derived(key, [wrapping], [])).is_err()
+                    // Another result gives another key.
+                    let other = token.header.derive_key("another result of an agreement..")?
+                    defer other.wipe()
+                    assert (try token.decrypt_derived(other, [wrapping], [cipher])) == .Err(Error.Undecryptable)
+                }
+            }
+        }
+        let none = try JweHeader { wrapping: .Dir, cipher: .A256GCM }.derive_key("z")
+        if move none is .Ok(key) {
+            key.wipe()
+            assert false
+        }
+    }
 }
 
 test "every signature algorithm round trips, and no other algorithm or key accepts the token" {
@@ -256,6 +284,8 @@ test "every signature algorithm round trips, and no other algorithm or key accep
         defer p384.wipe()
         let p521 = Thrombin.from_pem(KEY_FIXTURES[3].pkcs8)?
         defer p521.wipe()
+        let k256 = Thrombin.from_pem(K256_FIXTURE.pkcs8)?
+        defer k256.wipe()
         let ed = Thrombin.generate_ed25519()?
         defer ed.wipe()
         let ed448 = Thrombin.generate_ed448()?
@@ -269,7 +299,8 @@ test "every signature algorithm round trips, and no other algorithm or key accep
         round_trip(p256, [.ES256])?
         round_trip(p384, [.ES384])?
         round_trip(p521, [.ES512])?
-        round_trip(ed, [.EdDSA])?
+        round_trip(k256, [.ES256K])?
+        round_trip(ed, [.EdDSA, .Ed25519])?
         round_trip(ed448, [.EdDSA])?
     }
 }
@@ -293,7 +324,8 @@ priv fn round_trip(key: Thrombin, fitting: [Seal]) needs { std.sys.Random } fail
             let not_allowed = try token.verify(key.public(), [other])
             assert not_allowed.is_err()
             let crossed = try key.public().verify(other, token.signed, token.signature)
-            assert crossed.is_err()
+            // Ed25519 has two names for one signature.
+            assert crossed.is_ok() == (key.public().kind() is .Ed25519 && other is .EdDSA | .Ed25519)
         }
     }
 }
@@ -414,6 +446,27 @@ test "shared secrets of the wrong length are refused, and the right ones round t
             let refused = try Jwe.parse(token)?.decrypt_shared(short, [.Dir], [c])
             assert refused == .Err(Error.Undecryptable)
         }
+        for (wrapping, len) in [(Wrapping.A128KW, 16u64), (.A192KW, 24), (.A256KW, 32)] {
+            let key = Factor.random(len)?
+            defer key.wipe()
+            let token = JweHeader { wrapping, cipher: .C20P }.encrypt_shared("hi", key)?
+            assert std.bytes.eq(Jwe.parse(token)?.decrypt_shared(key, [wrapping], [.C20P])?, "hi")
+            for other in [Wrapping.A128KW, .A192KW, .A256KW] {
+                if other != wrapping { assert (try JweHeader { wrapping: other, cipher: .C20P }.encrypt_shared("hi", key)).is_err() }
+            }
+        }
+    }
+}
+
+test "a cipher takes only its own lengths of key and nonce" {
+    for c in ALL_CIPHERS {
+        let key: Vec<u8> = Vec.zeroed_u8(c.key_len())
+        let iv: Vec<u8> = Vec.zeroed_u8(c.iv_len())
+        let (sealed, tag) = c.encrypt(key, iv, "aad", "message")?
+        assert tag.len() == c.tag_len() && std.bytes.eq(c.decrypt(key, iv, "aad", sealed, tag)?, "message")
+        assert (try c.encrypt(key[1..key.len()], iv, "", "")).is_err() && (try c.encrypt(key, iv[1..iv.len()], "", "")).is_err()
+        assert (try c.decrypt(key, iv, "aad", sealed, tag[0..tag.len() - 1])) == .Err(Error.Undecryptable)
+        assert (try c.decrypt(key, iv, "other", sealed, tag)) == .Err(Error.Undecryptable)
     }
 }
 

@@ -28,10 +28,56 @@ pub fn Factor.random(len: u64) -> Factor needs { std.sys.Random } fails { Error 
 /// The secret itself, for storing it. Never log it.
 pub fn Factor.expose(f: Factor) -> [u8] { f.bytes }
 
-/// The HMAC of a message.
-///
-/// RFC 7518 wants a key at least as long as the hash. Keycloak accepts shorter client secrets, so
-/// this does too.
+/// The HS algorithms that Credo allows for a key of this length. RFC 7518 wants a key at least as long as
+/// the hash, and `mac` does not insist on it.
+pub fn Factor.seals(f: Factor) -> Vec<Seal> {
+    let len = f.bytes.len()
+    let out: Vec<Seal> = []
+    if len >= 32 { out.push(.HS256) }
+    if len >= 48 { out.push(.HS384) }
+    if len >= 64 { out.push(.HS512) }
+    out
+}
+
+/// The RFC 7638 thumbprint of the secret as a JWK of type `oct`. Whoever sees it can test guesses, so
+/// publish it only for secrets that are random.
+pub fn Factor.thumbprint(f: Factor) -> str {
+    let text = std.bytes.Bytes.with_capacity(2 * f.bytes.len() + 32)
+    text.push_str("{\"k\":\"")
+    let encoded: Vec<u8> = Vec.zeroed_u8(std.enc.base64_encoded_len(f.bytes.len(), .UrlNoPad))
+    let _ = std.enc.base64_encode_into(f.bytes, .UrlNoPad, mut encoded)
+    text.push_bytes(encoded)
+    text.push_str("\",\"kty\":\"oct\"}")
+    let digest = std.crypto.sha256(text)
+    wipe_bytes(mut encoded)
+    std.crypto.Wipe.wipe_in_place(mut text)
+    base64url_text(digest)
+}
+
+/// Encrypts another secret of any length under this AES key (AES-KWP, RFC 5649). OpenBao wants a private
+/// key wrapped like this, and the AES key itself with `Platelet.encrypt` and `Oaep.sha256`.
+pub fn Factor.wrap_padded(f: Factor, secret: [u8]) -> Vec<u8> fails { Error } {
+    let len = f.bytes.len()
+    if len != 16 && len != 24 && len != 32 { fail Error.BadKey { why: "an AES key has 16, 24 or 32 bytes" } }
+    if secret.len == 0 || secret.len > 0xffff_ffff { fail Error.Unsupported { what: "wrapping a secret of this length" } }
+    let aes = Aes.new(f.bytes)
+    let out = aes.wrap_padded(secret)
+    aes.wipe()
+    out
+}
+
+/// Undoes [[Factor.wrap_padded]].
+pub fn Factor.unwrap_padded(f: Factor, wrapped: [u8]) -> std.crypto.Secret<Vec<u8>> fails { Error } {
+    let len = f.bytes.len()
+    if len != 16 && len != 24 && len != 32 { fail Error.Undecryptable }
+    let aes = Aes.new(f.bytes)
+    let secret = aes.unwrap_padded(wrapped)
+    aes.wipe()
+    let .Some(out) = move secret else { fail Error.Undecryptable }
+    std.crypto.Secret.from_mut(mut out)
+}
+
+/// The HMAC of a message, with a key of any length.
 pub fn Factor.mac(f: Factor, seal: Seal, message: [u8]) -> Vec<u8> fails { Error } {
     if seal.is_symmetric() && seal.hash() is .Some(hash) {
         let out: Vec<u8> = Vec.zeroed_u8(hash.len())

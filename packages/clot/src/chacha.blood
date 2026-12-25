@@ -1,0 +1,66 @@
+/// XChaCha20-Poly1305 (draft-irtf-cfrg-xchacha-03) on the ChaCha20 of `std`.
+namespace clot
+
+const XCHACHA_NONCE_LEN: u64 = 24
+
+/// A new key from a key and 16 bytes (section 2.2 of the draft).
+///
+/// `std` has the block function and keeps the rounds inside of it private. The block adds the first state
+/// at the end, and this takes it away again from the eight words that are wanted. Four of them started as
+/// the constant, and four as the 16 bytes.
+priv fn hchacha20(key: [u8; 32], input: [u8]) -> [u8; 32] requires input.len == 16 {
+    let nonce: [u8; 12] = [0; 12]
+    for i: u64 in 0..12 { nonce[i] = input[4 + i] }
+    let block: [u8; 64] = [0; 64]
+    std.crypto.chacha20_block(key, std.bytes.load_u32_le(input, 0), nonce, mut block)
+    let out: [u8; 32] = [0; 32]
+    for i: u64 in 0..4 {
+        std.bytes.store_u32_le_slice(mut out, 4 * i, std.bytes.load_u32_le(block, 4 * i).wrapping_sub(SIGMA[i]))
+        std.bytes.store_u32_le_slice(mut out, 16 + 4 * i, std.bytes.load_u32_le(block, 48 + 4 * i).wrapping_sub(std.bytes.load_u32_le(input, 4 * i)))
+    }
+    std.mem.volatile_zero(mut block)
+    out
+}
+
+/// The key and the nonce of the ChaCha20-Poly1305 inside.
+priv fn xchacha_inner(key: [u8], nonce: [u8]) -> ([u8; 32], [u8; 12]) requires key.len == 32 && nonce.len == XCHACHA_NONCE_LEN {
+    let whole: [u8; 32] = [0; 32]
+    for i: u64 in 0..32 { whole[i] = key[i] }
+    let inner = hchacha20(whole, nonce[0..16])
+    std.mem.volatile_zero(mut whole)
+    let rest: [u8; 12] = [0; 12]
+    for i: u64 in 0..8 { rest[4 + i] = nonce[16 + i] }
+    (inner, rest)
+}
+
+/// The same for a cipher that is not extended.
+priv fn chacha_inner(key: [u8], nonce: [u8]) -> ([u8; 32], [u8; 12]) requires key.len == 32 && nonce.len == 12 {
+    let whole: [u8; 32] = [0; 32]
+    for i: u64 in 0..32 { whole[i] = key[i] }
+    let copy: [u8; 12] = [0; 12]
+    for i: u64 in 0..12 { copy[i] = nonce[i] }
+    (whole, copy)
+}
+
+/// Encrypts with ChaCha20-Poly1305 for a nonce of 12 bytes, and with XChaCha20-Poly1305 for one of 24.
+/// The tag is the last 16 bytes.
+fn seal_chacha(key: [u8], nonce: [u8], aad: [u8], plain: [u8]) -> Vec<u8> fails { Error }
+    requires key.len == 32 && (nonce.len == 12 || nonce.len == XCHACHA_NONCE_LEN) {
+    let (inner, rest) = if nonce.len == 12 { chacha_inner(key, nonce) } else { xchacha_inner(key, nonce) }
+    let out = std.bytes.Bytes.with_capacity(plain.len + 16)
+    let done = try std.crypto.chacha20_poly1305_seal(inner, rest, aad, plain, mut out)
+    std.mem.volatile_zero(mut inner)
+    if done.is_err() { fail Error.Unsupported { what: "content that long" } }
+    out.into_vec()
+}
+
+/// Checks the tag at the end and decrypts.
+fn open_chacha(key: [u8], nonce: [u8], aad: [u8], sealed: [u8]) -> Vec<u8> fails { Error }
+    requires key.len == 32 && (nonce.len == 12 || nonce.len == XCHACHA_NONCE_LEN) {
+    let (inner, rest) = if nonce.len == 12 { chacha_inner(key, nonce) } else { xchacha_inner(key, nonce) }
+    let out = std.bytes.Bytes.with_capacity(sealed.len)
+    let done = try std.crypto.chacha20_poly1305_open(inner, rest, aad, sealed, mut out)
+    std.mem.volatile_zero(mut inner)
+    if done.is_err() { fail Error.Undecryptable }
+    out.into_vec()
+}

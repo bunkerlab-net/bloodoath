@@ -1,0 +1,133 @@
+namespace clot
+
+test "ES256K signs as tiny-secp256k1 does" {
+    for t in ES256K_SIGN {
+        let d = hex(t.a)
+        let digest = hex(t.b)
+        let signature = k256_sign(d, .Sha256, digest)
+        assert (t.id, signature == hex(t.c)) == (t.id, true)
+        let public = k256_public(d)
+        assert k256_verify(public, digest, signature)
+        digest[0] = digest[0] ^ 1
+        assert !k256_verify(public, digest, signature)
+    }
+}
+
+test "ES256K verification agrees with Wycheproof" {
+    for t in ES256K_VERIFY {
+        let read = try Platelet.ec(.Secp256k1, hex(t.a))
+        let good = if read is .Ok(key) { (try key.verify(.ES256K, hex(t.b), hex(t.c))).is_ok() } else { false }
+        assert (t.id, good) == (t.id, t.valid)
+    }
+}
+
+/// A scalar from a file that writes them with a varying number of leading zeros.
+fn padded(text: str, len: u64) -> Vec<u8> {
+    let given = hex(text)
+    let trimmed = trim_be(given)
+    let out: Vec<u8> = Vec.zeroed_u8(len)
+    for i in 0..trimmed.len { out[len - trimmed.len + i] = trimmed[i] }
+    out
+}
+
+test "secp256k1 key agreement agrees with Wycheproof" {
+    for t in K256_SHARED {
+        let read = try Platelet.from_spki(hex(t.b))
+        let got: Option<Vec<u8>> = .None
+        if read is .Ok(peer) {
+            let key = Thrombin.from_scalar(.Secp256k1, padded(t.a, 32))?
+            defer key.wipe()
+            got = (try key.agree(peer)).ok()
+        }
+        assert (t.id, got == if t.valid { Option.Some(hex(t.c)) } else { .None }) == (t.id, true)
+    }
+}
+
+test "secp256k1 scalars must lie between 1 and n - 1" {
+    // SEC 2, section 2.4.1.
+    let last = hex("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141")
+    assert !k256_scalar_valid(last)
+    last[31] = last[31] - 1
+    assert k256_scalar_valid(last)
+    let one: Vec<u8> = Vec.zeroed_u8(32)
+    assert !k256_scalar_valid(one) && !k256_scalar_valid("") && !k256_scalar_valid(times("\u{1}", 33))
+    one[31] = 1
+    let g = k256_public(one)
+    assert g == hex("0479be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8")
+    // (n - 1)G is -G, so it has the generator's x and the other y.
+    let minus_g = k256_public(last)
+    assert std.bytes.eq(g[0..33], minus_g[0..33]) && g != minus_g
+}
+
+test "secp256k1 refuses points that are not on the curve or not in range" {
+    let good = k256_public(hex(ES256K_SIGN[3].a))
+    assert k256_point_valid(good)
+    let off = good.clone()
+    off[64] = off[64] ^ 1
+    let form = good.clone()
+    form[0] = 6
+    // x = p, which is 0 in disguise. There is no point with x = 0 either.
+    let wrapped = hex("04fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f")
+    wrapped.push_bytes(good[33..65])
+    let zero: Vec<u8> = Vec.zeroed_u8(65)
+    zero[0] = 4
+    for bad in [off, form, wrapped, zero, std.slice.to_vec(good[0..64]), []] { assert !k256_point_valid(bad) }
+}
+
+priv fn below(a: [u64; 4]) -> [u64; 4] {
+    let out = a
+    fold_canonical(mut out, K256_P)
+    out
+}
+
+test "secp256k1 arithmetic holds at the edges of the field" {
+    let top = K256_P
+    top[0] = top[0] - 1
+    let edges: [[u64; 4]; 5] = [FOLD_ZERO, FOLD_ONE, top, K256_P, [std.u64.MAX; 4]]
+    for a in edges {
+        for b in edges {
+            // (a + b)^2 = a^2 + 2ab + b^2, and a - b + b = a.
+            let ab = k_mul(a, b)
+            let left = k_square(k_add(a, b))
+            let right = k_add(k_add(k_square(a), k_square(b)), k_add(ab, ab))
+            let back = k_add(k_sub(a, b), b)
+            assert below(left) == below(right) && below(back) == below(a)
+        }
+    }
+}
+
+test "compressed points read and write on every curve" {
+    for f in all_fixtures() {
+        let key = Platelet.from_pem(f.spki)?
+        let .Ec { curve } = key.kind() else { continue }
+        let short = key.compressed_point() ?? []
+        assert short.len() == 1 + curve.len() && Platelet.ec(curve, short)?.equals(key)
+        // The other sign is another point with the same x.
+        short[0] = short[0] ^ 1
+        let other = Platelet.ec(curve, short)?
+        assert !other.equals(key) && other.compressed_point() == .Some(short.clone())
+        for form in [0u8, 1, 4, 5, 6] {
+            short[0] = form
+            assert (try Platelet.ec(curve, short)).is_err()
+        }
+    }
+    // OpenSSL's compressed key file of the same key.
+    assert Platelet.from_pem(K256_SHORT_SPKI)?.equals(Platelet.from_pem(K256_FIXTURE.spki)?)
+    assert Certificate.from_pem(K256_FIXTURE.certificate)?.key.compressed_point() == .Some(hex("03aff950060692baa444f7c59e578b88bd2b5324f043195a120e6419c3b2e01cbf"))
+    // Other kinds have no such form.
+    assert Platelet.from_pem(ED448_PUBLIC)?.compressed_point().is_none()
+}
+
+priv fn check_compressed(curve: Curve, cases: [Case]) {
+    for t in cases {
+        let read = try Platelet.ec(curve, hex(t.b))
+        let got: Option<Vec<u8>> = if read is .Ok(peer) { curve.shared(padded(t.a, curve.len()), peer.point() ?? []) } else { .None }
+        assert (t.id, got == if t.valid { Option.Some(hex(t.c)) } else { .None }) == (t.id, true)
+    }
+}
+
+test "key agreement with compressed points agrees with Wycheproof" {
+    check_compressed(.P256, P256_COMPRESSED)
+    check_compressed(.P384, P384_COMPRESSED)
+    check_compressed(.P521, P521_COMPRESSED)
+}

@@ -1,4 +1,4 @@
-/// PEM text, and the bare base64 that Keycloak stores instead of PEM.
+/// PEM text, and the base64 alone, which is how `x5c` and Credo's settings hold certificates.
 namespace clot
 
 priv const DASHES: str = "-----"
@@ -22,8 +22,7 @@ fn base64_loose(text: [u8]) -> Vec<u8> fails { Error } {
     out
 }
 
-/// Every block of a PEM text. Text without PEM markers is one unlabelled block, because Keycloak
-/// stores keys and certificates as the base64 alone.
+/// Every block of a PEM text. Text without PEM markers is one unlabelled block.
 fn pem_blocks(text: str) -> Vec<PemBlock> fails { Error } {
     let blocks: Vec<PemBlock> = []
     let begin = "${DASHES}BEGIN "
@@ -47,6 +46,14 @@ fn pem_blocks(text: str) -> Vec<PemBlock> fails { Error } {
     }
     if blocks.is_empty() { fail Error.BadKey { why: "the text has no PEM block" } }
     blocks
+}
+
+/// The DER of a text that has exactly one block, with this label or without any.
+fn pem_block(text: str, label: str) -> Vec<u8> fails { Error } {
+    let blocks = pem_blocks(text)?
+    if blocks.len() != 1 { fail Error.BadKey { why: "the text has more than one PEM block" } }
+    if !blocks[0].label.is_empty() && blocks[0].label != label { fail Error.BadKey { why: "the PEM block holds something else" } }
+    std.mem.take(mut blocks[0].der)
 }
 
 /// One PEM block with 64 characters to a line. The caller wipes it if it is secret.

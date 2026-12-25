@@ -1,0 +1,108 @@
+namespace clot
+
+/// A private key of the suite from its bytes.
+priv fn hpke_key(suite: Hpke, bytes: str) -> Thrombin fails { Error } {
+    if suite is .Hpke3 { Thrombin.from_x25519(hex(bytes))? } else { Thrombin.from_scalar(.P256, hex(bytes))? }
+}
+
+test "HPKE matches the vectors of RFC 9180, in both directions" {
+    for t in HPKE_CASES {
+        let once = hpke_key(t.suite, t.sender)?
+        defer once.wipe()
+        let own = hpke_key(t.suite, t.recipient)?
+        defer own.wipe()
+        let (enc, sender) = t.suite.sender_with(own.public(), hex(t.info), once)?
+        defer sender.wipe()
+        assert enc == hex(t.enc)
+        assert sender.key == hex(t.key) && sender.base_nonce == hex(t.base_nonce) && sender.exporter == hex(t.exporter)
+        let recipient = t.suite.recipient(own, enc, hex(t.info))?
+        defer recipient.wipe()
+        // What a key service would do.
+        let z = own.shared_secret(t.suite.encapsulated(enc)?)?
+        defer std.crypto.Secret.wipe(move z)
+        let agreed = t.suite.recipient_agreed(z.expose_bytes(), own.public(), enc, hex(t.info))?
+        defer agreed.wipe()
+        assert agreed.key == hex(t.key) && agreed.base_nonce == hex(t.base_nonce)
+
+        let plain = hex(t.plain)
+        let count: u64 = 0
+        for (number, aad, sealed) in t.sealed {
+            while count < number {
+                let filler = sender.seal("", "")?
+                assert recipient.open("", filler)?.is_empty()
+                count += 1
+            }
+            assert sender.seal(hex(aad), plain)? == hex(sealed)
+            assert recipient.open(hex(aad), hex(sealed))? == plain
+            count += 1
+        }
+        for (context, len, value) in t.exports {
+            let secret = recipient.export(hex(context), len)?
+            defer std.crypto.Secret.wipe(move secret)
+            assert std.bytes.eq(secret.expose_bytes(), hex(value))
+        }
+    }
+}
+
+test "one HPKE message round trips, and nothing in it can change" {
+    provide { std.sys.Random.Live } {
+        for suite in [Hpke.Hpke0, .Hpke3, .Hpke7] {
+            assert Hpke.from_name(suite.name()) == .Some(suite)
+            let key: Thrombin = if suite is .Hpke3 { Thrombin.generate_x25519()? } else { Thrombin.generate_ec(.P256)? }
+            defer key.wipe()
+            let made = suite.seal(key.public(), "info", "aad", "attack at dawn")?
+            assert std.bytes.eq(suite.open(key, made.enc, "info", "aad", made.sealed)?, "attack at dawn")
+            let z = key.shared_secret(suite.encapsulated(made.enc)?)?
+            defer std.crypto.Secret.wipe(move z)
+            assert std.bytes.eq(suite.open_agreed(z.expose_bytes(), key.public(), made.enc, "info", "aad", made.sealed)?, "attack at dawn")
+            assert (try suite.open(key, made.enc, "other", "aad", made.sealed)) == .Err(Error.Undecryptable)
+            assert (try suite.open(key, made.enc, "info", "other", made.sealed)) == .Err(Error.Undecryptable)
+            let bad = made.sealed.clone()
+            bad[0] = bad[0] ^ 1
+            assert (try suite.open(key, made.enc, "info", "aad", bad)) == .Err(Error.Undecryptable)
+            assert (try suite.open(key, made.enc[1..made.enc.len()], "info", "aad", made.sealed)).is_err()
+        }
+        assert Hpke.from_name("HPKE-1").is_none()
+    }
+}
+
+test "an HPKE suite takes only its own kind of key, and only whole points" {
+    provide { std.sys.Random.Live } {
+        let x = Thrombin.generate_x25519()?
+        defer x.wipe()
+        let p384 = Thrombin.from_pem(KEY_FIXTURES[2].pkcs8)?
+        defer p384.wipe()
+        let p256 = Thrombin.from_pem(KEY_FIXTURES[1].pkcs8)?
+        defer p256.wipe()
+        assert (try Hpke.Hpke0.seal(x.public(), "", "", "x")).is_err()
+        assert (try Hpke.Hpke3.seal(p256.public(), "", "", "x")).is_err()
+        assert (try Hpke.Hpke7.seal(p384.public(), "", "", "x")).is_err()
+        assert (try Hpke.Hpke0.encapsulated(p256.public().compressed_point() ?? [])).is_err()
+        assert (try Hpke.Hpke0.open_agreed("short", p256.public(), p256.public().point() ?? [], "", "", "0123456789abcdef")).is_err()
+    }
+}
+
+test "an HPKE context keeps its place after a failure, and exports no more than it can" {
+    let own = hpke_key(.Hpke0, HPKE_CASES[0].recipient)?
+    defer own.wipe()
+    let once = hpke_key(.Hpke0, HPKE_CASES[0].sender)?
+    defer once.wipe()
+    let (enc, sender) = Hpke.Hpke0.sender_with(own.public(), "", once)?
+    defer sender.wipe()
+    let recipient = Hpke.Hpke0.recipient(own, enc, "")?
+    defer recipient.wipe()
+    let one = sender.seal("", "one")?
+    let two = sender.seal("", "two")?
+    assert one != two
+    assert (try recipient.open("", two)) == .Err(Error.Undecryptable)
+    assert std.bytes.eq(recipient.open("", one)?, "one") && std.bytes.eq(recipient.open("", two)?, "two")
+    assert "$recipient" == "<encryption context>"
+    let long = try recipient.export("", 255 * 32 + 1)
+    if move long is .Ok(secret) {
+        std.crypto.Secret.wipe(move secret)
+        assert false
+    }
+    // Another message would use the first nonce again.
+    sender.count = std.u64.MAX
+    assert (try sender.seal("", "x")).is_err()
+}

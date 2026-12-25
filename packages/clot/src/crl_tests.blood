@@ -1,0 +1,140 @@
+namespace clot
+
+test "revocation lists of OpenSSL read as `openssl crl -text` prints them" {
+    let issuer = Certificate.from_pem(MIDDLE_CERTIFICATE)?
+    let leaf = Certificate.from_pem(LEAF_CERTIFICATE)?
+    for text in [SCOPED_CRL, PLAIN_CRL] {
+        let c = Crl.from_pem(text)?
+        assert c.issuer_text()? == "C=DE, CN=Zwischenstelle Zürich"
+        assert c.this_update == 1_775_001_600 && c.next_update == .Some(1_806_537_600)
+        assert c.entries() == [
+            CrlEntry { serial: hex("7001"), revoked_at: 1_772_366_400, reason: .Some(.KeyCompromise) },
+            CrlEntry { serial: hex("7002"), revoked_at: 1_772_452_800 },
+            CrlEntry { serial: hex("00ff01"), revoked_at: 1_772_539_200, reason: .Some(.CessationOfOperation) },
+        ]
+        assert c.len() == 3 && c.authority_key_id()? == .Some(issuer.key.key_identifier()) && c.delta_base()?.is_none()
+        // Zeros in front of a serial number do not matter, and no other number is found.
+        assert c.find(hex("0000ff01")) is .Some(own) && own.revoked_at == 1_772_539_200
+        assert c.find(hex("7003")).is_none() && c.find("").is_none()
+        assert c.examine(leaf, issuer, TODAY)? is .Some(own) && own.reason == .Some(.KeyCompromise)
+        assert Crl.from_pem(c.to_pem())?.to_der() == c.to_der()
+    }
+    let scoped = Crl.from_pem(SCOPED_CRL)?
+    assert scoped.scope()? == .Some(CrlScope { urls: ["http://crl.example/a.crl"], only_subjects: true })
+    assert scoped.number()? == .Some(hex("05"))
+    // It is only about the certificates of subjects.
+    assert (try scoped.examine(issuer, issuer, TODAY)).is_err()
+    assert Crl.from_pem(PLAIN_CRL)?.scope()?.is_none()
+}
+
+test "a damaged revocation list never passes" {
+    let issuer = Certificate.from_pem(MIDDLE_CERTIFICATE)?
+    let good = std.slice.to_vec(Crl.from_pem(SCOPED_CRL)?.to_der())
+    for i in 0..good.len() {
+        assert (try Crl.from_der(good[0..i])).is_err()
+        // Checking a signature takes most of the time.
+        if i % 4 != 0 { continue }
+        let bad = good.clone()
+        bad[i] = bad[i] ^ 1
+        let read = try Crl.from_der(bad)
+        if read is .Ok(c) { assert (i, (try c.check(issuer, TODAY)).is_err()) == (i, true) }
+    }
+}
+
+/// An authority, a certificate that it issued, and lists of its own.
+priv linear struct Office { key: Thrombin, own: Certificate, subject: Certificate }
+
+priv fn Office.open(uses: [KeyUse]) -> Office fails { Error } {
+    let key = test_key("office")?
+    errdefer key.wipe()
+    let own = issue("CN=office", key.public(), "CN=office", key, [Extension.authority(.None, true), Extension.key_usage(uses, true)])?
+    let subject = issue("CN=subject", Platelet.from_pem(KEY_FIXTURES[1].spki)?, "CN=office", key, [])?
+    Office { key, own, subject }
+}
+
+priv fn Office.close(move o: Office) {
+    let Office { key, .. } = move o
+    key.wipe()
+}
+
+/// A list that revokes the subject.
+priv fn Office.list(o: Office, move extensions: Vec<Extension>) -> Crl fails { Error } {
+    o.list_of([CrlEntry { serial: o.subject.serial.clone(), revoked_at: TODAY - DAY, reason: .Some(.Superseded) }], extensions)?
+}
+
+priv fn Office.list_of(o: Office, move entries: Vec<CrlEntry>, move extensions: Vec<Extension>) -> Crl fails { Error } {
+    let draft = CrlDraft { issuer: std.slice.to_vec(o.own.subject_der()), this_update: TODAY - DAY, next_update: .Some(TODAY + DAY), entries, extensions }
+    Crl.build(draft, o.key.public(), .ES256) { message => signed(o.key, message)? }?
+}
+
+test "a list counts only from its issuer, in its time, and with the right to sign it" {
+    let office = Office.open([.KeyCertSign, .CrlSign])?
+    defer office.close()
+    let list = office.list([Extension.crl_number(7), Extension.authority_key_id(office.key.public())])?
+    assert list.number()? == .Some([7]) && list.examine(office.subject, office.own, TODAY)? is .Some(own) && own.reason == .Some(.Superseded)
+    // Both ends of its time are included.
+    for (now_s, is_good) in [(TODAY - DAY, true), (TODAY + DAY, true), (TODAY - DAY - 1, false), (TODAY + DAY + 1, false)] {
+        assert (try list.check(office.own, now_s)).is_ok() == is_good
+    }
+    // Another key, and the same key under another name.
+    assert (try list.check(office.subject, TODAY)) is .Err(.BadSignature)
+    let renamed = issue("CN=other", office.key.public(), "CN=other", office.key, [])?
+    assert (try list.check(renamed, TODAY)) is .Err(.BadKey { .. })
+
+    // Without the right to sign lists. Key usage is optional, and nothing is forbidden without it.
+    let weak = Office.open([.KeyCertSign])?
+    defer weak.close()
+    assert (try weak.list([])?.check(weak.own, TODAY)).is_err()
+    let free = issue("CN=office", office.key.public(), "CN=office", office.key, [])?
+    list.check(free, TODAY)?
+}
+
+test "a list that is about something else says nothing, as in Credo" {
+    let office = Office.open([.KeyCertSign, .CrlSign])?
+    defer office.close()
+    let known = Extension.crl_number(1)
+    let strange = Extension.new([0x55, 0x1d, 0x63], true, known.value.clone())
+    let harmless = Extension.new([0x55, 0x1d, 0x63], false, known.value.clone())
+    for (extension, for_subject, for_authority) in [
+        (known.clone(), true, true), (harmless, true, true), (strange, false, false), (Extension.delta_crl(3), false, false),
+        (Extension.crl_scope(CrlScope {})?, true, true), (Extension.crl_scope(CrlScope { urls: ["https://a.example/"] })?, true, true),
+        (Extension.crl_scope(CrlScope { only_subjects: true })?, true, false), (Extension.crl_scope(CrlScope { only_authorities: true })?, false, true),
+        (Extension.crl_scope(CrlScope { only_attributes: true })?, false, false), (Extension.crl_scope(CrlScope { is_indirect: true })?, false, false),
+        // Credo does not look at the reasons either.
+        (Extension.crl_scope(CrlScope { reasons: .Some([RevocationReason.KeyCompromise]) })?, true, true),
+    ] {
+        let list = office.list([extension.clone()])?
+        assert (try list.examine(office.subject, office.own, TODAY)).is_ok() == for_subject
+        assert (try list.examine(office.own, office.own, TODAY)).is_ok() == for_authority
+    }
+    let whole = CrlScope { urls: ["https://a.example/", "https://b.example/"], only_subjects: true, reasons: .Some([RevocationReason.KeyCompromise, .AaCompromise]), is_indirect: true }
+    assert office.list([Extension.crl_scope(whole)?])?.scope()? == .Some(whole)
+    assert office.list([Extension.delta_crl(300)])?.delta_base()? == .Some(hex("012c"))
+}
+
+test "an entry with a critical extension that nobody knows makes the list useless" {
+    let office = Office.open([.KeyCertSign, .CrlSign])?
+    defer office.close()
+    // An entry with the critical `certificateIssuer` of an indirect list, put in by hand.
+    let row: Vec<u8> = []
+    der_push_uint(mut row, [9])
+    push_time(mut row, TODAY)?
+    row.push_bytes(extensions_der([Extension.new([0x55, 0x1d, 0x1d], true, in_sequence(""))])?)
+    let body: Vec<u8> = []
+    push_number(mut body, 1)
+    body.push_bytes(seal_der(office.key.public(), .ES256)?)
+    body.push_bytes(office.own.subject_der())
+    push_time(mut body, TODAY)?
+    der_push(mut body, DER_SEQUENCE, in_sequence(row))
+    let list = Crl.from_der(notarize(in_sequence(body), office.key.public(), .ES256) { message => signed(office.key, message)? }?)?
+    list.check(office.own, TODAY)?
+    assert list.len() == 1 && list.next_update.is_none() && (try list.covers(office.subject)).is_err()
+}
+
+test "an empty list revokes nothing, and rubbish is no list" {
+    let office = Office.open([.CrlSign])?
+    defer office.close()
+    let list = office.list_of([], [])?
+    assert list.len() == 0 && list.examine(office.subject, office.own, TODAY)?.is_none()
+    for text in ["", "AAAA", MIDDLE_CERTIFICATE, "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----"] { assert (try Crl.from_pem(text)).is_err() }
+}

@@ -46,10 +46,12 @@ priv fn is_new(mut seen: Set<str>, key: [u8]) -> bool { seen.insert(std.enc.hex_
 /// Uses a key in every way that a caller could.
 priv fn exercise_public(p: Platelet, mut r: std.rand.Rng, mut seen: Set<str>) needs { std.sys.Random } {
     if !is_new(mut seen, p.to_spki()) { return }
-    let _ = p.key_id()
+    let again = try Platelet.from_multikey(p.to_multikey())
+    assert again is .Ok(same) && same.equals(p)
+    let _ = try p.to_x25519()
     let _ = p.thumbprint()
     let _ = p.to_pem()
-    for seal in [Seal.RS256, .PS384, .PS512, .ES256, .ES384, .ES512, .EdDSA, .HS256, .MlDsa(.Dsa44)] {
+    for seal in [Seal.RS256, .PS384, .PS512, .ES256, .ES384, .ES512, .ES256K, .EdDSA, .HS256, .MlDsa(.Dsa44)] {
         for len: u64 in [0u64, 64, 96, 114, 132, 256, 2420] {
             let checked = try p.verify(seal, "message", std.rand.stream_bytes(r.next(), len))
             assert checked.is_err()
@@ -66,7 +68,7 @@ priv fn exercise_private(move key: Thrombin, mut r: std.rand.Rng, mut seen: Set<
     let file = key.to_pkcs8()
     defer std.crypto.Secret.wipe(move file)
     if !is_new(mut seen, file.expose_bytes()) { return }
-    for seal in [Seal.RS512, .PS512, .ES256, .ES384, .ES512, .EdDSA, .MlDsa(.Dsa44)] {
+    for seal in [Seal.RS512, .PS512, .ES256, .ES384, .ES512, .ES256K, .EdDSA, .MlDsa(.Dsa44)] {
         let made = try key.sign(seal, "message")
         if made is .Ok(signature) {
             let checked = try key.public().verify(seal, "message", signature)
@@ -111,8 +113,7 @@ priv fn exercise_files(files: Vec<str>, seed: u64, mut r: std.rand.Rng) needs { 
             if public is .Ok(p) { exercise_public(p, mut r, mut seen) }
             let certificate = try Certificate.from_der(bad)
             if certificate is .Ok(c) {
-                let _ = c.common_name()
-                let _ = c.is_self_signed()
+                exercise_certificate(c)
                 let _ = c.to_pem()
                 exercise_public(c.key, mut r, mut seen)
             }
@@ -120,6 +121,87 @@ priv fn exercise_files(files: Vec<str>, seed: u64, mut r: std.rand.Rng) needs { 
     }
 }
 
+priv fn exercise_certificate(c: Certificate) {
+    let _ = try c.subject_text()
+    let _ = try c.issuer_text()
+    let _ = c.is_self_signed()
+    let _ = try check_chain([c.clone()], .Some([c.clone()]), c.not_before)
+    let read = try c.pedigree()
+    if read is .Ok(pedigree) { exercise_pedigree(pedigree) }
+}
+
+priv fn exercise_pedigree(p: Pedigree) {
+    let _ = try p.key_uses()
+    let _ = p.purpose_ids()
+    let _ = try p.subject_key_id()
+    let _ = try p.authority_key_id()
+    let _ = try p.subject_alt_names()
+    let _ = try p.issuer_alt_names()
+    let _ = try p.dns_names()
+    let _ = try p.urls()
+    let _ = try p.crl_points()
+}
+
+test "hostile certificates, requests and revocation lists never trap" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let issuer = Certificate.from_pem(MIDDLE_CERTIFICATE)?
+    for _: u64 in 0..12 {
+        for text in [ROOT_CERTIFICATE, MIDDLE_CERTIFICATE, LEAF_CERTIFICATE, PSS_CERTIFICATE] {
+            let good = std.enc.base64_decode_vec(text, .Standard)?
+            let read = try Certificate.from_der(damage(mut r, good))
+            if read is .Ok(c) { exercise_certificate(c) }
+            // Damage behind the checks of the reader.
+            let whole = Certificate.from_der(good)?.pedigree()?
+            for own in mut whole.extensions { if r.below(2) == 0 { own.value = damage(mut r, own.value) } }
+            let again = try Pedigree.of(3, whole.extensions.clone())
+            if again is .Ok(p) { exercise_pedigree(p) }
+        }
+        for text in [FULL_REQUEST, PLAIN_REQUEST] {
+            let read = try CertificateRequest.from_der(damage(mut r, std.enc.base64_decode_vec(text, .Standard)?))
+            if read is .Ok(c) {
+                let _ = c.is_signed()
+                let _ = try c.subject_text()
+                exercise_pedigree(c.pedigree)
+            }
+        }
+        for text in [SCOPED_CRL, PLAIN_CRL] {
+            let read = try Crl.from_der(damage(mut r, std.enc.base64_decode_vec(text, .Standard)?))
+            if read is .Ok(c) {
+                let _ = try c.examine(issuer, issuer, c.this_update)
+                let _ = try c.covers(issuer)
+                let _ = c.entries()
+                let _ = try c.number()
+                let _ = try c.issuer_text()
+            }
+        }
+        let _ = try name_from_text(damaged_text(mut r, "C=DE, O=\"Test, Inc.\", CN=a\\+b+OU=\\C3\\BC, 1.2.3=#0c0141"))
+        let _ = try oid_from_text(damaged_text(mut r, "1.3.6.1.4.1.311.20.2.3"))
+    }
+}
+
+test "hostile boxes, multikeys and wrapped keys never trap" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let key = Thrombin.from_x25519(std.rand.stream_bytes(7, 32))?
+    defer key.wipe()
+    let secret = Factor.new(std.rand.stream_bytes(8, 32))?
+    defer secret.wipe()
+    for _: u64 in 0..40 {
+        let bytes = noise(mut r, 300)
+        let nonce = noise(mut r, 40)
+        assert (try key.open_sealed_box(bytes)).is_err()
+        assert (try key.open_box(key.public(), nonce, bytes)).is_err()
+        assert (try secret.open_box(nonce, bytes)).is_err()
+        let unwrapped = try secret.unwrap_padded(bytes)
+        if move unwrapped is .Ok(own) { std.crypto.Secret.wipe(move own) }
+        for suite in [Hpke.Hpke0, .Hpke3, .Hpke7] { assert (try suite.open(key, bytes, "", "", nonce)).is_err() }
+        for cipher in ALL_CIPHERS { assert (try cipher.decrypt(noise(mut r, 70), nonce, "", bytes, noise(mut r, 40))).is_err() }
+        let _ = try Platelet.from_multikey(as_text(bytes))
+        let _ = try Platelet.from_multikey(plasma.multibase(bytes))
+        let _ = try Platelet.from_multikey(damaged_text(mut r, "z6MkmjY8GnV5i9YTDtPETC2uUAW6ejw3nk5mXF5yci5ab7th"))
+    }
+}
+
+@tag("slow")
 test "hostile key files never trap" (seed: u64) {
     provide { std.sys.Random.Live } {
         let r = std.rand.seeded(seed)
@@ -181,6 +263,7 @@ priv fn odd_rsa_file(mut r: std.rand.Rng) -> Vec<u8> {
     out
 }
 
+@tag("slow")
 test "random RSA numbers in a well-formed key file never trap" (seed: u64) {
     provide { std.sys.Random.Live } {
         let r = std.rand.seeded(seed)
@@ -272,6 +355,7 @@ test "hostile signed tokens never trap" (seed: u64) {
     }
 }
 
+@tag("slow")
 test "hostile encrypted tokens never trap" (seed: u64) {
     provide { std.sys.Random.Live } {
         let r = std.rand.seeded(seed)

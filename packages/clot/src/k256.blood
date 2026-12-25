@@ -1,0 +1,316 @@
+/// secp256k1 (SEC 2, section 2.4.1): the curve of ES256K, which `std` and `tls` do not provide.
+///
+/// Points are projective and use the complete formulas of Renes, Costello and Batina (2016) for curves
+/// with `a = 0`. They have no special cases, so scalar multiplication takes the same steps for every
+/// scalar.
+namespace clot
+
+/// Bytes in a coordinate and in a scalar.
+const K256_LEN: u64 = 32
+
+priv const K256_P: [u64; 4] = [0xffff_fffe_ffff_fc2f, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff]
+/// The order of the generator.
+priv const K256_N: [u64; 4] = [0xbfd2_5e8c_d036_4141, 0xbaae_dce6_af48_a03b, 0xffff_ffff_ffff_fffe, 0xffff_ffff_ffff_ffff]
+/// `(n - 1) / 2`.
+priv const K256_HALF: [u64; 4] = [0xdfe9_2f46_681b_20a0, 0x5d57_6e73_57a4_501d, 0xffff_ffff_ffff_ffff, 0x7fff_ffff_ffff_ffff]
+priv const K256_GX: [u64; 4] = [0x59f2_815b_16f8_1798, 0x029b_fcdb_2dce_28d9, 0x55a0_6295_ce87_0b07, 0x79be_667e_f9dc_bbac]
+priv const K256_GY: [u64; 4] = [0x9c47_d08f_fb10_d4b8, 0xfd17_b448_a685_5419, 0x5da4_fbfc_0e11_08a8, 0x483a_da77_26a3_c465]
+
+@inline(always)
+priv fn k_add(a: [u64; 4], b: [u64; 4]) -> [u64; 4] { fold_add(a, b, FOLD_K1) }
+
+@inline(always)
+priv fn k_sub(a: [u64; 4], b: [u64; 4]) -> [u64; 4] { fold_sub(a, b, FOLD_K1) }
+
+@inline(always)
+priv fn k_mul(a: [u64; 4], b: [u64; 4]) -> [u64; 4] { fold_mul(a, b, FOLD_K1) }
+
+@inline(always)
+priv fn k_square(a: [u64; 4]) -> [u64; 4] { fold_square(a, FOLD_K1) }
+
+/// `21 * a`, which the formulas call `3b * a`. The curve is `y^2 = x^3 + 7`.
+@inline
+priv fn k_mul_21(a: [u64; 4]) -> [u64; 4] {
+    let twice = k_add(a, a)
+    let four = k_add(twice, twice)
+    let eight = k_add(four, four)
+    k_add(k_add(k_add(eight, eight), four), a)
+}
+
+/// The point `(x/z, y/z)`. The point at infinity has `z = 0`.
+struct PointK {
+    priv x: [u64; 4],
+    priv y: [u64; 4],
+    priv z: [u64; 4],
+}
+
+priv fn PointK.infinity() -> PointK { PointK { x: FOLD_ZERO, y: FOLD_ONE, z: FOLD_ZERO } }
+
+priv fn PointK.generator() -> PointK { PointK { x: K256_GX, y: K256_GY, z: FOLD_ONE } }
+
+fn PointK.wipe(mut p: PointK) {
+    std.mem.volatile_zero_slice(mut p.x)
+    std.mem.volatile_zero_slice(mut p.y)
+    std.mem.volatile_zero_slice(mut p.z)
+}
+
+/// Algorithm 7 of the paper.
+priv fn PointK.add(p: PointK, q: PointK) -> PointK {
+    let xx = k_mul(p.x, q.x)
+    let yy = k_mul(p.y, q.y)
+    let zz = k_mul(p.z, q.z)
+    let xy = k_sub(k_mul(k_add(p.x, p.y), k_add(q.x, q.y)), k_add(xx, yy))
+    let yz = k_sub(k_mul(k_add(p.y, p.z), k_add(q.y, q.z)), k_add(yy, zz))
+    let xz = k_mul_21(k_sub(k_mul(k_add(p.x, p.z), k_add(q.x, q.z)), k_add(xx, zz)))
+    let xx3 = k_add(k_add(xx, xx), xx)
+    let bz = k_mul_21(zz)
+    let plus = k_add(yy, bz)
+    let minus = k_sub(yy, bz)
+    PointK {
+        x: k_sub(k_mul(xy, minus), k_mul(yz, xz)),
+        y: k_add(k_mul(minus, plus), k_mul(xz, xx3)),
+        z: k_add(k_mul(plus, yz), k_mul(xx3, xy)),
+    }
+}
+
+/// Algorithm 9 of the paper.
+priv fn PointK.double(p: PointK) -> PointK {
+    let yy = k_square(p.y)
+    let eight = k_add(yy, yy)
+    eight = k_add(eight, eight)
+    eight = k_add(eight, eight)
+    let bz = k_mul_21(k_square(p.z))
+    let rest = k_sub(yy, k_add(k_add(bz, bz), bz))
+    let x = k_mul(rest, k_mul(p.x, p.y))
+    PointK {
+        x: k_add(x, x),
+        y: k_add(k_mul(bz, eight), k_mul(rest, k_add(yy, bz))),
+        z: k_mul(k_mul(p.y, p.z), eight),
+    }
+}
+
+/// The multiples 0 to 15 of a point.
+priv fn PointK.multiples(p: PointK) -> Vec<PointK> {
+    let table: Vec<PointK> = Vec.with_capacity<PointK>(16)
+    table.push(PointK.infinity())
+    table.push(PointK { x: p.x, y: p.y, z: p.z })
+    for i: u64 in 2..16 {
+        let next = if i & 1 == 0 { table[i >> 1].double() } else { table[i - 1].add(p) }
+        table.push(move next)
+    }
+    table
+}
+
+/// Reads one entry of the table, touching every entry.
+priv fn pick_k(table: Vec<PointK>, index: u64) -> PointK {
+    let wanted = index.black_box()
+    let out = PointK { x: FOLD_ZERO, y: FOLD_ZERO, z: FOLD_ZERO }
+    for i: u64 in 0..16 {
+        let mask = std.crypto.ct_mask_u64(std.crypto.ct_is_zero_u64(wanted ^ i))
+        for j: u64 in 0..4 {
+            out.x[j] = out.x[j] | (table[i].x[j] & mask)
+            out.y[j] = out.y[j] | (table[i].y[j] & mask)
+            out.z[j] = out.z[j] | (table[i].z[j] & mask)
+        }
+    }
+    out
+}
+
+/// `k * p` in constant time.
+priv fn PointK.mul(p: PointK, k: [u64; 4]) -> PointK {
+    let table = p.multiples()
+    let acc = PointK.infinity()
+    for step: u64 in 0..64 {
+        if step > 0 { for _: u64 in 0..4 { acc = acc.double() } }
+        let entry = pick_k(table, nibble(k, 63 - step))
+        acc = acc.add(entry)
+        entry.wipe()
+    }
+    for entry in mut table { entry.wipe() }
+    acc
+}
+
+/// `a * p + b * q`, sharing the doublings. Signature checks use it, on public values.
+priv fn PointK.mul_pair(p: PointK, a: [u64; 4], q: PointK, b: [u64; 4]) -> PointK {
+    let table_p = p.multiples()
+    let table_q = q.multiples()
+    let acc = PointK.infinity()
+    for step: u64 in 0..64 {
+        if step > 0 { for _: u64 in 0..4 { acc = acc.double() } }
+        acc = acc.add(table_p[nibble(a, 63 - step)])
+        acc = acc.add(table_q[nibble(b, 63 - step)])
+    }
+    acc
+}
+
+/// The affine coordinates of a point that is not infinity.
+priv fn PointK.affine(p: PointK) -> ([u64; 4], [u64; 4]) {
+    let two: [u64; 4] = [2, 0, 0, 0]
+    let power = K256_P
+    let _ = limbs_sub(mut power, two, 4)
+    let inverse = fold_pow(p.z, power, FOLD_K1)
+    let x = k_mul(p.x, inverse)
+    let y = k_mul(p.y, inverse)
+    fold_canonical(mut x, K256_P)
+    fold_canonical(mut y, K256_P)
+    std.mem.volatile_zero_slice(mut inverse);
+    (x, y)
+}
+
+/// Reads `04 || x || y` and checks that the point is on the curve, for the reason in `read_point`.
+priv fn PointK.read(bytes: [u8]) -> Option<PointK> {
+    if bytes.len != 1 + 2 * K256_LEN || bytes[0] != 4 { return .None }
+    let x = FOLD_ZERO
+    let y = FOLD_ZERO
+    limbs_from_be(mut x, bytes[1..1 + K256_LEN])
+    limbs_from_be(mut y, bytes[1 + K256_LEN..1 + 2 * K256_LEN])
+    if limbs_less(x, K256_P, 4) == 0 || limbs_less(y, K256_P, 4) == 0 { return .None }
+    let seven: [u64; 4] = [7, 0, 0, 0]
+    let want = k_add(k_mul(k_square(x), x), seven)
+    let have = k_square(y)
+    fold_canonical(mut want, K256_P)
+    fold_canonical(mut have, K256_P)
+    if limbs_eq(want, have, 4) == 0 { return .None }
+    .Some(PointK { x, y, z: FOLD_ONE })
+}
+
+fn k256_point_valid(bytes: [u8]) -> bool { PointK.read(bytes).is_some() }
+
+/// Whether `d` is a private scalar: 32 bytes from 1 to `n - 1`.
+fn k256_scalar_valid(d: [u8]) -> bool {
+    if d.len != K256_LEN { return false }
+    let k = FOLD_ZERO
+    limbs_from_be(mut k, d)
+    let good = limbs_less(k, K256_N, 4) & (limbs_is_zero(k, 4) ^ 1)
+    std.mem.volatile_zero_slice(mut k)
+    good == 1
+}
+
+/// The public point of a valid scalar.
+fn k256_public(d: [u8]) -> Vec<u8> requires d.len == K256_LEN {
+    let k = FOLD_ZERO
+    limbs_from_be(mut k, d)
+    let point = PointK.generator().mul(k)
+    let (x, y) = point.affine()
+    let out: Vec<u8> = Vec.zeroed_u8(1 + 2 * K256_LEN)
+    out[0] = 4
+    limbs_to_be(x, mut out[1..1 + K256_LEN])
+    limbs_to_be(y, mut out[1 + K256_LEN..1 + 2 * K256_LEN])
+    std.mem.volatile_zero_slice(mut k)
+    point.wipe()
+    out
+}
+
+/// ECDH: the x-coordinate of `d * peer`, or `None` for a point off the curve.
+fn k256_shared(d: [u8], peer: [u8]) -> Option<Vec<u8>> requires d.len == K256_LEN {
+    let .Some(q) = PointK.read(peer) else { return .None }
+    let k = FOLD_ZERO
+    limbs_from_be(mut k, d)
+    let point = q.mul(k)
+    let (x, y) = point.affine()
+    let out: Vec<u8> = Vec.zeroed_u8(K256_LEN)
+    limbs_to_be(x, mut out)
+    std.mem.volatile_zero_slice(mut k)
+    std.mem.volatile_zero_slice(mut x)
+    std.mem.volatile_zero_slice(mut y)
+    point.wipe()
+    .Some(move out)
+}
+
+/// The leftmost 256 bits of the digest as a number below `n` (FIPS 186-5, section 6.4.1).
+priv fn digest_k256(order: Ring, digest: [u8]) -> [u64; 4] {
+    let z = FOLD_ZERO
+    limbs_from_be(mut z, digest[0..std.num.min(digest.len, K256_LEN)])
+    order.trim(mut z, 0)
+    z
+}
+
+/// `x / R mod n` for `x` in Montgomery form gives `1 / x` in that form.
+priv fn invert_k256(order: Ring, x: [u64; 4]) -> Vec<u64> {
+    let two: [u64; 4] = [2, 0, 0, 0]
+    let power = K256_N
+    let _ = limbs_sub(mut power, two, 4)
+    order.pow(x, power)
+}
+
+/// ECDSA with the deterministic nonce of RFC 6979, as `r || s`.
+///
+/// Of the two values that `s` can have, this returns the smaller one. Every check accepts it, and the one
+/// in Askar, which Credo uses, accepts nothing else.
+fn k256_sign(d: [u8], hash: tls.HashAlg, digest: [u8]) -> Vec<u8> requires d.len == K256_LEN {
+    let order = Ring.new(K256_N)
+    let w = order.scratch()
+    let key = FOLD_ZERO
+    limbs_from_be(mut key, d)
+    order.enter(mut key, mut w)
+    let z = digest_k256(order, digest)
+
+    let seed: Vec<u8> = Vec.zeroed_u8(2 * K256_LEN)
+    for i in 0..K256_LEN { seed[i] = d[i] }
+    limbs_to_be(z, mut seed[K256_LEN..2 * K256_LEN])
+    let drip = Drip.new(hash, seed)
+    let raw: [u8; 32] = [0; 32]
+    let k = FOLD_ZERO
+    let out: Vec<u8> = Vec.zeroed_u8(2 * K256_LEN)
+    loop {
+        drip.fill(mut raw)
+        limbs_from_be(mut k, raw)
+        if limbs_less(k, K256_N, 4) == 0 || limbs_is_zero(k, 4) == 1 { continue }
+
+        let point = PointK.generator().mul(k)
+        let (r, y) = point.affine()
+        point.wipe()
+        std.mem.volatile_zero_slice(mut y)
+        order.trim(mut r, 0)
+        // s = (z + r * d) / k. `key` is in Montgomery form, so its product with `r` is plain.
+        let s = r
+        order.mul_by(mut s, key, mut w)
+        order.add(mut s, z)
+        order.enter(mut k, mut w)
+        let inverse = invert_k256(order, k)
+        order.mul_by(mut s, inverse, mut w)
+        wipe_limbs(mut inverse)
+        if limbs_is_zero(r, 4) == 1 || limbs_is_zero(s, 4) == 1 { continue }
+        let other = K256_N
+        let _ = limbs_sub(mut other, s, 4)
+        limbs_copy_if(limbs_less(K256_HALF, s, 4), mut s, other, 4)
+        limbs_to_be(r, mut out[0..K256_LEN])
+        limbs_to_be(s, mut out[K256_LEN..2 * K256_LEN])
+        break
+    }
+    drip.wipe()
+    wipe_bytes(mut seed)
+    wipe_limbs(mut w)
+    std.mem.volatile_zero(mut raw)
+    std.mem.volatile_zero_slice(mut key)
+    std.mem.volatile_zero_slice(mut k)
+    out
+}
+
+/// Whether `signature`, as `r || s`, is valid for the digest under the public point.
+fn k256_verify(public: [u8], digest: [u8], signature: [u8]) -> bool {
+    if signature.len != 2 * K256_LEN { return false }
+    let .Some(q) = PointK.read(public) else { return false }
+    let r = FOLD_ZERO
+    let s = FOLD_ZERO
+    limbs_from_be(mut r, signature[0..K256_LEN])
+    limbs_from_be(mut s, signature[K256_LEN..2 * K256_LEN])
+    if limbs_is_zero(r, 4) == 1 || limbs_is_zero(s, 4) == 1 { return false }
+    if limbs_less(r, K256_N, 4) == 0 || limbs_less(s, K256_N, 4) == 0 { return false }
+
+    let order = Ring.new(K256_N)
+    let w = order.scratch()
+    order.enter(mut s, mut w)
+    let inverse = invert_k256(order, s)
+    let u1 = digest_k256(order, digest)
+    let u2 = r
+    order.mul_by(mut u1, inverse, mut w)
+    order.mul_by(mut u2, inverse, mut w)
+    let point = PointK.generator().mul_pair(u1, q, u2)
+    fold_canonical(mut point.z, K256_P)
+    if limbs_is_zero(point.z, 4) == 1 { return false }
+    let (x, _) = point.affine()
+    // `x` is below `p`, which is below `2n`.
+    order.trim(mut x, 0)
+    limbs_eq(x, r, 4) == 1
+}

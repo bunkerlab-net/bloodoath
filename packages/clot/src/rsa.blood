@@ -389,10 +389,10 @@ fn RsaPublic.encrypt_oaep(key: RsaPublic, oaep: Oaep, message: [u8], seed: [u8])
     oaep.digest.digest("", mut em[n + 1..2 * n + 1])
     em[size - message.len - 1] = 1
     for i in 0..message.len { em[size - message.len + i] = message[i] }
-    mgf1_xor(oaep.mask, seed, mut em[n + 1..size])
+    mgf1_xor(oaep.digest, seed, mut em[n + 1..size])
     let masked = std.slice.to_vec(em[n + 1..size])
     for i in 0..n { em[1 + i] = seed[i] }
-    mgf1_xor(oaep.mask, masked, mut em[1..n + 1])
+    mgf1_xor(oaep.digest, masked, mut em[1..n + 1])
 
     let k = (size + 7) / 8
     let modulus = zeros(k)
@@ -416,9 +416,9 @@ fn RsaPrivate.decrypt_oaep(key: RsaPrivate, oaep: Oaep, ciphertext: [u8], seed: 
     if ciphertext.len != size || !is_below(ciphertext, key.public.n) { fail Error.Undecryptable }
     let em = key.power(ciphertext, seed)?
     let masked = std.slice.to_vec(em[n + 1..size])
-    mgf1_xor(oaep.mask, masked, mut em[1..n + 1])
+    mgf1_xor(oaep.digest, masked, mut em[1..n + 1])
     let mask_seed = std.slice.to_vec(em[1..n + 1])
-    mgf1_xor(oaep.mask, mask_seed, mut em[n + 1..size])
+    mgf1_xor(oaep.digest, mask_seed, mut em[n + 1..size])
     let label: [u8; 64] = [0; 64]
     oaep.digest.digest("", mut label[0..n])
     let bad: u64 = em[0].to_u64()

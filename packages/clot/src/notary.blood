@@ -1,0 +1,227 @@
+/// How certificates, certificate requests and revocation lists are signed, and their dates. All three are
+/// a SEQUENCE of what is signed, the algorithm and the signature.
+namespace clot
+
+@derive(Copy, Eq, Show)
+enum CertificateSeal {
+    Rsa(tls.HashAlg),
+    RsaPss(tls.HashAlg),
+    Ecdsa(tls.HashAlg),
+    Ed25519,
+    Ed448,
+    MlDsa(MlDsa),
+    /// Something this package cannot check, such as SHA-1.
+    Other,
+}
+
+/// The parts of a signed document.
+@derive(Copy)
+struct Notarized {
+    /// What the signature covers.
+    body: tls.DerItem,
+    algorithm: std.bytes.Span,
+    seal: CertificateSeal,
+    signature: std.bytes.Span,
+}
+
+/// Reads the outer layer of a document. `top` is inside of its SEQUENCE.
+fn read_notarized(mut top: tls.DerReader, der: [u8]) -> Notarized fails { tls.BadDer } {
+    let body = top.expect(der, DER_SEQUENCE)?
+    let algorithm = top.expect(der, DER_SEQUENCE)?
+    let named = top.enter(algorithm)?
+    let seal = read_seal(mut named, der)?
+    let signature = der_whole_bits(mut top, der)?
+    top.finish()?
+    Notarized { body, algorithm: algorithm.whole, seal, signature }
+}
+
+priv fn read_seal(mut r: tls.DerReader, src: [u8]) -> CertificateSeal fails { tls.BadDer } {
+    let oid = span_of(src, der_body(mut r, src, DER_OID)?)
+    if std.bytes.eq(oid, OID_RSA_PSS) { return read_pss(mut r, src)? }
+    if std.bytes.eq(oid, OID_RSA_SHA256) { .Rsa(.Sha256) }
+    else if std.bytes.eq(oid, OID_RSA_SHA384) { .Rsa(.Sha384) }
+    else if std.bytes.eq(oid, OID_RSA_SHA512) { .Rsa(.Sha512) }
+    else if std.bytes.eq(oid, OID_ECDSA_SHA256) { .Ecdsa(.Sha256) }
+    else if std.bytes.eq(oid, OID_ECDSA_SHA384) { .Ecdsa(.Sha384) }
+    else if std.bytes.eq(oid, OID_ECDSA_SHA512) { .Ecdsa(.Sha512) }
+    else if std.bytes.eq(oid, OID_ED25519) { .Ed25519 }
+    else if std.bytes.eq(oid, OID_ED448) { .Ed448 }
+    else if ml_dsa_from_oid(oid) is .Some(set) { .MlDsa(set) }
+    else { .Other }
+}
+
+/// The hash in an AlgorithmIdentifier.
+priv fn read_hash(mut r: tls.DerReader, src: [u8]) -> Option<tls.HashAlg> fails { tls.BadDer } {
+    let named = der_enter(mut r, src)?
+    let oid = span_of(src, der_body(mut named, src, DER_OID)?)
+    if std.bytes.eq(oid, OID_SHA256) { .Some(.Sha256) }
+    else if std.bytes.eq(oid, OID_SHA384) { .Some(.Sha384) }
+    else if std.bytes.eq(oid, OID_SHA512) { .Some(.Sha512) }
+    else { .None }
+}
+
+/// The parameters of RSA-PSS (RFC 4055, section 3.1). What is left out means SHA-1. Only the forms that JOSE
+/// has are known here: one hash for everything, and a salt of its length.
+priv fn read_pss(mut r: tls.DerReader, src: [u8]) -> CertificateSeal fails { tls.BadDer } {
+    if r.done() { return .Other }
+    let list = der_enter(mut r, src)?
+    let hash: Option<tls.HashAlg> = .None
+    let mask: Option<tls.HashAlg> = .None
+    let salt: u64 = 20
+    while !list.done() {
+        let item = list.next(src)?
+        let inner = list.enter(item)?
+        match item.tag {
+            0xa0 => { hash = read_hash(mut inner, src)? }
+            0xa1 => {
+                let named = der_enter(mut inner, src)?
+                if !std.bytes.eq(span_of(src, der_body(mut named, src, DER_OID)?), OID_MGF1) { return .Other }
+                mask = read_hash(mut named, src)?
+            }
+            0xa2 => { salt = tls.der_u64(src, inner.expect(src, DER_INTEGER)?)? }
+            0xa3 => { if tls.der_u64(src, inner.expect(src, DER_INTEGER)?)? != 1 { return .Other } }
+            _ => return .Other
+        }
+        inner.finish()?
+    }
+    let .Some(own) = hash else { return .Other }
+    if mask == .Some(own) && salt == own.len() { .RsaPss(own) } else { .Other }
+}
+
+/// Whether the holder of `key` made `signature` over `body`.
+fn CertificateSeal.check(s: CertificateSeal, key: Platelet, body: [u8], signature: [u8]) -> bool {
+    let digest: [u8; 64] = [0; 64]
+    match s {
+        .Rsa(hash) => {
+            let .Rsa(own) = key.body else { return false }
+            let n = hash.len()
+            tls.hash_into(hash, body, mut digest[0..n])
+            own.verify_pkcs1(hash, digest[0..n], signature)
+        }
+        .RsaPss(hash) => {
+            let .Rsa(own) = key.body else { return false }
+            let n = hash.len()
+            tls.hash_into(hash, body, mut digest[0..n])
+            own.verify_pss(hash, digest[0..n], signature)
+        }
+        // Unlike in JOSE, every curve goes with every hash here.
+        .Ecdsa(hash) => {
+            let .Ec { curve, point } = key.body else { return false }
+            let n = hash.len()
+            tls.hash_into(hash, body, mut digest[0..n])
+            let .Ok(raw) = try signature_from_der(signature, curve.len()) else { return false }
+            curve.verify(point, digest[0..n], raw)
+        }
+        .Ed25519 => {
+            let .Ed25519(own) = key.body else { return false }
+            std.crypto.ed25519_verify_bytes(own, body, signature) is .Valid
+        }
+        .Ed448 => {
+            let .Ed448(own) = key.body else { return false }
+            ed448_verify(own, body, signature)
+        }
+        .MlDsa(set) => {
+            let .MlDsa { set: theirs, key: own } = key.body else { return false }
+            theirs == set && set.verify(own, body, signature)
+        }
+        .Other => false
+    }
+}
+
+priv fn hash_der(hash: tls.HashAlg) -> Vec<u8> {
+    let body: Vec<u8> = []
+    match hash {
+        .Sha256 => der_push(mut body, DER_OID, OID_SHA256)
+        .Sha384 => der_push(mut body, DER_OID, OID_SHA384)
+        .Sha512 => der_push(mut body, DER_OID, OID_SHA512)
+    }
+    der_push(mut body, DER_NULL, "")
+    in_sequence(body)
+}
+
+/// The AlgorithmIdentifier of a signature with `seal` by `key`. It fails if the two do not fit.
+fn seal_der(key: Platelet, seal: Seal) -> Vec<u8> fails { Error } {
+    let misfit = Error.Unsupported { what: "this algorithm with this kind of key" }
+    let fits = match key.kind() {
+        .Rsa { .. } => seal is .RS256 | .RS384 | .RS512 | .PS256 | .PS384 | .PS512
+        .Ec { curve } => seal.curve() == .Some(curve)
+        .Ed25519 => seal is .EdDSA | .Ed25519
+        .Ed448 => seal is .EdDSA
+        .X25519 => false
+        .MlDsa { set } => seal == .MlDsa(set)
+    }
+    if !fits { fail misfit }
+    let body: Vec<u8> = []
+    match seal {
+        .RS256 => { der_push(mut body, DER_OID, OID_RSA_SHA256); der_push(mut body, DER_NULL, "") }
+        .RS384 => { der_push(mut body, DER_OID, OID_RSA_SHA384); der_push(mut body, DER_NULL, "") }
+        .RS512 => { der_push(mut body, DER_OID, OID_RSA_SHA512); der_push(mut body, DER_NULL, "") }
+        .PS256 | .PS384 | .PS512 => {
+            let .Some(hash) = seal.hash() else { fail misfit }
+            let mask: Vec<u8> = []
+            der_push(mut mask, DER_OID, OID_MGF1)
+            mask.push_bytes(hash_der(hash))
+            let salt: Vec<u8> = []
+            push_number(mut salt, hash.len())
+            let params: Vec<u8> = []
+            der_push(mut params, 0xa0, hash_der(hash))
+            der_push(mut params, 0xa1, in_sequence(mask))
+            der_push(mut params, 0xa2, salt)
+            der_push(mut body, DER_OID, OID_RSA_PSS)
+            der_push(mut body, DER_SEQUENCE, params)
+        }
+        .ES256 | .ES256K => der_push(mut body, DER_OID, OID_ECDSA_SHA256)
+        .ES384 => der_push(mut body, DER_OID, OID_ECDSA_SHA384)
+        .ES512 => der_push(mut body, DER_OID, OID_ECDSA_SHA512)
+        .EdDSA | .Ed25519 => { if key.kind() is .Ed448 { der_push(mut body, DER_OID, OID_ED448) } else { der_push(mut body, DER_OID, OID_ED25519) } }
+        .MlDsa(set) => der_push(mut body, DER_OID, ml_dsa_oid(set))
+        .HS256 | .HS384 | .HS512 => fail misfit
+    }
+    in_sequence(body)
+}
+
+/// Lets `sign` sign `body` and puts the document together. `sign` returns what [[Thrombin.sign]] would. The
+/// signature is checked, so a mistake about the key cannot leave this package.
+fn notarize(body: [u8], key: Platelet, seal: Seal, sign: |[u8]| -> Vec<u8> fails E) -> Vec<u8> fails { Error, E } {
+    let algorithm = seal_der(key, seal)?
+    let signature = sign(body)?
+    key.verify(seal, body, signature)?
+    let whole = std.slice.to_vec(body)
+    whole.push_bytes(algorithm)
+    if seal.curve().is_some() { der_push_bits(mut whole, signature_to_der(signature)) } else { der_push_bits(mut whole, signature) }
+    in_sequence(whole)
+}
+
+/// The first of January of the year 1, and the days from it to 1970.
+priv const FIRST_S: i64 = -62_135_596_800
+priv const FIRST_DAY: i64 = 719_162
+/// The last second of the year 9999.
+priv const LAST_S: i64 = 253_402_300_799
+
+priv fn push_digits(mut out: Vec<u8>, value: u64, width: u64) requires width <= 4 {
+    let scale: u64 = 1
+    for _ in 1..width { scale = scale * 10 }
+    while scale > 0 {
+        out.push(48 + (value / scale % 10).to_u8())
+        scale = scale / 10
+    }
+}
+
+/// A date as RFC 5280, section 4.1.2.5 wants it: two-digit years from 1950 to 2049, and otherwise four.
+fn push_time(mut out: Vec<u8>, unix_s: i64) fails { Error } {
+    if unix_s < FIRST_S || unix_s > LAST_S { fail Error.Unsupported { what: "a date outside of the years 1 to 9999" } }
+    let since = (unix_s - FIRST_S).to_u64()
+    let date = std.time.civil_from_days((since / 86_400).to_i64() - FIRST_DAY)
+    let second = since % 86_400
+    let year = date.year.to_u64()
+    let is_short = year >= 1950 && year < 2050
+    let text: Vec<u8> = []
+    if is_short { push_digits(mut text, year % 100, 2) } else { push_digits(mut text, year, 4) }
+    push_digits(mut text, date.month.to_u64(), 2)
+    push_digits(mut text, date.day.to_u64(), 2)
+    push_digits(mut text, second / 3600, 2)
+    push_digits(mut text, second / 60 % 60, 2)
+    push_digits(mut text, second % 60, 2)
+    text.push('Z')
+    der_push(mut out, if is_short { DER_UTC_TIME } else { DER_GENERALIZED_TIME }, text)
+}

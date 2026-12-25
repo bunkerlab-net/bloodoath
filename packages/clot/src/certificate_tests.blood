@@ -1,17 +1,44 @@
 namespace clot
 
+/// 2026-06-01, when the certificates of OpenSSL and of these tests are valid.
+const TODAY: i64 = 1_780_272_000
+const DAY: i64 = 86_400
+
+/// A certificate for `key` that `authority` signs, valid for ten days around [[TODAY]]. Its key is on P-256.
+fn issue(subject: str, key: Platelet, issuer: str, authority: Thrombin, move extensions: Vec<Extension>) -> Certificate fails { Error } {
+    issue_at(subject, key, issuer, authority, extensions, TODAY)?
+}
+
+fn issue_at(subject: str, key: Platelet, issuer: str, authority: Thrombin, move extensions: Vec<Extension>, now_s: i64) -> Certificate fails { Error } {
+    let draft = CertificateDraft {
+        subject: name_from_text(subject)?, issuer: name_from_text(issuer)?, key: key.clone(),
+        not_before: now_s - 5 * DAY, not_after: now_s + 5 * DAY, serial: std.slice.to_vec(std.crypto.sha1(subject)[0..8]), extensions,
+    }
+    Certificate.build(draft, authority.public(), .ES256) { message => signed(authority, message)? }?
+}
+
+/// Signs with ES256, which needs no random bytes.
+fn signed(key: Thrombin, message: [u8]) -> Vec<u8> fails { Error } {
+    let .Ec { curve, d } = key.body else { fail Error.Fault }
+    curve.sign(d, .Sha256, std.crypto.sha256(message))?
+}
+
+/// An EC key that is always the same.
+fn test_key(name: str) -> Thrombin fails { Error } { Thrombin.from_scalar(.P256, std.crypto.sha256(name))? }
+
 test "certificates that OpenSSL made read correctly" {
-    for f in KEY_FIXTURES {
+    for f in all_fixtures() {
         let c = Certificate.from_pem(f.certificate)?
-        assert c.common_name() == .Some("${f.name} realm")
+        assert c.subject_text()? == f.subject && c.issuer_text()? == f.subject
         assert std.enc.base64_str(c.key.to_spki(), .Standard) == f.spki
         assert c.x5t() == f.x5t
         assert c.x5t_s256() == f.x5t_s256
-        assert c.not_after - c.not_before == 3650 * 86_400
+        assert c.not_after - c.not_before == 3650 * DAY
         assert c.is_self_signed()
         assert c.to_base64() == f.certificate
         let again = Certificate.chain_from_pem("${c.to_pem()}${c.to_pem()}")?
-        assert again.len() == 2 && again[1].x5t() == f.x5t
+        assert again.len() == 2 && again[1].equals(c)
+        assert (try Certificate.from_pem("${c.to_pem()}${c.to_pem()}")).is_err()
     }
     // Every certificate is signed by its own key and by no other.
     let first = Certificate.from_pem(KEY_FIXTURES[1].certificate)?
@@ -19,17 +46,18 @@ test "certificates that OpenSSL made read correctly" {
     assert !first.is_signed_by(Certificate.from_pem(KEY_FIXTURES[0].certificate)?.key)
 }
 
-test "Keycloak's version 1 realm certificates read" {
+test "certificates without a version read" {
     let c = Certificate.from_pem(V1_CERTIFICATE)?
-    assert c.common_name() == .Some("master")
+    assert c.subject_text()? == "CN=master"
     assert c.serial == hex("0193ba743c00")
-    assert c.is_self_signed()
+    assert c.is_self_signed() && c.pedigree()?.version == 1
 }
 
 test "a changed certificate is not self-signed, and damage never crashes" {
     // The RSA certificate has algorithm parameters, and its signature covers only the inner copy.
-    for f in [KEY_FIXTURES[0], KEY_FIXTURES[1]] {
-        let good = std.slice.to_vec(Certificate.from_pem(f.certificate)?.to_der())
+    for text in [KEY_FIXTURES[0].certificate, KEY_FIXTURES[1].certificate] {
+        let good = std.slice.to_vec(Certificate.from_pem(text)?.to_der())
+        assert Certificate.from_der(good)?.is_self_signed()
         for i in 0..good.len() {
             let short = try Certificate.from_der(good[0..i])
             assert short.is_err()
@@ -41,11 +69,12 @@ test "a changed certificate is not self-signed, and damage never crashes" {
     }
 }
 
-test "certificates with Ed448 and ML-DSA read, and no change goes unnoticed" {
-    for text in [ED448_CERTIFICATE, RFC9881_CERTIFICATE] {
+test "certificates with RSA-PSS, Ed448 and ML-DSA read, and no change goes unnoticed" {
+    assert Certificate.from_pem(ED448_CERTIFICATE)?.key.equals(Platelet.from_pem(ED448_PUBLIC)?)
+    assert Certificate.from_pem(RFC9881_CERTIFICATE)?.key.equals(Platelet.from_pem(RFC9881_PUBLIC)?)
+    for text in [PSS_CERTIFICATE, ED448_CERTIFICATE, RFC9881_CERTIFICATE] {
         let c = Certificate.from_pem(text)?
         assert c.is_self_signed()
-        assert c.key.equals(Platelet.from_pem(if text == ED448_CERTIFICATE { ED448_PUBLIC } else { RFC9881_PUBLIC })?)
         let good = std.slice.to_vec(c.to_der())
         for i in 0..good.len() / 7 {
             let bad = good.clone()
@@ -56,64 +85,106 @@ test "certificates with Ed448 and ML-DSA read, and no change goes unnoticed" {
     }
 }
 
-/// Runs with a clock at the given Unix time.
-priv fn at(unix_s: i64, curve: Option<Curve>, name: str) -> Certificate needs { std.sys.Random } fails { Error } {
-    let key: Thrombin = match curve {
-        .Some(c) => Thrombin.generate_ec(c)?
-        .None => Thrombin.from_pem(KEY_FIXTURES[0].pkcs8)?
-    }
-    defer key.wipe()
-    provide { std.sys.Clock.Test } {
-        std.sys.Clock.sleep(std.time.seconds(unix_s))
-        Certificate.self_signed(key, name)?
-    }
-}
-
-test "self-signed certificates follow Keycloak's realm keys" {
+test "keys of every kind sign certificates with every algorithm that fits" {
     provide { std.sys.Random.Live } {
-        // 2024-02-29T12:00:00Z, whose tenth anniversary does not exist.
-        for curve in [Option<Curve>.None, .Some(.P256), .Some(.P384), .Some(.P521)] {
-            let c = at(1_709_208_000, curve, "Zürich & Co")?
-            assert c.is_self_signed()
-            assert c.common_name() == .Some("Zürich & Co")
-            assert c.not_before == 1_709_208_000 - 100
-            assert c.not_after == std.time.parse_rfc3339("2034-02-28T12:00:00Z")?.ns / 1_000_000_000
-            // The serial number is the time in milliseconds.
-            assert c.serial == hex("018df4bc5600")
-        }
-        // `tls` reads our certificate too, and sees a CA that may sign no further CAs.
-        let c = at(1_709_208_000, .Some(.P256), "realm")?
-        let theirs = tls.Cert.parse(c.to_der())?
-        assert theirs.ca && theirs.path_len == .Some(0)
-        // From 2050 on, dates have four-digit years.
-        let late = at(2_208_988_800, .Some(.P256), "realm")?
-        assert late.not_after == std.time.parse_rfc3339("2050-01-01T00:00:00Z")?.ns / 1_000_000_000
-        let _ = tls.Cert.parse(late.to_der())?
-    }
-}
-
-test "keys with Ed448 and ML-DSA get certificates too" {
-    provide { std.sys.Random.Live } {
-        let made: Vec<Certificate> = []
-        for kind: KeyKind in [KeyKind.Ed448, .MlDsa { set: .Dsa44 }, .MlDsa { set: .Dsa65 }, .MlDsa { set: .Dsa87 }, .Ed448, .MlDsa { set: .Dsa44 }] {
-            let key = if kind is .MlDsa { set } { Thrombin.generate_ml_dsa(set)? } else { Thrombin.generate_ed448()? }
+        let subject = test_key("subject")?
+        defer subject.wipe()
+        for text in [KEY_FIXTURES[0].pkcs8, KEY_FIXTURES[1].pkcs8, KEY_FIXTURES[2].pkcs8, KEY_FIXTURES[3].pkcs8, K256_FIXTURE.pkcs8, ED448_PRIVATE, RFC9881_PRIVATE[0]] {
+            let key = Thrombin.from_pem(text)?
             defer key.wipe()
-            provide { std.sys.Clock.Test } {
-                std.sys.Clock.sleep(std.time.seconds(1_709_208_000))
-                made.push(Certificate.self_signed(key, "realm")?)
+            let draft = CertificateDraft {
+                subject: name_from_text("CN=subject")?, issuer: name_from_text("CN=issuer")?, key: subject.public().to_owned(),
+                not_before: TODAY, not_after: TODAY + DAY, serial: [0, 0x80, 1],
             }
-            assert made[made.len() - 1].key.equals(key.public())
+            let own: Vec<Seal> = key.public().seals()
+            if key.public().kind() is .Rsa { .. } { own = [Seal.RS256, .RS384, .RS512, .PS256, .PS384, .PS512] }
+            for seal in ALL_SEALS {
+                let made = try Certificate.build(draft, key.public(), seal) { message => key.sign(seal, message)? }
+                if !own.contains(seal) {
+                    assert made.is_err()
+                    continue
+                }
+                let c = made?
+                assert c.is_signed_by(key.public()) && !c.is_signed_by(subject.public())
+                assert c.key.equals(subject.public()) && c.serial == [0, 0x80, 1] && c.not_before == TODAY && c.not_after == TODAY + DAY
+                assert c.subject_text()? == "CN=subject" && c.issuer_text()? == "CN=issuer" && !c.is_self_signed()
+                assert c.pedigree()?.version == 3 && c.pedigree()?.extensions.is_empty()
+            }
         }
-        for i in 0..made.len() { for j in 0..made.len() { assert made[i].is_signed_by(made[j].key) == (i == j) } }
     }
 }
 
-test "long realm names are cut at 64 UTF-16 units, as in Java" {
-    provide { std.sys.Random.Live } {
-        let long = times("a", 100)
-        assert at(1_709_208_000, .Some(.P256), long)?.common_name() == .Some(times("a", 64))
-        // Each of these characters takes two units, so 63 units and one more do not fit.
-        let wide = "a${times("😀", 40)}"
-        assert at(1_709_208_000, .Some(.P256), wide)?.common_name() == .Some("a${times("😀", 31)}")
+@derive(Copy, Eq, Show)
+priv enum Outage { NoService }
+
+test "a signature that fails or belongs to another key makes no certificate" {
+    let key = test_key("a")?
+    defer key.wipe()
+    let other = test_key("b")?
+    defer other.wipe()
+    let draft = CertificateDraft { subject: name_from_text("CN=a")?, issuer: name_from_text("CN=a")?, key: key.public().to_owned(), not_before: 0, not_after: 1, serial: [1] }
+    let wrong = try Certificate.build(draft, key.public(), .ES256) { message => signed(other, message)? }
+    assert wrong is .Err(.BadSignature)
+    // The error of a key service comes back as it was.
+    let kind: u64 = try { let _ = Certificate.build(draft, key.public(), .ES256) { _ => fail Outage.NoService }?; 0 } catch { Outage.NoService => 1, _ => ? }
+    assert kind == 1
+}
+
+test "a certificate needs a positive serial number, an order of dates and a real name" {
+    let key = test_key("a")?
+    defer key.wipe()
+    let good = CertificateDraft { subject: name_from_text("CN=a")?, issuer: name_from_text("CN=a")?, key: key.public().to_owned(), not_before: 0, not_after: 1, serial: [1] }
+    let long: Vec<u8> = Vec.filled<u8>(20, 0x7f)
+    let drafts: Vec<(bool, CertificateDraft)> = []
+    for (is_good, serial) in [(true, std.slice.to_vec([1u8])), (true, long.clone()), (false, []), (false, std.slice.to_vec([0u8, 0])), (false, Vec.filled<u8>(20, 0x80)), (false, Vec.filled<u8>(21, 1))] {
+        let one = good.clone()
+        one.serial = serial.clone()
+        drafts.push((is_good, one))
     }
+    for (is_good, from, to) in [
+        (true, -62_135_596_800i64, 253_402_300_799i64), (false, 2, 1), (false, -62_135_596_801, 0), (false, 0, 253_402_300_800), (false, std.i64.MIN, std.i64.MAX),
+    ] {
+        let one = good.clone()
+        one.not_before = from
+        one.not_after = to
+        drafts.push((is_good, one))
+    }
+    let one = good.clone()
+    one.subject = [0x30, 1]
+    drafts.push((false, one))
+    let two = good.clone()
+    two.extensions = [Extension.crl_number(1), Extension.crl_number(2)]
+    drafts.push((false, two))
+    for (is_good, draft) in drafts {
+        let made = try Certificate.build(draft, key.public(), .ES256) { message => signed(key, message)? }
+        assert made.is_ok() == is_good
+        if made is .Ok(c) { assert c.not_before == draft.not_before && c.not_after == draft.not_after }
+    }
+}
+
+test "dates change their form in 1950 and 2050" {
+    // `date -u -d ... +%s` gave the numbers.
+    for (unix_s, tag, text) in [
+        (-631_152_001i64, DER_GENERALIZED_TIME, "19491231235959Z"), (-631_152_000, DER_UTC_TIME, "500101000000Z"), (0, DER_UTC_TIME, "700101000000Z"),
+        (1_709_208_000, DER_UTC_TIME, "240229120000Z"), (2_524_607_999, DER_UTC_TIME, "491231235959Z"), (2_524_608_000, DER_GENERALIZED_TIME, "20500101000000Z"),
+    ] {
+        let out: Vec<u8> = []
+        push_time(mut out, unix_s)?
+        assert out[0] == tag && std.bytes.to_str(out[2..out.len()])? == text
+    }
+}
+
+test "serial numbers are random and fit" {
+    provide { std.sys.Random.Live } {
+        let one = random_serial()?
+        assert one.len() == 16 && one != random_serial()?
+    }
+}
+
+test "tls reads our certificates too" {
+    let key = test_key("a")?
+    defer key.wipe()
+    let c = issue("CN=a", key.public(), "CN=a", key, [Extension.authority(.Some(0), true), Extension.key_usage([.KeyCertSign], true)])?
+    let theirs = tls.Cert.parse(c.to_der())?
+    assert theirs.ca && theirs.path_len == .Some(0)
 }

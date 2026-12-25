@@ -1,0 +1,197 @@
+/// The cases of Credo's `X509Service.test.ts`, and more. The attestations of security keys have theirs in
+/// `demo/epitope`.
+namespace clot
+
+priv fn pem_chain(texts: [str]) -> Vec<Certificate> fails { Error } { [Certificate.from_pem(text)? for text in texts] }
+
+test "Credo's certificates read as in its tests" {
+    let c = Certificate.from_pem(CREDO_UNCOMPRESSED)?
+    let point = c.key.point() ?? []
+    assert c.key.kind() == .Ec { curve: .P256 } && point.len() == 65
+    assert plasma.base58(point) == "QDaLvg9KroUnpuviZ9W7Q3DauqAuKiJN4sKC6cLo4HtxnpJCwwayNBLzRpsCHfHsLJsiKDeTCV8LqmCBSPkmiJNe"
+    assert Jwk { key: c.key.clone() }.to_json()
+        == r#"{"kty":"EC","crv":"P-256","x":"iTwtg0eQbcbNabf2Nq9L_VM_lhhPCq2s0Qgw2kRx29s","y":"YKwXDRz8U0-uLZ3NSI93R_35eNkl6jHp6Qg8OCup7VM"}"#
+    // Credo writes the modulus with the zero in front that DER has, and reads both forms.
+    let root = Certificate.from_pem(CREDO_EU[1])?
+    let .Some(numbers) = root.key.rsa_numbers() else { fail Error.Fault }
+    assert numbers.0.len() == 512 && numbers.1 == [1, 0, 1]
+    let modulus: Vec<u8> = [0]
+    modulus.push_bytes(numbers.0)
+    let text = "{\"kty\":\"RSA\",\"e\":\"AQAB\",\"n\":\"${base64url_text(modulus)}\"}"
+    assert text.contains("\"n\":\"AL4JYI9CBISZuBOBknpxCRX306sYm4tQPm5H2l5f4fDE") && Jwk.from_json(text)?.key.equals(root.key)
+}
+
+test "Credo's chains pass with its trusted certificates and dates" {
+    // `issuance-test.bdr.de`.
+    let alone = check_chain(pem_chain([CREDO_SELF_SIGNED])?, .None, TODAY)?
+    assert alone.len() == 1 && alone[0].pedigree()?.dns_names()?.is_empty() && alone[0].pedigree()?.urls()?.is_empty()
+
+    // `verifier.eudiw.dev`: without trusted certificates, with the root, with the first one, and with none.
+    let x5c = pem_chain(CREDO_EUDIW)?
+    let line = check_chain(x5c, .None, TODAY)?
+    assert line.len() == 2 && line[0].equals(x5c[0]) && line[1].equals(x5c[1])
+    assert check_chain(x5c, .Some([x5c[1].clone()]), TODAY)?.len() == 2
+    assert check_chain(x5c, .Some([x5c[0].clone()]), TODAY)?.len() == 1
+    assert (try check_chain(x5c, .Some([]), TODAY)).is_err()
+
+    // `ws.davidz25.net` at 2025-03-21T22:30Z.
+    let reader = check_chain(pem_chain(CREDO_READER)?, .None, 1_742_596_200)?
+    assert reader.len() == 2 && reader[0].key.kind() == .Ec { curve: .P256 } && reader[1].key.kind() == .Ec { curve: .P384 }
+    assert (try check_chain(pem_chain(CREDO_READER)?, .None, TODAY)).is_err()
+
+    // The European Commission at 2026-04-01T22:30Z. The seal comes alone, and the rest is trusted.
+    let all = pem_chain(CREDO_EU)?
+    let seal = check_chain([all[0].clone()], .Some([all[1].clone(), all[2].clone()]), 1_775_082_600)?
+    assert seal.len() == 3 && seal[0].equals(all[0]) && seal[1].equals(all[2]) && seal[2].equals(all[1])
+}
+
+test "OpenSSL's chain of P-256, P-384 and RSA passes in any order behind the first" {
+    let (leaf, middle, root) = (Certificate.from_pem(LEAF_CERTIFICATE)?, Certificate.from_pem(MIDDLE_CERTIFICATE)?, Certificate.from_pem(ROOT_CERTIFICATE)?)
+    for chain in [[leaf.clone(), middle.clone(), root.clone()], [leaf.clone(), root.clone(), middle.clone()]] {
+        let line = check_chain(chain, .None, TODAY)?
+        assert line.len() == 3 && line[1].equals(middle) && line[2].equals(root)
+    }
+    // Something in front that is no leaf leaves the others over.
+    assert (try check_chain([middle.clone(), leaf.clone(), root.clone()], .None, TODAY)).is_err()
+    // The authority in between is missing, and then it is known from elsewhere.
+    assert (try check_chain([leaf.clone(), root.clone()], .Some([root.clone()]), TODAY)).is_err()
+    assert check_chain([leaf.clone()], .Some([root.clone(), middle.clone()]), TODAY)?.len() == 3
+    assert check_chain([leaf.clone()], .Some([middle.clone()]), TODAY)?.len() == 2
+    assert (try check_chain([leaf.clone(), leaf.clone(), middle.clone(), root.clone()], .None, TODAY)).is_err()
+    assert (try check_chain([], .None, TODAY)).is_err()
+}
+
+/// Three keys and the names of a root, an authority and a subject.
+priv struct Family { root: Vec<Extension>, middle: Vec<Extension>, leaf: Vec<Extension> = [] }
+
+/// The certificates of a family, the subject first.
+priv fn Family.chain(f: Family) -> Vec<Certificate> fails { Error } {
+    let one = test_key("root")?
+    defer one.wipe()
+    let two = test_key("middle")?
+    defer two.wipe()
+    let three = test_key("leaf")?
+    defer three.wipe();
+    [
+        issue("CN=Leaf", three.public(), "CN=Intermediate", two, f.leaf.clone())?,
+        issue("CN=Intermediate", two.public(), "CN=Root", one, f.middle.clone())?,
+        issue("CN=Root", one.public(), "CN=Root", one, f.root.clone())?,
+    ]
+}
+
+priv fn authority(path_length: Option<u64>) -> Extension { Extension.authority(path_length, true) }
+
+/// Whether the family passes with the root trusted, and also with nobody named. Both must agree.
+priv fn passes(f: Family) -> bool needs { std.test.Asserts } fails { Error } {
+    let chain = f.chain()?
+    let open = (try check_chain(chain, .None, TODAY)).is_ok()
+    assert (try check_chain(chain, .Some([chain[2].clone()]), TODAY)).is_ok() == open
+    open
+}
+
+test "authorities need basic constraints, the right to sign and room below them" {
+    assert passes(Family { root: [authority(.Some(2))], middle: [authority(.Some(1))] })?
+    assert passes(Family { root: [authority(.Some(1))], middle: [authority(.Some(0))] })?
+    assert passes(Family { root: [authority(.None)], middle: [authority(.None)] })?
+    // One authority follows, and none may.
+    assert !passes(Family { root: [authority(.Some(0))], middle: [authority(.None)] })?
+    // A first certificate that is an authority itself counts, as in Credo.
+    assert !passes(Family { root: [authority(.Some(1))], middle: [authority(.None)], leaf: [authority(.None)] })?
+    assert passes(Family { root: [authority(.Some(2))], middle: [authority(.None)], leaf: [authority(.None)] })?
+    // No basic constraints, or none that say yes.
+    assert !passes(Family { root: [authority(.None)], middle: [] })?
+    assert !passes(Family { root: [], middle: [authority(.None)] })?
+    assert !passes(Family { root: [authority(.None)], middle: [Extension.no_authority(true)] })?
+    // `keyCertSign`, which only matters if the key usage is there.
+    for (uses, is_good) in [([KeyUse.DigitalSignature, .DigitalSignature], false), ([KeyUse.KeyCertSign, .CrlSign], true)] {
+        assert passes(Family { root: [authority(.None)], middle: [authority(.None), Extension.key_usage(uses, true)] })? == is_good
+        assert passes(Family { root: [authority(.None), Extension.key_usage(uses, true)], middle: [authority(.None)] })? == is_good
+        assert passes(Family { root: [authority(.None)], middle: [authority(.None)], leaf: [Extension.key_usage(uses, true)] })?
+    }
+}
+
+test "critical extensions must be known, wherever they are" {
+    let ca = authority(.None)
+    for (oid, is_known) in [(OID_SUBJECT_ALT_NAME, true), (OID_NAME_CONSTRAINTS, false), (OID_POLICIES, false), ([0x55, 0x1d, 0x24], false), ([0x2a, 3, 4], false)] {
+        let own = Extension.new(oid, true, in_sequence(""))
+        assert passes(Family { root: [ca.clone()], middle: [ca.clone()], leaf: [own.clone()] })? == is_known
+        assert passes(Family { root: [ca.clone()], middle: [ca.clone(), own.clone()] })? == is_known
+        assert passes(Family { root: [ca.clone(), own.clone()], middle: [ca.clone()] })? == is_known
+        // Nobody has to know it if it is not critical.
+        assert passes(Family { root: [ca.clone()], middle: [ca.clone()], leaf: [Extension.new(oid, false, in_sequence(""))] })?
+    }
+}
+
+test "every certificate must be valid at the time, both ends included" {
+    let chain = Family { root: [authority(.None)], middle: [authority(.None)] }.chain()?
+    for (now_s, is_good) in [(TODAY - 5 * DAY, true), (TODAY + 5 * DAY, true), (TODAY - 5 * DAY - 1, false), (TODAY + 5 * DAY + 1, false)] {
+        assert (try check_chain(chain, .None, now_s)).is_ok() == is_good
+    }
+    // Only the root is too old.
+    let key = test_key("root")?
+    defer key.wipe()
+    let old = issue_at("CN=Root", key.public(), "CN=Root", key, [authority(.None)], TODAY - 100 * DAY)?
+    assert (try check_chain([chain[0].clone(), chain[1].clone(), old.clone()], .None, TODAY)).is_err()
+    // But nobody asks for it if something below it is trusted.
+    assert check_chain([chain[0].clone(), chain[1].clone(), old], .Some([chain[1].clone()]), TODAY)?.len() == 2
+}
+
+test "a trusted certificate can stand anywhere in the line" {
+    let chain = Family { root: [authority(.None)], middle: [authority(.None)] }.chain()?
+    let (leaf, middle, root) = (chain[0].clone(), chain[1].clone(), chain[2].clone())
+    // ISO 18013-5: the root is trusted and not sent.
+    assert check_chain([leaf.clone(), middle.clone()], .Some([root.clone()]), TODAY)?.len() == 3
+    // The one that is closest to the root ends the line.
+    assert check_chain(chain, .Some([leaf.clone(), middle.clone()]), TODAY)?.len() == 2
+    assert check_chain([leaf.clone()], .Some([leaf.clone()]), TODAY)?.len() == 1
+    // Nobody can check the signature of the last one here, and the caller can insist on it.
+    assert (try check_chain([leaf.clone()], .Some([leaf.clone()]), TODAY, false)).is_err()
+    assert check_chain(chain, .Some([middle.clone()]), TODAY, false)?.len() == 2
+    // Credo refuses this one too, although the root signed itself.
+    assert (try check_chain(chain, .Some([root.clone()]), TODAY, false)).is_err()
+    // Without a trusted certificate, the line must end in one that signed itself.
+    assert (try check_chain([leaf.clone(), middle.clone()], .None, TODAY)).is_err()
+    let stranger = Certificate.from_pem(ROOT_CERTIFICATE)?
+    assert (try check_chain(chain, .Some([stranger]), TODAY)).is_err()
+}
+
+test "a name alone proves nothing" {
+    let chain = Family { root: [authority(.None)], middle: [authority(.None)] }.chain()?
+    let thief = test_key("thief")?
+    defer thief.wipe()
+    // Another key under the names of the root and of the authority.
+    let fake_root = issue("CN=Root", thief.public(), "CN=Root", thief, [authority(.None)])?
+    let fake = issue("CN=Leaf", thief.public(), "CN=Intermediate", thief, [])?
+    assert (try check_chain([chain[0].clone(), chain[1].clone(), fake_root.clone()], .None, TODAY)).is_err()
+    assert (try check_chain([fake, chain[1].clone(), chain[2].clone()], .Some([chain[2].clone()]), TODAY)).is_err()
+    // It does no harm among the trusted ones.
+    assert check_chain([chain[0].clone(), chain[1].clone()], .Some([fake_root, chain[2].clone()]), TODAY)?.len() == 3
+}
+
+test "the key identifier chooses between certificates of one name" {
+    let key = test_key("root")?
+    defer key.wipe()
+    let leaf = test_key("leaf")?
+    defer leaf.wipe()
+    let other = test_key("other")?
+    defer other.wipe()
+    let marked = issue("CN=Root", key.public(), "CN=Root", key, [authority(.None), Extension.subject_key_id(key.public())])?
+    // The same name and key, but it claims the identifier of another one.
+    let odd = issue("CN=Root", key.public(), "CN=Root", key, [authority(.None), Extension.subject_key_id(other.public())])?
+    let own = issue("CN=Leaf", leaf.public(), "CN=Root", key, [Extension.authority_key_id(key.public())])?
+    let line = check_chain([own.clone()], .Some([odd.clone(), marked.clone()]), TODAY)?
+    assert line.len() == 2 && line[1].equals(marked)
+    assert (try check_chain([own.clone()], .Some([odd]), TODAY)).is_err()
+}
+
+test "certificates that signed each other end the search" {
+    let a = test_key("a")?
+    defer a.wipe()
+    let b = test_key("b")?
+    defer b.wipe()
+    let one = issue("CN=A", a.public(), "CN=B", b, [authority(.None)])?
+    let two = issue("CN=B", b.public(), "CN=A", a, [authority(.None)])?
+    assert (try check_chain([one.clone(), two.clone()], .Some([two.clone()]), TODAY)).is_err()
+    let many: Vec<Certificate> = Vec.filled<Certificate>(17, one)
+    assert (try check_chain(many, .None, TODAY)).is_err()
+}

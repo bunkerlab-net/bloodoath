@@ -130,6 +130,14 @@ fn Thrombin.from_x25519(seed: [u8]) -> Thrombin fails { Error } {
     Thrombin { body: .X25519(std.slice.to_vec(seed)), public: Platelet { body: .X25519(public) } }
 }
 
+/// The X25519 key that belongs to an Ed25519 key (RFC 7748, section 4.1). DIDComm v1 decrypts with it.
+pub fn Thrombin.to_x25519(t: Thrombin) -> Thrombin fails { Error } {
+    let .Ed25519(seed) = t.body else { fail Error.Unsupported { what: "an X25519 key from a key that is not Ed25519" } }
+    let k = ed25519_seed_to_x25519(seed)
+    defer std.mem.volatile_zero(mut k)
+    Thrombin.from_x25519(k)?
+}
+
 /// Whether the parts of the key agree and its primes are prime. Loading a key checks everything
 /// except primality, which takes about 0.1 s for RSA. Call this once when someone uploads a key.
 pub fn Thrombin.is_sound(t: Thrombin) -> bool {
@@ -160,7 +168,7 @@ pub fn Thrombin.sign(t: Thrombin, seal: Seal, message: [u8]) -> Vec<u8> needs { 
             } else { fail Error.Unsupported { what: "this algorithm on this curve" } }
         }
         .Ed25519(seed) => {
-            if !(seal is .EdDSA) { fail Error.Unsupported { what: "this algorithm with an Ed25519 key" } }
+            if !(seal is .EdDSA | .Ed25519) { fail Error.Unsupported { what: "this algorithm with an Ed25519 key" } }
             std.slice.to_vec(std.crypto.ed25519_sign_slice(seed, message))
         }
         .Ed448(seed) => {
@@ -185,7 +193,14 @@ pub fn Thrombin.decrypt(t: Thrombin, oaep: Oaep, ciphertext: [u8]) -> Vec<u8> ne
     key.decrypt_oaep(oaep, ciphertext, seed)?
 }
 
-/// ECDH with a peer's key on the same curve. Hash the result before you use it as a key.
+/// The raw result of ECDH with a peer's key on the same curve, which is `Z` in the specifications. It is
+/// no key yet. `JweHeader.derive_key`, `Factor.for_box` and the functions of [[Hpke]] make one from it.
+pub fn Thrombin.shared_secret(t: Thrombin, peer: Platelet) -> std.crypto.Secret<Vec<u8>> fails { Error } {
+    let z = t.agree(peer)?
+    std.crypto.Secret.from_mut(mut z)
+}
+
+/// [[Thrombin.shared_secret]] for this package. The caller wipes the result.
 fn Thrombin.agree(t: Thrombin, peer: Platelet) -> Vec<u8> fails { Error } {
     match t.body {
         .Ec { curve, d } => {

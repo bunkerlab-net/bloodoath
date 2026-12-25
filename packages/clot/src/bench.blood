@@ -104,6 +104,27 @@ pub fn bench_es512_sign(mut b: std.perf.Bencher) -> u64 {
     acc
 }
 
+pub fn bench_es256k_sign(mut b: std.perf.Bencher) -> u64 {
+    let d = std.crypto.sha256(SEED)
+    let digest = std.crypto.sha256("message")
+    let acc: u64 = 0
+    while b.step() { acc += k256_sign(d, .Sha256, digest).len() }
+    acc
+}
+
+pub fn bench_es256k_verify(mut b: std.perf.Bencher) -> u64 {
+    let d = std.crypto.sha256(SEED)
+    let digest = std.crypto.sha256("message")
+    let public = k256_public(d)
+    let signature = k256_sign(d, .Sha256, digest)
+    let acc: u64 = 0
+    while b.step() {
+        if !k256_verify(public, digest, signature) { return 0 }
+        acc += 1
+    }
+    acc
+}
+
 priv fn seed_448() -> Vec<u8> { std.crypto.shake256(SEED, ED448_LEN) }
 
 pub fn bench_ed448_keygen(mut b: std.perf.Bencher) -> u64 {

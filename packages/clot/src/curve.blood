@@ -1,26 +1,93 @@
-/// The NIST curves behind one interface: `tls` does P-256 and P-384, and `p521.blood` the third.
+/// The curves of ECDSA behind one interface: `tls` does P-256 and P-384, and `p521.blood` and
+/// `k256.blood` the others.
 ///
-/// Scalars are big-endian and as long as the field. Points are `04 || x || y`.
+/// Scalars are big-endian and as long as the field. Points are `04 || x || y`, or compressed
+/// `02 || x` and `03 || x` (SEC 1, section 2.3), whose first byte says whether `y` is odd.
 namespace clot
 
 @derive(Copy, Eq, Show)
-pub enum Curve { P256, P384, P521 }
+pub enum Curve { P256, P384, P521, Secp256k1 }
 
 /// Bytes in a coordinate and in a scalar.
 pub fn Curve.len(c: Curve) -> u64 {
-    match c { .P256 => 32, .P384 => 48, .P521 => P521_LEN }
+    match c { .P256 => 32, .P384 => 48, .P521 => P521_LEN, .Secp256k1 => K256_LEN }
 }
 
 /// The JOSE name.
 pub fn Curve.name(c: Curve) -> str {
-    match c { .P256 => "P-256", .P384 => "P-384", .P521 => "P-521" }
+    match c { .P256 => "P-256", .P384 => "P-384", .P521 => "P-521", .Secp256k1 => "secp256k1" }
 }
 
 pub fn Curve.from_name(name: str) -> Option<Curve> {
-    if name == "P-256" { .Some(.P256) }
-    else if name == "P-384" { .Some(.P384) }
-    else if name == "P-521" { .Some(.P521) }
-    else { .None }
+    for c in [Curve.P256, .P384, .P521, .Secp256k1] { if c.name() == name { return .Some(c) } }
+    .None
+}
+
+/// The prime of the field and the constant `b` of the curve. `fe_hex` always gives 9 limbs, and the upper
+/// ones of a smaller curve are zero.
+priv fn Curve.numbers(c: Curve) -> ([u64; 9], [u64; 9]) {
+    match c {
+        .P256 => (fe_hex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"), fe_hex("5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b"))
+        .P384 => (
+            fe_hex("fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff"),
+            fe_hex("b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef"),
+        )
+        .P521 => {
+            let prime: [u64; 9] = [std.u64.MAX; 9]
+            prime[8] = 0x1ff;
+            (prime, B)
+        }
+        .Secp256k1 => (fe_hex("fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f"), fe_hex("07"))
+    }
+}
+
+/// The compressed form of a valid point.
+fn Curve.compress(c: Curve, point: [u8]) -> Vec<u8> requires point.len == 1 + 2 * c.len() {
+    let out: Vec<u8> = [2 | (point[point.len - 1] & 1)]
+    out.push_bytes(point[1..1 + c.len()])
+    out
+}
+
+/// The long form of a compressed point, or `None` when no point has this `x`. Points are public, so this
+/// does not hide anything through its timing.
+fn Curve.decompress(c: Curve, short: [u8]) -> Option<Vec<u8>> {
+    let len = c.len()
+    if short.len != 1 + len || (short[0] != 2 && short[0] != 3) { return .None }
+    let k = (len + 7) / 8
+    let (prime, b) = c.numbers()
+    let field = Ring.new(prime[0..k])
+    let w = field.scratch()
+    let x: [u64; 9] = [0; 9]
+    limbs_from_be(mut x, short[1..short.len])
+    if limbs_less(x, prime, k) == 0 { return .None }
+    field.enter(mut x, mut w)
+    field.enter(mut b, mut w)
+    // y^2 = x^3 + ax + b, where `a` is -3, and 0 on secp256k1.
+    let want = x
+    field.square(mut want, mut w)
+    field.mul_by(mut want, x, mut w)
+    if c != .Secp256k1 { for _: u64 in 0..3 { field.sub(mut want, x) } }
+    field.add(mut want, b)
+    // Every prime here is 3 modulo 4, so the root of a square is its power `(p + 1) / 4`.
+    let power = prime
+    let one: [u64; 9] = [1, 0, 0, 0, 0, 0, 0, 0, 0]
+    let _ = limbs_add(mut power, one, 9)
+    for i: u64 in 0..9 { power[i] = (power[i] >> 2) | if i < 8 { power[i + 1] << 62 } else { 0 } }
+    let y = field.pow(want, power[0..k])
+    let check = y.clone()
+    field.square(mut check, mut w)
+    if limbs_eq(check, want, k) == 0 { return .None }
+    field.leave(mut y, mut w)
+    if y[0] & 1 != (short[0] & 1).to_u64() {
+        let other = std.slice.to_vec(prime[0..k])
+        let _ = limbs_sub(mut other, y, k)
+        y = move other
+    }
+    let out: Vec<u8> = Vec.zeroed_u8(1 + 2 * len)
+    out[0] = 4
+    for i in 0..len { out[1 + i] = short[1 + i] }
+    limbs_to_be(y, mut out[1 + len..1 + 2 * len])
+    .Some(move out)
 }
 
 priv fn load_32(d: [u8]) -> [u8; 32] requires d.len == 32 {
@@ -51,14 +118,17 @@ fn Curve.scalar_valid(c: Curve, d: [u8]) -> bool {
             valid
         }
         .P521 => p521_scalar_valid(d)
+        .Secp256k1 => k256_scalar_valid(d)
     }
 }
 
+/// Whether these bytes are the long form of a point on the curve.
 fn Curve.point_valid(c: Curve, point: [u8]) -> bool {
     match c {
         .P256 => tls.ec_point_valid(.P256, point)
         .P384 => tls.ec_point_valid(.P384, point)
         .P521 => p521_point_valid(point)
+        .Secp256k1 => k256_point_valid(point)
     }
 }
 
@@ -77,6 +147,7 @@ fn Curve.public(c: Curve, d: [u8]) -> Vec<u8> requires d.len == c.len() {
             std.mem.volatile_zero(mut k)
         }
         .P521 => { out = p521_public(d) }
+        .Secp256k1 => { out = k256_public(d) }
     }
     out
 }
@@ -112,6 +183,7 @@ fn Curve.sign(c: Curve, d: [u8], hash: tls.HashAlg, digest: [u8]) -> Vec<u8> fai
             signature_from_der(der, 48)?
         }
         .P521 => p521_sign(d, hash, digest)
+        .Secp256k1 => k256_sign(d, hash, digest)
     }
 }
 
@@ -122,6 +194,7 @@ fn Curve.verify(c: Curve, point: [u8], digest: [u8], signature: [u8]) -> bool re
         .P256 => .P256
         .P384 => .P384
         .P521 => return p521_verify(point, digest, signature)
+        .Secp256k1 => return k256_verify(point, digest, signature)
     }
     try { tls.ecdsa_verify(curve, point, digest, signature_to_der(signature))?; true } catch { tls.BadSignature { .. } => false }
 }
@@ -152,6 +225,7 @@ fn Curve.shared(c: Curve, d: [u8], peer: [u8]) -> Option<Vec<u8>> requires d.len
             .Some(move out)
         }
         .P521 => p521_shared(d, peer)
+        .Secp256k1 => k256_shared(d, peer)
     }
 }
 

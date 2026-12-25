@@ -1,0 +1,303 @@
+/// Certificate revocation lists (RFC 5280, section 5): the certificates that an authority takes back.
+///
+/// This package fetches nothing. The caller gets the list from one of `Pedigree.crl_points` and keeps it, or
+/// what it needs of it, in a cache.
+namespace clot
+
+/// Credo's limit for a download (`maxCrlSizeBytes`).
+pub const MAX_CRL: u64 = 10_485_760
+
+priv const OID_CRL_NUMBER: [u8; 3] = [0x55, 0x1d, 0x14]
+priv const OID_REASON: [u8; 3] = [0x55, 0x1d, 0x15]
+priv const OID_INVALID_SINCE: [u8; 3] = [0x55, 0x1d, 0x18]
+priv const OID_DELTA_CRL: [u8; 3] = [0x55, 0x1d, 0x1b]
+priv const OID_CRL_SCOPE: [u8; 3] = [0x55, 0x1d, 0x1c]
+
+/// A revoked certificate.
+@derive(Eq, Show)
+pub struct CrlEntry {
+    /// The serial number of the certificate, big-endian.
+    pub serial: Vec<u8>,
+    /// Unix seconds.
+    pub revoked_at: i64,
+    pub reason: Option<RevocationReason> = .None,
+}
+
+/// An entry as it lies in the list, which can have a hundred thousand of them.
+@derive(Copy)
+priv struct CrlRow { serial: std.bytes.Span, revoked_at: i64, reason: Option<RevocationReason> }
+
+/// What a list is about (RFC 5280, section 5.2.5). The default is everything that its issuer has signed.
+@derive(Eq, Show)
+pub struct CrlScope {
+    pub urls: Vec<str> = [],
+    pub only_subjects: bool = false,
+    pub only_authorities: bool = false,
+    pub only_attributes: bool = false,
+    pub reasons: Option<Vec<RevocationReason>> = .None,
+    /// Entries can be about certificates of other issuers.
+    pub is_indirect: bool = false,
+}
+
+pub struct Crl {
+    priv der: Vec<u8>,
+    priv body: std.bytes.Span,
+    priv issuer: std.bytes.Span,
+    priv seal: CertificateSeal,
+    priv signature: std.bytes.Span,
+    priv rows: Vec<CrlRow>,
+    /// An entry has a critical extension that is unknown here.
+    priv has_unknown: bool,
+    /// Unix seconds.
+    pub this_update: i64,
+    pub next_update: Option<i64>,
+    pub extensions: Vec<Extension>,
+}
+
+/// Reads a list of up to [[MAX_CRL]] bytes.
+pub fn Crl.from_der(der: [u8]) -> Crl fails { Error } {
+    if der.len > MAX_CRL { fail Error.Unsupported { what: "a revocation list that long" } }
+    try {
+        let all = tls.DerReader.new(der)
+        let top = der_enter(mut all, der)?
+        all.finish()?
+        let whole = read_notarized(mut top, der)?
+        let r = top.enter(whole.body)?
+        // Version 1 lists have no number.
+        if r.peek(der) is .Some(DER_INTEGER) { if tls.der_u64(der, r.next(der)?)? != 1 { fail Error.BadKey { why: "the revocation list has an unknown version" } } }
+        let signed = r.expect(der, DER_SEQUENCE)?
+        // For the reason in `Certificate.from_der`.
+        if !std.bytes.eq(span_of(der, whole.algorithm), span_of(der, signed.whole)) { fail Error.BadKey { why: "the revocation list names two signature algorithms" } }
+        let issuer = r.expect(der, DER_SEQUENCE)?.whole
+        let this_update = tls.der_time(der, r.next(der)?)?
+        let next_update: Option<i64> = .None
+        if r.peek(der) is .Some(DER_UTC_TIME | DER_GENERALIZED_TIME) { next_update = .Some(tls.der_time(der, r.next(der)?)?) }
+        let rows: Vec<CrlRow> = []
+        let has_unknown = false
+        if r.peek(der) is .Some(DER_SEQUENCE) {
+            let list = der_enter(mut r, der)?
+            while !list.done() { rows.push(read_row(mut list, der, mut has_unknown)?) }
+        }
+        let extensions: Vec<Extension> = []
+        if !r.done() {
+            let wrapped = r.enter(r.expect(der, 0xa0)?)?
+            let list = der_enter(mut wrapped, der)?
+            wrapped.finish()?
+            extensions = read_extensions(mut list, der)?
+        }
+        r.finish()?
+        Crl { der: std.slice.to_vec(der), body: whole.body.whole, issuer, seal: whole.seal, signature: whole.signature, rows, has_unknown, this_update, next_update, extensions }
+    } catch {
+        tls.BadDer { .. } => fail Error.BadKey { why: "the revocation list is malformed" }
+        e => fail e
+    }
+}
+
+priv fn read_row(mut list: tls.DerReader, der: [u8], mut has_unknown: bool) -> CrlRow fails { tls.BadDer } {
+    let r = der_enter(mut list, der)?
+    let serial = tls.der_int(der, r.expect(der, DER_INTEGER)?)?
+    let revoked_at = tls.der_time(der, r.next(der)?)?
+    let reason: Option<RevocationReason> = .None
+    if !r.done() {
+        let extensions = der_enter(mut r, der)?
+        while !extensions.done() {
+            let one = der_enter(mut extensions, der)?
+            let oid = span_of(der, der_body(mut one, der, DER_OID)?)
+            let is_critical = false
+            if one.peek(der) is .Some(DER_BOOLEAN) { is_critical = tls.der_bool(der, one.next(der)?)? }
+            let value = der_body(mut one, der, DER_OCTET_STRING)?
+            one.finish()?
+            if std.bytes.eq(oid, OID_REASON) {
+                let inner = one.over(value) catch { _ => fail tls.BadDer { at: value.off.to_u64() } }
+                let code = span_of(der, der_body(mut inner, der, DER_ENUMERATED)?)
+                inner.finish()?
+                if code.len != 1 || reason.is_some() { fail tls.BadDer { at: value.off.to_u64() } }
+                reason = RevocationReason.from_code(code[0].to_u64())
+                if reason.is_none() { fail tls.BadDer { at: value.off.to_u64() } }
+            } else if is_critical && !std.bytes.eq(oid, OID_INVALID_SINCE) { has_unknown = true }
+        }
+        r.finish()?
+    }
+    CrlRow { serial, revoked_at, reason }
+}
+
+/// Reads a list from PEM or from its base64 alone.
+pub fn Crl.from_pem(text: str) -> Crl fails { Error } { Crl.from_der(pem_block(text, "X509 CRL")?)? }
+
+pub fn Crl.to_der(c: Crl) -> [u8] { c.der }
+
+pub fn Crl.to_pem(c: Crl) -> str { pem_text("X509 CRL", c.der) }
+
+pub fn Crl.issuer_der(c: Crl) -> [u8] { span_of(c.der, c.issuer) }
+
+pub fn Crl.issuer_text(c: Crl) -> str fails { Error } { name_text(c.issuer_der())? }
+
+/// Whether this key signed the list. [[Crl.check]] looks at more.
+pub fn Crl.is_signed_by(c: Crl, issuer: Platelet) -> bool { c.seal.check(issuer, span_of(c.der, c.body), span_of(c.der, c.signature)) }
+
+pub fn Crl.len(c: Crl) -> u64 { c.rows.len() }
+
+priv fn Crl.entry(c: Crl, row: CrlRow) -> CrlEntry { CrlEntry { serial: std.slice.to_vec(span_of(c.der, row.serial)), revoked_at: row.revoked_at, reason: row.reason } }
+
+pub fn Crl.entries(c: Crl) -> Vec<CrlEntry> {
+    let out: Vec<CrlEntry> = Vec.with_capacity<CrlEntry>(c.rows.len())
+    for row in c.rows { out.push(c.entry(row)) }
+    out
+}
+
+/// The first entry with this serial number. Zeros in front do not matter. Finding none means nothing unless
+/// [[Crl.check]] and [[Crl.covers]] accept the list. [[Crl.examine]] does all of it.
+pub fn Crl.find(c: Crl, serial: [u8]) -> Option<CrlEntry> {
+    let wanted = trim_be(serial)
+    for row in c.rows { if std.bytes.eq(trim_be(span_of(c.der, row.serial)), wanted) { return .Some(c.entry(row)) } }
+    .None
+}
+
+priv fn Crl.number_in(c: Crl, oid: [u8]) -> Option<Vec<u8>> fails { Error } {
+    let .Some(own) = find_extension(c.extensions, oid) else { return .None }
+    try {
+        let r = tls.DerReader.new(own.value)
+        let number = der_number(mut r, own.value)?
+        r.finish()?
+        .Some(std.slice.to_vec(span_of(own.value, number)))
+    } catch { tls.BadDer { .. } => fail broken_extension() }
+}
+
+/// The number of this list, big-endian. It grows with every new list.
+pub fn Crl.number(c: Crl) -> Option<Vec<u8>> fails { Error } { c.number_in(OID_CRL_NUMBER)? }
+
+/// The number of the list that this one only adds to. A complete list has none.
+pub fn Crl.delta_base(c: Crl) -> Option<Vec<u8>> fails { Error } { c.number_in(OID_DELTA_CRL)? }
+
+/// The key identifier of the issuer, if the list has one.
+pub fn Crl.authority_key_id(c: Crl) -> Option<Vec<u8>> fails { Error } { authority_key_id_in(c.extensions)? }
+
+/// What the list is about. `.None` means that it does not restrict itself.
+pub fn Crl.scope(c: Crl) -> Option<CrlScope> fails { Error } {
+    let .Some(own) = find_extension(c.extensions, OID_CRL_SCOPE) else { return .None }
+    let src: [u8] = own.value
+    try {
+        let out = CrlScope {}
+        let r = der_open(src)?
+        while !r.done() {
+            let item = r.next(src)?
+            match item.tag {
+                0xa0 => { out.urls = read_point_urls(r, item, src)? }
+                0x81 => { out.only_subjects = tls.der_bool(src, item)? }
+                0x82 => { out.only_authorities = tls.der_bool(src, item)? }
+                0x83 => { out.reasons = .Some(read_reasons(src, item)?) }
+                0x84 => { out.is_indirect = tls.der_bool(src, item)? }
+                0x85 => { out.only_attributes = tls.der_bool(src, item)? }
+                _ => fail broken_extension()
+            }
+        }
+        .Some(out)
+    } catch { tls.BadDer { .. } => fail broken_extension(), e => fail e }
+}
+
+priv fn unusable(why: str) -> Error { Error.BadKey { why: why.clone() } }
+
+/// Fails unless `issuer` signed the list, may do so, and the list is current. These are the checks of
+/// `X509CertificateRevocationList.verify` in Credo. A list without an end never runs out.
+pub fn Crl.check(c: Crl, issuer: Certificate, now_s: i64) fails { Error } {
+    if !c.is_signed_by(issuer.key) { fail Error.BadSignature }
+    if !std.bytes.eq(c.issuer_der(), issuer.subject_der()) { fail unusable("somebody else issued the revocation list") }
+    if issuer.pedigree()?.key_uses()? is .Some(uses) { if !uses.is_empty() && !uses.contains(.CrlSign) { fail unusable("the issuer may not sign revocation lists") } }
+    if now_s < c.this_update { fail unusable("the revocation list is not valid yet") }
+    if c.next_update is .Some(end) && now_s > end { fail unusable("the revocation list has expired") }
+}
+
+/// Fails if the list cannot say whether this certificate is revoked: because it only has changes, is about
+/// other kinds of certificates or other issuers, or has a critical extension that is unknown here.
+///
+/// As in Credo, this does not compare the reasons in [[Crl.scope]] with those of the distribution point.
+pub fn Crl.covers(c: Crl, certificate: Certificate) fails { Error } {
+    for own in c.extensions {
+        if own.is_critical && !std.bytes.eq(own.oid, OID_CRL_SCOPE) && !std.bytes.eq(own.oid, OID_DELTA_CRL) { fail unusable("the revocation list has an unknown critical extension") }
+    }
+    if c.has_unknown { fail unusable("an entry of the revocation list has an unknown critical extension") }
+    if c.delta_base()?.is_some() { fail unusable("the revocation list has only changes to another one") }
+    let .Some(scope) = c.scope()? else { return }
+    if scope.is_indirect { fail unusable("the revocation list is about several issuers") }
+    if scope.only_attributes { fail unusable("the revocation list is about attribute certificates") }
+    let is_authority = certificate.pedigree()?.is_authority
+    if scope.only_subjects && is_authority { fail unusable("the revocation list is not about authorities") }
+    if scope.only_authorities && !is_authority { fail unusable("the revocation list is only about authorities") }
+}
+
+/// Whether the list revokes the certificate, which `issuer` signed. It fails if the list cannot be trusted or
+/// cannot say, and never answers `.None` then.
+pub fn Crl.examine(c: Crl, certificate: Certificate, issuer: Certificate, now_s: i64) -> Option<CrlEntry> fails { Error } {
+    c.check(issuer, now_s)?
+    c.covers(certificate)?
+    c.find(certificate.serial)
+}
+
+/// What a new list says.
+pub struct CrlDraft {
+    /// The subject of the issuer's certificate, in DER.
+    pub issuer: Vec<u8>,
+    /// Unix seconds.
+    pub this_update: i64,
+    pub next_update: Option<i64>,
+    pub entries: Vec<CrlEntry> = [],
+    /// [[Extension.crl_number]] and [[Extension.authority_key_id]] belong in every list.
+    pub extensions: Vec<Extension> = [],
+}
+
+pub fn Extension.crl_number(number: u64) -> Extension {
+    let value: Vec<u8> = []
+    push_number(mut value, number)
+    Extension.new(OID_CRL_NUMBER, false, value)
+}
+
+/// Marks a list that only has the changes since the list with the number `base`.
+pub fn Extension.delta_crl(base: u64) -> Extension {
+    let value: Vec<u8> = []
+    push_number(mut value, base)
+    Extension.new(OID_DELTA_CRL, true, value)
+}
+
+pub fn Extension.crl_scope(scope: CrlScope) -> Extension fails { Error } {
+    let body: Vec<u8> = []
+    if !scope.urls.is_empty() { push_point_name(mut body, scope.urls)? }
+    if scope.only_subjects { body.push_bytes([0x81, 1, 0xff]) }
+    if scope.only_authorities { body.push_bytes([0x82, 1, 0xff]) }
+    if scope.reasons is .Some(own) { push_reasons(mut body, 0x83, own)? }
+    if scope.is_indirect { body.push_bytes([0x84, 1, 0xff]) }
+    if scope.only_attributes { body.push_bytes([0x85, 1, 0xff]) }
+    Extension.new(OID_CRL_SCOPE, true, in_sequence(body))
+}
+
+/// Makes a list. `authority` is the issuer's public key, and `sign` works as in [[Certificate.build]].
+pub fn Crl.build(draft: CrlDraft, authority: Platelet, seal: Seal, sign: |[u8]| -> Vec<u8> fails E) -> Crl fails { Error, E } {
+    let body = crl_body(draft, seal_der(authority, seal)?)?
+    Crl.from_der(notarize(body, authority, seal, sign)?)?
+}
+
+/// `TBSCertList`.
+priv fn crl_body(draft: CrlDraft, algorithm: [u8]) -> Vec<u8> fails { Error } {
+    let _ = name_text(draft.issuer)?
+    let body: Vec<u8> = []
+    push_number(mut body, 1)
+    body.push_bytes(algorithm)
+    body.push_bytes(draft.issuer)
+    push_time(mut body, draft.this_update)?
+    if draft.next_update is .Some(end) { push_time(mut body, end)? }
+    let list: Vec<u8> = []
+    for entry in draft.entries {
+        let row: Vec<u8> = []
+        der_push_uint(mut row, entry.serial)
+        push_time(mut row, entry.revoked_at)?
+        if entry.reason is .Some(reason) {
+            let value: Vec<u8> = []
+            der_push(mut value, DER_ENUMERATED, [reason.code()])
+            row.push_bytes(extensions_der([Extension.new(OID_REASON, false, value)])?)
+        }
+        der_push(mut list, DER_SEQUENCE, row)
+    }
+    // RFC 5280, section 5.1.2.6: no list at all is how to say that nothing is revoked.
+    if !list.is_empty() { der_push(mut body, DER_SEQUENCE, list) }
+    if !draft.extensions.is_empty() { der_push(mut body, 0xa0, extensions_der(draft.extensions)?) }
+    in_sequence(body)
+}

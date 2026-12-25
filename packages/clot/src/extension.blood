@@ -1,0 +1,502 @@
+/// The extensions of certificates and certificate requests (RFC 5280, section 4.2), reading and writing.
+/// Those of revocation lists are in `crl.blood`.
+namespace clot
+
+const OID_SUBJECT_KEY_ID: [u8; 3] = [0x55, 0x1d, 0x0e]
+const OID_KEY_USAGE: [u8; 3] = [0x55, 0x1d, 0x0f]
+pub const OID_SUBJECT_ALT_NAME: [u8; 3] = [0x55, 0x1d, 0x11]
+const OID_ISSUER_ALT_NAME: [u8; 3] = [0x55, 0x1d, 0x12]
+const OID_BASIC_CONSTRAINTS: [u8; 3] = [0x55, 0x1d, 0x13]
+const OID_NAME_CONSTRAINTS: [u8; 3] = [0x55, 0x1d, 0x1e]
+const OID_CRL_POINTS: [u8; 3] = [0x55, 0x1d, 0x1f]
+const OID_POLICIES: [u8; 3] = [0x55, 0x1d, 0x20]
+const OID_AUTHORITY_KEY_ID: [u8; 3] = [0x55, 0x1d, 0x23]
+const OID_EXTENDED_KEY_USAGE: [u8; 3] = [0x55, 0x1d, 0x25]
+
+// What a key may be for, as the extended key usage says it.
+pub const PURPOSE_SERVER: str = "1.3.6.1.5.5.7.3.1"
+pub const PURPOSE_CLIENT: str = "1.3.6.1.5.5.7.3.2"
+pub const PURPOSE_CODE: str = "1.3.6.1.5.5.7.3.3"
+pub const PURPOSE_EMAIL: str = "1.3.6.1.5.5.7.3.4"
+pub const PURPOSE_TIME: str = "1.3.6.1.5.5.7.3.8"
+pub const PURPOSE_OCSP: str = "1.3.6.1.5.5.7.3.9"
+/// The signer of mobile documents (ISO 18013-5, annex B).
+pub const PURPOSE_MDL: str = "1.0.18013.5.1.2"
+
+/// One extension. `value` is the DER inside its OCTET STRING.
+pub struct Extension { pub oid: Vec<u8>, pub is_critical: bool, pub value: Vec<u8> }
+
+/// One bit of the key usage.
+@derive(Copy, Eq, Show)
+pub enum KeyUse { DigitalSignature, NonRepudiation, KeyEncipherment, DataEncipherment, KeyAgreement, KeyCertSign, CrlSign, EncipherOnly, DecipherOnly }
+
+/// In the order of their bits.
+priv const KEY_USES: [KeyUse; 9] = [
+    .DigitalSignature, .NonRepudiation, .KeyEncipherment, .DataEncipherment, .KeyAgreement, .KeyCertSign, .CrlSign, .EncipherOnly, .DecipherOnly,
+]
+
+/// A name of a subject or an issuer that is not its distinguished name.
+@derive(Eq, Show)
+pub enum GeneralName {
+    Dns(str),
+    Url(str),
+    Email(str),
+    /// 4 or 16 bytes.
+    Ip(Vec<u8>),
+    /// A distinguished name in DER.
+    Directory(Vec<u8>),
+    /// An object identifier with dots.
+    Id(str),
+}
+
+/// Why a certificate was revoked (RFC 5280, section 5.3.1).
+@derive(Copy, Eq, Show)
+pub enum RevocationReason {
+    Unspecified, KeyCompromise, CaCompromise, AffiliationChanged, Superseded, CessationOfOperation, CertificateHold,
+    /// Only a list of changes has this one.
+    RemoveFromCrl,
+    PrivilegeWithdrawn, AaCompromise,
+}
+
+priv const REASONS: [RevocationReason; 10] = [
+    .Unspecified, .KeyCompromise, .CaCompromise, .AffiliationChanged, .Superseded, .CessationOfOperation, .CertificateHold, .RemoveFromCrl, .PrivilegeWithdrawn, .AaCompromise,
+]
+
+/// The number in the entry of a revocation list. There is no 7.
+pub fn RevocationReason.code(r: RevocationReason) -> u8 {
+    match r {
+        .Unspecified => 0, .KeyCompromise => 1, .CaCompromise => 2, .AffiliationChanged => 3, .Superseded => 4,
+        .CessationOfOperation => 5, .CertificateHold => 6, .RemoveFromCrl => 8, .PrivilegeWithdrawn => 9, .AaCompromise => 10,
+    }
+}
+
+pub fn RevocationReason.from_code(code: u64) -> Option<RevocationReason> {
+    for r in REASONS { if r.code().to_u64() == code { return .Some(r) } }
+    .None
+}
+
+/// The bit in a distribution point, where two reasons have other numbers.
+priv fn RevocationReason.bit(r: RevocationReason) -> Option<u64> {
+    match r { .RemoveFromCrl => .None, .PrivilegeWithdrawn => .Some(7), .AaCompromise => .Some(8), _ => .Some(r.code().to_u64()) }
+}
+
+/// Where to get a revocation list. Only names that are URLs are here.
+@derive(Eq, Show)
+pub struct CrlPoint {
+    /// The same list at several addresses.
+    pub urls: Vec<str>,
+    /// The reasons that the list covers. `.None` means all of them.
+    pub reasons: Option<Vec<RevocationReason>> = .None,
+    /// The URL of another authority that signs the list. A name in any other form is left out, as in Credo, and
+    /// then [[Crl.check]] refuses the list.
+    pub crl_issuer: Option<str> = .None,
+}
+
+// Writing.
+
+fn Extension.new(oid: [u8], is_critical: bool, move value: Vec<u8>) -> Extension { Extension { oid: std.slice.to_vec(oid), is_critical, value } }
+
+fn in_sequence(body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    der_push(mut out, DER_SEQUENCE, body)
+    out
+}
+
+/// The contents of a BIT STRING whose bits have names, for bits below 16. DER leaves out the zeros at the end.
+priv fn flags_der(bits: [u64]) -> Vec<u8> {
+    let bytes: [u8; 2] = [0; 2]
+    let last: Option<u64> = .None
+    for bit in bits {
+        bytes[bit / 8] = bytes[bit / 8] | (0x80u8 >> (bit % 8).to_u8())
+        if bit >= (last ?? 0) { last = .Some(bit) }
+    }
+    let .Some(top) = last else { return [0] }
+    let out: Vec<u8> = [(7 - top % 8).to_u8()]
+    out.push_bytes(bytes[0..top / 8 + 1])
+    out
+}
+
+/// Which of the first 16 bits are set.
+fn read_flags(src: [u8], item: tls.DerItem) -> Vec<u64> fails { tls.BadDer } {
+    let bytes = span_of(src, tls.der_bits(src, item)?.bytes)
+    let out: Vec<u64> = []
+    for bit in 0..std.num.min(16, 8 * bytes.len) { if bytes[bit / 8] & (0x80u8 >> (bit % 8).to_u8()) != 0 { out.push(bit) } }
+    out
+}
+
+pub fn Extension.key_usage(uses: [KeyUse], is_critical: bool) -> Extension {
+    let bits: Vec<u64> = []
+    for i in 0..KEY_USES.len { for own in uses { if own == KEY_USES[i] { bits.push(i); break } } }
+    let value: Vec<u8> = []
+    der_push(mut value, DER_BIT_STRING, flags_der(bits))
+    Extension.new(OID_KEY_USAGE, is_critical, value)
+}
+
+/// The extended key usage. A purpose is an object identifier with dots, such as [[PURPOSE_MDL]].
+pub fn Extension.purposes(oids: [str], is_critical: bool) -> Extension fails { Error } {
+    if oids.len == 0 { fail Error.BadKey { why: "the extended key usage needs a purpose" } }
+    let body: Vec<u8> = []
+    for oid in oids { der_push(mut body, DER_OID, oid_from_text(oid)?) }
+    Extension.new(OID_EXTENDED_KEY_USAGE, is_critical, in_sequence(body))
+}
+
+/// Basic constraints that let the key sign certificates, with at most so many more authorities below it.
+pub fn Extension.authority(path_length: Option<u64>, is_critical: bool) -> Extension {
+    let body: Vec<u8> = [DER_BOOLEAN, 1, 0xff]
+    if path_length is .Some(most) { push_number(mut body, most) }
+    Extension.new(OID_BASIC_CONSTRAINTS, is_critical, in_sequence(body))
+}
+
+/// Basic constraints that say that the key may sign no certificates. Leaving them out means the same.
+pub fn Extension.no_authority(is_critical: bool) -> Extension { Extension.new(OID_BASIC_CONSTRAINTS, is_critical, in_sequence("")) }
+
+fn push_number(mut out: Vec<u8>, value: u64) {
+    let bytes: [u8; 8] = [0; 8]
+    std.bytes.store_u64_be_slice(mut bytes, 0, value)
+    der_push_uint(mut out, bytes)
+}
+
+/// The name that RFC 5280 gives a key: the SHA-1 of its bits.
+pub fn Platelet.key_identifier(p: Platelet) -> Vec<u8> { std.slice.to_vec(std.crypto.sha1(public_bits(p))) }
+
+pub fn Extension.subject_key_id(key: Platelet) -> Extension {
+    let value: Vec<u8> = []
+    der_push(mut value, DER_OCTET_STRING, key.key_identifier())
+    Extension.new(OID_SUBJECT_KEY_ID, false, value)
+}
+
+/// `key` is the key of the issuer.
+pub fn Extension.authority_key_id(key: Platelet) -> Extension {
+    let body: Vec<u8> = []
+    der_push(mut body, 0x80, key.key_identifier())
+    Extension.new(OID_AUTHORITY_KEY_ID, false, in_sequence(body))
+}
+
+priv fn push_ascii(mut out: Vec<u8>, tag: u8, text: str) fails { Error } {
+    if text.is_empty() || !std.bytes.is_ascii(text) { fail Error.BadKey { why: "a DNS name, a URL or an email address must be ASCII" } }
+    der_push(mut out, tag, text)
+}
+
+fn push_general_name(mut out: Vec<u8>, name: GeneralName) fails { Error } {
+    match name {
+        .Dns(text) => push_ascii(mut out, 0x82, text)?
+        .Url(text) => push_ascii(mut out, 0x86, text)?
+        .Email(text) => push_ascii(mut out, 0x81, text)?
+        .Ip(bytes) => {
+            if bytes.len() != 4 && bytes.len() != 16 { fail Error.BadKey { why: "an IP address has 4 or 16 bytes" } }
+            der_push(mut out, 0x87, bytes)
+        }
+        // A name is a choice, so its tag comes around it.
+        .Directory(der) => der_push(mut out, 0xa4, der)
+        .Id(oid) => der_push(mut out, 0x88, oid_from_text(oid)?)
+    }
+}
+
+priv fn names_der(names: [GeneralName]) -> Vec<u8> fails { Error } {
+    if names.len == 0 { fail Error.BadKey { why: "an alternative name must not be empty" } }
+    let body: Vec<u8> = []
+    for name in names { push_general_name(mut body, name)? }
+    in_sequence(body)
+}
+
+pub fn Extension.subject_alt_names(names: [GeneralName], is_critical: bool) -> Extension fails { Error } {
+    Extension.new(OID_SUBJECT_ALT_NAME, is_critical, names_der(names)?)
+}
+
+pub fn Extension.issuer_alt_names(names: [GeneralName], is_critical: bool) -> Extension fails { Error } {
+    Extension.new(OID_ISSUER_ALT_NAME, is_critical, names_der(names)?)
+}
+
+/// `DistributionPointName` with URLs, inside of the tag that both extensions put around it.
+fn push_point_name(mut out: Vec<u8>, urls: [str]) fails { Error } {
+    let names: Vec<u8> = []
+    for url in urls { push_ascii(mut names, 0x86, url)? }
+    let full: Vec<u8> = []
+    der_push(mut full, 0xa0, names)
+    der_push(mut out, 0xa0, full)
+}
+
+fn push_reasons(mut out: Vec<u8>, tag: u8, reasons: [RevocationReason]) fails { Error } {
+    let bits: Vec<u64> = []
+    for r in reasons {
+        let .Some(bit) = r.bit() else { fail Error.BadKey { why: "a distribution point cannot have this reason" } }
+        bits.push(bit)
+    }
+    der_push(mut out, tag, flags_der(bits))
+}
+
+pub fn Extension.crl_points(points: [CrlPoint], is_critical: bool) -> Extension fails { Error } {
+    let all: Vec<u8> = []
+    for point in points {
+        if point.urls.is_empty() { fail Error.BadKey { why: "a distribution point needs a URL" } }
+        let body: Vec<u8> = []
+        push_point_name(mut body, point.urls)?
+        if point.reasons is .Some(own) { push_reasons(mut body, 0x81, own)? }
+        if point.crl_issuer is .Some(url) {
+            let names: Vec<u8> = []
+            push_ascii(mut names, 0x86, url)?
+            der_push(mut body, 0xa2, names)
+        }
+        all.push_bytes(in_sequence(body))
+    }
+    Extension.new(OID_CRL_POINTS, is_critical, in_sequence(all))
+}
+
+/// `Extensions`: the list. An extension may occur only once.
+fn extensions_der(all: [Extension]) -> Vec<u8> fails { Error } {
+    let list: Vec<u8> = []
+    for i in 0..all.len {
+        for j in 0..i { if all[i].oid == all[j].oid { fail Error.BadKey { why: "an extension occurs twice" } } }
+        let body: Vec<u8> = []
+        der_push(mut body, DER_OID, all[i].oid)
+        if all[i].is_critical { body.push_bytes([DER_BOOLEAN, 1, 0xff]) }
+        der_push(mut body, DER_OCTET_STRING, all[i].value)
+        der_push(mut list, DER_SEQUENCE, body)
+    }
+    in_sequence(list)
+}
+
+// Reading.
+
+fn broken_extension() -> Error { Error.BadKey { why: "an extension of the certificate is malformed" } }
+
+/// Reads `Extensions`. `list` is inside of the SEQUENCE.
+fn read_extensions(mut list: tls.DerReader, der: [u8]) -> Vec<Extension> fails { tls.BadDer, Error } {
+    let out: Vec<Extension> = []
+    while !list.done() {
+        let one = der_enter(mut list, der)?
+        let oid = der_body(mut one, der, DER_OID)?
+        let is_critical = false
+        if one.peek(der) is .Some(DER_BOOLEAN) { is_critical = tls.der_bool(der, one.next(der)?)? }
+        let value = der_body(mut one, der, DER_OCTET_STRING)?
+        one.finish()?
+        if find_extension(out, span_of(der, oid)).is_some() { fail broken_extension() }
+        out.push(Extension { oid: std.slice.to_vec(span_of(der, oid)), is_critical, value: std.slice.to_vec(span_of(der, value)) })
+    }
+    out
+}
+
+fn find_extension(all: [Extension], oid: [u8]) -> Option<view Extension> {
+    for own in all { if std.bytes.eq(own.oid, oid) { return .Some(own) } }
+    .None
+}
+
+/// What a certificate says besides its names, dates and key, or what a certificate request asks for.
+pub struct Pedigree {
+    /// 1 to 3.
+    pub version: u64,
+    pub extensions: Vec<Extension>,
+    /// Whether it may sign other certificates.
+    pub is_authority: bool,
+    /// How many more authorities may follow below this one.
+    pub path_length: Option<u64>,
+    /// The key usage bits allow signing certificates, or there are none.
+    pub signs_certificates: bool,
+    /// The object identifiers of the extended key usage.
+    pub purposes: Vec<Vec<u8>>,
+}
+
+pub fn Pedigree.extension(p: Pedigree, oid: [u8]) -> Option<view Extension> { find_extension(p.extensions, oid) }
+
+/// Reads what [[Certificate.from_der]] steps over.
+pub fn Certificate.pedigree(c: Certificate) -> Pedigree fails { Error } {
+    try {
+        let der: [u8] = c.to_der()
+        let version: u64 = 1
+        let extensions: Vec<Extension> = []
+        let top = der_open(der)?
+        let r = der_enter(mut top, der)?
+        while !r.done() {
+            let item = r.next(der)?
+            if item.tag == 0xa0 {
+                let inner = r.enter(item)?
+                let own = tls.der_u64(der, inner.expect(der, DER_INTEGER)?)?
+                inner.finish()?
+                if own > 2 { fail broken_extension() }
+                version = own + 1
+            }
+            if item.tag != 0xa3 { continue }
+            let wrapped = r.enter(item)?
+            let list = der_enter(mut wrapped, der)?
+            wrapped.finish()?
+            extensions = read_extensions(mut list, der)?
+        }
+        Pedigree.of(version, extensions)?
+    } catch { tls.BadDer { .. } => fail broken_extension(), e => fail e }
+}
+
+fn Pedigree.of(version: u64, move extensions: Vec<Extension>) -> Pedigree fails { Error } {
+    let out = Pedigree { version, extensions, is_authority: false, path_length: .None, signs_certificates: true, purposes: [] }
+    try { out.read_known()? } catch { tls.BadDer { .. } => fail broken_extension() }
+    out
+}
+
+priv fn Pedigree.read_known(mut p: Pedigree) fails { tls.BadDer } {
+    let is_authority = false
+    let path_length: Option<u64> = .None
+    let signs_certificates = true
+    let purposes: Vec<Vec<u8>> = []
+    if p.extension(OID_BASIC_CONSTRAINTS) is .Some(own) {
+        let r = der_open(own.value)?
+        if r.peek(own.value) is .Some(DER_BOOLEAN) { is_authority = tls.der_bool(own.value, r.next(own.value)?)? }
+        if !r.done() { path_length = .Some(tls.der_u64(own.value, r.expect(own.value, DER_INTEGER)?)?) }
+        r.finish()?
+    }
+    if p.extension(OID_KEY_USAGE) is .Some(own) { signs_certificates = read_uses(own.value)?.contains(.KeyCertSign) }
+    if p.extension(OID_EXTENDED_KEY_USAGE) is .Some(own) {
+        let r = der_open(own.value)?
+        while !r.done() {
+            let oid = der_body(mut r, own.value, DER_OID)?
+            purposes.push(std.slice.to_vec(span_of(own.value, oid)))
+        }
+    }
+    p.is_authority = is_authority
+    p.path_length = path_length
+    p.signs_certificates = signs_certificates
+    p.purposes = move purposes
+}
+
+priv fn read_uses(value: [u8]) -> Vec<KeyUse> fails { tls.BadDer } {
+    let r = tls.DerReader.new(value)
+    let bits = read_flags(value, r.expect(value, DER_BIT_STRING)?)?
+    r.finish()?
+    [KEY_USES[bit] for bit in bits if bit < KEY_USES.len]
+}
+
+/// What the key may do. `.None` means that the certificate does not restrict it.
+pub fn Pedigree.key_uses(p: Pedigree) -> Option<Vec<KeyUse>> fails { Error } {
+    let .Some(own) = p.extension(OID_KEY_USAGE) else { return .None }
+    let read = try read_uses(own.value)
+    let .Ok(uses) = read else { fail broken_extension() }
+    .Some(uses)
+}
+
+/// The extended key usage as object identifiers with dots, such as [[PURPOSE_SERVER]].
+pub fn Pedigree.purpose_ids(p: Pedigree) -> Vec<str> { [oid_text(oid) for oid in p.purposes] }
+
+/// The key identifier of the subject.
+pub fn Pedigree.subject_key_id(p: Pedigree) -> Option<Vec<u8>> fails { Error } {
+    let .Some(own) = p.extension(OID_SUBJECT_KEY_ID) else { return .None }
+    try {
+        let r = tls.DerReader.new(own.value)
+        let id = der_body(mut r, own.value, DER_OCTET_STRING)?
+        r.finish()?
+        .Some(std.slice.to_vec(span_of(own.value, id)))
+    } catch { tls.BadDer { .. } => fail broken_extension() }
+}
+
+/// The key identifier of the issuer. The certificate can name its issuer in other ways too, and then this is
+/// `.None`.
+pub fn Pedigree.authority_key_id(p: Pedigree) -> Option<Vec<u8>> fails { Error } { authority_key_id_in(p.extensions)? }
+
+fn authority_key_id_in(all: [Extension]) -> Option<Vec<u8>> fails { Error } {
+    let .Some(own) = find_extension(all, OID_AUTHORITY_KEY_ID) else { return .None }
+    try {
+        let r = der_open(own.value)?
+        if r.peek(own.value) is .Some(0x80) { .Some(std.slice.to_vec(span_of(own.value, r.next(own.value)?.body))) } else { .None }
+    } catch { tls.BadDer { .. } => fail broken_extension() }
+}
+
+/// The names in a list. Kinds that [[GeneralName]] does not have are left out, as in Credo.
+fn read_general_names(mut r: tls.DerReader, src: [u8]) -> Vec<GeneralName> fails { tls.BadDer } {
+    let out: Vec<GeneralName> = []
+    while !r.done() {
+        let item = r.next(src)?
+        let body = span_of(src, item.body)
+        match item.tag {
+            0x81 => out.push(.Email(read_ascii(src, item)?))
+            0x82 => out.push(.Dns(read_ascii(src, item)?))
+            0x86 => out.push(.Url(read_ascii(src, item)?))
+            0x87 => out.push(.Ip(std.slice.to_vec(body)))
+            0x88 => out.push(.Id(oid_text(body)))
+            0xa4 => {
+                let inner = r.enter(item)?
+                let name = inner.expect(src, DER_SEQUENCE)?.whole
+                inner.finish()?
+                out.push(.Directory(std.slice.to_vec(span_of(src, name))))
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn read_ascii(src: [u8], item: tls.DerItem) -> str fails { tls.BadDer } {
+    let body = span_of(src, item.body)
+    if !std.bytes.is_ascii(body) { fail tls.BadDer { at: item.body.off.to_u64() } }
+    std.text.from_utf8_lossy(body)
+}
+
+/// The URLs in `DistributionPointName`, whose outer tag `item` has.
+fn read_point_urls(r: tls.DerReader, item: tls.DerItem, src: [u8]) -> Vec<str> fails { tls.BadDer } {
+    let inner = r.enter(item)?
+    let choice = inner.next(src)?
+    inner.finish()?
+    // The other choice is a name relative to the issuer, which is no URL.
+    if choice.tag != 0xa0 { return [] }
+    let names = inner.enter(choice)?
+    urls_of(read_general_names(mut names, src)?)
+}
+
+fn urls_of(names: Vec<GeneralName>) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in names { if name is .Url(text) { out.push(text.clone()) } }
+    out
+}
+
+fn read_reasons(src: [u8], item: tls.DerItem) -> Vec<RevocationReason> fails { tls.BadDer } {
+    let out: Vec<RevocationReason> = []
+    for bit in read_flags(src, item)? { for r in REASONS { if r.bit() == .Some(bit) { out.push(r) } } }
+    out
+}
+
+priv fn Pedigree.names(p: Pedigree, oid: [u8]) -> Vec<GeneralName> fails { Error } {
+    let .Some(own) = p.extension(oid) else { return [] }
+    try {
+        let r = der_open(own.value)?
+        read_general_names(mut r, own.value)?
+    } catch { tls.BadDer { .. } => fail broken_extension() }
+}
+
+pub fn Pedigree.subject_alt_names(p: Pedigree) -> Vec<GeneralName> fails { Error } { p.names(OID_SUBJECT_ALT_NAME)? }
+
+pub fn Pedigree.issuer_alt_names(p: Pedigree) -> Vec<GeneralName> fails { Error } { p.names(OID_ISSUER_ALT_NAME)? }
+
+/// The DNS names of the subject, which OpenID4VP compares with a client identifier.
+pub fn Pedigree.dns_names(p: Pedigree) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    for name in p.subject_alt_names()? { if name is .Dns(text) { out.push(text.clone()) } }
+    out
+}
+
+/// The URLs of the subject.
+pub fn Pedigree.urls(p: Pedigree) -> Vec<str> fails { Error } { urls_of(p.subject_alt_names()?) }
+
+/// Where the revocation lists for this certificate are. A place without a URL is left out.
+pub fn Pedigree.crl_points(p: Pedigree) -> Vec<CrlPoint> fails { Error } {
+    let .Some(own) = p.extension(OID_CRL_POINTS) else { return [] }
+    let src: [u8] = own.value
+    try {
+        let out: Vec<CrlPoint> = []
+        let list = der_open(src)?
+        while !list.done() {
+            let r = der_enter(mut list, src)?
+            let point = CrlPoint { urls: [] }
+            while !r.done() {
+                let item = r.next(src)?
+                match item.tag {
+                    0xa0 => { point.urls = read_point_urls(r, item, src)? }
+                    0x81 => { point.reasons = .Some(read_reasons(src, item)?) }
+                    0xa2 => {
+                        let names = r.enter(item)?
+                        let urls = urls_of(read_general_names(mut names, src)?)
+                        if !urls.is_empty() { point.crl_issuer = .Some(urls[0].clone()) }
+                    }
+                    _ => fail broken_extension()
+                }
+            }
+            if !point.urls.is_empty() { out.push(point) }
+        }
+        out
+    } catch { tls.BadDer { .. } => fail broken_extension(), e => fail e }
+}

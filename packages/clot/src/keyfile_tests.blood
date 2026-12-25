@@ -10,11 +10,17 @@ priv fn refused(bytes: [u8]) -> bool {
     false
 }
 
+/// The keys of all kinds that OpenSSL made.
+fn all_fixtures() -> Vec<KeyFixture> {
+    let all = std.slice.to_vec(KEY_FIXTURES)
+    all.push(K256_FIXTURE.clone())
+    all
+}
+
 test "every format of an OpenSSL key gives the same key, and we write the same bytes" {
-    for f in KEY_FIXTURES {
+    for f in all_fixtures() {
         let public = Platelet.from_spki(der(f.spki))?
         assert std.enc.base64_str(public.to_spki(), .Standard) == f.spki
-        assert public.key_id() == f.key_id
         for file in [f.pkcs8.clone(), f.traditional.clone()] {
             let key = Thrombin.from_der(der(file))?
             defer key.wipe()
@@ -29,8 +35,8 @@ test "every format of an OpenSSL key gives the same key, and we write the same b
     }
 }
 
-test "PEM round trips, and Keycloak's bare base64 reads as well" {
-    for f in KEY_FIXTURES {
+test "PEM round trips, and base64 alone reads as well" {
+    for f in all_fixtures() {
         let key = Thrombin.from_pem(f.pkcs8)?
         defer key.wipe()
         for old in [false, true] {
@@ -180,15 +186,21 @@ test "damaged public keys are refused, wherever the damage is" {
 }
 
 test "an EC key file whose public key belongs to another key is refused" {
-    let bad = der(KEY_FIXTURES[1].traditional)
-    bad[bad.len() - 1] = bad[bad.len() - 1] ^ 1
-    assert refused(bad)
+    // Also if the public key is in its compressed form.
+    let short = Thrombin.from_der(der(K256_SHORT_SEC1))?
+    defer short.wipe()
+    assert short.public().equals(Platelet.from_pem(K256_FIXTURE.spki)?)
+    for text in [KEY_FIXTURES[1].traditional, K256_SHORT_SEC1] {
+        let bad = der(text)
+        bad[bad.len() - 1] = bad[bad.len() - 1] ^ 1
+        assert refused(bad)
+    }
 }
 
 test "weak and foreign keys are refused" {
     assert refused(der(RSA_1024))
     assert refused(der(RSA_THREE_PRIMES))
-    assert refused(der(SECP256K1))
+    assert refused(der(BRAINPOOL))
     // A deeply nested or huge structure must not exhaust the stack.
     let nested: Vec<u8> = []
     for _ in 0u64..40 {

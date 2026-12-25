@@ -1,0 +1,153 @@
+namespace clot
+
+test "the extensions of OpenSSL's certificates read as `openssl x509 -text` prints them" {
+    let root = Certificate.from_pem(ROOT_CERTIFICATE)?.pedigree()?
+    assert root.is_authority && root.path_length == .Some(1) && root.signs_certificates
+    assert root.key_uses()? == .Some([KeyUse.KeyCertSign, .CrlSign])
+    assert root.issuer_alt_names()? == [GeneralName.Url("https://root.example/"), .Dns("root.example")]
+    assert root.extension(OID_KEY_USAGE) is .Some(own) && own.is_critical
+    assert root.crl_points()?.is_empty() && root.subject_alt_names()?.is_empty() && root.authority_key_id()?.is_none()
+
+    let middle = Certificate.from_pem(MIDDLE_CERTIFICATE)?.pedigree()?
+    assert middle.path_length == .Some(0) && middle.authority_key_id()? == root.subject_key_id()? && root.subject_key_id()?.is_some()
+    // The issuer of the list is a name and no URL, so it is left out.
+    assert middle.crl_points()? == [CrlPoint {
+        urls: ["http://crl.example/a.crl", "http://mirror.example/a.crl"], reasons: .Some([RevocationReason.KeyCompromise, .PrivilegeWithdrawn, .AaCompromise]),
+    }]
+
+    let leaf = Certificate.from_pem(LEAF_CERTIFICATE)?.pedigree()?
+    assert !leaf.is_authority && !leaf.signs_certificates && leaf.key_uses()? == .Some([KeyUse.DigitalSignature, .DecipherOnly])
+    assert leaf.purpose_ids() == [PURPOSE_SERVER, PURPOSE_MDL]
+    assert leaf.subject_key_id()? == .Some(hex("8f198c932a4169b890c137871e16d59d43818f77"))
+    assert leaf.authority_key_id()? == .Some(hex("897a0008aa4936ddc353098e088f2c951df909ab"))
+    // The last one is an `otherName`, which is left out.
+    assert leaf.subject_alt_names()? == [
+        GeneralName.Dns("leaf.example"), .Url("https://leaf.example/x"), .Email("leaf@example.org"), .Ip([192, 0, 2, 7]), .Ip(hex("20010db8000000000000000000000001")),
+        .Directory(name_from_text("CN=#0c0d536f6d65626f647920656c7365")?), .Id("1.2.3.4"),
+    ]
+    assert leaf.dns_names()? == ["leaf.example"] && leaf.urls()? == ["https://leaf.example/x"]
+    assert leaf.crl_points()? == [CrlPoint { urls: ["http://crl.example/b.crl"] }]
+}
+
+test "the key identifiers are those that OpenSSL calculated" {
+    for text in [ROOT_CERTIFICATE, MIDDLE_CERTIFICATE, LEAF_CERTIFICATE] {
+        let c = Certificate.from_pem(text)?
+        assert c.pedigree()?.subject_key_id()? == .Some(c.key.key_identifier())
+    }
+}
+
+test "we write the same bytes as OpenSSL" {
+    let root = Certificate.from_pem(ROOT_CERTIFICATE)?
+    let middle = Certificate.from_pem(MIDDLE_CERTIFICATE)?
+    let leaf = Certificate.from_pem(LEAF_CERTIFICATE)?
+    let cases: Vec<(Pedigree, Extension)> = [
+        (root.pedigree()?, Extension.authority(.Some(1), true)),
+        (root.pedigree()?, Extension.key_usage([.CrlSign, .KeyCertSign, .CrlSign], true)),
+        (root.pedigree()?, Extension.subject_key_id(root.key)),
+        (root.pedigree()?, Extension.issuer_alt_names([.Url("https://root.example/"), .Dns("root.example")], false)?),
+        (middle.pedigree()?, Extension.authority_key_id(root.key)),
+        (leaf.pedigree()?, Extension.no_authority(false)),
+        (leaf.pedigree()?, Extension.key_usage([.DigitalSignature, .DecipherOnly], true)),
+        (leaf.pedigree()?, Extension.purposes([PURPOSE_SERVER, PURPOSE_MDL], false)?),
+        (leaf.pedigree()?, Extension.crl_points([CrlPoint { urls: ["http://crl.example/b.crl"] }], false)?),
+    ]
+    for (theirs, ours) in cases {
+        let .Some(own) = theirs.extension(ours.oid) else { fail Error.Fault }
+        assert own.is_critical == ours.is_critical && own.value == ours.value
+    }
+}
+
+test "every extension reads back as it was written" {
+    let point = CrlPoint {
+        urls: ["https://a.example/1", "https://b.example/1"], crl_issuer: .Some("https://c.example/"),
+        reasons: .Some([RevocationReason.KeyCompromise, .CaCompromise, .AffiliationChanged, .Superseded, .CessationOfOperation, .CertificateHold, .PrivilegeWithdrawn, .AaCompromise]),
+    }
+    let names: Vec<GeneralName> = [
+        GeneralName.Dns("paradym.id"), .Url("animo.id"), .Email("a@b"), .Ip([1, 2, 3, 4]), .Directory(name_from_text("CN=x, C=NL")?), .Id("2.999.1"),
+    ]
+    let all = extensions_der([
+        Extension.subject_alt_names(names, true)?, Extension.issuer_alt_names(names, false)?,
+        Extension.crl_points([point.clone(), CrlPoint { urls: ["https://d.example/"] }], false)?,
+        Extension.key_usage(KEY_USES, false), Extension.authority(.Some(300), false),
+    ])?
+    let list = der_open(all)?
+    let read = Pedigree.of(3, read_extensions(mut list, all)?)?
+    assert read.subject_alt_names()? == names && read.issuer_alt_names()? == names
+    assert read.crl_points()? == [point, CrlPoint { urls: ["https://d.example/"] }]
+    assert read.key_uses()? == .Some(std.slice.to_vec(KEY_USES)) && read.path_length == .Some(300)
+    assert read.extension(OID_SUBJECT_ALT_NAME) is .Some(own) && own.is_critical
+}
+
+test "extensions that cannot be are refused" {
+    for name in [GeneralName.Dns("zürich.example"), .Url(""), .Email("ü@b"), .Ip([1, 2, 3]), .Id("nothing")] {
+        assert (try Extension.subject_alt_names([name.clone()], false)).is_err()
+    }
+    assert (try Extension.subject_alt_names([], false)).is_err()
+    assert (try Extension.purposes([], false)).is_err()
+    assert (try Extension.purposes(["serverAuth"], false)).is_err()
+    assert (try Extension.crl_points([CrlPoint { urls: [] }], false)).is_err()
+    assert (try Extension.crl_points([CrlPoint { urls: ["x"], reasons: .Some([RevocationReason.RemoveFromCrl]) }], false)).is_err()
+}
+
+test "an extension that occurs twice, or is malformed, breaks the certificate" {
+    let key = test_key("a")?
+    defer key.wipe()
+    // Credo throws for these when somebody asks for them.
+    let twice = [Extension.crl_points([CrlPoint { urls: ["x"] }], false)?, Extension.crl_points([CrlPoint { urls: ["y"] }], false)?]
+    assert (try extensions_der(twice)).is_err()
+    let list = in_sequence("")
+    for own in twice {
+        let one = extensions_der([own.clone()])?
+        let r = der_open(one)?
+        list.push_bytes(span_of(one, r.next(one)?.whole))
+    }
+    let whole = in_sequence(list[2..list.len()])
+    let inner = der_open(whole)?
+    let read: Option<Vec<Extension>> = try read_extensions(mut inner, whole)
+    assert read.is_none()
+    // `cA` with a number in place of the boolean, and rubbish behind the list.
+    for value in ["3003020101ff", "30030101ff00", "", "0101ff"] {
+        let c = issue("CN=a", key.public(), "CN=a", key, [Extension.new(OID_BASIC_CONSTRAINTS, false, hex(value))])?
+        if (try c.pedigree()).is_ok() { std.test.fail_msg(value) }
+    }
+}
+
+test "certificate requests of OpenSSL read, and prove their key" {
+    let full = CertificateRequest.from_pem(FULL_REQUEST)?
+    assert full.is_signed() && full.subject_text()? == "CN=ask.example, C=NL"
+    assert full.key.equals(Certificate.from_pem(ROOT_CERTIFICATE)?.key)
+    assert full.pedigree.dns_names()? == ["ask.example"] && full.pedigree.urls()? == ["https://ask.example/"]
+    assert full.pedigree.key_uses()? == .Some([KeyUse.DigitalSignature]) && full.pedigree.purpose_ids() == [PURPOSE_CLIENT]
+    let plain = CertificateRequest.from_pem(PLAIN_REQUEST)?
+    assert plain.is_signed() && plain.subject_text()? == "CN=plain" && plain.pedigree.extensions.is_empty()
+    assert CertificateRequest.from_pem(full.to_pem())?.to_der() == full.to_der()
+
+    let good = std.slice.to_vec(full.to_der())
+    for i in 0..good.len() {
+        assert (try CertificateRequest.from_der(good[0..i])).is_err()
+        let bad = good.clone()
+        bad[i] = bad[i] ^ 1
+        let read = try CertificateRequest.from_der(bad)
+        if read is .Ok(c) { assert (i, c.is_signed()) == (i, false) }
+    }
+}
+
+test "a certificate request reads back as it was made, and becomes a certificate, as in Credo's tests" {
+    let key = test_key("subject")?
+    defer key.wipe()
+    let authority = test_key("authority")?
+    defer authority.wipe()
+    let extensions = [
+        Extension.subject_key_id(key.public()), Extension.key_usage([.DigitalSignature, .KeyEncipherment], false),
+        Extension.purposes([PURPOSE_SERVER, PURPOSE_CLIENT], false)?, Extension.subject_alt_names([.Dns("example.com"), .Url("https://example.com")], false)?,
+    ]
+    let made = CertificateRequest.build(name_from_pairs([("CN", "Test Subject"), ("C", "NL")])?, key.public(), .ES256, extensions) { message => signed(key, message)? }?
+    assert made.is_signed() && made.subject_text()? == "CN=Test Subject, C=NL" && made.key.equals(key.public())
+    assert made.pedigree.subject_key_id()? == .Some(std.slice.to_vec(std.crypto.sha1(key.public().point() ?? [])))
+    assert made.pedigree.dns_names()? == ["example.com"] && made.pedigree.extensions.len() == 4
+
+    let c = issue(made.subject_text()?, made.key, "CN=Test CA", authority, made.pedigree.extensions.clone())?
+    assert c.key.equals(key.public()) && c.pedigree()?.urls()? == ["https://example.com"] && c.is_signed_by(authority.public())
+    let bare = CertificateRequest.build(name_from_text("CN=x")?, key.public(), .ES256, []) { message => signed(key, message)? }?
+    assert bare.pedigree.extensions.is_empty() && !std.bytes.eq(bare.to_der(), made.to_der())
+}

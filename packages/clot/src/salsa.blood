@@ -1,0 +1,201 @@
+/// `crypto_box` and `crypto_box_seal` of NaCl and libsodium: X25519, HSalsa20, XSalsa20 and Poly1305
+/// (Bernstein, "Cryptography in NaCl", 2009). DIDComm v1 wraps its content keys with them.
+///
+/// A box is the 16-byte tag and then the ciphertext, as the `_easy` functions of libsodium write it.
+/// Every failure to open one is the same error.
+namespace clot
+
+pub const BOX_NONCE_LEN: u64 = 24
+priv const BOX_TAG_LEN: u64 = 16
+/// What `Platelet.seal_box` puts in front: the one-time key and the tag.
+priv const SEAL_LEN: u64 = 48
+
+/// "expand 32-byte k" in four little-endian words.
+priv const SIGMA: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574]
+
+/// The places of one quarter round after another: four columns, and then four rows.
+priv const QUARTERS: [[u64; 4]; 8] = [
+    [0, 4, 8, 12], [5, 9, 13, 1], [10, 14, 2, 6], [15, 3, 7, 11],
+    [0, 1, 2, 3], [5, 6, 7, 4], [10, 11, 8, 9], [15, 12, 13, 14],
+]
+
+/// The state before the rounds: the key around 16 bytes of nonce and counter.
+priv fn salsa_state(key: [u8], input: [u8]) -> [u32; 16] requires key.len == 32 && input.len == 16 {
+    let x: [u32; 16] = [0; 16]
+    for i: u64 in 0..4 {
+        x[5 * i] = SIGMA[i]
+        x[1 + i] = std.bytes.load_u32_le(key, 4 * i)
+        x[6 + i] = std.bytes.load_u32_le(input, 4 * i)
+        x[11 + i] = std.bytes.load_u32_le(key, 16 + 4 * i)
+    }
+    x
+}
+
+/// The 20 rounds of Salsa20, without the addition of the first state.
+priv fn salsa_rounds(mut x: [u32; 16]) {
+    for _: u64 in 0..10 {
+        for q in QUARTERS {
+            x[q[1]] = x[q[1]] ^ x[q[0]].wrapping_add(x[q[3]]).rotate_left(7)
+            x[q[2]] = x[q[2]] ^ x[q[1]].wrapping_add(x[q[0]]).rotate_left(9)
+            x[q[3]] = x[q[3]] ^ x[q[2]].wrapping_add(x[q[1]]).rotate_left(13)
+            x[q[0]] = x[q[0]] ^ x[q[3]].wrapping_add(x[q[2]]).rotate_left(18)
+        }
+    }
+}
+
+priv fn wipe_words(mut x: [u32]) { std.mem.volatile_zero_slice(mut x) }
+
+/// A new key from a key and 16 bytes.
+priv fn hsalsa20(key: [u8], input: [u8]) -> [u8; 32] requires key.len == 32 && input.len == 16 {
+    let x = salsa_state(key, input)
+    salsa_rounds(mut x)
+    let out: [u8; 32] = [0; 32]
+    for i: u64 in 0..4 {
+        std.bytes.store_u32_le_slice(mut out, 4 * i, x[5 * i])
+        std.bytes.store_u32_le_slice(mut out, 16 + 4 * i, x[6 + i])
+    }
+    wipe_words(mut x)
+    out
+}
+
+/// XORs the XSalsa20 key stream into `data`, starting 32 bytes into it. Returns those first 32 bytes,
+/// which are the key of Poly1305.
+priv fn xsalsa20(key: [u8], nonce: [u8], mut data: [u8]) -> [u8; 32] requires key.len == 32 && nonce.len == BOX_NONCE_LEN {
+    let inner = hsalsa20(key, nonce[0..16])
+    let input: [u8; 16] = [0; 16]
+    for i: u64 in 0..8 { input[i] = nonce[16 + i] }
+    let start = salsa_state(inner, input)
+    std.mem.volatile_zero(mut inner)
+    let mac_key: [u8; 32] = [0; 32]
+    let block: [u8; 64] = [0; 64]
+    let counter: u64 = 0
+    let at: u64 = 0
+    loop {
+        start[8] = (counter & 0xffff_ffff).to_u32()
+        start[9] = (counter >> 32).to_u32()
+        let x = start
+        salsa_rounds(mut x)
+        for i: u64 in 0..16 { std.bytes.store_u32_le_slice(mut block, 4 * i, x[i].wrapping_add(start[i])) }
+        wipe_words(mut x)
+        let skip: u64 = if counter == 0 { 32 } else { 0 }
+        if counter == 0 { for i: u64 in 0..32 { mac_key[i] = block[i] } }
+        let take = std.num.min(64 - skip, data.len - at)
+        for i in 0..take { data[at + i] = data[at + i] ^ block[skip + i] }
+        at += take
+        counter += 1
+        if at == data.len { break }
+    }
+    std.mem.volatile_zero(mut block)
+    wipe_words(mut start)
+    mac_key
+}
+
+/// `crypto_secretbox_easy`.
+priv fn seal_secret(key: [u8], nonce: [u8], plain: [u8]) -> Vec<u8> requires key.len == 32 && nonce.len == BOX_NONCE_LEN {
+    let out: Vec<u8> = Vec.zeroed_u8(BOX_TAG_LEN + plain.len)
+    for i in 0..plain.len { out[BOX_TAG_LEN + i] = plain[i] }
+    let mac_key = xsalsa20(key, nonce, mut out[BOX_TAG_LEN..out.len()])
+    let tag: [u8; 16] = [0; 16]
+    std.crypto.poly1305_mac(mac_key, out[BOX_TAG_LEN..out.len()], mut tag)
+    for i in 0..BOX_TAG_LEN { out[i] = tag[i] }
+    std.mem.volatile_zero(mut mac_key)
+    out
+}
+
+/// `crypto_secretbox_open_easy`.
+priv fn open_secret(key: [u8], nonce: [u8], sealed: [u8]) -> Vec<u8> fails { Error } requires key.len == 32 && nonce.len == BOX_NONCE_LEN {
+    if sealed.len < BOX_TAG_LEN { fail Error.Undecryptable }
+    let body: [u8] = sealed[BOX_TAG_LEN..sealed.len]
+    let nothing: [u8; 0] = []
+    let mac_key = xsalsa20(key, nonce, mut nothing)
+    let tag: [u8; 16] = [0; 16]
+    std.crypto.poly1305_mac(mac_key, body, mut tag)
+    std.mem.volatile_zero(mut mac_key)
+    if !std.crypto.ct_eq(tag, sealed[0..BOX_TAG_LEN]) { fail Error.Undecryptable }
+    let out = std.slice.to_vec(body)
+    let unused = xsalsa20(key, nonce, mut out)
+    std.mem.volatile_zero(mut unused)
+    out
+}
+
+/// The key of a box from the X25519 result, which is `crypto_box_beforenm` without its first step. Use it
+/// when a key service calculated the result. Then `seal_box` and `open_box` work without private keys.
+pub fn Factor.for_box(z: [u8]) -> Factor fails { Error } {
+    if z.len != 32 { fail Error.BadKey { why: "an X25519 result has 32 bytes" } }
+    let zero: [u8; 16] = [0; 16]
+    let key = hsalsa20(z, zero)
+    let out = Factor { bytes: std.slice.to_vec(key) }
+    std.mem.volatile_zero(mut key)
+    out
+}
+
+/// Encrypts with a key from [[Factor.for_box]], or with any 32 random bytes. Never use a nonce twice with
+/// one key. Random ones are fine.
+pub fn Factor.seal_box(f: Factor, nonce: [u8], plain: [u8]) -> Vec<u8> fails { Error } {
+    if f.bytes.len() != 32 { fail Error.BadKey { why: "the key of a box has 32 bytes" } }
+    if nonce.len != BOX_NONCE_LEN { fail Error.Unsupported { what: "a box with a nonce that has not 24 bytes" } }
+    seal_secret(f.bytes, nonce, plain)
+}
+
+pub fn Factor.open_box(f: Factor, nonce: [u8], sealed: [u8]) -> Vec<u8> fails { Error } {
+    if f.bytes.len() != 32 || nonce.len != BOX_NONCE_LEN { fail Error.Undecryptable }
+    open_secret(f.bytes, nonce, sealed)?
+}
+
+priv fn Thrombin.box_key(t: Thrombin, peer: Platelet) -> Factor fails { Error } {
+    if t.public().kind() != .X25519 || peer.kind() != .X25519 { fail Error.Unsupported { what: "a box between keys that are not X25519" } }
+    let z = t.agree(peer)?
+    defer wipe_bytes(mut z)
+    Factor.for_box(z)?
+}
+
+/// `crypto_box_easy`. Both keys are X25519. Convert Ed25519 keys with `to_x25519`.
+pub fn Thrombin.seal_box(t: Thrombin, to: Platelet, nonce: [u8], plain: [u8]) -> Vec<u8> fails { Error } {
+    let key = t.box_key(to)?
+    defer key.wipe()
+    key.seal_box(nonce, plain)?
+}
+
+/// `crypto_box_open_easy`. It proves that the holder of `from` or of this key made the box.
+pub fn Thrombin.open_box(t: Thrombin, from: Platelet, nonce: [u8], sealed: [u8]) -> Vec<u8> fails { Error } {
+    let key = t.box_key(from)?
+    defer key.wipe()
+    key.open_box(nonce, sealed)?
+}
+
+/// The nonce of an anonymous box: BLAKE2b, 24 bytes, over both public keys.
+priv fn seal_nonce(once: [u8], to: [u8]) -> Vec<u8> fails { Error } {
+    let both = std.slice.to_vec(once)
+    both.push_bytes(to)
+    std.crypto.blake2b(both, BOX_NONCE_LEN) catch { std.crypto.Blake2bError.InvalidOutputLength | std.crypto.Blake2bError.InvalidKeyLength => fail Error.Fault }
+}
+
+/// `crypto_box_seal`: a box that does not say who made it.
+pub fn Platelet.seal_box(p: Platelet, plain: [u8]) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+    let once = Thrombin.generate_x25519()?
+    defer once.wipe()
+    let own = once.public().point() ?? []
+    let nonce = seal_nonce(own, p.point() ?? [])?
+    own.append_move(once.seal_box(p, nonce, plain)?)
+    own
+}
+
+/// The one-time key in front of an anonymous box. A key service needs it to calculate the X25519 result
+/// for [[open_sealed_box]].
+pub fn sealed_box_key(sealed: [u8]) -> Platelet fails { Error } {
+    if sealed.len < SEAL_LEN { fail Error.Undecryptable }
+    Platelet.x25519(sealed[0..32])?
+}
+
+/// Opens an anonymous box to `to` with a key from [[Factor.for_box]].
+pub fn open_sealed_box(key: Factor, to: Platelet, sealed: [u8]) -> Vec<u8> fails { Error } {
+    if sealed.len < SEAL_LEN { fail Error.Undecryptable }
+    key.open_box(seal_nonce(sealed[0..32], to.point() ?? [])?, sealed[32..sealed.len])?
+}
+
+/// `crypto_box_seal_open`.
+pub fn Thrombin.open_sealed_box(t: Thrombin, sealed: [u8]) -> Vec<u8> fails { Error } {
+    let key = t.box_key(sealed_box_key(sealed)?)?
+    defer key.wipe()
+    open_sealed_box(key, t.public(), sealed)?
+}

@@ -5,14 +5,18 @@ namespace clot
 priv fn malformed() -> Error { Error.BadKey { why: "the DER is malformed" } }
 
 priv fn curve_oid(c: Curve) -> Vec<u8> {
-    match c { .P256 => std.slice.to_vec(OID_P256), .P384 => std.slice.to_vec(OID_P384), .P521 => std.slice.to_vec(OID_P521) }
+    match c {
+        .P256 => std.slice.to_vec(OID_P256), .P384 => std.slice.to_vec(OID_P384), .P521 => std.slice.to_vec(OID_P521),
+        .Secp256k1 => std.slice.to_vec(OID_SECP256K1),
+    }
 }
 
 priv fn curve_from_oid(oid: [u8]) -> Curve fails { Error } {
     if std.bytes.eq(oid, OID_P256) { .P256 }
     else if std.bytes.eq(oid, OID_P384) { .P384 }
     else if std.bytes.eq(oid, OID_P521) { .P521 }
-    else { fail Error.Unsupported { what: "an elliptic curve other than P-256, P-384 and P-521" } }
+    else if std.bytes.eq(oid, OID_SECP256K1) { .Secp256k1 }
+    else { fail Error.Unsupported { what: "an elliptic curve other than P-256, P-384, P-521 and secp256k1" } }
 }
 
 /// The identifier of an ML-DSA key, and of its signature in a certificate.
@@ -72,7 +76,7 @@ priv fn read_algorithm(mut r: tls.DerReader, src: [u8]) -> KeyAlgorithm fails { 
 }
 
 /// `RSAPublicKey`: the modulus and the exponent (RFC 8017, appendix A.1.1).
-priv fn rsa_public_der(key: RsaPublic) -> Vec<u8> {
+fn rsa_public_der(key: RsaPublic) -> Vec<u8> {
     let body: Vec<u8> = []
     der_push_uint(mut body, key.n)
     der_push_uint(mut body, key.e)
@@ -81,8 +85,22 @@ priv fn rsa_public_der(key: RsaPublic) -> Vec<u8> {
     out
 }
 
+/// Reads `RSAPublicKey`.
+fn rsa_from_der(der: [u8]) -> Platelet fails { Error } {
+    try {
+        let r = der_open(der)?
+        let n = der_number(mut r, der)?
+        let e = der_number(mut r, der)?
+        r.finish()?
+        Platelet.rsa(span_of(der, n), span_of(der, e))?
+    } catch {
+        tls.BadDer { .. } => fail malformed()
+        e => fail e
+    }
+}
+
 /// The key without its algorithm, as the BIT STRING of key files holds it.
-priv fn public_bits(p: Platelet) -> Vec<u8> {
+fn public_bits(p: Platelet) -> Vec<u8> {
     match p.body {
         .Rsa(key) => rsa_public_der(key)
         .Ec { point, .. } => point.clone()
@@ -93,7 +111,7 @@ priv fn public_bits(p: Platelet) -> Vec<u8> {
     }
 }
 
-/// The key as SubjectPublicKeyInfo, which Java returns from `PublicKey.getEncoded`.
+/// The key as SubjectPublicKeyInfo, the format of PEM files and certificates.
 pub fn Platelet.to_spki(p: Platelet) -> Vec<u8> {
     let body = algorithm_der(p.kind())
     der_push_bits(mut body, public_bits(p))
@@ -110,13 +128,7 @@ pub fn Platelet.from_spki(der: [u8]) -> Platelet fails { Error } {
         let bits = span_of(der, der_whole_bits(mut top, der)?)
         top.finish()?
         match algorithm {
-            .Rsa => {
-                let inner = der_open(bits)?
-                let n = der_number(mut inner, bits)?
-                let e = der_number(mut inner, bits)?
-                inner.finish()?
-                Platelet.rsa(span_of(bits, n), span_of(bits, e))?
-            }
+            .Rsa => rsa_from_der(bits)?
             .Ec(curve) => Platelet.ec(curve, bits)?
             .Ed25519 => Platelet.ed25519(bits)?
             .Ed448 => Platelet.ed448(bits)?
@@ -129,7 +141,7 @@ pub fn Platelet.from_spki(der: [u8]) -> Platelet fails { Error } {
     }
 }
 
-/// Reads a public key from PEM or from the bare base64 that Keycloak stores.
+/// Reads a public key from PEM or from its base64 alone.
 pub fn Platelet.from_pem(text: str) -> Platelet fails { Error } {
     let blocks = pem_blocks(text)?
     if !blocks[0].label.is_empty() && blocks[0].label != "PUBLIC KEY" { fail Error.BadKey { why: "the PEM block is not a public key" } }
@@ -140,10 +152,6 @@ pub fn Platelet.to_pem(p: Platelet) -> str { pem_text("PUBLIC KEY", p.to_spki())
 
 /// PEM is ASCII, so this never replaces anything.
 fn pem_text(label: str, der: [u8]) -> str { std.bytes.Bytes.from_vec(pem_bytes(label, der)).into_str_lossy() }
-
-/// Keycloak's key ID: the unpadded base64url SHA-256 of the SubjectPublicKeyInfo
-/// (`KeyUtils.createKeyId`).
-pub fn Platelet.key_id(p: Platelet) -> str { std.enc.base64_str(std.crypto.sha256(p.to_spki()), .UrlNoPad) }
 
 /// An empty buffer that never moves while a key of this size is written, so no copy stays behind.
 priv fn secret_buffer(t: Thrombin) -> Vec<u8> {
@@ -197,7 +205,7 @@ priv fn push_inner(t: Thrombin, mut out: Vec<u8>, with_curve: bool) {
     wipe_bytes(mut body)
 }
 
-/// The key as PKCS#8, which Java returns from `PrivateKey.getEncoded`.
+/// The key as PKCS#8, which OpenBao imports.
 pub fn Thrombin.to_pkcs8(t: Thrombin) -> std.crypto.Secret<Vec<u8>> {
     let inner = secret_buffer(t)
     push_inner(t, mut inner, false)
@@ -279,9 +287,13 @@ priv fn read_sec1(der: [u8], outer: Option<Curve>) -> Thrombin fails { tls.BadDe
     r.finish()?
     let .Some(c) = curve else { fail Error.BadKey { why: "the EC key does not name its curve" } }
     let key = Thrombin.from_scalar(c, span_of(der, d))?
-    if point is .Some(p) && !std.bytes.eq(span_of(der, p), key.public().point() ?? []) {
-        key.wipe()
-        fail Error.BadKey { why: "the EC public key does not belong to the private key" }
+    if point is .Some(p) {
+        // The file may have the compressed form.
+        let written = try Platelet.ec(c, span_of(der, p))
+        if !(written is .Ok(copy) && copy.equals(key.public())) {
+            key.wipe()
+            fail Error.BadKey { why: "the EC public key does not belong to the private key" }
+        }
     }
     move key
 }
@@ -363,7 +375,7 @@ pub fn Thrombin.from_der(der: [u8]) -> Thrombin fails { Error } {
     }
 }
 
-/// Reads a private key from PEM or from the bare base64 that Keycloak stores.
+/// Reads a private key from PEM or from its base64 alone.
 pub fn Thrombin.from_pem(text: str) -> Thrombin fails { Error } {
     if text.contains("ENCRYPTED") { fail Error.Unsupported { what: "a private key with a passphrase" } }
     let blocks = pem_blocks(text)?

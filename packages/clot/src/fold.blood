@@ -1,0 +1,85 @@
+/// Arithmetic modulo two primes just below a power of two: those of secp256k1 and of curve 25519.
+///
+/// A field element is any number below 2^256, least significant limb first. `c` is what 2^256 is
+/// modulo the prime, so the top half of a product counts `c` times: `FOLD_K1` for secp256k1, and
+/// `FOLD_25519` for `2^255 - 19`. `fold_canonical` brings a number below the prime.
+///
+/// Which code runs, and which memory it touches, never depends on a field element.
+namespace clot
+
+const FOLD_K1: u64 = 0x1_0000_03d1
+const FOLD_25519: u64 = 38
+
+const FOLD_ZERO: [u64; 4] = [0; 4]
+const FOLD_ONE: [u64; 4] = [1, 0, 0, 0]
+
+/// `a + b`. A carry counts `c`, and adding that can carry once more, which leaves a small number.
+@inline
+fn fold_add(a: [u64; 4], b: [u64; 4], c: u64) -> [u64; 4] {
+    let out = a
+    let carry = limbs_add(mut out, b, 4)
+    for _: u64 in 0..2 {
+        let extra: [u64; 4] = [carry * c, 0, 0, 0]
+        carry = limbs_add(mut out, extra, 4)
+    }
+    out
+}
+
+/// `a - b`. A borrow stands for 2^256 too much, and taking `c` away can borrow once more.
+@inline
+fn fold_sub(a: [u64; 4], b: [u64; 4], c: u64) -> [u64; 4] {
+    let out = a
+    let borrow = limbs_sub(mut out, b, 4)
+    for _: u64 in 0..2 {
+        let extra: [u64; 4] = [borrow * c, 0, 0, 0]
+        borrow = limbs_sub(mut out, extra, 4)
+    }
+    out
+}
+
+@inline
+priv fn fold_reduce(w: [u64; 8], c: u64) -> [u64; 4] {
+    let out: [u64; 4] = [w[0], w[1], w[2], w[3]]
+    let high: [u64; 4] = [w[4], w[5], w[6], w[7]]
+    // The carry is at most `c`, so its product with `c` takes two limbs, and a last carry can only leave
+    // a number below 2^67.
+    let more = add_mul_row(mut out, high, c, 4).mul_wide(c)
+    let extra: [u64; 4] = [more.lo, more.hi, 0, 0]
+    let last: [u64; 4] = [limbs_add(mut out, extra, 4) * c, 0, 0, 0]
+    let _ = limbs_add(mut out, last, 4)
+    out
+}
+
+@inline
+fn fold_mul(a: [u64; 4], b: [u64; 4], c: u64) -> [u64; 4] {
+    let w: [u64; 8] = [0; 8]
+    limbs_mul(mut w, a, b, 4)
+    fold_reduce(w, c)
+}
+
+@inline
+fn fold_square(a: [u64; 4], c: u64) -> [u64; 4] {
+    let w: [u64; 8] = [0; 8]
+    limbs_sqr(mut w, a, 4)
+    fold_reduce(w, c)
+}
+
+/// `a` to a power that is public. The time depends on the power and not on `a`.
+fn fold_pow(a: [u64; 4], power: [u64; 4], c: u64) -> [u64; 4] {
+    let out = FOLD_ONE
+    for step: u64 in 0..256 {
+        let bit = 255 - step
+        out = fold_square(out, c)
+        if (power[bit >> 6] >> (bit & 63)) & 1 == 1 { out = fold_mul(out, a, c) }
+    }
+    out
+}
+
+/// Brings `a` below the prime `p`. Twice is enough for both primes, since 2^256 is below `2p + 39`.
+fn fold_canonical(mut a: [u64; 4], p: [u64; 4]) {
+    for _: u64 in 0..2 {
+        let less = a
+        let borrow = limbs_sub(mut less, p, 4)
+        limbs_copy_if(borrow ^ 1, mut a, less, 4)
+    }
+}

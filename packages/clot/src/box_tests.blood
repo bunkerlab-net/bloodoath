@@ -1,0 +1,160 @@
+/// ChaCha20, libsodium's boxes, the conversion of Ed25519 keys, and the padded key wrap.
+namespace clot
+
+test "HChaCha20 matches draft-irtf-cfrg-xchacha-03, section 2.2.1" {
+    let key: [u8; 32] = [0; 32]
+    for i: u64 in 0..32 { key[i] = i.to_u8() }
+    assert std.bytes.eq(hchacha20(key, hex("000000090000004a0000000031415927")), hex("82413b4227b27bfed30e42508a877d73a0f9e4d58a74a853c12ec41326d3ecdc"))
+}
+
+priv fn check_chacha(cipher: Cipher, cases: [Case]) {
+    for t in cases {
+        let whole = hex(t.e)
+        // The cases with a nonce of another length have no ciphertext.
+        let at = if whole.len() < 16 { 0 } else { whole.len() - 16 }
+        let got = try cipher.decrypt(hex(t.a), hex(t.b), hex(t.c), whole[0..at], whole[at..whole.len()])
+        let made = try cipher.encrypt(hex(t.a), hex(t.b), hex(t.c), hex(t.d))
+        if t.valid {
+            assert got == .Ok(hex(t.d))
+            assert made is .Ok(parts) && std.bytes.eq(parts.0, whole[0..at]) && std.bytes.eq(parts.1, whole[at..whole.len()])
+        } else {
+            assert (t.id, got) == (t.id, .Err(Error.Undecryptable))
+        }
+    }
+}
+
+test "ChaCha20-Poly1305 and XChaCha20-Poly1305 agree with RFC 8439, the draft and Wycheproof" {
+    check_chacha(.C20P, C20P_CASES)
+    check_chacha(.XC20P, XC20P_CASES)
+}
+
+test "HSalsa20 matches libsodium's tests core1 and core2" {
+    let shared = hex("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")
+    let first = Factor.for_box(shared)?
+    defer first.wipe()
+    assert std.bytes.eq(first.expose(), hex("1b27556473e985d462cd51197a9a46c76009549eac6474f206c4ee0844f68389"))
+    assert std.bytes.eq(hsalsa20(first.expose(), hex("69696ee955b62b73cd62bda875fc73d6")), hex("dc908dda0b9344a953629b733820778880f3ceb421bb61b91cbd4c3e66256ce4"))
+}
+
+test "crypto_box matches libsodium's test box_easy, with either key" {
+    for t in BOX_CASES {
+        let key = Thrombin.from_x25519(hex(t.a))?
+        defer key.wipe()
+        let peer = Platelet.x25519(hex(t.b))?
+        let nonce = hex(t.c)
+        assert key.seal_box(peer, nonce, hex(t.d))? == hex(t.e)
+        assert key.open_box(peer, nonce, hex(t.e))? == hex(t.d)
+        // A service that only does the key agreement gets the same.
+        let z = key.shared_secret(peer)?
+        defer std.crypto.Secret.wipe(move z)
+        let shared = Factor.for_box(z.expose_bytes())?
+        defer shared.wipe()
+        assert shared.open_box(nonce, hex(t.e))? == hex(t.d)
+        for i in 0..hex(t.e).len() {
+            let bad = hex(t.e)
+            bad[i] = bad[i] ^ 0x10
+            assert (try shared.open_box(nonce, bad)) == .Err(Error.Undecryptable)
+        }
+    }
+}
+
+test "boxes that libsodium sealed for an Ed25519 key open, and ours do too" {
+    provide { std.sys.Random.Live } {
+        for t in SEAL_CASES {
+            let ed = Thrombin.from_ed25519(hex(t.a))?
+            defer ed.wipe()
+            assert ed.public().point() == .Some(hex(t.b))
+            let key = ed.to_x25519()?
+            defer key.wipe()
+            let to = ed.public().to_x25519()?
+            assert to.equals(key.public())
+            assert key.open_sealed_box(hex(t.d))? == hex(t.c)
+
+            let own = to.seal_box(hex(t.c))?
+            assert own.len() == hex(t.c).len() + 48 && own != hex(t.d)
+            assert key.open_sealed_box(own)? == hex(t.c)
+            let z = key.shared_secret(sealed_box_key(own)?)?
+            defer std.crypto.Secret.wipe(move z)
+            let shared = Factor.for_box(z.expose_bytes())?
+            defer shared.wipe()
+            assert open_sealed_box(shared, to, own)? == hex(t.c)
+
+            // Every part counts: the one-time key, the tag and the text. Too short fails as well.
+            for i in [0u64, 31, 32, 47, own.len() - 1] {
+                let bad = own.clone()
+                bad[i] = bad[i] ^ 1
+                assert (try key.open_sealed_box(bad)) == .Err(Error.Undecryptable)
+            }
+            for len in [0u64, 31, 32, 47, own.len() - 1] { assert (try key.open_sealed_box(own[0..len])) == .Err(Error.Undecryptable) }
+        }
+    }
+}
+
+test "a box needs X25519 keys and a nonce of 24 bytes" {
+    let ed = Thrombin.from_ed25519(hex(SEAL_CASES[0].a))?
+    defer ed.wipe()
+    let key = ed.to_x25519()?
+    defer key.wipe()
+    let nonce = Vec.zeroed_u8(24)
+    assert (try ed.seal_box(key.public(), nonce, "x")).is_err()
+    assert (try key.seal_box(ed.public(), nonce, "x")).is_err()
+    assert (try key.seal_box(key.public(), nonce[0..23], "x")).is_err()
+    let short = try Factor.for_box(nonce)
+    if move short is .Ok(own) {
+        own.wipe()
+        assert false
+    }
+    provide { std.sys.Random.Live } { assert (try ed.public().seal_box("x")).is_err() }
+}
+
+test "Ed25519 keys convert as in libsodium, which refuses points of small order" {
+    for t in CONVERT_CASES {
+        let got = try Platelet.ed25519(hex(t.a))?.to_x25519()
+        if t.valid { assert got is .Ok(key) && key.point() == .Some(hex(t.b)) } else { assert (t.id, got.is_err()) == (t.id, true) }
+    }
+    // libsodium's test ed25519_convert, the private half.
+    let ed = Thrombin.from_ed25519(hex("421151a459faeade3d247115f94aedae42318124095afabe4d1451a559faedee"))?
+    defer ed.wipe()
+    let key = ed.to_x25519()?
+    defer key.wipe()
+    let .X25519(scalar) = key.body else { fail Error.Fault }
+    assert scalar == hex("8052030376d47112be7f73ed7a019293dd12ad910b654455798b4667d73de166")
+    // Nothing else converts.
+    assert (try key.public().to_x25519()).is_err()
+}
+
+test "padded key wrap agrees with RFC 5649, section 6, and Wycheproof" {
+    let kek = Factor.new(hex("5840df6e29b02af1ab493b705bf16ea1ae8338f4dcc176a8"))?
+    defer kek.wipe()
+    assert kek.wrap_padded(hex("c37b7e6492584340bed12207808941155068f738"))? == hex("138bdeaa9b8fa7fc61f97742e72248ee5ae6ae5360d1ae6a5f54f373fa543b6a")
+    assert kek.wrap_padded(hex("466f7250617369"))? == hex("afbeb0f07dfbf5419200f2ccb50bb24f")
+    for t in AES_KWP {
+        let c = Aes.new(hex(t.a))
+        let got = c.unwrap_padded(hex(t.c))
+        if t.valid {
+            assert got == .Some(hex(t.b)) && c.wrap_padded(hex(t.b)) == hex(t.c)
+        } else {
+            assert (t.id, got.is_none()) == (t.id, true)
+        }
+    }
+}
+
+test "padded key wrap round trips at every length up to four blocks" {
+    let kek = Factor.new(std.rand.stream_bytes(1, 32))?
+    defer kek.wipe()
+    for len: u64 in 1..33 {
+        let secret = std.rand.stream_bytes(len, len)
+        let wrapped = kek.wrap_padded(secret)?
+        assert wrapped.len() == (len + 7) / 8 * 8 + 8
+        let again = kek.unwrap_padded(wrapped)?
+        defer std.crypto.Secret.wipe(move again)
+        assert std.bytes.eq(again.expose_bytes(), secret)
+        wrapped[len % 8] = wrapped[len % 8] ^ 4
+        let bad = try kek.unwrap_padded(wrapped)
+        if move bad is .Ok(own) {
+            std.crypto.Secret.wipe(move own)
+            assert false
+        }
+    }
+    assert (try kek.wrap_padded("")).is_err()
+}

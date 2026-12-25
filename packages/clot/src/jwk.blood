@@ -1,14 +1,14 @@
-/// JSON Web Keys (RFC 7517, RFC 7518, RFC 8037, RFC 9964) and their thumbprints (RFC 7638).
+/// JSON Web Keys (RFC 7517, RFC 7518, RFC 8037, RFC 8812, RFC 9964) and their thumbprints (RFC 7638).
 namespace clot
 
-/// A public key with its metadata, as `/protocol/openid-connect/certs` lists it.
+/// A public key with its metadata.
 pub struct Jwk {
     pub key: Platelet,
-    pub kid: Option<str>,
+    pub kid: Option<str> = .None,
     /// An ML-DSA key has exactly one algorithm, which is written whatever this says.
-    pub alg: Option<str>,
+    pub alg: Option<str> = .None,
     /// The JOSE member `use`: `sig` or `enc`.
-    pub usage: Option<str>,
+    pub usage: Option<str> = .None,
     /// Certificates in standard base64, the key's own first. Reading a JWK does not check them.
     pub x5c: Vec<str> = [],
     pub x5t: Option<str> = .None,
@@ -80,22 +80,7 @@ fn push_key(mut out: std.bytes.Bytes, p: Platelet) {
     out.push_byte('}')
 }
 
-/// A key as Keycloak's `JWKBuilder` describes it: `kid` defaults to Keycloak's own key ID.
-pub fn Jwk.new(move key: Platelet, kid: Option<str>, alg: str, usage: str, certificates: Vec<Certificate>) -> Jwk {
-    let id = match kid { .Some(given) => given.clone(), .None => key.key_id() }
-    let x5t: Option<str> = .None
-    let x5t_s256: Option<str> = .None
-    if certificates.len() > 0 {
-        x5t = .Some(certificates[0].x5t())
-        x5t_s256 = .Some(certificates[0].x5t_s256())
-    }
-    Jwk {
-        key, kid: .Some(id), alg: .Some(alg.clone()), usage: .Some(usage.clone()),
-        x5c: [c.to_base64() for c in certificates], x5t, x5t_s256,
-    }
-}
-
-/// The JSON object, with its members in Keycloak's order.
+/// The JSON object, with the members that describe the key first.
 pub fn Jwk.push_json(j: Jwk, mut out: std.bytes.Bytes) {
     out.push_str("{\"kty\":")
     std.json.push_str(mut out, j.key.key_type())
@@ -185,8 +170,8 @@ pub fn Jwk.from_json(text: [u8]) -> Jwk fails { Error } {
     read_jwk(doc.root())?
 }
 
-/// The usable keys of a JWKS document. Like Keycloak, it skips keys it cannot use, because one
-/// exotic key must not disable the others.
+/// The usable keys of a JWKS document. It skips keys that it cannot use, because one exotic key must not
+/// disable the others.
 pub fn jwks_from_json(text: [u8]) -> Vec<Jwk> fails { Error } {
     let doc = strict_json(text)?
     let .Some(list) = doc.root().get("keys") else { fail Error.BadToken { why: "a JWKS needs a list of keys" } }

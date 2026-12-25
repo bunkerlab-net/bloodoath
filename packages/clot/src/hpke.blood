@@ -1,0 +1,231 @@
+/// Hybrid public key encryption (RFC 9180) in base mode, with the three suites that Credo knows by their
+/// names from draft-ietf-jose-hpke-encrypt.
+///
+/// Only the key agreement needs the recipient's private key. A key service can do that part: pass its raw
+/// result to the functions that end in `_agreed`.
+namespace clot
+
+@derive(Copy, Eq, Show)
+pub enum Hpke {
+    /// P-256, HKDF-SHA256, AES-128-GCM. ISO 18013-7 uses it for the Digital Credentials API.
+    Hpke0,
+    /// X25519, HKDF-SHA256, AES-128-GCM.
+    Hpke3,
+    /// P-256, HKDF-SHA256, AES-256-GCM.
+    Hpke7,
+}
+
+pub fn Hpke.name(h: Hpke) -> str { match h { .Hpke0 => "HPKE-0", .Hpke3 => "HPKE-3", .Hpke7 => "HPKE-7" } }
+
+pub fn Hpke.from_name(name: str) -> Option<Hpke> {
+    for h in [Hpke.Hpke0, .Hpke3, .Hpke7] { if h.name() == name { return .Some(h) } }
+    .None
+}
+
+/// The kind of key that the suite is for.
+pub fn Hpke.kind(h: Hpke) -> KeyKind { if h is .Hpke3 { .X25519 } else { .Ec { curve: .P256 } } }
+
+/// The numbers of the KEM and of the cipher. All suites have the KDF with number 1.
+priv fn Hpke.ids(h: Hpke) -> (u8, u8) { match h { .Hpke0 => (0x10, 1), .Hpke3 => (0x20, 1), .Hpke7 => (0x10, 2) } }
+
+priv fn Hpke.key_len(h: Hpke) -> u64 { if h is .Hpke7 { 32 } else { 16 } }
+
+/// `suite_id` of the KEM.
+priv fn Hpke.kem_id(h: Hpke) -> Vec<u8> {
+    let out = std.bytes.of_str("KEM")
+    out.push_bytes([0, h.ids().0])
+    out
+}
+
+/// `suite_id` of the whole suite.
+priv fn Hpke.suite_id(h: Hpke) -> Vec<u8> {
+    let (kem, aead) = h.ids()
+    let out = std.bytes.of_str("HPKE")
+    out.push_bytes([0, kem, 0, 1, 0, aead])
+    out
+}
+
+/// `LabeledExtract` with SHA-256.
+priv fn labeled_extract(suite: [u8], salt: [u8], label: str, ikm: [u8]) -> [u8; 32] {
+    let text = std.bytes.of_str("HPKE-v1")
+    text.push_bytes(suite)
+    text.push_str(label)
+    text.push_bytes(ikm)
+    let out = std.crypto.hkdf_sha256_extract(salt, text)
+    wipe_bytes(mut text)
+    out
+}
+
+/// `LabeledExpand` with SHA-256.
+priv fn labeled_expand(suite: [u8], prk: [u8], label: str, info: [u8], len: u64) -> Vec<u8> fails { Error } {
+    if len > std.crypto.HKDF_SHA256_MAX_LEN { fail Error.Unsupported { what: "an exported secret that long" } }
+    let text: Vec<u8> = []
+    text.push_u16_be(len.to_u16())
+    text.push_str("HPKE-v1")
+    text.push_bytes(suite)
+    text.push_str(label)
+    text.push_bytes(info)
+    let made = try std.crypto.hkdf_sha256_expand(prk, text, len)
+    let .Ok(out) = move made else { fail Error.Fault }
+    out
+}
+
+/// One direction of an encrypted conversation. The messages must arrive in the order they were sent. It is
+/// linear and `wipe` clears it.
+pub linear struct HpkeContext {
+    priv suite: Hpke,
+    priv key: Vec<u8>,
+    priv base_nonce: Vec<u8>,
+    priv exporter: Vec<u8>,
+    /// Messages so far.
+    priv count: u64,
+}
+
+impl std.Show for HpkeContext {
+    fn show(_x: Self, mut s: str) { s.push("<encryption context>") }
+}
+
+pub fn HpkeContext.wipe(move c: HpkeContext) {
+    let HpkeContext { key, base_nonce, exporter, .. } = move c
+    wipe_bytes(mut key)
+    wipe_bytes(mut base_nonce)
+    wipe_bytes(mut exporter)
+}
+
+/// The bytes of a public key of this suite, which are also what the sender transmits.
+priv fn Hpke.key_bytes(h: Hpke, key: Platelet) -> Vec<u8> fails { Error } {
+    if key.kind() != h.kind() { fail Error.Unsupported { what: "this HPKE suite with this kind of key" } }
+    key.point() ?? []
+}
+
+/// `ExtractAndExpand` of the KEM and then `KeySchedule` in base mode, from the raw ECDH result.
+priv fn Hpke.schedule(h: Hpke, z: [u8], enc: [u8], to: [u8], info: [u8]) -> HpkeContext fails { Error } {
+    if z.len != 32 { fail Error.BadKey { why: "the result of the key agreement has the wrong length" } }
+    let kem = h.kem_id()
+    let both = std.slice.to_vec(enc)
+    both.push_bytes(to)
+    let prk = labeled_extract(kem, "", "eae_prk", z)
+    let shared = labeled_expand(kem, prk, "shared_secret", both, 32)?
+    std.mem.volatile_zero(mut prk)
+
+    let suite = h.suite_id()
+    // Mode 0, without a shared password.
+    let context: Vec<u8> = [0]
+    context.push_bytes(labeled_extract(suite, "", "psk_id_hash", ""))
+    context.push_bytes(labeled_extract(suite, "", "info_hash", info))
+    let secret = labeled_extract(suite, shared, "secret", "")
+    wipe_bytes(mut shared)
+    let out = HpkeContext {
+        suite: h,
+        key: labeled_expand(suite, secret, "key", context, h.key_len())?,
+        base_nonce: labeled_expand(suite, secret, "base_nonce", context, 12)?,
+        exporter: labeled_expand(suite, secret, "exp", context, 32)?,
+        count: 0,
+    }
+    std.mem.volatile_zero(mut secret)
+    out
+}
+
+/// The ephemeral key as the sender transmits it.
+priv fn Hpke.read_key(h: Hpke, enc: [u8]) -> Platelet fails { Error } {
+    let key = if h is .Hpke3 { Platelet.x25519(enc)? } else {
+        // The suite knows only the long form of a point.
+        if enc.len != 65 { fail Error.BadKey { why: "an encapsulated key on P-256 has 65 bytes" } }
+        Platelet.ec(.P256, enc)?
+    }
+    key
+}
+
+/// `SetupBaseS` with a given ephemeral key, which must never be used again.
+fn Hpke.sender_with(h: Hpke, to: Platelet, info: [u8], once: Thrombin) -> (Vec<u8>, HpkeContext) fails { Error } {
+    let recipient = h.key_bytes(to)?
+    let enc = h.key_bytes(once.public())?
+    let z = once.agree(to)?
+    defer wipe_bytes(mut z)
+    let context = h.schedule(z, enc, recipient, info)?;
+    (enc, move context)
+}
+
+/// Starts a conversation with the holder of `to`. The bytes are the encapsulated key, and the recipient
+/// needs them.
+pub fn Hpke.sender(h: Hpke, to: Platelet, info: [u8]) -> (Vec<u8>, HpkeContext) needs { std.sys.Random } fails { Error } {
+    let once = if h is .Hpke3 { Thrombin.generate_x25519()? } else { Thrombin.generate_ec(.P256)? }
+    defer once.wipe()
+    h.sender_with(to, info, once)?
+}
+
+/// The other end of [[Hpke.sender]].
+pub fn Hpke.recipient(h: Hpke, key: Thrombin, enc: [u8], info: [u8]) -> HpkeContext fails { Error } {
+    let own = h.key_bytes(key.public())?
+    let z = key.agree(h.read_key(enc)?)?
+    defer wipe_bytes(mut z)
+    h.schedule(z, enc, own, info)?
+}
+
+/// The same with the raw result `z` of the key agreement between the encapsulated key and the private key
+/// of `to`, which somebody else calculated. The encapsulated key is `Hpke.encapsulated`.
+pub fn Hpke.recipient_agreed(h: Hpke, z: [u8], to: Platelet, enc: [u8], info: [u8]) -> HpkeContext fails { Error } {
+    let _ = h.read_key(enc)?
+    h.schedule(z, enc, h.key_bytes(to)?, info)?
+}
+
+/// The public key in `enc`, for a key service that does the key agreement.
+pub fn Hpke.encapsulated(h: Hpke, enc: [u8]) -> Platelet fails { Error } { h.read_key(enc)? }
+
+/// The nonce of the next message: the number of the message in the last bytes of the first nonce.
+priv fn HpkeContext.next_nonce(mut c: HpkeContext) -> Vec<u8> fails { Error } {
+    if c.count == std.u64.MAX { fail Error.Unsupported { what: "more messages in one HPKE context" } }
+    let out = c.base_nonce.clone()
+    for i: u64 in 0..8 { out[11 - i] = out[11 - i] ^ ((c.count >> (8 * i)) & 0xff).to_u8() }
+    out
+}
+
+/// Encrypts the next message. The tag is the last 16 bytes.
+pub fn HpkeContext.seal(mut c: HpkeContext, aad: [u8], plain: [u8]) -> Vec<u8> fails { Error } {
+    let nonce = c.next_nonce()?
+    let out = c.suite.cipher().seal(c.key, nonce, aad, plain)?
+    c.count += 1
+    out
+}
+
+/// Decrypts the next message. After a failure the context still waits for the same message.
+pub fn HpkeContext.open(mut c: HpkeContext, aad: [u8], sealed: [u8]) -> Vec<u8> fails { Error } {
+    if sealed.len < 16 { fail Error.Undecryptable }
+    let nonce = c.next_nonce()?
+    let body = sealed.len - 16
+    let out = c.suite.cipher().open(c.key, nonce, aad, sealed[0..body], sealed[body..sealed.len])?
+    c.count += 1
+    out
+}
+
+priv fn Hpke.cipher(h: Hpke) -> Cipher { if h is .Hpke7 { .A256GCM } else { .A128GCM } }
+
+/// A secret of up to 8160 bytes that both ends can calculate.
+pub fn HpkeContext.export(c: HpkeContext, context: [u8], len: u64) -> std.crypto.Secret<Vec<u8>> fails { Error } {
+    let out = labeled_expand(c.suite.suite_id(), c.exporter, "sec", context, len)?
+    std.crypto.Secret.from_mut(mut out)
+}
+
+/// One encrypted message, and the encapsulated key that opens it.
+pub struct HpkeMessage { pub enc: Vec<u8>, pub sealed: Vec<u8> }
+
+/// Encrypts one message. `info` and `aad` are not sent, and the recipient must know them.
+pub fn Hpke.seal(h: Hpke, to: Platelet, info: [u8], aad: [u8], plain: [u8]) -> HpkeMessage needs { std.sys.Random } fails { Error } {
+    let (enc, context) = h.sender(to, info)?
+    defer context.wipe()
+    HpkeMessage { enc, sealed: context.seal(aad, plain)? }
+}
+
+/// Decrypts one message.
+pub fn Hpke.open(h: Hpke, key: Thrombin, enc: [u8], info: [u8], aad: [u8], sealed: [u8]) -> Vec<u8> fails { Error } {
+    let context = h.recipient(key, enc, info)?
+    defer context.wipe()
+    context.open(aad, sealed)?
+}
+
+/// Decrypts one message with the raw result of the key agreement, as [[Hpke.recipient_agreed]] wants it.
+pub fn Hpke.open_agreed(h: Hpke, z: [u8], to: Platelet, enc: [u8], info: [u8], aad: [u8], sealed: [u8]) -> Vec<u8> fails { Error } {
+    let context = h.recipient_agreed(z, to, enc, info)?
+    defer context.wipe()
+    context.open(aad, sealed)?
+}

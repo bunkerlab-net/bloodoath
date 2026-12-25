@@ -1,0 +1,96 @@
+/// Certificate signing requests (PKCS#10, RFC 2986): a key and a name that ask an authority for a certificate.
+namespace clot
+
+/// `extensionRequest` (RFC 2985, section 5.4.2).
+priv const OID_EXTENSION_REQUEST: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x0e]
+
+pub struct CertificateRequest {
+    priv der: Vec<u8>,
+    priv body: std.bytes.Span,
+    priv subject: std.bytes.Span,
+    priv seal: CertificateSeal,
+    priv signature: std.bytes.Span,
+    pub key: Platelet,
+    /// What the certificate should say. Its version is 3, which is the one that has extensions.
+    pub pedigree: Pedigree,
+}
+
+pub fn CertificateRequest.from_der(der: [u8]) -> CertificateRequest fails { Error } {
+    try {
+        let top = der_open(der)?
+        let whole = read_notarized(mut top, der)?
+        let r = top.enter(whole.body)?
+        if tls.der_u64(der, r.expect(der, DER_INTEGER)?)? != 0 { fail Error.BadKey { why: "the certificate request has an unknown version" } }
+        let subject = r.expect(der, DER_SEQUENCE)?.whole
+        let spki = r.expect(der, DER_SEQUENCE)?.whole
+        let extensions: Vec<Extension> = []
+        let is_first = true
+        // Some writers leave out an empty list of attributes.
+        if !r.done() {
+            let attributes = r.enter(r.expect(der, 0xa0)?)?
+            r.finish()?
+            while !attributes.done() {
+                let one = der_enter(mut attributes, der)?
+                let oid = der_body(mut one, der, DER_OID)?
+                let values = one.enter(one.expect(der, DER_SET)?)?
+                one.finish()?
+                if !std.bytes.eq(span_of(der, oid), OID_EXTENSION_REQUEST) { continue }
+                if !is_first { fail broken_extension() }
+                is_first = false
+                let list = der_enter(mut values, der)?
+                values.finish()?
+                extensions = read_extensions(mut list, der)?
+            }
+        }
+        CertificateRequest {
+            der: std.slice.to_vec(der), body: whole.body.whole, subject, seal: whole.seal, signature: whole.signature,
+            key: Platelet.from_spki(span_of(der, spki))?, pedigree: Pedigree.of(3, extensions)?,
+        }
+    } catch {
+        tls.BadDer { .. } => fail Error.BadKey { why: "the certificate request is malformed" }
+        e => fail e
+    }
+}
+
+/// Reads a request from PEM or from its base64 alone.
+pub fn CertificateRequest.from_pem(text: str) -> CertificateRequest fails { Error } { CertificateRequest.from_der(pem_block(text, "CERTIFICATE REQUEST")?)? }
+
+pub fn CertificateRequest.to_der(c: CertificateRequest) -> [u8] { c.der }
+
+pub fn CertificateRequest.to_pem(c: CertificateRequest) -> str { pem_text("CERTIFICATE REQUEST", c.der) }
+
+pub fn CertificateRequest.subject_der(c: CertificateRequest) -> [u8] { span_of(c.der, c.subject) }
+
+/// The subject as Credo writes it.
+pub fn CertificateRequest.subject_text(c: CertificateRequest) -> str fails { Error } { name_text(c.subject_der())? }
+
+/// Whether the holder of the key made this request. An authority must check it, or somebody can get a
+/// certificate for another's key.
+pub fn CertificateRequest.is_signed(c: CertificateRequest) -> bool {
+    c.seal.check(c.key, span_of(c.der, c.body), span_of(c.der, c.signature))
+}
+
+/// Makes a request. `subject` is a name in DER and `sign` works as in [[Certificate.build]], with the private
+/// key that belongs to `key`.
+pub fn CertificateRequest.build(subject: [u8], key: Platelet, seal: Seal, extensions: [Extension], sign: |[u8]| -> Vec<u8> fails E) -> CertificateRequest fails { Error, E } {
+    let body = request_body(subject, key, extensions)?
+    CertificateRequest.from_der(notarize(body, key, seal, sign)?)?
+}
+
+/// `CertificationRequestInfo`.
+priv fn request_body(subject: [u8], key: Platelet, extensions: [Extension]) -> Vec<u8> fails { Error } {
+    let _ = name_text(subject)?
+    let body: Vec<u8> = []
+    push_number(mut body, 0)
+    body.push_bytes(subject)
+    body.push_bytes(key.to_spki())
+    let attributes: Vec<u8> = []
+    if extensions.len > 0 {
+        let one: Vec<u8> = []
+        der_push(mut one, DER_OID, OID_EXTENSION_REQUEST)
+        der_push(mut one, DER_SET, extensions_der(extensions)?)
+        attributes = in_sequence(one)
+    }
+    der_push(mut body, 0xa0, attributes)
+    in_sequence(body)
+}

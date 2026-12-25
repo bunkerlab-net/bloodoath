@@ -1,0 +1,98 @@
+/// Ed25519 keys as X25519 keys (RFC 7748, section 4.1), as in libsodium's `crypto_sign_ed25519_*_to_curve25519`.
+///
+/// DIDComm v1 knows people by their Ed25519 key and encrypts to the X25519 key that follows from it.
+/// Everything here but the private key is public, so only that part takes care of its timing.
+namespace clot
+
+priv const ED_P: [u64; 4] = [0xffff_ffff_ffff_ffed, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, 0x7fff_ffff_ffff_ffff]
+/// The order of the base point.
+priv const ED_L: [u64; 4] = [0x5812_631a_5cf5_d3ed, 0x14de_f9de_a2f7_9cd6, 0, 0x1000_0000_0000_0000]
+/// The curve is `y^2 - x^2 = 1 + d * x^2 * y^2`.
+priv const ED_D: [u64; 4] = [0x75eb_4dca_1359_78a3, 0x0070_0a4d_4141_d8ab, 0x8cc7_4079_7779_e898, 0x5203_6cee_2b6f_fe73]
+/// A square root of -1.
+priv const ED_I: [u64; 4] = [0xc4ee_1b27_4a0e_a0b0, 0x2f43_1806_ad2f_e478, 0x2b4d_0099_3dfb_d7a7, 0x2b83_2480_4fc1_df0b]
+
+priv fn e_add(a: [u64; 4], b: [u64; 4]) -> [u64; 4] { fold_add(a, b, FOLD_25519) }
+priv fn e_sub(a: [u64; 4], b: [u64; 4]) -> [u64; 4] { fold_sub(a, b, FOLD_25519) }
+priv fn e_mul(a: [u64; 4], b: [u64; 4]) -> [u64; 4] { fold_mul(a, b, FOLD_25519) }
+
+priv fn e_equal(a: [u64; 4], b: [u64; 4]) -> bool {
+    let left = a
+    let right = b
+    fold_canonical(mut left, ED_P)
+    fold_canonical(mut right, ED_P)
+    limbs_eq(left, right, 4) == 1
+}
+
+priv fn e_invert(a: [u64; 4]) -> [u64; 4] {
+    let two: [u64; 4] = [2, 0, 0, 0]
+    let power = ED_P
+    let _ = limbs_sub(mut power, two, 4)
+    fold_pow(a, power, FOLD_25519)
+}
+
+/// A square root of `a`, if it has one. The power is `(p + 3) / 8`.
+priv fn e_root(a: [u64; 4]) -> Option<[u64; 4]> {
+    let power: [u64; 4] = [0xffff_ffff_ffff_fffe, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, 0x0fff_ffff_ffff_ffff]
+    let root = fold_pow(a, power, FOLD_25519)
+    if e_equal(e_mul(root, root), a) { return .Some(root) }
+    root = e_mul(root, ED_I)
+    if e_equal(e_mul(root, root), a) { .Some(root) } else { .None }
+}
+
+/// The sum of two points `(x, y, z)`, which stand for `(x/z, y/z)`. The formula of Bernstein and others
+/// (2008) has no special cases on this curve.
+priv fn e_sum(p: [[u64; 4]; 3], q: [[u64; 4]; 3]) -> [[u64; 4]; 3] {
+    let a = e_mul(p[2], q[2])
+    let b = e_mul(a, a)
+    let c = e_mul(p[0], q[0])
+    let d = e_mul(p[1], q[1])
+    let e = e_mul(ED_D, e_mul(c, d))
+    let f = e_sub(b, e)
+    let g = e_add(b, e)
+    let cross = e_sub(e_mul(e_add(p[0], p[1]), e_add(q[0], q[1])), e_add(c, d))
+    [e_mul(a, e_mul(f, cross)), e_mul(a, e_mul(g, e_add(d, c))), e_mul(f, g)]
+}
+
+/// The X25519 key of an Ed25519 key. Like libsodium, this refuses bytes that are no point, and points
+/// outside of the group that the base point makes. Nobody has a private key for those.
+fn ed25519_public_to_x25519(key: [u8; 32]) -> Option<[u8; 32]> {
+    let y = FOLD_ZERO
+    for i: u64 in 0..4 { y[i] = std.bytes.load_u64_le(key, 8 * i) }
+    y[3] = y[3] & 0x7fff_ffff_ffff_ffff
+    // Another spelling of a smaller number.
+    if limbs_less(y, ED_P, 4) == 0 { return .None }
+    // x^2 = (y^2 - 1) / (d * y^2 + 1). The sign of x changes nothing here.
+    let yy = e_mul(y, y)
+    let xx = e_mul(e_sub(yy, FOLD_ONE), e_invert(e_add(e_mul(ED_D, yy), FOLD_ONE)))
+    let .Some(x) = e_root(xx) else { return .None }
+
+    let zero: [[u64; 4]; 3] = [FOLD_ZERO, FOLD_ONE, FOLD_ONE]
+    let point: [[u64; 4]; 3] = [x, y, FOLD_ONE]
+    let acc = zero
+    for step: u64 in 0..253 {
+        let bit = 252 - step
+        acc = e_sum(acc, acc)
+        if (ED_L[bit >> 6] >> (bit & 63)) & 1 == 1 { acc = e_sum(acc, point) }
+    }
+    if !e_equal(acc[0], FOLD_ZERO) || !e_equal(acc[1], acc[2]) { return .None }
+    // The neutral point, which has no place on the other curve.
+    if e_equal(y, FOLD_ONE) { return .None }
+
+    let u = e_mul(e_add(FOLD_ONE, y), e_invert(e_sub(FOLD_ONE, y)))
+    fold_canonical(mut u, ED_P)
+    let out: [u8; 32] = [0; 32]
+    for i: u64 in 0..4 { std.bytes.store_u64_le_slice(mut out, 8 * i, u[i]) }
+    .Some(out)
+}
+
+/// The X25519 key of an Ed25519 seed: the scalar that Ed25519 itself makes from it.
+fn ed25519_seed_to_x25519(seed: [u8]) -> [u8; 32] {
+    let hash = std.crypto.sha512(seed)
+    let out: [u8; 32] = [0; 32]
+    for i: u64 in 0..32 { out[i] = hash[i] }
+    std.mem.volatile_zero(mut hash)
+    out[0] = out[0] & 0xf8
+    out[31] = (out[31] & 0x7f) | 0x40
+    out
+}
