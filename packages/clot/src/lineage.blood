@@ -13,9 +13,10 @@ priv struct Ancestor { own: Certificate, pedigree: Pedigree }
 
 /// Checks a chain with the results of `X509Service.validateCertificateChain` in Credo, but for revocation.
 ///
-/// The first certificate of `chain` is the one in question. The others must all belong to its line, in any
-/// order. The result starts with that same certificate and ends with the most senior one that counts, so
-/// `line[i + 1]` issued `line[i]`. Credo returns it the other way round.
+/// The first certificate of `chain` is the one in question, and each other one must have issued the one before
+/// it. The result starts with all of `chain` and can go on with trusted certificates, so `line[i + 1]` issued
+/// `line[i]`. With `trusted`, it ends earlier if a certificate before the end is trusted. Credo returns it the
+/// other way round, and 0.7.5 also accepts another order and leaves out certificates that don't belong.
 ///
 /// - With `trusted`, the line ends at the certificate closest to the root that is also in `trusted`, and
 ///   fails without one. An empty list trusts nobody. A trusted certificate need not be in `chain`, and
@@ -40,7 +41,10 @@ pub fn check_chain(chain: [Certificate], trusted: Option<Vec<Certificate>>, now_
     if trusted is .Some(roots) { for own in roots { known.push(Ancestor { own: own.clone(), pedigree: own.pedigree()? }) } }
 
     let line = trace(known)?
-    if line.len() < chain.len { fail untrusted("not all certificates belong to one chain") }
+    // Without this, a certificate that somebody presents but that nobody checks could pass as a part of the chain.
+    for i in 0..chain.len {
+        if i >= line.len() || !known[line[i]].own.equals(chain[i]) { fail untrusted("the certificates are not one chain in its order") }
+    }
     // Where the signature of the last certificate can be checked with the one above it.
     let above: Option<u64> = .None
     if trusted is .Some(roots) {

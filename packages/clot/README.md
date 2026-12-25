@@ -117,6 +117,7 @@ We wrote a part only where `std` and `tls` have none or keep it private.
 - `Factor.expose` and everything that decrypts return bytes that the caller must protect.
 - `Cipher.encrypt` and `Factor.seal_box` trust the caller to use a nonce only once.
 - `check_chain` does not look at what a certificate is for, whom it names, or whether it is revoked. Without trusted certificates it only says that the chain holds together. `is_signed_by` checks one signature.
+- `check_chain` wants the presented certificates in their order and uses every one of them. Credo 0.7.5 accepts any order, and a certificate that does not belong to the chain. Credo 0.8 has fixed this.
 - `check_attestation_chain` follows the rules of RFC 5280 that Java follows, and is for nothing but attestations.
 - `Crl.covers` does not compare the reasons in the scope of a list with those of the distribution point, as Credo does not. A caller that needs certain reasons must look at `Crl.scope`.
 - Loading a private RSA key does not test whether its factors are prime, because that takes tens of milliseconds. Call `Thrombin.is_sound` on keys that somebody uploads.

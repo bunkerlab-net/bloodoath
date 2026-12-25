@@ -45,13 +45,16 @@ test "Credo's chains pass with its trusted certificates and dates" {
     assert seal.len() == 3 && seal[0].equals(all[0]) && seal[1].equals(all[2]) && seal[2].equals(all[1])
 }
 
-test "OpenSSL's chain of P-256, P-384 and RSA passes in any order behind the first" {
+test "OpenSSL's chain of P-256, P-384 and RSA passes in its order only" {
     let (leaf, middle, root) = (Certificate.from_pem(LEAF_CERTIFICATE)?, Certificate.from_pem(MIDDLE_CERTIFICATE)?, Certificate.from_pem(ROOT_CERTIFICATE)?)
-    for chain in [[leaf.clone(), middle.clone(), root.clone()], [leaf.clone(), root.clone(), middle.clone()]] {
-        let line = check_chain(chain, .None, TODAY)?
-        assert line.len() == 3 && line[1].equals(middle) && line[2].equals(root)
-    }
-    // Something in front that is no leaf leaves the others over.
+    let line = check_chain([leaf.clone(), middle.clone(), root.clone()], .None, TODAY)?
+    assert line.len() == 3 && line[1].equals(middle) && line[2].equals(root)
+    assert (try check_chain([leaf.clone(), root.clone(), middle.clone()], .None, TODAY)).is_err()
+    // Credo 0.7.5 accepts this: the line from the leaf to the trusted certificate is as long as the chain, and
+    // nobody looks at the stranger in it.
+    let stranger = Certificate.from_pem(CREDO_SELF_SIGNED)?
+    assert check_chain([middle.clone()], .Some([root.clone()]), TODAY)?.len() == 2
+    assert (try check_chain([middle.clone(), stranger], .Some([root.clone()]), TODAY)).is_err()
     assert (try check_chain([middle.clone(), leaf.clone(), root.clone()], .None, TODAY)).is_err()
     // The authority in between is missing, and then it is known from elsewhere.
     assert (try check_chain([leaf.clone(), root.clone()], .Some([root.clone()]), TODAY)).is_err()
