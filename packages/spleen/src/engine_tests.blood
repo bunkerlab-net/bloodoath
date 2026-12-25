@@ -1,0 +1,235 @@
+/// What the two engines do with answers that a real OpenBao rarely gives. The forms of the answers are copied
+/// from OpenBao 2.7.4.
+namespace spleen
+
+const MADE: str = "2026-12-25T21:01:09.75618766Z"
+
+/// The key of RFC 8037, appendix A.2, as a JWK and as transit writes it.
+const JWK: str = "{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"}"
+const TRANSIT_KEY: str = "{\"data\":{\"type\":\"ed25519\",\"latest_version\":1,\"keys\":{\"1\":{\"public_key\":\"11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=\"}}}}"
+/// Its private half, from appendix A.1.
+const PRIVATE_JWK: str = "{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"d\":\"nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A\",\"x\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"}"
+
+fn stored() -> cannula.Reply { answer(200, "{\"data\":{\"created_time\":\"$MADE\",\"custom_metadata\":null,\"version\":1}}") }
+
+fn conflict() -> cannula.Reply { answer(400, "{\"errors\":[\"check-and-set parameter did not match the current version\"]}") }
+
+fn done() -> cannula.Reply { answer(204, "") }
+
+/// The metadata of an entry, with this `custom_metadata`.
+fn metadata(custom: str) -> cannula.Reply {
+    answer(200, "{\"data\":{\"current_version\":3,\"custom_metadata\":$custom,\"versions\":{\"3\":{\"created_time\":\"$MADE\",\"deletion_time\":\"\",\"destroyed\":false}}}}")
+}
+
+/// The same answer at a time of OpenBao's clock.
+fn dated(reply: cannula.Reply, date: str) -> cannula.Reply fails { http.InvalidHeader } {
+    let .Answer(response) = reply.clone() else { return reply.clone() }
+    response.headers.set("Date", date)?
+    .Answer(response)
+}
+
+fn entry(purpose: str, form: str, bytes: [u8]) -> cannula.Reply {
+    answer(200, "{\"data\":{\"data\":{\"purpose\":\"$purpose\",\"form\":\"$form\",\"bytes\":\"${std.enc.base64_str(bytes, .UrlNoPad)}\"},\"metadata\":{\"created_time\":\"$MADE\",\"custom_metadata\":null,\"version\":3}}}")
+}
+
+/// The calls after the login, without the token.
+fn calls() -> Vec<str> needs { cannula.Recorded } { [line.replace(" b.one", "") for line in trail()[1..]] }
+
+fn in_kv(id: str) -> plasma.KeyRef { plasma.KeyRef { vault: .Kv, id: id.clone() } }
+
+fn in_transit(id: str) -> plasma.KeyRef { plasma.KeyRef { vault: .Transit, id: id.clone() } }
+
+test "a key goes to KV once, with its purpose, and then its public half" {
+    provide { std.sys.Host, std.Log.Null } {
+        // OpenBao goes away before the metadata is written, and that is no failure.
+        for last in [done(), answer(503, "")] {
+            provide { std.sys.Clock.Test, std.sys.MemFs, cannula.Cannula.Canned([granted("b.one"), stored(), last.clone()]), Keys.Bao(by_jwt()) } {
+                std.sys.write_text(JWT_FILE, "jwt")?
+                let key = clot.Thrombin.from_jwk(PRIVATE_JWK)?
+                defer key.wipe()
+                assert Keys.import(plasma.Tenant.root(), .Some("a"), key, .SignAndAgree)?.text() == "k:a"
+                assert calls() == ["POST oath-kv/data/root/a", "POST oath-kv/metadata/root/a"]
+                let sent = cannula.Recorded.calls()
+                assert text_of(sent[1].body).starts_with("{\"options\":{\"cas\":0},\"data\":{\"purpose\":\"sign-and-agree\",\"form\":\"pkcs8\",\"bytes\":\"")
+                let mark = std.json.Cursor.new(sent[2].body).field("custom_metadata")?
+                assert mark.field("purpose")?.as_str()? == "sign-and-agree" && mark.field("of")?.as_str()? == MADE
+                assert clot.Jwk.from_json(mark.field("public")?.as_str()?)?.key.equals(clot.Jwk.from_json(JWK)?.key)
+            }
+        }
+    }
+}
+
+test "a write that KV does not take is a duplicate only if there is an entry" {
+    let cases: Vec<(Vec<cannula.Reply>, Fault)> = [
+        ([conflict(), metadata("null")], .Duplicate),
+        ([conflict(), missing()], .Unavailable { why: "OpenBao did not store the key" }),
+        // Version 1 of the engine ignores `cas` and answers without a body.
+        ([done()], senseless()),
+    ]
+    provide { std.sys.Host, std.Log.Null } {
+        for (replies, fault) in cases {
+            let all: Vec<cannula.Reply> = [granted("b.one")]
+            for reply in replies { all.push(reply.clone()) }
+            provide { std.sys.Clock.Test, std.sys.MemFs, cannula.Cannula.Canned(all), Keys.Bao(by_jwt()) } {
+                std.sys.write_text(JWT_FILE, "jwt")?
+                let result = try Keys.create(plasma.Tenant.root(), .Some("a"), .X25519, .Agree)
+                assert result is .Err(got) && got == fault
+            }
+        }
+    }
+}
+
+test "a public key comes from the metadata, and a bad mark is written again" {
+    let quoted = JWK.replace("\"", "\\\"")
+    provide { std.sys.Host, std.Log.Null } {
+        let key = clot.Thrombin.from_jwk(PRIVATE_JWK)?
+        defer key.wipe()
+        let file = key.to_pkcs8()
+        defer file.wipe()
+        let good = metadata("{\"purpose\":\"sign\",\"of\":\"$MADE\",\"public\":\"$quoted\"}")
+        provide { std.sys.Clock.Test, std.sys.MemFs, cannula.Cannula.Canned([granted("b.one"), good]), Keys.Bao(by_jwt()) } {
+            std.sys.write_text(JWT_FILE, "jwt")?
+            assert Keys.public(plasma.Tenant.root(), in_kv("a"))? is .Some(public) && public.equals(key.public())
+            assert calls() == ["GET oath-kv/metadata/root/a"]
+        }
+        let bad = [
+            "null", "{}", "7", "{\"purpose\":\"sign\"}",
+            // The mark of an older entry with this id.
+            "{\"purpose\":\"sign\",\"of\":\"2026-01-01T00:00:00Z\",\"public\":\"$quoted\"}",
+            "{\"purpose\":\"sign\",\"of\":\"$MADE\",\"public\":\"hush\"}",
+        ]
+        for custom in bad {
+            let replies: Vec<cannula.Reply> = [granted("b.one"), metadata(custom), entry("sign", "pkcs8", file.expose_bytes()), done()]
+            provide { std.sys.Clock.Test, std.sys.MemFs, cannula.Cannula.Canned(replies), Keys.Bao(by_jwt()) } {
+                std.sys.write_text(JWT_FILE, "jwt")?
+                assert Keys.public(plasma.Tenant.root(), in_kv("a"))? is .Some(public) && public.equals(key.public())
+                assert calls() == ["GET oath-kv/metadata/root/a", "GET oath-kv/data/root/a", "POST oath-kv/metadata/root/a"]
+            }
+        }
+    }
+}
+
+test "metadata without an entry is no key" {
+    let gone = "{\"data\":{\"current_version\":1,\"custom_metadata\":null,\"versions\":{\"1\":{\"created_time\":\"$MADE\",\"deletion_time\":\"$MADE\",\"destroyed\":false}}}}"
+    let late = "{\"data\":{\"current_version\":0,\"custom_metadata\":{\"purpose\":\"sign\",\"of\":\"$MADE\"},\"versions\":{}}}"
+    provide { std.sys.Host, std.Log.Null } {
+        for body in [gone, late] {
+            provide { std.sys.Clock.Test, std.sys.MemFs, cannula.Cannula.Canned([granted("b.one"), answer(200, body)]), Keys.Bao(by_jwt()) } {
+                std.sys.write_text(JWT_FILE, "jwt")?
+                assert (try Keys.public(plasma.Tenant.root(), in_kv("a"))) is .Err(.NotFound)
+            }
+        }
+    }
+}
+
+test "a damaged entry is refused and never used" {
+    let good = "{\"data\":{\"data\":{\"purpose\":\"sign\",\"form\":\"raw\",\"bytes\":\"AAAA\"},\"metadata\":{\"created_time\":\"x\"}}}"
+    let bodies: Vec<str> = ["", "[]", "{\"data\":null}", good[..60].clone(), good.replace("sign", "Sign"), good.replace("raw", "jwk"), good.replace("AAAA", "A"), good.replace("AAAA", "A+/="), good.replace("\"AAAA\"", "7"), good.replace("\"x\"", "7")]
+    provide { std.sys.Host, std.Log.Null } {
+        for body in bodies {
+            provide { std.sys.Clock.Test, std.sys.MemFs, cannula.Cannula.Canned([granted("b.one"), answer(200, body)]), Keys.Bao(by_jwt()) } {
+                std.sys.write_text(JWT_FILE, "jwt")?
+                let result = try Keys.sign(plasma.Tenant.root(), in_kv("a"), .HS256, "message")
+                assert result is .Err(got) && got == senseless()
+            }
+        }
+        // A private key that is none.
+        provide { std.sys.Clock.Test, std.sys.MemFs, cannula.Cannula.Canned([granted("b.one"), entry("sign", "pkcs8", [1, 2, 3])]), Keys.Bao(by_jwt()) } {
+            std.sys.write_text(JWT_FILE, "jwt")?
+            assert (try Keys.sign(plasma.Tenant.root(), in_kv("a"), .ES256, "message")) is .Err(.Unsupported { .. })
+        }
+    }
+}
+
+const FIND: str = "GET oath-transit/keys/root.a.k"
+const MAKE: str = "POST oath-transit/keys/root.a.k"
+const CLAIM: str = "POST oath-kv/data/root/a.t"
+const LOOK: str = "GET oath-kv/metadata/root/a.t"
+const FREE: str = "DELETE oath-kv/metadata/root/a.t"
+
+test "a claim decides who makes a key in transit" {
+    let young = dated(metadata("null"), "Fri, 25 Dec 2026 21:02:08 GMT")?
+    let old = dated(metadata("null"), "Fri, 25 Dec 2026 21:02:10 GMT")?
+    let found = answer(200, TRANSIT_KEY)
+    // The replies after the login, the calls that must follow, and whether the caller gets the key.
+    let cases: Vec<(Vec<cannula.Reply>, Vec<str>, bool)> = [
+        ([missing(), stored(), found.clone()], ["$FIND", "$CLAIM", "$MAKE"], true),
+        ([found.clone()], ["$FIND"], false),
+        ([missing(), conflict(), young], ["$FIND", "$CLAIM", "$LOOK"], false),
+        // Without OpenBao's time nobody knows that the claim is old.
+        ([missing(), conflict(), metadata("null")], ["$FIND", "$CLAIM", "$LOOK"], false),
+        // Whoever claimed the id is dead. One caller takes it over.
+        ([missing(), conflict(), old.clone(), missing(), stored(), found.clone()], ["$FIND", "$CLAIM", "$LOOK", "$FIND", "$CLAIM", "$MAKE"], true),
+        ([missing(), conflict(), old.clone(), missing(), conflict()], ["$FIND", "$CLAIM", "$LOOK", "$FIND", "$CLAIM"], false),
+        // The key came in the meantime.
+        ([missing(), conflict(), old, found], ["$FIND", "$CLAIM", "$LOOK", "$FIND"], false),
+    ]
+    provide { std.sys.Host, std.Log.Null } {
+        for (replies, wanted, is_made) in cases {
+            let all: Vec<cannula.Reply> = [granted("b.one")]
+            for reply in replies { all.push(reply.clone()) }
+            provide { std.sys.Clock.Test, std.sys.MemFs, cannula.Cannula.Canned(all), Keys.Bao(by_jwt()) } {
+                std.sys.write_text(JWT_FILE, "jwt")?
+                match try Keys.create(plasma.Tenant.root(), .Some("a"), .Ed25519, .Sign) {
+                    .Ok(made) => assert is_made && made.0 == in_transit("a") && public_part(made)?.equals(clot.Jwk.from_json(JWK)?.key)
+                    .Err(fault) => assert !is_made && fault == .Duplicate
+                }
+                assert calls() == wanted
+                // The one who takes a claim over names the version that it saw.
+                if wanted.len() > 5 { assert text_of(cannula.Recorded.calls()[5].body) == "{\"options\":{\"cas\":3},\"data\":{}}" }
+            }
+        }
+    }
+}
+
+test "an id is free again after OpenBao did not make its key" {
+    let cases: Vec<(Vec<cannula.Reply>, Vec<str>)> = [
+        ([missing(), stored(), answer(500, ""), missing(), done()], ["$FIND", "$CLAIM", "$MAKE", "$FIND", "$FREE"]),
+        // The key is there after all, or nobody knows. Then the claim stays.
+        ([missing(), stored(), .Fail(.TimedOut { phase: .Read }), answer(200, TRANSIT_KEY)], ["$FIND", "$CLAIM", "$MAKE", "$FIND"]),
+        ([missing(), stored(), answer(503, ""), answer(503, "")], ["$FIND", "$CLAIM", "$MAKE", "$FIND"]),
+    ]
+    provide { std.sys.Host, std.Log.Null } {
+        for (replies, wanted) in cases {
+            let all: Vec<cannula.Reply> = [granted("b.one")]
+            for reply in replies { all.push(reply.clone()) }
+            provide { std.sys.Clock.Test, std.sys.MemFs, cannula.Cannula.Canned(all), Keys.Bao(by_jwt()) } {
+                std.sys.write_text(JWT_FILE, "jwt")?
+                assert (try Keys.create(plasma.Tenant.root(), .Some("a"), .Ed25519, .Sign)) is .Err(.Unavailable { .. })
+                assert calls() == wanted
+            }
+        }
+    }
+}
+
+test "a deletion renews the claim, deletes the key, and then frees the id" {
+    let replies: Vec<cannula.Reply> = [granted("b.one"), metadata("null"), stored(), answer(200, TRANSIT_KEY), done(), done(), done()]
+    provide { std.sys.Host, std.Log.Null } {
+        provide { std.sys.Clock.Test, std.sys.MemFs, cannula.Cannula.Canned(replies), Keys.Bao(by_jwt()) } {
+            std.sys.write_text(JWT_FILE, "jwt")?
+            assert Keys.delete(plasma.Tenant.root(), in_transit("a"))?
+            assert calls() == ["$LOOK", "$CLAIM", "$FIND", "$MAKE/config", "DELETE oath-transit/keys/root.a.k", "$FREE"]
+        }
+    }
+}
+
+/// `r || s` as hex, or an empty text.
+priv fn raw_hex(der: str) -> str fails { std.Malformed } { if raw_signature(std.enc.hex_decode_vec(der)?, 2) is .Some(raw) { std.enc.hex_str(raw) } else { "" } }
+
+test "a signature in DER becomes two numbers of one length" {
+    assert raw_hex("3006020101020102")? == "00010002"
+    // The leading zero says that the number is positive.
+    assert raw_hex("300802030080010201ff")? == "" && raw_hex("300902030080010202007f")? == "8001007f"
+    for der in ["", "30", "3000", "3003020101", "3006020101020202", "300602010102010200", "3106020101020102", "3006030101020102", "300602ff01020102", "300a02030100000203010000", "3009020101020102020103"] {
+        assert raw_hex(der)? == ""
+    }
+}
+
+test "the time in a header" {
+    // RFC 9110, section 5.6.7.
+    assert http_time("Sun, 06 Nov 1994 08:49:37 GMT") == .Some(784_111_777_000)
+    assert unix_ms("1994-11-06T08:49:37.25Z") == .Some(784_111_777_250)
+    for text in ["", "Sunday, 06-Nov-94 08:49:37 GMT", "Sun Nov  6 08:49:37 1994", "Sun, 06 Foo 1994 08:49:37 GMT", "Sun, 99 Nov 1994 08:49:37 GMT", "Sun, 06 Nov 1994 08:49:37 CET", "Sün, 6 Nov 1994 08:49:37 GMT"] {
+        assert http_time(text).is_none()
+    }
+}

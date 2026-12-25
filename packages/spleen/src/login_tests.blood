@@ -1,0 +1,278 @@
+/// The login and the shared token, with an OpenBao that only exists in here.
+namespace spleen
+
+const JWT_FILE: str = "/jwt"
+const WRAP_FILE: str = "/wrapped"
+
+fn by_jwt() -> Config { Config { url: "http://bao.test:8200/", login: Login.kubernetes("oath", JWT_FILE) } }
+
+fn by_role() -> Config { Config { url: "http://bao.test:8200", login: Login.app_role("role-1", WRAP_FILE) } }
+
+fn answer(status: u16, body: str) -> cannula.Reply {
+    .Answer(cannula.Response { status, headers: http.ClientHeaders.new(), body: std.bytes.of_str(body) })
+}
+
+fn granted(token: str) -> cannula.Reply { answer(200, "{\"auth\":{\"client_token\":\"$token\",\"lease_duration\":600}}") }
+
+fn unwrapped(secret_id: str) -> cannula.Reply { answer(200, "{\"data\":{\"secret_id\":\"$secret_id\",\"secret_id_ttl\":3600}}") }
+
+/// What OpenBao says about a key that is not there.
+fn missing() -> cannula.Reply { answer(404, "{\"errors\":[]}") }
+
+/// `METHOD path token` of each call, without the token when there is none.
+fn trail() -> Vec<str> needs { cannula.Recorded } {
+    [line_of(c) for c in cannula.Recorded.calls()]
+}
+
+priv fn line_of(call: cannula.Request) -> str {
+    let line = "${http.method_name(call.method)} ${call.url.replace("http://bao.test:8200/v1/", "")}"
+    if call.headers.get("X-Vault-Token") is .Some(token) { line.push(" $token") }
+    line
+}
+
+/// Any call that needs the token. `true` if OpenBao gave an answer.
+fn ask() -> bool needs { Keys } { why_not() == "" }
+
+/// Why OpenBao gave no answer, or an empty text.
+fn why_not() -> str needs { Keys } {
+    try {
+        let _ = Keys.public(plasma.Tenant.root(), plasma.KeyRef { vault: .Transit, id: "a" })?
+        ""
+    } catch { Fault.Unavailable { why } => why, Fault.NotFound => "", fault => "$fault" }
+}
+
+fn text_of(body: Vec<u8>) -> str { std.text.from_utf8_lossy(body.view_of()) }
+
+test "a service account logs in once, and again after two thirds of the lease" {
+    let replies: Vec<cannula.Reply> = [granted("b.one"), missing(), missing(), granted("b.two"), missing(), missing()]
+    provide { std.sys.Host, std.Log.Null } {
+        provide { std.sys.Clock.Test, std.sys.MemFs, cannula.Cannula.Canned(replies), Keys.Bao(by_jwt()) } {
+            std.sys.write_text(JWT_FILE, "jwt.one\n")?
+            assert Access.is_ready() && ask() && Access.is_ready() && ask()
+            std.sys.write_text(JWT_FILE, "jwt.two\n")?
+            std.sys.Clock.Test.advance(std.time.seconds(399))
+            assert Access.is_ready() && cannula.Recorded.calls().len() == 3
+            std.sys.Clock.Test.advance(std.time.seconds(2))
+            // The one who renews still uses the old token, which is valid.
+            assert ask() && ask()
+            let find = "GET oath-transit/keys/root.a.k"
+            assert trail() == ["POST auth/kubernetes/login", "$find b.one", "$find b.one", "POST auth/kubernetes/login", "$find b.one", "$find b.two"]
+            let calls = cannula.Recorded.calls()
+            assert text_of(calls[0].body) == "{\"role\":\"oath\",\"jwt\":\"jwt.one\"}"
+            assert text_of(calls[3].body) == "{\"role\":\"oath\",\"jwt\":\"jwt.two\"}"
+            assert calls.all({ c => c.administrator })
+        }
+    }
+}
+
+test "a login that fails leaves the old token in use until its end" {
+    let replies: Vec<cannula.Reply> = [granted("b.one"), answer(503, "{\"errors\":[\"sealed\"]}"), missing(), answer(503, ""), granted("b.two")]
+    provide { std.sys.Host, std.Log.Null } {
+        provide { std.sys.Clock.Test, std.sys.MemFs, cannula.Cannula.Canned(replies), Keys.Bao(by_jwt()) } {
+            std.sys.write_text(JWT_FILE, "jwt")?
+            assert Access.is_ready()
+            std.sys.Clock.Test.advance(std.time.seconds(500))
+            assert ask() && Access.is_ready() && trail().len() == 3
+            // Now the token is over. OpenBao is asked once in 5 seconds and not for each check.
+            std.sys.Clock.Test.advance(std.time.seconds(100))
+            assert !Access.is_ready() && !Access.is_ready() && why_not() == "the login to OpenBao failed a moment ago"
+            assert trail().len() == 4
+            std.sys.Clock.Test.advance(std.time.seconds(5))
+            assert Access.is_ready() && trail().len() == 5
+        }
+    }
+}
+
+test "a refused token is replaced once" {
+    let no = answer(403, "{\"errors\":[\"permission denied\"]}")
+    let replies: Vec<cannula.Reply> = [granted("b.one"), no.clone(), granted("b.two"), missing(), no.clone(), granted("b.three"), no.clone(), granted("b.four")]
+    provide { std.sys.Host, std.Log.Null } {
+        provide { std.sys.Clock.Test, std.sys.MemFs, cannula.Cannula.Canned(replies), Keys.Bao(by_jwt()) } {
+            std.sys.write_text(JWT_FILE, "jwt")?
+            assert ask()
+            assert why_not().starts_with("OpenBao does not allow this call")
+            let find = "GET oath-transit/keys/root.a.k"
+            let login = "POST auth/kubernetes/login"
+            assert trail() == ["$login", "$find b.one", "$login", "$find b.two", "$find b.two", "$login", "$find b.three"]
+        }
+    }
+}
+
+test "every way in which OpenBao can fail is unavailable, and its text stays out" {
+    let told = "{\"errors\":[\"hush\"]}"
+    // What OpenBao answers, and what the caller hears.
+    let at_login: Vec<(cannula.Reply, str)> = [(.Fail(.Unreachable { host: "hush", why: "hush" }), "OpenBao gave no answer: unreachable")]
+    let after: Vec<(cannula.Reply, str)> = [
+        (.Fail(.TimedOut { phase: .Read }), "OpenBao gave no answer: timeout"),
+        (answer(404, told), "OpenBao has no engine at this path"),
+    ]
+    for status in [429u16, 500, 502, 503, 307] {
+        at_login.push((answer(status, told), "OpenBao answered with status $status"))
+        after.push((answer(status, told), "OpenBao answered with status $status"))
+    }
+    for status in [400u16, 401, 403] { at_login.push((answer(status, told), "OpenBao refused the service account token")) }
+    let senseless = "OpenBao gave an answer that makes no sense"
+    for body in ["", "{", "[]", "null", "{\"data\":1}", "{\"data\":{\"latest_version\":-1}}", "{\"data\":{\"latest_version\":1,\"type\":\"ed25519\",\"keys\":{\"1\":{\"public_key\":\"hush\"}}}}", "\u{fffd}"] {
+        after.push((answer(200, body), "$senseless"))
+    }
+    for auth in ["", "null", "{\"client_token\":\"\",\"lease_duration\":1}", "{\"client_token\":\"a\\nb\",\"lease_duration\":1}", "{\"client_token\":\"a\"}", "{\"client_token\":\"a\",\"lease_duration\":-1}"] {
+        at_login.push((answer(200, "{\"auth\":$auth}"), "$senseless"))
+    }
+    at_login.push((answer(200, "{\"auth\":{\"client_token\":\"a\",\"lease_duration\":0}}"), "OpenBao gave a token without a lease"))
+    // The largest number must not overflow. The login is good, and then nobody answers.
+    at_login.push((answer(200, "{\"auth\":{\"client_token\":\"a\",\"lease_duration\":18446744073709551615}}"), "OpenBao gave no answer: unreachable"))
+    let cases: Vec<(Vec<cannula.Reply>, str)> = []
+    for case in at_login { cases.push(([case.0.clone()], case.1.clone())) }
+    for case in after { cases.push(([granted("b.one"), case.0.clone()], case.1.clone())) }
+    provide { std.sys.Host, std.Log.Null } {
+        for case in cases {
+            provide { std.sys.Clock.Test, std.sys.MemFs, cannula.Cannula.Canned(case.0), Keys.Bao(by_jwt()) } {
+                std.sys.write_text(JWT_FILE, "jwt")?
+                assert why_not() == case.1
+            }
+        }
+    }
+}
+
+test "a file without a credential is unavailable" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { std.sys.Clock.Test, std.sys.MemFs, cannula.Cannula.Canned([granted("b.one"), missing()]), Keys.Bao(by_jwt()) } {
+            assert why_not() == "the file with the credential for OpenBao can't be read"
+            for text in ["", " \n", "a b", "a\"b", "a\\b"] {
+                std.sys.Clock.Test.advance(std.time.seconds(5))
+                std.sys.write_text(JWT_FILE, text)?
+                assert why_not() == "the file with the credential for OpenBao is empty or damaged"
+            }
+            assert cannula.Recorded.calls().is_empty()
+            std.sys.Clock.Test.advance(std.time.seconds(5))
+            std.sys.write_text(JWT_FILE, "jwt")?
+            assert ask()
+        }
+    }
+}
+
+test "a wrapped SecretID is unwrapped once and used for each login" {
+    let replies: Vec<cannula.Reply> = [unwrapped("s-1"), granted("b.one"), missing(), granted("b.two"), missing(), unwrapped("s-2"), granted("b.three")]
+    provide { std.sys.Host, std.Log.Null } {
+        provide { std.sys.Clock.Test, std.sys.MemFs, cannula.Cannula.Canned(replies), Keys.Bao(by_role()) } {
+            std.sys.write_text(WRAP_FILE, "s.wrap1\n")?
+            assert ask()
+            std.sys.Clock.Test.advance(std.time.seconds(600))
+            assert ask()
+            // A new file is used before the old SecretID is over, because it lives for minutes only.
+            std.sys.write_text(WRAP_FILE, "s.wrap2\n")?
+            std.sys.Clock.Test.advance(std.time.seconds(401))
+            assert Access.is_ready()
+            let find = "GET oath-transit/keys/root.a.k"
+            let login = "POST auth/approle/login"
+            assert trail() == ["POST sys/wrapping/unwrap s.wrap1", "$login", "$find b.one", "$login", "$find b.two", "POST sys/wrapping/unwrap s.wrap2", "$login"]
+            let calls = cannula.Recorded.calls()
+            assert text_of(calls[3].body) == "{\"role_id\":\"role-1\",\"secret_id\":\"s-1\"}"
+            assert text_of(calls[6].body) == "{\"role_id\":\"role-1\",\"secret_id\":\"s-2\"}"
+        }
+    }
+}
+
+test "after a refused SecretID the next file counts" {
+    let no = answer(400, "{\"errors\":[\"invalid role or secret ID\"]}")
+    let replies: Vec<cannula.Reply> = [unwrapped("s-1"), granted("b.one"), no.clone(), answer(400, "{\"errors\":[\"wrapping token is not valid\"]}"), unwrapped("s-3"), granted("b.two")]
+    provide { std.sys.Host, std.Log.Null } {
+        provide { std.sys.Clock.Test, std.sys.MemFs, cannula.Cannula.Canned(replies), Keys.Bao(by_role()) } {
+            std.sys.write_text(WRAP_FILE, "s.wrap1")?
+            assert Access.is_ready()
+            std.sys.Clock.Test.advance(std.time.seconds(600))
+            assert why_not() == "OpenBao refused the SecretID"
+            std.sys.Clock.Test.advance(std.time.seconds(5))
+            assert why_not() == "the wrapped SecretID in the file was used already"
+            std.sys.write_text(WRAP_FILE, "s.wrap2")?
+            std.sys.Clock.Test.advance(std.time.seconds(5))
+            assert why_not().starts_with("OpenBao refused the wrapped SecretID")
+            std.sys.write_text(WRAP_FILE, "s.wrap3")?
+            std.sys.Clock.Test.advance(std.time.seconds(5))
+            assert Access.is_ready() && trail().len() == 6
+        }
+    }
+}
+
+test "a wrapped SecretID and a SecretID outlast an OpenBao that is down" {
+    let replies: Vec<cannula.Reply> = [answer(503, ""), unwrapped("s-1"), .Fail(.TimedOut { phase: .Read }), granted("b.one")]
+    provide { std.sys.Host, std.Log.Null } {
+        provide { std.sys.Clock.Test, std.sys.MemFs, cannula.Cannula.Canned(replies), Keys.Bao(by_role()) } {
+            std.sys.write_text(WRAP_FILE, "s.wrap1")?
+            assert why_not() == "OpenBao answered with status 503"
+            std.sys.Clock.Test.advance(std.time.seconds(5))
+            assert why_not() == "OpenBao gave no answer: timeout"
+            std.sys.Clock.Test.advance(std.time.seconds(5))
+            assert Access.is_ready()
+            let unwrap = "POST sys/wrapping/unwrap s.wrap1"
+            assert trail() == ["$unwrap", "$unwrap", "POST auth/approle/login", "POST auth/approle/login"]
+        }
+    }
+}
+
+/// How many logins the layer below has seen, and which token is good.
+priv struct Ward { logins: std.sync.Atomic<u64>, good: std.sync.Atomic<u64> }
+
+priv fn new_ward() -> Ward { Ward { logins: std.sync.Atomic.new(0u64), good: std.sync.Atomic.new(0u64) } }
+
+shareable service Matron {
+    fn logins() -> u64
+    /// Makes the token of now invalid.
+    fn revoke()
+}
+
+/// An OpenBao for many threads. It accepts only the newest token, and a login takes a while.
+layer Busy: cannula.Cannula, Matron needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let ward: Ward = new_ward()
+    fn logins() -> u64 { ward.logins.load(.Acquire) }
+    fn revoke() { ward.good.store(99, .Release) }
+    fn send(request: cannula.Request) -> cannula.Response fails { cannula.Fault } {
+        if request.url.ends_with("/login") {
+            std.sys.Clock.sleep(std.time.millis(20))
+            let n = ward.logins.fetch_add(1, .AcqRel) + 1
+            ward.good.store(n, .Release)
+            return cannula.Response { status: 200, headers: http.ClientHeaders.new(), body: std.bytes.of_str("{\"auth\":{\"client_token\":\"b.$n\",\"lease_duration\":600}}") }
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+        let is_good = request.headers.get("X-Vault-Token") == .Some("b.${ward.good.load(.Acquire)}")
+        cannula.Response { status: if is_good { 404 } else { 403 }, headers: http.ClientHeaders.new(), body: std.bytes.of_str("{\"errors\":[]}") }
+    }
+    fn open(_request: cannula.Request) -> cannula.Socket fails { cannula.Fault } { fail cannula.Fault.BadUrl }
+    fn transmit(mut _socket: cannula.Socket, _message: cannula.Message) fails { cannula.Fault } { fail cannula.Fault.Closed }
+    fn receive(mut _socket: cannula.Socket, _limit_ms: u64) -> Option<cannula.Incoming> fails { cannula.Fault } { .None }
+    fn close(move socket: cannula.Socket) { socket.finish() }
+}
+
+test "a burst of refused calls causes one login" {
+    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks } {
+        let file = "${std.sys.temp_dir()}/spleen-burst"
+        std.sys.write_text(file, "jwt")?
+        let config = Config { url: "http://bao.test", login: Login.kubernetes("oath", file) }
+        provide { Busy, Keys.Bao(config) } {
+            // Without any token they wait for the first login.
+            assert std.tasks.run_workers(20, |_w: u64| -> bool { ask() }).all({ ok => ok })
+            assert Matron.logins() == 1
+            // Somebody revokes the token.
+            Matron.revoke()
+            assert std.tasks.run_workers(20, |_w: u64| -> bool { ask() }).all({ ok => ok })
+            assert Matron.logins() == 2
+        }
+    }
+}
+
+/// Why the layer doesn't start.
+priv fn start_fault(url: str, login: Login) -> Option<BadConfig> {
+    try {
+        Pulp.stop(Pulp.start(Config { url: url.clone(), login: login.clone() })?)
+        .None
+    } catch { fault => .Some(fault) }
+}
+
+test "a config that can't work stops the start" {
+    let login = Login.kubernetes("oath", JWT_FILE)
+    for url in ["", "bao.test:8200", "ftp://bao.test", "http://bao.test/?a=b", "https://bao.test/#a"] { assert start_fault(url, login) == .Some(.Url) }
+    for mount in ["", "a b", "a?b", "../sys\n", "a%2f"] {
+        assert start_fault("https://bao.test", .AppRole { role_id: "r", wrapped_secret_id_file: "f", mount: mount.clone() }) == .Some(.Mount)
+    }
+    assert start_fault("https://bao.test:8200/", .Kubernetes { role: "r", jwt_file: "f", mount: "clusters/west-1" }).is_none()
+}

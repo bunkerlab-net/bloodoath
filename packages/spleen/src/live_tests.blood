@@ -1,0 +1,484 @@
+/// Against a real OpenBao. `scripts/test-spleen.sh` starts one and sets it up as the README says. Without it,
+/// these tests do nothing.
+///
+/// The keys to import come from OpenSSL, and `clot` checks every signature.
+namespace spleen
+
+/// The server and the folder with the credentials, when there is one.
+struct Bench { url: str, dir: str }
+
+fn bench() -> Option<Bench> needs { std.sys.Env } {
+    let .Some(url) = std.sys.Env.var("OATH_TEST_BAO_URL") else { return .None }
+    let .Some(dir) = std.sys.Env.var("OATH_TEST_BAO_DIR") else { return .None }
+    .Some(Bench { url, dir })
+}
+
+fn Bench.text(b: Bench, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text("${b.dir}/$name")? }
+
+/// The usual config: the login with the service account `oath`.
+fn Bench.config(b: Bench) -> Config { b.with_jwt("oath", "${b.dir}/jwt") }
+
+fn Bench.with_jwt(b: Bench, role: str, file: str) -> Config { Config { url: b.url.clone(), login: Login.kubernetes(role, file) } }
+
+/// A tenant of its own for each test. The secret that it leaves tells the script that the test was here.
+fn visit() -> plasma.Tenant needs { Keys, std.sys.Random } fails { Fault, std.os.Errno } {
+    let tenant = plasma.Tenant.random()?
+    let secret = std.crypto.Secret.new(std.bytes.of_str("I was here"))
+    defer secret.wipe()
+    let _ = Keys.keep(tenant, .None, secret)?
+    tenant
+}
+
+const SEALS: [clot.Seal; 15] = [.HS256, .HS384, .HS512, .RS256, .RS384, .RS512, .PS256, .PS384, .PS512, .ES256, .ES384, .ES512, .ES256K, .EdDSA, .Ed25519]
+
+fn seals_of(kind: clot.KeyKind) -> Vec<clot.Seal> {
+    match kind {
+        .Rsa { .. } => [.RS256, .RS384, .RS512, .PS256, .PS384, .PS512]
+        .Ec { curve } => [match curve { .P256 => .ES256, .P384 => .ES384, .P521 => .ES512, .Secp256k1 => .ES256K }]
+        .Ed25519 => [.EdDSA, .Ed25519]
+        _ => []
+    }
+}
+
+/// Signs with each algorithm there is. Those of the key must verify, and the others must be `Unsupported`.
+fn check_signing(tenant: plasma.Tenant, key: plasma.KeyRef, public: clot.Platelet) needs { Keys, std.test.Asserts } fails { Fault, clot.Error } {
+    let own = seals_of(public.kind())
+    for seal in SEALS {
+        if own.contains(seal) {
+            public.verify(seal, "message", Keys.sign(tenant, key, seal, "message")?)?
+        } else {
+            assert (try Keys.sign(tenant, key, seal, "message")) is .Err(.Unsupported { .. })
+        }
+    }
+}
+
+fn refusal(move result: Result<std.crypto.Secret<Vec<u8>>, Fault>) -> Option<Fault> {
+    match move result {
+        .Ok(secret) => { secret.wipe(); .None }
+        .Err(fault) => .Some(fault)
+    }
+}
+
+/// A key that only signs must refuse everything else.
+fn check_only_signs(tenant: plasma.Tenant, key: plasma.KeyRef, public: clot.Platelet) needs { Keys, std.test.Asserts } {
+    let sealed = Sealed { iv: Vec.zeroed_u8(12), tag: Vec.zeroed_u8(16), bytes: [1] }
+    assert refusal(try Keys.agree(tenant, key, public)) is .Some(.WrongPurpose)
+    assert (try Keys.encrypt(tenant, key, .A256GCM, "plain", "")) is .Err(.WrongPurpose)
+    assert refusal(try Keys.decrypt(tenant, key, .A256GCM, sealed, "")) is .Some(.WrongPurpose)
+    assert refusal(try Keys.reveal(tenant, key)) is .Some(.WrongPurpose)
+}
+
+/// Nothing works with a key that is not there.
+fn check_missing(tenant: plasma.Tenant, key: plasma.KeyRef, peer: clot.Platelet) needs { Keys, std.test.Asserts } fails { Fault } {
+    let sealed = Sealed { iv: Vec.zeroed_u8(12), tag: Vec.zeroed_u8(16), bytes: [1] }
+    assert (try Keys.public(tenant, key)) is .Err(.NotFound)
+    for seal in [clot.Seal.ES256, .ES384, .EdDSA, .PS256, .HS256] { assert (try Keys.sign(tenant, key, seal, "message")) is .Err(.NotFound) }
+    assert refusal(try Keys.agree(tenant, key, peer)) is .Some(.NotFound)
+    assert (try Keys.encrypt(tenant, key, .A256GCM, "plain", "")) is .Err(.NotFound)
+    assert refusal(try Keys.decrypt(tenant, key, .A256GCM, sealed, "")) is .Some(.NotFound)
+    assert refusal(try Keys.reveal(tenant, key)) is .Some(.NotFound)
+    assert !Keys.delete(tenant, key)?
+}
+
+fn public_part(made: (plasma.KeyRef, Option<clot.Platelet>)) -> clot.Platelet fails { Fault } { made.1.clone() ?? fail Fault.NotFound }
+
+test "transit makes each kind of key for signatures" {
+    provide { std.sys.Host, std.Log.Null } {
+        if bench() is .Some(b) {
+            provide { cannula.Cannula.Live(cannula.Config {}), Keys.Bao(b.config()) } {
+                let one = visit()?
+                let two = plasma.Tenant.random()?
+                for shape in [KeyShape.Ed25519, .P256, .P384, .P521, .Rsa2048, .Rsa3072, .Rsa4096] {
+                    for id in [Option<str>.None, .Some("chosen-$shape-".replace(".", "-"))] {
+                        let made = Keys.create(one, id, shape, .Sign)?
+                        let key = made.0
+                        let public = public_part(made)?
+                        assert key.vault is .Transit && shape_of(public)? == shape
+                        if id is .Some(text) { assert key.id == text }
+                        let again = Keys.public(one, key)? ?? fail Fault.NotFound
+                        assert again.equals(public)
+                        check_signing(one, key, public)?
+                        check_only_signs(one, key, public)
+                        // Nobody reaches the key of another tenant.
+                        assert (try Keys.public(two, key)) is .Err(.NotFound) && !Keys.delete(two, key)?
+                        assert (try Keys.create(one, .Some(key.id.clone()), .P384, .Sign)) is .Err(.Duplicate)
+                        assert Keys.delete(one, key)?
+                        check_missing(one, key, public)?
+                        // The id is free again.
+                        if id is .Some(_) {
+                            let next = Keys.create(one, id, .P256, .Sign)?
+                            assert next.0 == key && !public_part(next)?.equals(public)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The purposes that a private key of this shape can have in KV.
+fn kv_purposes(shape: KeyShape) -> Vec<Purpose> {
+    [p for p in [Purpose.Sign, .Agree, .SignAndAgree] if (try place(shape, p)) is .Ok(.Kv)]
+}
+
+/// The key that the other side of Diffie-Hellman has.
+fn peer_for(shape: KeyShape) -> clot.Thrombin needs { std.sys.Random } fails { clot.Error } {
+    match shape {
+        .P256 => clot.Thrombin.generate_ec(.P256)?
+        .P384 => clot.Thrombin.generate_ec(.P384)?
+        .P521 => clot.Thrombin.generate_ec(.P521)?
+        .Secp256k1 => clot.Thrombin.generate_ec(.Secp256k1)?
+        _ => clot.Thrombin.generate_x25519()?
+    }
+}
+
+/// Both sides must get the same secret.
+fn check_agreement(tenant: plasma.Tenant, key: plasma.KeyRef, shape: KeyShape, public: clot.Platelet)
+    needs { Keys, std.sys.Random, std.test.Asserts } fails { Fault, clot.Error }
+{
+    let other = peer_for(shape)?
+    defer other.wipe()
+    let ours = Keys.agree(tenant, key, other.public())?
+    defer ours.wipe()
+    let theirs = other.shared_secret(if shape is .Ed25519 { public.to_x25519()? } else { public.clone() })?
+    defer theirs.wipe()
+    assert std.bytes.eq(ours.expose_bytes(), theirs.expose_bytes())
+}
+
+/// Checks a key in KV for its purpose, and that it does nothing else.
+fn check_kv_key(tenant: plasma.Tenant, key: plasma.KeyRef, shape: KeyShape, purpose: Purpose, public: clot.Platelet)
+    needs { Keys, std.sys.Random, std.test.Asserts } fails { Fault, clot.Error }
+{
+    assert key.vault is .Kv
+    let again = Keys.public(tenant, key)? ?? fail Fault.NotFound
+    assert again.equals(public)
+    if purpose is .Agree {
+        assert (try Keys.sign(tenant, key, .ES256, "message")) is .Err(.WrongPurpose)
+    } else { check_signing(tenant, key, public)? }
+    if purpose is .Sign {
+        assert refusal(try Keys.agree(tenant, key, public)) is .Some(.WrongPurpose)
+    } else { check_agreement(tenant, key, shape, public)? }
+    assert (try Keys.encrypt(tenant, key, .A256GCM, "plain", "")) is .Err(.WrongPurpose)
+    assert refusal(try Keys.reveal(tenant, key)) is .Some(.WrongPurpose)
+}
+
+test "KV has each kind of private key that transit can't use" {
+    provide { std.sys.Host, std.Log.Null } {
+        if bench() is .Some(b) {
+            provide { cannula.Cannula.Live(cannula.Config {}), Keys.Bao(b.config()) } {
+                let one = visit()?
+                let checked: u64 = 0
+                for shape in [KeyShape.Ed25519, .X25519, .P256, .P384, .P521, .Secp256k1] {
+                    for purpose in kv_purposes(shape) {
+                        let made = Keys.create(one, .None, shape, purpose)?
+                        let public = public_part(made)?
+                        assert shape_of(public)? == shape
+                        check_kv_key(one, made.0, shape, purpose, public)?
+                        assert Keys.delete(one, made.0)? && !Keys.delete(one, made.0)?
+                        check_missing(one, made.0, public)?
+                        checked += 1
+                    }
+                }
+                assert checked == 12
+            }
+        }
+    }
+}
+
+test "KV has shared keys" {
+    provide { std.sys.Host, std.Log.Null } {
+        if bench() is .Some(b) {
+            provide { cannula.Cannula.Live(cannula.Config {}), Keys.Bao(b.config()) } {
+                let one = visit()?
+                for (shape, seal) in [(KeyShape.Hmac256, clot.Seal.HS256), (.Hmac384, .HS384), (.Hmac512, .HS512)] {
+                    let (key, public) = Keys.create(one, .None, shape, .Sign)?
+                    assert public.is_none() && Keys.public(one, key)?.is_none()
+                    let tag = Keys.sign(one, key, seal, "message")?
+                    assert tag == Keys.sign(one, key, seal, "message")? && tag != Keys.sign(one, key, seal, "massage")?
+                    assert (try Keys.sign(one, key, .ES256, "message")) is .Err(.Unsupported { .. })
+                    assert (try Keys.encrypt(one, key, .A256GCM, "plain", "")) is .Err(.WrongPurpose)
+                }
+                let ciphers = [(KeyShape.Aes128, clot.Cipher.A128GCM), (.Aes192, .A192GCM), (.Aes256, .A256GCM), (.Aes256, .A128CbcHs256), (.C20P, .C20P), (.C20P, .XC20P)]
+                for (shape, cipher) in ciphers {
+                    let (key, public) = Keys.create(one, .None, shape, .Encrypt)?
+                    assert public.is_none() && Keys.public(one, key)?.is_none()
+                    let sealed = Keys.encrypt(one, key, cipher, "plain", "header")?
+                    let plain = Keys.decrypt(one, key, cipher, sealed, "header")?
+                    defer plain.wipe()
+                    assert std.bytes.eq(plain.expose_bytes(), std.bytes.of_str("plain"))
+                    assert refusal(try Keys.decrypt(one, key, cipher, sealed, "other")) is .Some(.Undecryptable)
+                    assert (try Keys.sign(one, key, .HS256, "message")) is .Err(.WrongPurpose)
+                }
+                // RFC 4231, test case 2.
+                let jefe = clot.Factor.new(std.bytes.of_str("Jefe"))?
+                defer jefe.wipe()
+                let key = Keys.import_shared(one, .Some("jefe"), jefe, .Sign)?
+                assert std.enc.hex_str(Keys.sign(one, key, .HS256, "what do ya want for nothing?")?) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+                assert (try Keys.import_shared(one, .Some("jefe"), jefe, .Encrypt)) is .Err(.Duplicate)
+                assert (try Keys.import_shared(one, .None, jefe, .Agree)) is .Err(.WrongPurpose)
+            }
+        }
+    }
+}
+
+test "each kind of key can be imported" {
+    provide { std.sys.Host, std.Log.Null } {
+        if bench() is .Some(b) {
+            provide { cannula.Cannula.Live(cannula.Config {}), Keys.Bao(b.config()) } {
+                let one = visit()?
+                for name in ["ed25519", "x25519", "P-256", "P-384", "P-521", "secp256k1", "rsa-2048", "rsa-3072", "rsa-4096"] {
+                    let key = clot.Thrombin.from_pem(b.text("$name.pem")?)?
+                    defer key.wipe()
+                    let public = clot.Platelet.from_pem(b.text("$name.pub")?)?
+                    let shape = shape_of(public)?
+                    for purpose in kv_purposes(shape) {
+                        let own = Keys.import(one, .None, key, purpose)?
+                        check_kv_key(one, own, shape, purpose, public)?
+                    }
+                    if (try place(shape, .Sign)) is .Ok(.Transit) {
+                        for id in [Option<str>.None, .Some(name.clone())] {
+                            let own = Keys.import(one, id, key, .Sign)?
+                            assert own.vault is .Transit
+                            let again = Keys.public(one, own)? ?? fail Fault.NotFound
+                            assert again.equals(public)
+                            check_signing(one, own, public)?
+                        }
+                        assert (try Keys.import(one, .Some(name.clone()), key, .Sign)) is .Err(.Duplicate)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a secret comes back, and only a secret" {
+    provide { std.sys.Host, std.Log.Null } {
+        if bench() is .Some(b) {
+            provide { cannula.Cannula.Live(cannula.Config {}), Keys.Bao(b.config()) } {
+                let one = visit()?
+                for len in [0u64, 1, 100_000, 524_288] {
+                    let bytes = std.sys.Random.bytes(len)?
+                    let secret = std.crypto.Secret.new(bytes.clone())
+                    defer secret.wipe()
+                    let key = Keys.keep(one, .Some("s$len"), secret)?
+                    let again = Keys.reveal(one, key)?
+                    defer again.wipe()
+                    assert std.bytes.eq(again.expose_bytes(), bytes) && Keys.public(one, key)?.is_none()
+                    assert (try Keys.keep(one, .Some("s$len"), secret)) is .Err(.Duplicate)
+                    assert (try Keys.sign(one, key, .HS256, "message")) is .Err(.WrongPurpose)
+                    assert Keys.delete(one, key)? && refusal(try Keys.reveal(one, key)) is .Some(.NotFound)
+                }
+                let large = std.crypto.Secret.new(Vec.zeroed_u8(524_289))
+                defer large.wipe()
+                assert (try Keys.keep(one, .None, large)) is .Err(.Unsupported { .. })
+            }
+        }
+    }
+}
+
+test "an id can be long, and no id leads elsewhere" {
+    provide { std.sys.Host, std.Log.Null } {
+        if bench() is .Some(b) {
+            provide { cannula.Cannula.Live(cannula.Config {}), Keys.Bao(b.config()) } {
+                let one = visit()?
+                for id in ["-", "_", "a-", "x".repeat(128)] {
+                    for purpose in [Purpose.Sign, .Agree] {
+                        let (key, _) = Keys.create(one, .Some(id.clone()), .P256, purpose)?
+                        assert key.id == id && Keys.public(one, key)?.is_some() && Keys.delete(one, key)?
+                    }
+                }
+                for id in ["", "a.b", "a/b", "../a", "a%2fb", "x".repeat(129)] {
+                    assert (try Keys.create(one, .Some(id.clone()), .P256, .Sign)) is .Err(.Unsupported { .. })
+                    for vault in [plasma.Vault.Transit, .Kv] { assert (try Keys.public(one, plasma.KeyRef { vault, id: id.clone() })) is .Err(.NotFound) }
+                }
+            }
+        }
+    }
+}
+
+/// Makes a key with this id and returns its thumbprint. An import brings another key each time.
+fn attempt(tenant: plasma.Tenant, id: str, purpose: Purpose, is_import: bool) -> str needs { Keys, std.sys.Random } fails { Fault } {
+    if !is_import { return public_part(Keys.create(tenant, .Some(id.clone()), .Ed25519, purpose)?)?.thumbprint() }
+    let key = clot.Thrombin.generate_ed25519() catch { e => fail clot_fault(e) }
+    defer key.wipe()
+    let _ = Keys.import(tenant, .Some(id.clone()), key, purpose)?
+    key.public().thumbprint()
+}
+
+/// Lets twenty threads make a key with one id. One must succeed, the others must get `Duplicate`, and the key
+/// must be that of the one.
+fn race(tenant: plasma.Tenant, id: str, purpose: Purpose, is_import: bool) needs { Keys, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { Fault } {
+    let made: Vec<str> = []
+    let duplicates: u64 = 0
+    for result in std.tasks.run_workers(20, |_w: u64| -> Result<str, Fault> { try attempt(tenant, id, purpose, is_import) }) {
+        match result {
+            .Ok(print) => made.push(print.clone())
+            .Err(fault) => if fault == .Duplicate { duplicates += 1 }
+        }
+    }
+    assert made.len() == 1 && duplicates == 19
+    let vault = place(.Ed25519, purpose)?
+    let public = Keys.public(tenant, plasma.KeyRef { vault, id: id.clone() })? ?? fail Fault.NotFound
+    assert public.thumbprint() == made[0]
+}
+
+test "of twenty threads with one id, one gets the key" {
+    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks } {
+        if bench() is .Some(b) {
+            provide { cannula.Cannula.Live(cannula.Config {}), Keys.Bao(b.config()) } {
+                let one = visit()?
+                for round in 0..3u64 {
+                    for purpose in [Purpose.Sign, .SignAndAgree] {
+                        race(one, "made-$round", purpose, false)?
+                        race(one, "brought-$round", purpose, true)?
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a claim without a key blocks its id until it is deleted" {
+    provide { std.sys.Host, std.Log.Null } {
+        if bench() is .Some(b) {
+            provide { cannula.Cannula.Live(cannula.Config {}), Keys.Bao(b.config()) } {
+                let one = visit()?
+                let pulp = Pulp.start(b.config())?
+                defer Pulp.stop(move pulp)
+                // A replica dies between its claim and its key.
+                let key = refer(.Transit, .Some("orphan"))?
+                pulp.claim(one, key)?
+                assert (try Keys.create(one, .Some("orphan"), .P256, .Sign)) is .Err(.Duplicate)
+                assert !Keys.delete(one, key)?
+                assert Keys.create(one, .Some("orphan"), .P256, .Sign)?.0 == key
+                // OpenBao's clock says how old a claim is.
+                let label = pulp.label(claim_path(one, key)?)? ?? fail Fault.NotFound
+                let age = (label.now ?? fail Fault.NotFound) - (unix_ms(label.made) ?? fail Fault.NotFound)
+                assert age > -2_000 && age < CLAIM_MS
+            }
+        }
+    }
+}
+
+test "a key without its metadata works and repairs itself" {
+    provide { std.sys.Host, std.Log.Null } {
+        if bench() is .Some(b) {
+            provide { cannula.Cannula.Live(cannula.Config {}), Keys.Bao(b.config()) } {
+                let one = visit()?
+                let pulp = Pulp.start(b.config())?
+                defer Pulp.stop(move pulp)
+                let own = clot.Thrombin.generate_ec(.Secp256k1)?
+                defer own.wipe()
+                let file = own.to_pkcs8()
+                defer file.wipe()
+                // The crash: the key is stored, and the metadata is not.
+                let key = refer(.Kv, .Some("bare"))?
+                let (path, _) = pulp.shelve(one, key, .Some(.Sign), true, file.expose_bytes())?
+                assert pulp.label(path)? is .Some(before) && before.mark is .None
+                own.public().verify(.ES256K, "message", Keys.sign(one, key, .ES256K, "message")?)?
+                assert refusal(try Keys.agree(one, key, own.public())) is .Some(.WrongPurpose)
+                assert Keys.public(one, key)? is .Some(public) && public.equals(own.public())
+                assert pulp.label(path)? is .Some(after) && after.mark is .Some(.Some(_))
+
+                // A late write brings the metadata of the deleted key back. It must not count for the next key.
+                assert Keys.delete(one, key)?
+                pulp.mark(path, .Some(.Sign), .Some(own.public().to_owned()), "2026-01-01T00:00:00Z")?
+                assert (try Keys.public(one, key)) is .Err(.NotFound)
+                let (_, made) = pulp.shelve(one, key, .Some(.Encrypt), false, "0123456789abcdef")?
+                assert made != "2026-01-01T00:00:00Z" && Keys.public(one, key)?.is_none()
+            }
+        }
+    }
+}
+
+test "both logins work, and Oath's own token can't export a key" {
+    provide { std.sys.Host, std.Log.Null } {
+        if bench() is .Some(b) {
+            let by_role = Config { url: b.url.clone(), login: Login.app_role(b.text("role-id")?.trim(), "${b.dir}/wrapped-1") }
+            for config in [b.config(), by_role] {
+                provide { cannula.Cannula.Live(cannula.Config {}), Keys.Bao(config) } {
+                    assert Access.is_ready()
+                    let one = visit()?
+                    let (key, _) = Keys.create(one, .None, .P256, .Sign)?
+                    assert !Keys.sign(one, key, .ES256, "message")?.is_empty()
+                }
+            }
+            provide { cannula.Cannula.Live(cannula.Config {}), Keys.Bao(b.config()) } {
+                let one = visit()?
+                let (key, _) = Keys.create(one, .None, .P256, .Sign)?
+                let pulp = Pulp.start(b.config())?
+                defer Pulp.stop(move pulp)
+                let token: Vec<u8> = []
+                defer wipe_bytes(mut token)
+                let _ = pulp.token(mut token)?
+                let name = "${one.id()}.${key.id}.k"
+                for (path, status) in [
+                    ("oath-transit/keys/$name", 200u16), ("oath-transit/export/signing-key/$name", 403), ("oath-transit/backup/$name", 403),
+                    ("oath-transit/keys?list=true", 403), ("oath-kv/metadata/${one.id()}?list=true", 403), ("sys/mounts", 403),
+                ] {
+                    let request = pulp.request(.Get, path, [])
+                    request.headers.set_bytes(TOKEN_HEADER, token)?
+                    assert cannula.Cannula.send(request)?.status == status
+                }
+            }
+        }
+    }
+}
+
+test "a used wrapping token and an expired JWT recover with a new file" {
+    provide { std.sys.Host, std.Log.Null } {
+        if bench() is .Some(b) {
+            let folder = std.sys.temp_dir()
+            let jwt = "$folder/spleen-jwt"
+            let wrapped = "$folder/spleen-wrapped"
+            let by_role = Config { url: b.url.clone(), login: Login.app_role(b.text("role-id")?.trim(), wrapped) }
+            // What is wrong with the file at first, and what replaces it.
+            for (config, file, bad, good, why) in [
+                (by_role, wrapped.clone(), "wrapped-used", "wrapped-2", "OpenBao refused the wrapped SecretID"),
+                (b.with_jwt("oath", jwt), jwt.clone(), "jwt-expired", "jwt", "OpenBao refused the service account token"),
+                (b.with_jwt("oath", jwt), jwt.clone(), "jwt-other", "jwt", "OpenBao refused the service account token"),
+            ] {
+                std.sys.write_text(file, b.text(bad)?)?
+                provide { cannula.Cannula.Live(cannula.Config {}), Keys.Bao(config) } {
+                    assert why_not().starts_with(why)
+                    assert !Access.is_ready()
+                    std.sys.write_text(file, b.text(good)?)?
+                    std.sys.Clock.sleep(std.time.nanos(REST_NS))
+                    assert Access.is_ready()
+                    let one = visit()?
+                    assert Keys.create(one, .None, .Ed25519, .Sign)?.0.vault is .Transit
+                }
+            }
+        }
+    }
+}
+
+/// Signs for 8 seconds and returns how often that worked. It stops at the first fault.
+fn labor(tenant: plasma.Tenant, key: plasma.KeyRef, public: clot.Platelet) -> u64 needs { Keys, std.sys.Clock } fails { Fault, clot.Error } {
+    let end = std.sys.Clock.now() + 8_000_000_000
+    let done: u64 = 0
+    while std.sys.Clock.now() < end {
+        public.verify(.EdDSA, "message", Keys.sign(tenant, key, .EdDSA, "message")?)?
+        done += 1
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    done
+}
+
+test "a token that ends under load fails no call" {
+    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks } {
+        if bench() is .Some(b) {
+            // Its lease is 3 seconds, so it ends or is renewed at least twice.
+            provide { cannula.Cannula.Live(cannula.Config {}), Keys.Bao(b.with_jwt("oath-brief", "${b.dir}/jwt")) } {
+                let one = visit()?
+                let made = Keys.create(one, .None, .Ed25519, .Sign)?
+                let key = made.0
+                let public = public_part(made)?
+                for done in std.tasks.run_workers(8, |_w: u64| -> Option<u64> { try labor(one, key, public) }) { assert (done ?? 0) > 10 }
+                // Without anybody renewing it, it is really over.
+                std.sys.Clock.sleep(std.time.seconds(4))
+                assert Keys.sign(one, key, .EdDSA, "message")?.len() == 64
+            }
+        }
+    }
+}

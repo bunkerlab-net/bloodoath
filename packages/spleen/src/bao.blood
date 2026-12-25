@@ -1,0 +1,67 @@
+/// The layer that keeps the keys in OpenBao.
+namespace spleen
+
+/// Whether Oath can use OpenBao. [[Keys.Bao]] provides it beside [[Keys]].
+pub shareable service Access {
+    /// Whether there is a valid token, for the readiness check of the application.
+    ///
+    /// Most calls only look at the clock. If the token is missing or two thirds of its lease are over, the
+    /// call logs in, at most once in 5 seconds. So a replica that calls this regularly renews its token in
+    /// time and recovers by itself, and no thread runs in the background. Such a call can take some seconds.
+    ///
+    /// It does not notice that OpenBao is gone while the token is still valid.
+    fn is_ready() -> bool
+}
+
+/// What a caller did with a key in transit that only signs.
+priv fn Pulp.refuse_use(p: Pulp, tenant: plasma.Tenant, key: plasma.KeyRef) -> Fault needs { Hilum } fails { Fault } {
+    if p.transit_find(tenant, key)?.is_none() { .NotFound } else { .WrongPurpose }
+}
+
+/// [[Keys]] in OpenBao. It logs in with the first call, and not at the start, so an OpenBao that is not there
+/// yet doesn't stop the application.
+pub layer Keys.Bao(config: Config): Keys, Access needs { Hilum } fails { BadConfig } {
+    let pulp: Pulp = Pulp.start(config)?
+    defer Pulp.stop(move pulp)
+
+    fn create(tenant: plasma.Tenant, id: Option<str>, shape: KeyShape, purpose: Purpose) -> (plasma.KeyRef, Option<clot.Platelet>) fails { Fault } {
+        if place(shape, purpose)? is .Transit { pulp.transit_create(tenant, id, shape)? } else { pulp.shelf_create(tenant, id, shape, purpose)? }
+    }
+    fn import(tenant: plasma.Tenant, id: Option<str>, key: clot.Thrombin, purpose: Purpose) -> plasma.KeyRef fails { Fault } {
+        if place(shape_of(key.public())?, purpose)? is .Transit { pulp.transit_import(tenant, id, key)? } else { pulp.shelf_import(tenant, id, key, purpose)? }
+    }
+    fn import_shared(tenant: plasma.Tenant, id: Option<str>, key: clot.Factor, purpose: Purpose) -> plasma.KeyRef fails { Fault } {
+        if !(purpose is .Sign | .Encrypt) { fail Fault.WrongPurpose }
+        pulp.store(tenant, id, .Some(purpose), .None, key.expose())?
+    }
+    fn public(tenant: plasma.Tenant, key: plasma.KeyRef) -> Option<clot.Platelet> fails { Fault } {
+        if key.vault is .Kv { return pulp.shelf_public(tenant, key)? }
+        .Some(pulp.transit_find(tenant, key)? ?? fail Fault.NotFound)
+    }
+    fn sign(tenant: plasma.Tenant, key: plasma.KeyRef, seal: clot.Seal, message: [u8]) -> Vec<u8> fails { Fault } {
+        if key.vault is .Kv { pulp.shelf_sign(tenant, key, seal, message)? } else { pulp.transit_sign(tenant, key, seal, message)? }
+    }
+    fn agree(tenant: plasma.Tenant, key: plasma.KeyRef, peer: clot.Platelet) -> std.crypto.Secret<Vec<u8>> fails { Fault } {
+        if key.vault is .Transit { fail pulp.refuse_use(tenant, key)? }
+        pulp.shelf_agree(tenant, key, peer)?
+    }
+    fn encrypt(tenant: plasma.Tenant, key: plasma.KeyRef, cipher: clot.Cipher, plain: [u8], aad: [u8]) -> Sealed fails { Fault } {
+        if key.vault is .Transit { fail pulp.refuse_use(tenant, key)? }
+        pulp.shelf_encrypt(tenant, key, cipher, plain, aad)?
+    }
+    fn decrypt(tenant: plasma.Tenant, key: plasma.KeyRef, cipher: clot.Cipher, sealed: Sealed, aad: [u8]) -> std.crypto.Secret<Vec<u8>> fails { Fault } {
+        if key.vault is .Transit { fail pulp.refuse_use(tenant, key)? }
+        pulp.shelf_decrypt(tenant, key, cipher, sealed, aad)?
+    }
+    fn keep(tenant: plasma.Tenant, id: Option<str>, secret: std.crypto.Secret<Vec<u8>>) -> plasma.KeyRef fails { Fault } {
+        pulp.store(tenant, id, .None, .None, secret.expose_bytes())?
+    }
+    fn reveal(tenant: plasma.Tenant, key: plasma.KeyRef) -> std.crypto.Secret<Vec<u8>> fails { Fault } {
+        if key.vault is .Transit { fail pulp.refuse_use(tenant, key)? }
+        pulp.shelf_reveal(tenant, key)?
+    }
+    fn delete(tenant: plasma.Tenant, key: plasma.KeyRef) -> bool fails { Fault } {
+        if key.vault is .Kv { pulp.shelf_delete(tenant, key)? } else { pulp.transit_delete(tenant, key)? }
+    }
+    fn is_ready() -> bool { pulp.is_ready() }
+}

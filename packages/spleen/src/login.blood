@@ -1,0 +1,368 @@
+/// How Oath signs in to OpenBao, and how all threads share the token that it gets.
+namespace spleen
+
+/// How Oath proves to OpenBao who it is. There is no variant for a token, on purpose: a token in a setting
+/// lives long and leaks.
+@derive(Eq)
+pub enum Login {
+    /// With the token of a Kubernetes service account. Kubernetes renews the file, so each login reads it again.
+    Kubernetes { role: str, jwt_file: str, mount: str },
+    /// With an AppRole, whose SecretID comes wrapped in a file. A wrapped SecretID can be unwrapped once, so
+    /// two replicas can't share a file.
+    AppRole { role_id: str, wrapped_secret_id_file: str, mount: str },
+}
+
+/// The login with a Kubernetes service account at its usual mount.
+pub fn Login.kubernetes(role: str, jwt_file: str) -> Login {
+    Login.Kubernetes { role: role.clone(), jwt_file: jwt_file.clone(), mount: "kubernetes" }
+}
+
+/// The login with an AppRole at its usual mount.
+pub fn Login.app_role(role_id: str, wrapped_secret_id_file: str) -> Login {
+    Login.AppRole { role_id: role_id.clone(), wrapped_secret_id_file: wrapped_secret_id_file.clone(), mount: "approle" }
+}
+
+pub struct Config {
+    /// Where OpenBao is, such as `https://openbao.example:8200`.
+    pub url: str,
+    pub login: Login,
+}
+
+/// Why [[Keys.Bao]] can't start.
+@derive(Copy, Eq, Show)
+pub enum BadConfig {
+    /// The URL is not one for `http` or `https`, or has a query or a fragment.
+    Url,
+    /// The mount of the login has other characters than `A-Z a-z 0-9 _ - /`.
+    Mount,
+}
+
+/// What this package needs from the application.
+bundle Hilum = { cannula.Cannula, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log }
+
+priv const SECOND_NS: u64 = 1_000_000_000
+/// How long nobody tries to log in after a login failed.
+const REST_NS: u64 = 5_000_000_000
+/// The time for each call of a login.
+priv const LOGIN_CALL_MS: u64 = 5_000
+/// How long a thread waits for another one to log in, which takes two calls at most.
+priv const LOGIN_WAIT_MS: i64 = 12_000
+/// The time for each other call. OpenBao can take seconds to make an RSA key.
+priv const CALL_MS: u64 = 15_000
+/// The longest lease that counts. OpenBao's own limit is 32 days.
+priv const MAX_LEASE_S: u64 = 2_764_800
+/// The largest file with a credential.
+priv const MAX_CREDENTIAL: u64 = 65_536
+const TOKEN_HEADER: str = "X-Vault-Token"
+
+fn wipe_bytes(mut v: Vec<u8>) { std.crypto.Wipe.wipe_in_place(mut v) }
+
+fn senseless() -> Fault { Fault.Unavailable { why: "OpenBao gave an answer that makes no sense" } }
+
+priv linear struct Pass {
+    token: std.crypto.Secret<Vec<u8>>,
+    /// Tells this token from those before it.
+    serial: u64,
+    renew_at: u64,
+    dies_at: u64,
+}
+
+priv linear struct Held {
+    pass: Option<Pass>,
+    secret_id: Option<std.crypto.Secret<Vec<u8>>>,
+    /// The SHA-256 of the last wrapping token that OpenBao has seen, so that it is not used twice.
+    spent: Option<[u8; 32]>,
+    serial: u64,
+    /// How many logins ended, well or badly.
+    tries: u64,
+    /// No login before this time.
+    rest_until: u64,
+}
+
+priv fn Held.set_pass(mut h: Held, move next: Option<Pass>) {
+    if move std.mem.replace(mut h.pass, move next) is .Some(old) {
+        let Pass { token, .. } = move old
+        token.wipe()
+    }
+}
+
+priv fn Held.set_secret_id(mut h: Held, move next: Option<std.crypto.Secret<Vec<u8>>>) {
+    if move std.mem.replace(mut h.secret_id, move next) is .Some(old) { old.wipe() }
+}
+
+/// Takes the token out of `token`.
+priv fn Held.adopt(mut h: Held, mut token: Vec<u8>, started: u64, lease_s: u64) {
+    let lease = std.num.min(lease_s, MAX_LEASE_S) * SECOND_NS
+    h.serial += 1
+    h.tries += 1
+    h.rest_until = 0
+    h.set_pass(.Some(Pass {
+        token: std.crypto.Secret.from_mut(mut token), serial: h.serial,
+        renew_at: started + lease / 3 * 2, dies_at: started + lease,
+    }))
+}
+
+/// The connection to OpenBao. In between calls it holds the token and the SecretID, and nothing else.
+struct Pulp {
+    url: str,
+    login: Login,
+    priv held: std.sync.Mutex<Held>,
+    /// Whoever has it logs in.
+    priv gate: std.sync.Semaphore,
+}
+
+fn Pulp.start(config: Config) -> Pulp fails { BadConfig } {
+    let url = config.url.clone()
+    while url.ends_with("/") { url = url[..url.len() - 1].clone() }
+    if !(url.starts_with("http://") || url.starts_with("https://")) || url.contains("?") || url.contains("#") { fail BadConfig.Url }
+    let mount: str = match config.login { .Kubernetes { mount, .. } | .AppRole { mount, .. } => mount.clone() }
+    let bytes: [u8] = mount
+    if bytes.len == 0 || !bytes.all({ b => is_mount_character(b) }) { fail BadConfig.Mount }
+    let held = Held { pass: .None, secret_id: .None, spent: .None, serial: 0, tries: 0, rest_until: 0 }
+    Pulp { url, login: config.login.clone(), held: std.sync.Mutex.new(move held), gate: std.sync.Semaphore.new(1) }
+}
+
+priv fn is_mount_character(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '/'
+}
+
+fn Pulp.stop(move p: Pulp) {
+    let Pulp { held, .. } = move p
+    let last = std.sync.Mutex.into_inner(move held)
+    last.set_pass(.None)
+    last.set_secret_id(.None)
+    let Held { pass, secret_id, .. } = move last
+    if move pass is .Some(Pass { token, .. }) { token.wipe() }
+    if move secret_id is .Some(secret) { secret.wipe() }
+}
+
+/// What a thread sees when it looks for a token.
+@derive(Copy)
+priv struct Glance {
+    /// Which token it got.
+    serial: Option<u64>,
+    /// Two thirds of the lease are over.
+    is_due: bool,
+    is_resting: bool,
+    tries: u64,
+}
+
+/// Copies the token to `out`, if there is one that is still valid.
+priv fn Pulp.glance(p: Pulp, mut out: Vec<u8>) -> Glance needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    wipe_bytes(mut out)
+    p.held.with { mut h =>
+        let is_resting = now < h.rest_until
+        let serial: Option<u64> = .None
+        let is_due = false
+        if h.pass is .Some(pass) {
+            if now < pass.dies_at {
+                out.push_bytes(pass.token.expose_bytes())
+                serial = .Some(pass.serial)
+                is_due = now >= pass.renew_at && !is_resting
+            }
+        }
+        Glance { serial, is_due, is_resting, tries: h.tries }
+    }
+}
+
+/// Copies a token to `out` and returns its number. It logs in if there is no valid one.
+///
+/// Late in the lease, one thread renews the token while the others go on with the old one. Without a token,
+/// one thread logs in, and the others wait for it and share its luck.
+fn Pulp.token(p: Pulp, mut out: Vec<u8>) -> u64 needs { Hilum } fails { Fault } {
+    let first = p.glance(mut out)
+    if first.serial is .Some(serial) {
+        if first.is_due { p.renew(serial) }
+        return serial
+    }
+    if !p.gate.acquire_timeout(1, std.time.millis(LOGIN_WAIT_MS)) { fail Fault.Unavailable { why: "the login to OpenBao takes too long" } }
+    defer p.gate.release(1)
+    let second = p.glance(mut out)
+    if second.serial is .Some(serial) { return serial }
+    if second.is_resting || second.tries != first.tries { fail Fault.Unavailable { why: "the login to OpenBao failed a moment ago" } }
+    p.log_in()?
+    p.glance(mut out).serial ?? fail Fault.Unavailable { why: "the token of OpenBao was over at once" }
+}
+
+/// Forgets a token that OpenBao refused, unless another thread has replaced it already.
+fn Pulp.refuse(p: Pulp, serial: u64) {
+    p.held.with { mut h => if h.pass is .Some(pass) && pass.serial == serial { h.set_pass(.None) } }
+}
+
+/// Whether there is a valid token. See [[Access.is_ready]].
+fn Pulp.is_ready(p: Pulp) -> bool needs { Hilum } {
+    let token: Vec<u8> = []
+    defer wipe_bytes(mut token)
+    (try p.token(mut token)).is_ok()
+}
+
+/// Replaces a token that is still valid, unless another thread does or did that. If it fails, the old one
+/// has to do until the next try.
+priv fn Pulp.renew(p: Pulp, serial: u64) needs { Hilum } {
+    if !p.gate.try_acquire(1) { return }
+    defer p.gate.release(1)
+    let is_current = p.held.with { h => if h.pass is .Some(pass) { pass.serial == serial } else { false } }
+    if is_current { p.log_in() ?? () }
+}
+
+/// Only for the thread that has the gate.
+priv fn Pulp.log_in(p: Pulp) needs { Hilum } fails { Fault } {
+    // The lease counts from before the call, so that Oath never believes in a token longer than OpenBao.
+    let started = std.sys.Clock.now()
+    let token: Vec<u8> = []
+    defer wipe_bytes(mut token)
+    let lease_s = p.sign_in(mut token) catch { fault => {
+        let now = std.sys.Clock.now()
+        p.held.with { mut h => { h.tries += 1; h.rest_until = now + REST_NS } }
+        std.Log.warn("spleen: the login to OpenBao failed", [.Str("why", reason(fault))])
+        fail fault
+    } }
+    p.held.with { mut h => h.adopt(mut token, started, lease_s) }
+}
+
+/// Our own words only, because a fault never has any of OpenBao's.
+priv fn reason(fault: Fault) -> str { if fault is .Unavailable { why } { why.clone() } else { "" } }
+
+/// Puts a new token into `token` and returns its lease in seconds.
+priv fn Pulp.sign_in(p: Pulp, mut token: Vec<u8>) -> u64 needs { Hilum } fails { Fault } {
+    match p.login {
+        .Kubernetes { role, jwt_file, mount } => {
+            let jwt = read_credential(jwt_file)?
+            defer wipe_bytes(mut jwt)
+            p.present(mount, "role", role, "jwt", jwt, mut token)? ?? fail Fault.Unavailable { why: "OpenBao refused the service account token" }
+        }
+        .AppRole { role_id, wrapped_secret_id_file, mount } => {
+            // A new wrapped SecretID goes first. It lives for minutes, so waiting until the old SecretID is
+            // over could be too late.
+            let unwrapped = try p.unwrap(wrapped_secret_id_file)
+            let secret_id: Vec<u8> = []
+            defer wipe_bytes(mut secret_id)
+            p.held.with { h => if h.secret_id is .Some(secret) { secret_id.push_bytes(secret.expose_bytes()) } }
+            if !secret_id.is_empty() {
+                if p.present(mount, "role_id", role_id, "secret_id", secret_id, mut token)? is .Some(lease_s) { return lease_s }
+                p.held.with { mut h => h.set_secret_id(.None) }
+            }
+            unwrapped?
+            fail Fault.Unavailable { why: if secret_id.is_empty() { "the wrapped SecretID in the file was used already" } else { "OpenBao refused the SecretID" } }
+        }
+    }
+}
+
+/// Exchanges the wrapped SecretID in the file, unless that one was used already.
+priv fn Pulp.unwrap(p: Pulp, file: str) needs { Hilum } fails { Fault } {
+    let wrapped = read_credential(file)?
+    defer wipe_bytes(mut wrapped)
+    let print = std.crypto.sha256(wrapped)
+    let is_spent = p.held.with { h => if h.spent is .Some(old) { std.bytes.eq(old, print) } else { false } }
+    if is_spent { return }
+    let request = p.request(.Post, "sys/wrapping/unwrap", [])
+    defer clear(mut request)
+    request.headers.set_bytes(TOKEN_HEADER, wrapped) catch { _ => fail Fault.Unavailable { why: "the file has no wrapping token" } }
+    let answer = p.send(request)?
+    defer wipe_bytes(mut answer.body)
+    // After such an answer the wrapping token may still be good.
+    if is_down(answer.status) { fail down(answer.status) }
+    p.held.with { mut h => h.spent = .Some(print) }
+    if !answer.is_ok() { fail Fault.Unavailable { why: "OpenBao refused the wrapped SecretID. It is too old, or somebody else has unwrapped it" } }
+    let secret_id = credential_in(answer.body, "data", "secret_id")?
+    defer wipe_bytes(mut secret_id)
+    p.held.with { mut h => h.set_secret_id(.Some(std.crypto.Secret.from_mut(mut secret_id))) }
+}
+
+/// Sends a credential to a login. `None` means that OpenBao refused it.
+priv fn Pulp.present(p: Pulp, mount: str, id_name: str, id: str, secret_name: str, secret: [u8], mut token: Vec<u8>) -> Option<u64>
+    needs { Hilum } fails { Fault }
+{
+    // With room for all of it, because a buffer that grows leaves copies behind.
+    let body = std.bytes.Bytes.with_capacity(6 * (id.len() + secret.len) + 64)
+    body.push_str("{\"$id_name\":")
+    std.json.push_str(mut body, id)
+    body.push_str(",\"$secret_name\":\"")
+    body.push_bytes(secret)
+    body.push_str("\"}")
+    let request = p.request(.Post, "auth/$mount/login", std.bytes.Bytes.into_vec(move body))
+    defer clear(mut request)
+    let answer = p.send(request)?
+    defer wipe_bytes(mut answer.body)
+    if is_down(answer.status) { fail down(answer.status) }
+    if !answer.is_ok() { return .None }
+    let own = credential_in(answer.body, "auth", "client_token")?
+    defer wipe_bytes(mut own)
+    let lease_s = try { std.json.Cursor.new(answer.body).field("auth")?.field("lease_duration")?.as_u64()? } catch { std.json.Bad { .. } => fail senseless() }
+    if lease_s == 0 { fail Fault.Unavailable { why: "OpenBao gave a token without a lease" } }
+    token.push_bytes(own)
+    .Some(lease_s)
+}
+
+/// Whether the text can stand in JSON and in a header as it is. That is true for every token, SecretID and JWT.
+priv fn is_plain(text: [u8]) -> bool {
+    text.len > 0 && text.all({ b => b > ' ' && b < 0x7f && b != '"' && b != '\\' })
+}
+
+/// The text of `outer.inner` in an answer. The caller wipes it.
+priv fn credential_in(body: [u8], outer: str, inner: str) -> Vec<u8> fails { Fault } {
+    let text = try { std.json.Cursor.new(body).field(outer)?.field(inner)?.as_str_raw()? } catch { std.json.Bad { .. } => fail senseless() }
+    if !is_plain(text) { fail senseless() }
+    text.to_vec()
+}
+
+/// Reads a file with one credential. The caller wipes it.
+priv fn read_credential(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Fault } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_CREDENTIAL) catch {
+        std.sys.IoError { .. } => fail Fault.Unavailable { why: "the file with the credential for OpenBao can't be read" }
+    }
+    defer bytes.zeroize()
+    let text = std.bytes.trim_ascii(bytes.view_of())
+    if !is_plain(text) { fail Fault.Unavailable { why: "the file with the credential for OpenBao is empty or damaged" } }
+    text.to_vec()
+}
+
+/// Whether the status says that OpenBao can't answer now, and not that it doesn't want to.
+priv fn is_down(status: u16) -> bool { status == 429 || status >= 500 || status < 200 || (status >= 300 && status < 400) }
+
+priv fn down(status: u16) -> Fault { Fault.Unavailable { why: "OpenBao answered with status $status" } }
+
+fn Pulp.request(p: Pulp, method: http.Method, path: str, move body: Vec<u8>) -> cannula.Request {
+    cannula.Request { method, url: "${p.url}/v1/$path", body, limit_ms: LOGIN_CALL_MS }.from_administrator()
+}
+
+/// Wipes the parts of a request that can hold secrets.
+fn clear(mut request: cannula.Request) {
+    request.headers.remove(TOKEN_HEADER)
+    wipe_bytes(mut request.body)
+}
+
+priv fn Pulp.send(p: Pulp, request: cannula.Request) -> cannula.Response needs { cannula.Cannula } fails { Fault } {
+    cannula.Cannula.send(request) catch { fault => fail Fault.Unavailable { why: "OpenBao gave no answer: ${fault.name()}" } }
+}
+
+/// For a missing key, OpenBao gives the status 404 with an empty list. With a text in it, the engine is missing.
+priv fn has_errors(body: [u8]) -> bool {
+    try {
+        let errors = std.json.Cursor.new(body).field("errors")?
+        errors.next_elem()?.is_some()
+    } catch { std.json.Bad { .. } => false }
+}
+
+/// Calls OpenBao with the token. If OpenBao refuses the token, it logs in and calls once more, which is safe
+/// because a refused call has done nothing.
+///
+/// It returns an answer only for success and for the status 400 and 404. The caller wipes a body with secrets.
+fn Pulp.call(p: Pulp, method: http.Method, path: str, move body: Vec<u8>) -> cannula.Response needs { Hilum } fails { Fault } {
+    let request = p.request(method, path, move body)
+    defer clear(mut request)
+    request.limit_ms = CALL_MS
+    let token: Vec<u8> = []
+    defer wipe_bytes(mut token)
+    for _ in 0..2 {
+        let serial = p.token(mut token)?
+        request.headers.set_bytes(TOKEN_HEADER, token) catch { _ => fail senseless() }
+        let answer = p.send(request)?
+        if answer.status == 404 && has_errors(answer.body) { fail Fault.Unavailable { why: "OpenBao has no engine at this path" } }
+        if answer.is_ok() || answer.status == 400 || answer.status == 404 { return answer }
+        if answer.status != 403 { fail down(answer.status) }
+        p.refuse(serial)
+    }
+    fail Fault.Unavailable { why: "OpenBao does not allow this call. Its policy for Oath is wrong" }
+}

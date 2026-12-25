@@ -1,0 +1,208 @@
+/// Keys in OpenBao's transit engine, which never leave it. All of them are for signatures.
+///
+/// OpenBao says nothing when somebody creates a key whose name is taken, and hands out the old one. It also
+/// lets two imports of one name at the same time both succeed, and the later key then signs. So a caller who
+/// chose an id first claims it with an entry in the KV engine, which OpenBao writes for one of them only
+/// (`cas: 0`). Only the one with the claim calls transit. The others get `Duplicate`.
+///
+/// A replica can die between its claim and its key. A claim that is older than [[CLAIM_MS]] and has no key is
+/// therefore free, and `cas` lets one caller take it over. A call with a new login in the middle of it ends
+/// before that. A random id needs no claim, because nobody else can have it.
+namespace spleen
+
+const TRANSIT_MOUNT: str = "oath-transit"
+
+/// How long whoever claimed an id may take to make its key.
+const CLAIM_MS: i64 = 60_000
+
+/// The name in transit. The `.k` is there because a name must not end in `-`, and an id can.
+priv fn transit_name(tenant: plasma.Tenant, key: plasma.KeyRef) -> str fails { Fault } {
+    let checked = plasma.KeyRef.new(.Transit, key.id.clone()) ?? fail Fault.NotFound
+    "${tenant.id()}.${checked.id}.k"
+}
+
+/// Where the claim is in the KV engine. No key there has a dot in its id.
+fn claim_path(tenant: plasma.Tenant, key: plasma.KeyRef) -> str fails { Fault } {
+    let checked = plasma.KeyRef.new(.Transit, key.id.clone()) ?? fail Fault.NotFound
+    "${tenant.id()}/${checked.id}.t"
+}
+
+priv fn transit_type(shape: KeyShape) -> str fails { Fault } {
+    match shape {
+        .Ed25519 => "ed25519"
+        .P256 => "ecdsa-p256"
+        .P384 => "ecdsa-p384"
+        .P521 => "ecdsa-p521"
+        .Rsa2048 => "rsa-2048"
+        .Rsa3072 => "rsa-3072"
+        .Rsa4096 => "rsa-4096"
+        _ => fail Fault.WrongPurpose
+    }
+}
+
+priv fn read_public(body: [u8]) -> clot.Platelet fails { std.json.Bad, std.Malformed, clot.Error } {
+    let data = std.json.Cursor.new(body).field("data")?
+    let version = data.field("latest_version")?.as_u64()?
+    let text = data.field("keys")?.field("$version")?.field("public_key")?.as_str()?
+    if data.field("type")?.as_str()? == "ed25519" { clot.Platelet.ed25519(std.enc.base64_decode_vec(text, .Standard)?)? } else { clot.Platelet.from_pem(text)? }
+}
+
+/// The public half of a key, or `None` if there is no such key.
+fn Pulp.transit_find(p: Pulp, tenant: plasma.Tenant, key: plasma.KeyRef) -> Option<clot.Platelet> needs { Hilum } fails { Fault } {
+    let answer = p.call(.Get, "$TRANSIT_MOUNT/keys/${transit_name(tenant, key)?}", [])?
+    if answer.status == 404 { return .None }
+    .Some(read_public(answer.body) catch { std.json.Bad { .. } | std.Malformed { .. } => fail senseless(), _ => fail senseless() })
+}
+
+/// Takes an id for this call alone. See the top of this file.
+fn Pulp.claim(p: Pulp, tenant: plasma.Tenant, key: plasma.KeyRef) needs { Hilum } fails { Fault } {
+    // This also finds a key whose claim is lost, for example after somebody restored a backup.
+    if p.transit_find(tenant, key)?.is_some() { fail Fault.Duplicate }
+    let path = claim_path(tenant, key)?
+    if p.put(path, 0, "{}")?.is_some() { return }
+    let claim = p.label(path)? ?? fail Fault.Unavailable { why: "another call is deleting the key with this id" }
+    // Both times are OpenBao's. Without them the claim counts as new.
+    let age = if claim.now is .Some(now) && unix_ms(claim.made) is .Some(made) { now - made } else { 0 }
+    if age < CLAIM_MS || p.transit_find(tenant, key)?.is_some() || p.put(path, claim.version, "{}")?.is_none() { fail Fault.Duplicate }
+}
+
+/// Frees an id after OpenBao did not make its key. If that isn't sure, the claim stays until it is old.
+priv fn Pulp.unclaim(p: Pulp, tenant: plasma.Tenant, key: plasma.KeyRef) needs { Hilum } {
+    let is_free = (p.transit_find(tenant, key) ?? return).is_none()
+    if is_free { p.remove(claim_path(tenant, key) ?? return) ?? () }
+}
+
+/// Makes a key by sending `body` to `path`, under a claim if the caller chose the id.
+priv fn Pulp.transit_make(p: Pulp, tenant: plasma.Tenant, key: plasma.KeyRef, is_chosen: bool, path: str, move body: Vec<u8>) -> cannula.Response
+    needs { Hilum } fails { Fault }
+{
+    if is_chosen { p.claim(tenant, key)? }
+    errdefer { if is_chosen { p.unclaim(tenant, key) } }
+    let answer = p.call(.Post, path, move body)?
+    if !answer.is_ok() { fail Fault.Unsupported { what: "a key that OpenBao does not take" } }
+    answer
+}
+
+fn Pulp.transit_create(p: Pulp, tenant: plasma.Tenant, id: Option<str>, shape: KeyShape) -> (plasma.KeyRef, Option<clot.Platelet>)
+    needs { Hilum } fails { Fault }
+{
+    let key = refer(.Transit, id)?
+    let body = std.bytes.of_str("{\"type\":\"${transit_type(shape)?}\",\"exportable\":false,\"allow_plaintext_backup\":false}")
+    let answer = p.transit_make(tenant, key, id.is_some(), "$TRANSIT_MOUNT/keys/${transit_name(tenant, key)?}", body)?
+    let public = read_public(answer.body) catch { std.json.Bad { .. } | std.Malformed { .. } => fail senseless(), _ => fail senseless() }
+    (key, .Some(public))
+}
+
+/// Encrypts the key for OpenBao and sends it: AES-KWP with a new AES key, and that one with RSA-OAEP.
+fn Pulp.transit_import(p: Pulp, tenant: plasma.Tenant, id: Option<str>, key: clot.Thrombin) -> plasma.KeyRef needs { Hilum } fails { Fault } {
+    let own = refer(.Transit, id)?
+    let kind = transit_type(shape_of(key.public())?)?
+    // First, so that the claim is short.
+    let answer = p.call(.Get, "$TRANSIT_MOUNT/wrapping_key", [])?
+    let text = try { std.json.Cursor.new(answer.body).field("data")?.field("public_key")?.as_str()? } catch { std.json.Bad { .. } => fail senseless() }
+    let sealed = try {
+        let wrapper = clot.Platelet.from_pem(text)?
+        let once = clot.Factor.random(32)?
+        defer once.wipe()
+        let file = key.to_pkcs8()
+        defer file.wipe()
+        let out = wrapper.encrypt(clot.Oaep.sha256(), once.expose())?
+        out.push_bytes(once.wrap_padded(file.expose_bytes())?)
+        out
+    } catch { e => fail clot_fault(e) }
+    let body = std.bytes.of_str("{\"type\":\"$kind\",\"hash_function\":\"SHA256\",\"ciphertext\":\"${std.enc.base64_str(sealed, .Standard)}\",\"exportable\":false,\"allow_rotation\":false}")
+    let _ = p.transit_make(tenant, own, id.is_some(), "$TRANSIT_MOUNT/keys/${transit_name(tenant, own)?}/import", body)?
+    own
+}
+
+/// Signs with one call. OpenBao doesn't refuse an algorithm that doesn't belong to the key, but then the
+/// signature has another form. So its form says whether they fit, and nobody has to ask for the key first.
+fn Pulp.transit_sign(p: Pulp, tenant: plasma.Tenant, key: plasma.KeyRef, seal: clot.Seal, message: [u8]) -> Vec<u8> needs { Hilum } fails { Fault } {
+    let path = "$TRANSIT_MOUNT/sign/${transit_name(tenant, key)?}"
+    let prehashed = ",\"prehashed\":true"
+    let form: Option<(str, str)> = match seal {
+        .ES256 => .Some((prehashed, "asn1"))
+        .ES384 | .ES512 => .Some((prehashed, "jws"))
+        .RS256 | .RS384 | .RS512 => .Some(("$prehashed,\"signature_algorithm\":\"pkcs1v15\"", "asn1"))
+        .PS256 | .PS384 | .PS512 => .Some(("$prehashed,\"signature_algorithm\":\"pss\",\"salt_length\":\"hash\"", "asn1"))
+        .EdDSA | .Ed25519 => .Some(("", "asn1"))
+        _ => .None
+    }
+    let .Some((options, marshaling)) = form else { fail p.misfit(tenant, key)? }
+    let input: Vec<u8> = []
+    match seal {
+        .ES256 | .RS256 | .PS256 => { path.push("/sha2-256"); input.push_bytes(std.crypto.sha256(message)) }
+        .ES384 | .RS384 | .PS384 => { path.push("/sha2-384"); input.push_bytes(std.crypto.sha384(message)) }
+        .ES512 | .RS512 | .PS512 => { path.push("/sha2-512"); input.push_bytes(std.crypto.sha512(message)) }
+        _ => input.push_bytes(message)
+    }
+    let body = "{\"input\":\"${std.enc.base64_str(input, .Standard)}\",\"marshaling_algorithm\":\"$marshaling\"$options}"
+    let answer = p.call(.Post, path, std.bytes.of_str(body))?
+    if !answer.is_ok() { fail p.misfit(tenant, key)? }
+    let signature = read_signature(answer.body, marshaling == "jws") catch { std.json.Bad { .. } | std.Malformed { .. } => fail senseless() }
+    let len = signature.len()
+    let fitting: Option<Vec<u8>> = match seal {
+        // An Ed25519 key would give 64 bytes here too, so this one asks for DER.
+        .ES256 => raw_signature(signature, 32)
+        .ES384 => if len == 96 { .Some(signature) } else { .None }
+        .ES512 => if len == 132 { .Some(signature) } else { .None }
+        .EdDSA | .Ed25519 => if len == 64 { .Some(signature) } else { .None }
+        _ => if len >= 256 { .Some(signature) } else { .None }
+    }
+    fitting ?? fail p.misfit(tenant, key)?
+}
+
+/// Why a key could not do something: it is not there, or the algorithm doesn't belong to it.
+priv fn Pulp.misfit(p: Pulp, tenant: plasma.Tenant, key: plasma.KeyRef) -> Fault needs { Hilum } fails { Fault } {
+    if p.transit_find(tenant, key)?.is_none() { .NotFound } else { .Unsupported { what: "this key with this algorithm" } }
+}
+
+/// The bytes after `vault:v1:`.
+priv fn read_signature(body: [u8], is_url: bool) -> Vec<u8> fails { std.json.Bad, std.Malformed } {
+    let parts = std.json.Cursor.new(body).field("data")?.field("signature")?.as_str()?.split(":")
+    if parts.len() != 3 { fail std.Malformed { at: 0 } }
+    if is_url { std.enc.base64_decode_vec(parts[2], .UrlNoPad)? } else { std.enc.base64_decode_vec(parts[2], .Standard)? }
+}
+
+/// `r || s` with `len` bytes for each, from `SEQUENCE { INTEGER r, INTEGER s }`. `None` if it is something else.
+priv fn raw_signature(der: [u8], len: u64) -> Option<Vec<u8>> {
+    if der.len < 2 || der.len > 127 || der[0] != 0x30 || der[1].to_u64() != der.len - 2 { return .None }
+    let out: Vec<u8> = []
+    let rest: [u8] = der[2..]
+    for _ in 0..2 {
+        // A number with the highest bit set would be negative.
+        if rest.len < 3 || rest[0] != 0x02 || rest[1].to_u64() > rest.len - 2 || rest[2] >= 0x80 { return .None }
+        let end = 2 + rest[1].to_u64()
+        let number: [u8] = rest[2..end]
+        while number.len > 0 && number[0] == 0 { number = number[1..] }
+        if number.len > len { return .None }
+        for _ in number.len..len { out.push(0) }
+        out.push_bytes(number)
+        rest = rest[end..]
+    }
+    if rest.len == 0 { .Some(out) } else { .None }
+}
+
+/// Deletes the key, and then its claim. In the other order somebody could claim the id and get the old key.
+fn Pulp.transit_delete(p: Pulp, tenant: plasma.Tenant, key: plasma.KeyRef) -> bool needs { Hilum } fails { Fault } {
+    let path = claim_path(tenant, key)?
+    // An old claim without a key is free. Writing it again makes it new, so that nobody takes it over between
+    // the two deletions.
+    let has_claim = false
+    if p.label(path)? is .Some(claim) {
+        has_claim = true
+        if p.put(path, claim.version, "{}")?.is_none() { fail Fault.Unavailable { why: "another call is changing this key" } }
+    }
+    let had_key = p.transit_find(tenant, key)?.is_some()
+    if had_key {
+        let name = "$TRANSIT_MOUNT/keys/${transit_name(tenant, key)?}"
+        let _ = p.call(.Post, "$name/config", std.bytes.of_str("{\"deletion_allowed\":true}"))?
+        if !p.call(.Delete, name, [])?.is_ok() {
+            // Somebody else may have deleted it in the meantime.
+            if p.transit_find(tenant, key)?.is_some() { fail Fault.Unavailable { why: "OpenBao did not delete the key" } }
+            had_key = false
+        }
+    }
+    if has_claim { p.remove(path)? }
+    had_key
+}

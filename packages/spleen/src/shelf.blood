@@ -1,0 +1,322 @@
+/// Keys in OpenBao's KV engine. Oath reads one for one operation and wipes it.
+///
+/// An entry holds the key and its purpose together, so there is no moment at which a key has no purpose. Its
+/// `custom_metadata` repeats the purpose and has the public key, so that asking for that doesn't read the
+/// private one.
+namespace spleen
+
+const KV_MOUNT: str = "oath-kv"
+
+/// The largest secret. OpenBao's storage takes entries of up to 1 MiB, and base64 adds a third.
+priv const MAX_SECRET: u64 = 524_288
+
+/// An entry with its secret.
+priv linear struct Item {
+    /// `None` for what [[Keys.keep]] stored.
+    purpose: Option<Purpose>,
+    /// Whether the bytes are a private key as PKCS#8, and not a shared key or a secret.
+    is_private: bool,
+    bytes: std.crypto.Secret<Vec<u8>>,
+    made: str,
+}
+
+priv fn Item.wipe(move i: Item) {
+    let Item { bytes, .. } = move i
+    bytes.wipe()
+}
+
+/// What OpenBao says about an entry without its secret.
+struct Label {
+    version: u64,
+    /// When the current version was written.
+    made: str,
+    /// The time of the answer, in milliseconds since 1970.
+    now: Option<i64>,
+    /// An administrator has deleted the secret and left the entry.
+    is_empty: bool,
+    /// The `custom_metadata`, unless it is missing or belongs to an older entry. The public key is `None`
+    /// for a shared key or a secret.
+    mark: Option<Option<clot.Platelet>>,
+}
+
+priv fn purpose_name(purpose: Option<Purpose>) -> str {
+    match purpose {
+        .Some(.Sign) => "sign"
+        .Some(.Agree) => "agree"
+        .Some(.SignAndAgree) => "sign-and-agree"
+        .Some(.Encrypt) => "encrypt"
+        .None => "keep"
+    }
+}
+
+/// Only what [[Pulp.shelve]] writes. Anything else is no entry of ours.
+priv fn purpose_from(name: str) -> Option<Purpose> fails { std.Malformed } {
+    match name {
+        "sign" => .Some(.Sign)
+        "agree" => .Some(.Agree)
+        "sign-and-agree" => .Some(.SignAndAgree)
+        "encrypt" => .Some(.Encrypt)
+        "keep" => .None
+        _ => fail std.Malformed { at: 0 }
+    }
+}
+
+/// Where a key is, below `data/` and `metadata/`. Whoever builds a [[plasma.KeyRef]] by hand can put any text
+/// into it, so its id is checked again.
+priv fn shelf_path(tenant: plasma.Tenant, key: plasma.KeyRef) -> str fails { Fault } {
+    let checked = plasma.KeyRef.new(.Kv, key.id.clone()) ?? fail Fault.NotFound
+    "${tenant.id()}/${checked.id}"
+}
+
+/// Writes an entry if its current version is `version`, where 0 means that there is none. Returns the time of
+/// the entry, or `None` if OpenBao did not take it. That is so if somebody else was faster.
+fn Pulp.put(p: Pulp, path: str, version: u64, data: [u8]) -> Option<str> needs { Hilum } fails { Fault } {
+    let body = std.bytes.Bytes.with_capacity(data.len + 64)
+    body.push_str("{\"options\":{\"cas\":$version},\"data\":")
+    body.push_bytes(data)
+    body.push_byte('}')
+    let answer = p.call(.Post, "$KV_MOUNT/data/$path", std.bytes.Bytes.into_vec(move body))?
+    if answer.status == 400 { return .None }
+    // Version 1 of the engine would write without looking at `cas`, but it answers without this field.
+    try { .Some(std.json.Cursor.new(answer.body).field("data")?.field("created_time")?.as_str()?) } catch { std.json.Bad { .. } => fail senseless() }
+}
+
+/// Removes an entry with everything about it.
+fn Pulp.remove(p: Pulp, path: str) needs { Hilum } fails { Fault } {
+    let answer = p.call(.Delete, "$KV_MOUNT/metadata/$path", [])?
+    if !answer.is_ok() { fail senseless() }
+}
+
+fn Pulp.label(p: Pulp, path: str) -> Option<Label> needs { Hilum } fails { Fault } {
+    let answer = p.call(.Get, "$KV_MOUNT/metadata/$path", [])?
+    if answer.status == 404 { return .None }
+    let label = read_label(answer.body) catch { std.json.Bad { .. } => fail senseless() }
+    // Metadata without any version is what a late write of `custom_metadata` leaves after a deletion.
+    if label.version == 0 { return .None }
+    if answer.header("Date") is .Some(text) { label.now = http_time(text) }
+    .Some(label)
+}
+
+priv fn read_label(body: [u8]) -> Label fails { std.json.Bad } {
+    let data = std.json.Cursor.new(body).field("data")?
+    let version = data.field("current_version")?.as_u64()?
+    if version == 0 { return Label { version, made: "", now: .None, is_empty: true, mark: .None } }
+    let current = data.field("versions")?.field("$version")?
+    let made = current.field("created_time")?.as_str()?
+    let is_empty = current.str_or("deletion_time", "")? != "" || current.bool_or("destroyed", false)?
+    Label { version, made: made.clone(), now: .None, is_empty, mark: read_mark(data, made) }
+}
+
+/// `None` means that the entry needs a new mark.
+priv fn read_mark(data: std.json.Cursor, made: str) -> Option<Option<clot.Platelet>> {
+    try {
+        let .Some(mark) = data.opt_field("custom_metadata")? else { return .None }
+        if mark.field("of")?.as_str()? != made { return .None }
+        let .Some(public) = mark.opt_str("public")? else { return .Some(.None) }
+        // A damaged key is written again too.
+        match try clot.Jwk.from_json(public) { .Ok(jwk) => .Some(.Some(jwk.key.clone())), .Err(_) => .None }
+    } catch { std.json.Bad { .. } => .None }
+}
+
+/// `Fri, 25 Dec 2026 21:01:09 GMT` in milliseconds since 1970.
+priv fn http_time(text: str) -> Option<i64> {
+    let bytes: [u8] = text
+    if bytes.len != 29 || !bytes.all({ b => b < 0x80 }) || !text.ends_with(" GMT") { return .None }
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let month = months.find_index({ m => m == text[8..11] }) ?? return .None
+    unix_ms("${text[12..16]}-${if month < 9 { "0" } else { "" }}${month + 1}-${text[5..7]}T${text[17..25]}Z")
+}
+
+/// The time in RFC 3339 as milliseconds since 1970.
+fn unix_ms(text: str) -> Option<i64> { try { .Some(std.time.parse_rfc3339(text)?.ns / 1_000_000) } catch { std.Malformed { .. } => .None } }
+
+/// Writes the `custom_metadata`. `made` ties it to its entry: if one with the same id follows a deleted one,
+/// the public key of the old one doesn't count for it.
+fn Pulp.mark(p: Pulp, path: str, purpose: Option<Purpose>, public: Option<clot.Platelet>, made: str) needs { Hilum } fails { Fault } {
+    let body = std.bytes.Bytes.new()
+    body.push_str("{\"custom_metadata\":{\"purpose\":\"${purpose_name(purpose)}\",\"of\":")
+    std.json.push_str(mut body, made)
+    if public is .Some(key) {
+        // OpenBao allows 512 bytes for a value. The longest is a key on P-521 with less than 250, because RSA
+        // keys are in transit.
+        body.push_str(",\"public\":")
+        std.json.push_str(mut body, clot.Jwk { key: key.clone() }.to_json())
+    }
+    body.push_str("}}")
+    let answer = p.call(.Post, "$KV_MOUNT/metadata/$path", std.bytes.Bytes.into_vec(move body))?
+    if !answer.is_ok() { fail senseless() }
+}
+
+/// Stores the key itself, and returns its path and when that was.
+fn Pulp.shelve(p: Pulp, tenant: plasma.Tenant, key: plasma.KeyRef, purpose: Option<Purpose>, is_private: bool, secret: [u8]) -> (str, str)
+    needs { Hilum } fails { Fault }
+{
+    if secret.len > MAX_SECRET { fail Fault.Unsupported { what: "a secret of more than 512 KiB" } }
+    let path = shelf_path(tenant, key)?
+    let text: Vec<u8> = Vec.zeroed_u8(std.enc.base64_encoded_len(secret.len, .UrlNoPad))
+    defer wipe_bytes(mut text)
+    let _ = std.enc.base64_encode_into(secret, .UrlNoPad, mut text)
+    let data = std.bytes.Bytes.with_capacity(text.len() + 128)
+    defer data.zeroize()
+    data.push_str("{\"purpose\":\"${purpose_name(purpose)}\",\"form\":\"${if is_private { "pkcs8" } else { "raw" }}\",\"bytes\":\"")
+    data.push_bytes(text)
+    data.push_str("\"}")
+    if p.put(path, 0, data.view_of())? is .Some(made) { return (path, made) }
+    if p.label(path)?.is_some() { fail Fault.Duplicate }
+    fail Fault.Unavailable { why: "OpenBao did not store the key" }
+}
+
+/// Stores a key, and then its public half.
+fn Pulp.store(p: Pulp, tenant: plasma.Tenant, id: Option<str>, purpose: Option<Purpose>, public: Option<clot.Platelet>, secret: [u8]) -> plasma.KeyRef
+    needs { Hilum } fails { Fault }
+{
+    let key = refer(.Kv, id)?
+    let (path, made) = p.shelve(tenant, key, purpose, public.is_some(), secret)?
+    // The key is there and works, so a failure here is not one of the call. `shelf_public` writes it later.
+    p.mark(path, purpose, public, made) ?? ()
+    key
+}
+
+/// Reads a key with its secret. The caller wipes it.
+priv fn Pulp.take(p: Pulp, tenant: plasma.Tenant, key: plasma.KeyRef) -> Item needs { Hilum } fails { Fault } {
+    let answer = p.call(.Get, "$KV_MOUNT/data/${shelf_path(tenant, key)?}", [])?
+    defer wipe_bytes(mut answer.body)
+    if answer.status == 404 { fail Fault.NotFound }
+    read_item(answer.body) catch { std.json.Bad { .. } | std.Malformed { .. } => fail senseless() }
+}
+
+priv fn read_item(body: [u8]) -> Item fails { std.json.Bad, std.Malformed } {
+    let entry = std.json.Cursor.new(body).field("data")?
+    let made = entry.field("metadata")?.field("created_time")?.as_str()?
+    let data = entry.field("data")?
+    let purpose = purpose_from(data.field("purpose")?.as_str()?)?
+    let form = data.field("form")?.as_str()?
+    if form != "pkcs8" && form != "raw" { fail std.Malformed { at: 0 } }
+    let bytes = std.enc.base64_decode_vec(data.field("bytes")?.as_str_raw()?, .UrlNoPad)?
+    Item { purpose, is_private: form == "pkcs8", bytes: std.crypto.Secret.from_mut(mut bytes), made }
+}
+
+fn clot_fault(e: clot.Error) -> Fault {
+    match e {
+        .Undecryptable => .Undecryptable
+        .NoEntropy | .Fault => .Unavailable { why: "the calculation failed" }
+        _ => .Unsupported { what: "this key with this algorithm" }
+    }
+}
+
+priv fn generate(shape: KeyShape) -> clot.Thrombin needs { std.sys.Random } fails { clot.Error } {
+    match shape {
+        .Ed25519 => clot.Thrombin.generate_ed25519()?
+        .X25519 => clot.Thrombin.generate_x25519()?
+        .P256 => clot.Thrombin.generate_ec(.P256)?
+        .P384 => clot.Thrombin.generate_ec(.P384)?
+        .P521 => clot.Thrombin.generate_ec(.P521)?
+        .Secp256k1 => clot.Thrombin.generate_ec(.Secp256k1)?
+        _ => fail clot.Error.Unsupported { what: "a private key of this shape" }
+    }
+}
+
+fn Pulp.shelf_create(p: Pulp, tenant: plasma.Tenant, id: Option<str>, shape: KeyShape, purpose: Purpose) -> (plasma.KeyRef, Option<clot.Platelet>)
+    needs { Hilum } fails { Fault }
+{
+    let shared: u64 = match shape { .Aes128 => 16, .Aes192 => 24, .Aes256 | .C20P | .Hmac256 => 32, .Hmac384 => 48, .Hmac512 => 64, _ => 0 }
+    if shared > 0 {
+        let key = clot.Factor.random(shared) catch { e => fail clot_fault(e) }
+        defer key.wipe()
+        return (p.store(tenant, id, .Some(purpose), .None, key.expose())?, .None)
+    }
+    let key = generate(shape) catch { e => fail clot_fault(e) }
+    defer key.wipe()
+    (p.shelf_import(tenant, id, key, purpose)?, .Some(key.public().to_owned()))
+}
+
+fn Pulp.shelf_import(p: Pulp, tenant: plasma.Tenant, id: Option<str>, key: clot.Thrombin, purpose: Purpose) -> plasma.KeyRef
+    needs { Hilum } fails { Fault }
+{
+    let file = key.to_pkcs8()
+    defer file.wipe()
+    p.store(tenant, id, .Some(purpose), .Some(key.public().to_owned()), file.expose_bytes())?
+}
+
+/// The public half. If a crash left it out of the metadata, this derives it from the key and writes it there.
+fn Pulp.shelf_public(p: Pulp, tenant: plasma.Tenant, key: plasma.KeyRef) -> Option<clot.Platelet> needs { Hilum } fails { Fault } {
+    let path = shelf_path(tenant, key)?
+    let label = p.label(path)? ?? fail Fault.NotFound
+    if label.is_empty { fail Fault.NotFound }
+    if label.mark is .Some(public) { return public.clone() }
+    let item = p.take(tenant, key)?
+    defer item.wipe()
+    let public: Option<clot.Platelet> = .None
+    if item.is_private {
+        let own = clot.Thrombin.from_der(item.bytes.expose_bytes()) catch { e => fail clot_fault(e) }
+        defer own.wipe()
+        public = .Some(own.public().to_owned())
+    }
+    p.mark(path, item.purpose, public, item.made) ?? ()
+    public
+}
+
+fn Pulp.shelf_sign(p: Pulp, tenant: plasma.Tenant, key: plasma.KeyRef, seal: clot.Seal, message: [u8]) -> Vec<u8> needs { Hilum } fails { Fault } {
+    let item = p.take(tenant, key)?
+    defer item.wipe()
+    if !(item.purpose is .Some(.Sign) | .Some(.SignAndAgree)) { fail Fault.WrongPurpose }
+    try {
+        if !item.is_private {
+            let shared = clot.Factor.new(item.bytes.expose_bytes())?
+            defer shared.wipe()
+            return shared.mac(seal, message)?
+        }
+        let own = clot.Thrombin.from_der(item.bytes.expose_bytes())?
+        defer own.wipe()
+        own.sign(seal, message)?
+    } catch { e => fail clot_fault(e) }
+}
+
+fn Pulp.shelf_agree(p: Pulp, tenant: plasma.Tenant, key: plasma.KeyRef, peer: clot.Platelet) -> std.crypto.Secret<Vec<u8>> needs { Hilum } fails { Fault } {
+    let item = p.take(tenant, key)?
+    defer item.wipe()
+    if !(item.purpose is .Some(.Agree) | .Some(.SignAndAgree)) { fail Fault.WrongPurpose }
+    try {
+        let own = clot.Thrombin.from_der(item.bytes.expose_bytes())?
+        defer own.wipe()
+        if own.public().kind() is .Ed25519 {
+            let turned = own.to_x25519()?
+            defer turned.wipe()
+            return turned.shared_secret(peer)?
+        }
+        own.shared_secret(peer)?
+    } catch { e => fail clot_fault(e) }
+}
+
+fn Pulp.shelf_encrypt(p: Pulp, tenant: plasma.Tenant, key: plasma.KeyRef, cipher: clot.Cipher, plain: [u8], aad: [u8]) -> Sealed needs { Hilum } fails { Fault } {
+    let item = p.take(tenant, key)?
+    defer item.wipe()
+    if !(item.purpose is .Some(.Encrypt)) { fail Fault.WrongPurpose }
+    let iv = std.sys.Random.bytes(cipher.iv_len()) catch { std.os.Errno { .. } => fail Fault.Unavailable { why: "the system gave no random bytes" } }
+    let (bytes, tag) = cipher.encrypt(item.bytes.expose_bytes(), iv, aad, plain) catch { e => fail clot_fault(e) }
+    Sealed { iv, tag, bytes }
+}
+
+fn Pulp.shelf_decrypt(p: Pulp, tenant: plasma.Tenant, key: plasma.KeyRef, cipher: clot.Cipher, sealed: Sealed, aad: [u8]) -> std.crypto.Secret<Vec<u8>> needs { Hilum } fails { Fault } {
+    let item = p.take(tenant, key)?
+    defer item.wipe()
+    if !(item.purpose is .Some(.Encrypt)) { fail Fault.WrongPurpose }
+    std.crypto.Secret.new(cipher.decrypt(item.bytes.expose_bytes(), sealed.iv, aad, sealed.bytes, sealed.tag) catch { e => fail clot_fault(e) })
+}
+
+fn Pulp.shelf_reveal(p: Pulp, tenant: plasma.Tenant, key: plasma.KeyRef) -> std.crypto.Secret<Vec<u8>> needs { Hilum } fails { Fault } {
+    let item = p.take(tenant, key)?
+    let Item { purpose, bytes, .. } = move item
+    if purpose.is_some() {
+        bytes.wipe()
+        fail Fault.WrongPurpose
+    }
+    move bytes
+}
+
+fn Pulp.shelf_delete(p: Pulp, tenant: plasma.Tenant, key: plasma.KeyRef) -> bool needs { Hilum } fails { Fault } {
+    let path = shelf_path(tenant, key)?
+    let label = p.label(path)? ?? return false
+    p.remove(path)?
+    !label.is_empty
+}
