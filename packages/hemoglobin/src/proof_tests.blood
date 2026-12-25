@@ -21,6 +21,20 @@ test "Rust primary proof binds the predicate response and revealed value" {
     assert (try verify(items, ["master_secret"], j.primary, j.nonce)).is_err()
 }
 
+// With zero as a signature, both sides of the equation are zero for any values.
+@tag("slow")
+test "a proof is refused with a zero signature, a different nonce or an easier predicate" {
+    let j = provide { std.sys.Host } { fixture()? }
+    let s = statement(move j.pk, request(18, "GE"))
+    let items: [Statement; 1] = [move s]
+    assert (try verify(items, ["master_secret"], j.primary, "1")) is .Err(.Rejected)
+    items[0].request = request(17, "GE")
+    assert (try verify(items, ["master_secret"], j.primary, j.nonce)) is .Err(.Rejected)
+    items[0].request = request(18, "GE")
+    j.primary.proofs[0].primary_proof.eq_proof.a_prime = "0"
+    assert (try verify(items, ["master_secret"], j.primary, j.nonce)) is .Err(.Invalid)
+}
+
 @tag("slow")
 test "Rust non-revocation proof is refused against the revoked accumulator" {
     let j = provide { std.sys.Host } { fixture()? }
