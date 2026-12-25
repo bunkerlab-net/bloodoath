@@ -27,6 +27,7 @@ certificate comes from a private authority, name that in `cannula.Config.authori
 | `Keys.keep`, `reveal` | Store a secret that only its owner understands, and give it back |
 | `Keys.delete` | Delete a key |
 | `Access.is_ready` | Whether there is a valid token, for the readiness check |
+| `Access.is_reachable` | Whether OpenBao answers and is not sealed |
 | `Keys.Bao(config)` | The layer for both services. It fails with `BadConfig` |
 | `Login.kubernetes`, `Login.app_role` | The two logins at their usual mounts. Build the variant yourself for another one |
 | `place`, `shape_of`, `refer` | Where a key goes, what it is, and its reference |
@@ -98,7 +99,8 @@ $ bao write auth/kubernetes/config kubernetes_host=https://kubernetes.default.sv
 
 Elsewhere, OpenBao needs the cluster's certificate authority in `kubernetes_ca_cert`, `disable_local_ca_jwt=true`, and in
 `token_reviewer_jwt` the token of a service account with that role. Without `token_reviewer_jwt` it would ask with Oath's
-token, which Kubernetes refuses because its audience is `openbao` only.
+token, which Kubernetes refuses because its audience is `openbao` only. That token in OpenBao lives long, so prefer an
+OpenBao inside of the cluster, or the AppRole.
 
 Mount a projected service account token with the audience `openbao` and `expirationSeconds: 600`. Kubernetes renews the
 file.
@@ -152,7 +154,8 @@ can take up to 10 seconds, and other calls only look at the clock.
 
 ## Known weaknesses
 
-- `is_ready` doesn't notice that OpenBao is gone or sealed while the token is valid, which can be for 10 minutes.
+- `is_ready` doesn't notice that OpenBao is gone or sealed while the token is valid, which can be for 10 minutes. Ask
+  `is_reachable` too.
 - A call that times out may still have made its key. With an id of the caller, the next `create` then gives `Duplicate`.
   With a random id, an unused key stays in OpenBao.
 - A caller who asks transit for a signature with an algorithm of another key gets `Unsupported`, but OpenBao has made a

@@ -39,6 +39,20 @@ fn in_kv(id: str) -> plasma.KeyRef { plasma.KeyRef { vault: .Kv, id: id.clone() 
 
 fn in_transit(id: str) -> plasma.KeyRef { plasma.KeyRef { vault: .Transit, id: id.clone() } }
 
+test "OpenBao is reachable when it is active or passes requests on" {
+    provide { std.sys.Host, std.Log.Null } {
+        for case in [(200u16, true), (429, true), (473, true), (501, false), (503, false), (404, false)] {
+            provide { std.sys.Clock.Test, std.sys.MemFs, cannula.Cannula.Canned([answer(case.0, "{}")]), Keys.Bao(by_jwt()) } {
+                assert Access.is_reachable() == case.1
+                // Without a login, and with no token.
+                let sent = cannula.Recorded.calls()
+                assert sent.len() == 1 && sent[0].url.ends_with("/v1/sys/health") && sent[0].headers.get(TOKEN_HEADER).is_none()
+            }
+        }
+        provide { std.sys.Clock.Test, std.sys.MemFs, cannula.Cannula.Canned([]), Keys.Bao(by_jwt()) } { assert !Access.is_reachable() }
+    }
+}
+
 test "a key goes to KV once, with its purpose, and then its public half" {
     provide { std.sys.Host, std.Log.Null } {
         // OpenBao goes away before the metadata is written, and that is no failure.

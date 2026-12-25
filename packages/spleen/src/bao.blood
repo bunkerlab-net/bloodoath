@@ -9,13 +9,25 @@ pub shareable service Access {
     /// call logs in, at most once in 5 seconds. So a replica that calls this regularly renews its token in
     /// time and recovers by itself, and no thread runs in the background. Such a call can take some seconds.
     ///
-    /// It does not notice that OpenBao is gone while the token is still valid.
+    /// It does not notice that OpenBao is gone while the token is still valid. [[Access.is_reachable]] does.
     fn is_ready() -> bool
+    /// Whether OpenBao answers and is not sealed. Each call asks it, without the token, for 2 seconds at most. Let
+    /// one background task ask every few seconds, and not each probe.
+    fn is_reachable() -> bool
 }
 
 /// What a caller did with a key in transit that only signs.
 priv fn Pulp.refuse_use(p: Pulp, tenant: plasma.Tenant, key: plasma.KeyRef) -> Fault needs { Hilum } fails { Fault } {
     if p.transit_find(tenant, key)?.is_none() { .NotFound } else { .WrongPurpose }
+}
+
+/// OpenBao gives 200 for the active server and 429 or 473 for a standby that passes requests on. Anything else
+/// means that it is sealed or not set up.
+priv fn Pulp.is_reachable(p: Pulp) -> bool needs { cannula.Cannula } {
+    let request = p.request(.Get, "sys/health", [])
+    request.limit_ms = 2_000
+    let answer = try cannula.Cannula.send(request)
+    answer is .Ok(own) && own.status is 200 | 429 | 473
 }
 
 /// [[Keys]] in OpenBao. It logs in with the first call, and not at the start, so an OpenBao that is not there
@@ -64,4 +76,5 @@ pub layer Keys.Bao(config: Config): Keys, Access needs { Hilum } fails { BadConf
         if key.vault is .Kv { pulp.shelf_delete(tenant, key)? } else { pulp.transit_delete(tenant, key)? }
     }
     fn is_ready() -> bool { pulp.is_ready() }
+    fn is_reachable() -> bool { pulp.is_reachable() }
 }
