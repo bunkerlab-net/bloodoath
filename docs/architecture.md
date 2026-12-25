@@ -2,10 +2,12 @@
 
 Oath is a reimplementation of Credo 0.7.5 in Blood, as a library for other applications. This repository also has a demo, which is one of them. Names on the wire are Credo's. The blood names are for our own code.
 
-Two things come from a later release, Credo `v0.8.0-alpha-20261224071842`:
+Four things come from a later release, Credo `v0.8.0-alpha-20261224071842`:
 
 - DIDComm v2, next to v1. It also follows [DIDComm Messaging v2.1](https://identity.foundation/didcomm-messaging/spec/v2.1/). As in Credo, an application has to turn it on, and each connection keeps the version that it started with.
 - SD-JWT credentials and DCQL queries over DIDComm, on both versions. Credo calls these formats experimental.
+- The Data Integrity suite `ecdsa-jcs-2019`, for P-256 and P-384 keys.
+- The issuer's notification endpoint of OpenID4VCI, where a wallet says whether it accepted a credential. It is on by default.
 
 This page describes the target design. It does not report what works today.
 

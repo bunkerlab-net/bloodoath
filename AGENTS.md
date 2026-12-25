@@ -1,12 +1,12 @@
 # Oath
 
-Oath is Credo 0.7.5 reimplemented in Blood, with DIDComm v2 and two DIDComm formats from a later release. Read `docs/architecture.md` before you change code: its rules are requirements.
+Oath is Credo 0.7.5 reimplemented in Blood, with a few features from a later release. Read `docs/architecture.md` before you change code: its rules are requirements.
 
 - Oath is a library in `packages/*`. `demo/*` is an application that uses it, and nothing in `packages/` may depend on it. A library package has no `main`, opens no port, reads no environment variable and sets up no logs.
 - This is a Blood workspace (`workspace.blood`). Run `blood guide` for syntax, `blood guide std` for the standard library, and `blood guide list` for all topics.
 - After edits, run `blood check` and `scripts/test-changed.sh FILE...`, which runs the tests of the packages that those files belong to. The commit hook does the same. CI runs all tests, and so does `blood test`.
 - A test takes less than a second on an idle machine, and `blood test PACKAGE --slowest 10` shows which ones don't. A test build is not optimized, so one new RSA key costs 2 seconds. Use a stored key or ES256, and `vial.sqlite`. If a check really needs more, give its test `@tag("slow")`: the commit hook skips it, and CI runs it.
-- Credo's source is the specification. Clone tag `v0.7.5` of `https://github.com/digital-credential-frameworks/credo-ts` into `.tmp/ref/credo-ts` and read the TypeScript before you write its Blood equivalent. Use tag `v0.8.0-alpha-20261224071842` for DIDComm v2, and for SD-JWT credentials and DCQL over DIDComm, and for nothing else. That release also removes and renames parts of v1, which Oath keeps. Never use Credo's `main` branch.
+- Credo's source is the specification. Clone tag `v0.7.5` of `https://github.com/digital-credential-frameworks/credo-ts` into `.tmp/ref/credo-ts` and read the TypeScript before you write its Blood equivalent. `docs/architecture.md` lists what comes from tag `v0.8.0-alpha-20261224071842` instead. Take nothing else from there: that release also removes and renames parts that Oath keeps. Never use Credo's `main` branch.
 - One test run or build over several packages takes up to 5 GB of memory. Start each one with `scripts/heavy.sh`, which waits until no other worktree runs one. The commit hook and `scripts/test-marrow.sh` do that by themselves.
 - Put scratch work and git worktrees in `.tmp/`, which Git ignores.
 - Keep history linear. Bring a branch in by cherry-pick or squash, never with a merge commit.
