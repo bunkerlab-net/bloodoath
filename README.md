@@ -36,7 +36,8 @@ made-up data. `compose.yaml` says how to stop the demo and how to delete its dat
 
 For Kubernetes there is a chart in `deploy/helm/oath-demo`. `scripts/cluster-up.sh` makes a local Kind cluster with Istio
 and OpenBao, and prints the Tilt command that runs the chart there. The chart knows OpenBao's Kubernetes login only: a
-wrapped SecretID works once, so replicas can't share one.
+wrapped SecretID works once, so replicas can't share one. When Tilt is done, `scripts/test-cluster.sh` kills a replica under
+load, freezes the database and OpenBao, and checks what a stranger's pod can reach.
 
 ## Read
 

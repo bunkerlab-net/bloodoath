@@ -49,6 +49,25 @@ spec:
   ports:
     - {name: http, port: 8200}
 ---
+# Only the demo may talk to it. `kubectl exec` and the probes of the node still work.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: openbao
+  namespace: openbao
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: openbao}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: oath}
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: oath-demo}
+      ports:
+        - {protocol: TCP, port: 8200}
+---
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
