@@ -134,6 +134,19 @@ priv fn open_workers(workers: u64) -> http.WorkerPool needs { std.tasks.Tasks } 
     http.WorkerPool.new(http.WorkerConfig { offload, workers }) catch { http.WorkerLimitExceeded { .. } => fail arrest("this host allows no worker threads") }
 }
 
+/// Four loops for quick errands, so that receivers that don't answer hold up only their own messages.
+priv fn work_side_by_side(halt: Halt, agent: oath.Config) needs { Store, pulse.Vitals, std.tasks.Tasks } {
+    scope {
+        let first = fork { work_regularly(halt, agent, .Quick) }
+        let second = fork { work_regularly(halt, agent, .Quick) }
+        let third = fork { work_regularly(halt, agent, .Quick) }
+        work_regularly(halt, agent, .Quick)
+        first.join_ok()
+        second.join_ok()
+        third.join_ok()
+    }
+}
+
 /// A bound port. Blood can't move a linear value into a forked task, so the server waits in `berth` for the task
 /// that runs it.
 priv struct Listener { berth: std.sync.Channel<http.BoundServer>, handle: http.ServerHandle }
@@ -232,7 +245,7 @@ pub fn circulate(config: Config, assets: Vec<Asset>)
         let database = fork { watch_database(halt, doomed) }
         let openbao = fork { watch_openbao(halt) }
         let sweeping = fork { sweep_regularly(halt) }
-        let working = fork { work_regularly(halt, config.agent, .Quick) }
+        let working = fork { work_side_by_side(halt, config.agent) }
         let labouring = fork { work_regularly(halt, config.agent, .Long) }
         let serving = fork { serve_public(public, pool, turnstile, config.site, config.agent, assets) }
         std.Log.info("serving", [.Uint("server.port", public.handle.port().to_u64()), .Uint("oath.management.port", management.handle.port().to_u64())])

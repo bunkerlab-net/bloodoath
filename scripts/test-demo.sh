@@ -47,6 +47,14 @@ seen="$(for _ in 1 2 3 4; do curl -sI "$url/" | tr -d '\r' | sed -n 's/^X-Replic
 [ "$seen" -eq 2 ] || fail "$seen of 2 replicas answer"
 echo 'both replicas answer, and health and metrics are private'
 
+# The public URL says `localhost`, so this address stands for the one that another device uses.
+other="http://127.0.0.1:$OATH_PORT"
+visit() { curl -s -o /dev/null -m 10 -w '%{http_code}' -c "$work/cookies" -H "Origin: $1" -H 'Content-Type: application/json' -d '{"name":"Ann"}' "$other/demo/api/visit"; }
+[ "$(visit http://evil.example)" = 403 ] || fail 'a page of another site can open a wallet'
+[ "$(visit "$other")" = 204 ] || fail 'the page does not work at another address of this machine'
+[ "$(curl -s -m 10 -b "$work/cookies" "$other/demo/api/me")" = '{"name":"Ann"}' ] || fail 'the cookie does not open the wallet'
+echo 'the demo works at another address of this machine'
+
 (while [ ! -e "$work/stop" ]; do status / >> "$work/codes" || true; echo >> "$work/codes"; sleep 0.05; done) &
 asking=$!
 docker compose kill --signal KILL demo-1 > /dev/null 2>&1
