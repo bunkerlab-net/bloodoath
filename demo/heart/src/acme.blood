@@ -1,0 +1,216 @@
+/// The desk of Acme: questions to wallets, and what came of them. A question belongs to the person who asked it, as offers do
+/// at Faber's desk.
+namespace heart
+
+/// Something that Acme can ask for: one course of Faber.
+struct Question { id: str, title: str, about: str, course: str }
+
+fn questions() -> Vec<Question> {
+    [
+        Question { id: "degree", title: "Do you have a degree?", about: "Choose which claims of the degree you want to see. The wallet holds back the others.", course: "degree" },
+        Question { id: "adult", title: "Are you over 18?", about: "Asks a driving licence for the answer, without the date of birth.", course: "licence" },
+        Question { id: "transcript", title: "What was your grade?", about: "Asks for the transcript of records.", course: "transcript" },
+        Question { id: "library", title: "Show your library card", about: "This format has one signature for everything, so you see the whole card.", course: "library" },
+        Question { id: "badge", title: "Show your course badge", about: "A JSON-LD credential, which is also shown as a whole.", course: "badge" },
+        Question { id: "member", title: "Are you an alumni member?", about: "A W3C credential of version 2.0, claim by claim.", course: "membership" },
+    ]
+}
+
+@derive(std.Json)
+struct AskRecord { owner: str, question: str, title: str, way: str, language: str, sessionId: str, link: Option<str> = .None }
+
+impl marrow.record.Kept for AskRecord {
+    fn kind() -> str { "DemoAskRecord" }
+    fn tags(x: Self) -> Vec<(str, str)> { [("owner", x.owner.clone())] }
+    fn uniques(_x: Self) -> Vec<(str, str)> { [] }
+}
+
+@derive(std.Json)
+priv struct NamedClaim { name: str, label: str }
+@derive(std.Json)
+priv struct QuestionView { id: str, title: str, about: str, languages: Vec<str>, ways: Vec<str>, claims: Vec<NamedClaim>, proves: Vec<str> }
+@derive(std.Json)
+priv struct QuestionViews { questions: Vec<QuestionView> }
+
+/// The claims that Acme can choose.
+priv fn claims_for(course: Course) -> Vec<NamedClaim> {
+    let out: Vec<NamedClaim> = if course.id == "licence" { [NamedClaim { name: "age_over_18", label: "Over 18" }] } else { [] }
+    for one in course.fields { out.push(NamedClaim { name: one.name.clone(), label: one.label.clone() }) }
+    out
+}
+
+/// Presentation Exchange has no name for the SD-JWT of W3C credentials.
+priv fn languages_for(course: Course) -> Vec<str> { if course.format == "vc+sd-jwt" { ["dcql"] } else { ["dcql", "pex"] } }
+
+fn acme_catalog() -> http.Response {
+    let out: Vec<QuestionView> = []
+    for one in questions() {
+        if find_course(one.course) is .Some(course) {
+            out.push(QuestionView { id: one.id.clone(), title: one.title.clone(), about: one.about.clone(), languages: languages_for(course), ways: ["openid"], claims: claims_for(course), proves: [] })
+        }
+    }
+    say(QuestionViews { questions: out })
+}
+
+/// Where a claim is in a credential of this course.
+priv fn path_of(course: Course, name: str) -> Vec<str> {
+    match course.format { "mso_mdoc" => [LICENCE_SPACE, name.clone()], "dc+sd-jwt" => [name.clone()], _ => ["credentialSubject", name.clone()] }
+}
+
+fn dcql_for(course: Course, claims: [str]) -> std.json.Value fails { std.json.Bad } {
+    let meta = match course.format {
+        "dc+sd-jwt" => "{\"vct_values\":[\"${if course.id == "degree" { DEGREE_TYPE } else { "urn:oath:demo:transcript" }}\"]}"
+        "mso_mdoc" => "{\"doctype_value\":\"$LICENCE_TYPE\"}"
+        // The types of JSON-LD are compared as whole addresses.
+        "ldp_vc" => "{\"type_values\":[[\"https://oath.example/terms#${type_of(course.id)}\"]]}"
+        _ => "{\"type_values\":[[\"${type_of(course.id)}\"]]}"
+    }
+    let wanted = genome.list_value([object_of([("path", genome.texts_value(path_of(course, name)))]) for name in claims])
+    let query = object_of([("id", genome.text_value(course.id)), ("format", genome.text_value(course.format)), ("meta", std.json.Value.parse(meta)?)])
+    if claims.len > 0 { genome.put_member(mut query, "claims", wanted) }
+    object_of([("credentials", genome.list_value([query]))])
+}
+
+fn pex_for(course: Course, claims: [str]) -> std.json.Value fails { std.json.Bad } {
+    let (format, kind_path, kind) = match course.format {
+        "dc+sd-jwt" => ("{\"vc+sd-jwt\":{\"sd-jwt_alg_values\":[\"EdDSA\",\"ES256\"],\"kb-jwt_alg_values\":[\"EdDSA\",\"ES256\"]}}", "$.vct", if course.id == "degree" { DEGREE_TYPE } else { "urn:oath:demo:transcript" })
+        "mso_mdoc" => ("{\"mso_mdoc\":{\"alg\":[\"ES256\"]}}", "", "")
+        "ldp_vc" => ("{\"ldp_vc\":{\"proof_type\":[\"Ed25519Signature2020\",\"Ed25519Signature2018\"]}}", "$.type", type_of(course.id))
+        _ => ("{\"jwt_vc\":{\"alg\":[\"EdDSA\",\"ES256\"]}}", "$.vc.type", type_of(course.id))
+    }
+    let fields: Vec<std.json.Value> = []
+    if kind_path == "$.vct" { fields.push(std.json.Value.parse("{\"path\":[\"$kind_path\"],\"filter\":{\"type\":\"string\",\"const\":\"$kind\"}}")?) }
+    else if !kind_path.is_empty() { fields.push(std.json.Value.parse("{\"path\":[\"$kind_path\",\"$.type\"],\"filter\":{\"type\":\"array\",\"contains\":{\"const\":\"$kind\"}}}")?) }
+    for name in claims {
+        let path = match course.format {
+            "mso_mdoc" => "$['$LICENCE_SPACE']['$name']"
+            "dc+sd-jwt" => "$.$name"
+            "jwt_vc_json" => "$.vc.credentialSubject.$name"
+            _ => "$.credentialSubject.$name"
+        }
+        let own = object_of([("path", genome.texts_value([path]))])
+        if course.format == "mso_mdoc" { genome.put_member(mut own, "intent_to_retain", genome.bool_value(false)) }
+        fields.push(own)
+    }
+    let limit = if course.format == "dc+sd-jwt" || course.format == "mso_mdoc" { "\"limit_disclosure\":\"required\"," } else { "" }
+    let id = if course.format == "mso_mdoc" { LICENCE_TYPE } else { course.id.clone() }
+    std.json.Value.parse("{\"id\":\"acme\",\"purpose\":\"Acme wants to know this for the demo.\",\"input_descriptors\":[{\"id\":\"$id\",\"name\":\"${course.title}\",\"format\":$format,\"constraints\":{$limit\"fields\":${genome.list_value(fields).encode()}}}]}")?
+}
+
+priv fn object_of(members: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let out = std.json.object()
+    for one in members { out.push(one.0, one.1) }
+    out.finish()
+}
+
+@derive(std.Json)
+priv struct MadeAsk { id: str, link: Option<str> }
+
+const MAX_ASKS: u64 = 200
+
+fn acme_ask(agent: oath.Config, owner: str, wish: Wish) -> http.Response needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, BadCall, vein.Error } {
+    let id = need(wish.question)?
+    let all = questions()
+    let at = all.find_index({ one => one.id == id }) ?? fail BadCall {}
+    let course = find_course(all[at].course) ?? fail BadCall {}
+    let language = wish.language.clone() ?? "dcql"
+    if !languages_for(course).contains(language) { fail BadCall {} }
+    let known = claims_for(course)
+    let claims: Vec<str> = []
+    if wish.claims is .Some(all) { for one in genome.elements(all) { claims.push(one.as_str() ?? fail BadCall {}) } }
+    if claims.len() > known.len() || claims.any({ name => !known.any({ one => one.name == name }) }) { fail BadCall {} }
+    // An mdoc without a wanted element would show nothing.
+    if course.format == "mso_mdoc" && claims.is_empty() { claims.push("age_over_18") }
+    let .Some(office) = find_office(ACME)? else { return unavailable() }
+    if marrow.record.count<AskRecord>(office.tenant, .tag("owner", owner))? >= MAX_ASKS { return problem(409, "too_many", "Remove some of your $MAX_ASKS requests first.") }
+    let is_dcql = language == "dcql"
+    let query = try { if is_dcql { dcql_for(course, claims)? } else { pex_for(course, claims)? } }
+    let .Ok(asked) = query else { fail BadCall {} }
+    // OpenID4VP 1.0 has DCQL only.
+    let made = vein.vp.create_request(office.tenant, agent.verifier, ACME, vein.vp.RequestDraft {
+        signer: .Did { did_url: office.did_url.clone() }, dcql: if is_dcql { .Some(asked.clone()) } else { .None }, presentation_exchange: if is_dcql { .None } else { .Some(asked.clone()) },
+        version: if is_dcql { .V1 } else { .Draft24 },
+    })?
+    let record = plasma.new_id()?
+    let link = made.authorization_request.clone()
+    let _ = marrow.record.create(office.tenant, record, AskRecord { owner: owner.clone(), question: id, title: all[at].title.clone(), way: "openid", language, sessionId: made.session.id.clone(), link: .Some(link.clone()) })?
+    say(MadeAsk { id: record, link: .Some(link) })
+}
+
+@derive(std.Json)
+struct Check { name: str, is_passed: bool, detail: Option<str> }
+@derive(std.Json)
+priv struct AskView { id: str, title: str, way: str, language: str, state: str, link: Option<str>, checks: Vec<Check>, claims: Vec<Claim>, message: Option<str>, created_at: i64 }
+@derive(std.Json)
+priv struct AskViews { requests: Vec<AskView> }
+
+/// What Oath has checked before it calls an answer verified, in the order in which a person would ask.
+priv const CHECKS: [str; 6] = [
+    "It answers this request, and was not used before", "The issuer signed it, and nothing was changed", "It belongs to whoever showed it", "It is within its dates", "The issuer has not revoked it",
+    "It has everything that was asked for",
+]
+
+/// Which of the checks a refusal is about. The first ones are the more general reason.
+priv fn failed_check(why: str) -> u64 {
+    let text = std.text.ascii_lower_str(why)
+    if text.contains("revoked") || text.contains("status") { 4 }
+    else if text.contains("expired") || text.contains("not yet valid") || text.contains("not valid yet") { 3 }
+    else if text.contains("signature") || text.contains("certificate") || text.contains("trusted") { 1 }
+    else if text.contains("holder") || text.contains("key binding") || text.contains("device") { 2 }
+    else if text.contains("nonce") || text.contains("audience") || text.contains("session") { 0 }
+    else { 5 }
+}
+
+fn acme_requests(agent: oath.Config, owner: str) -> http.Response needs { sql.Db, serum.TypeMetadata, tissue.Contexts } fails { sql.Error, vein.Error } {
+    let .Some(office) = find_office(ACME)? else { return unavailable() }
+    let now_ms = marrow.database_time()?
+    let out: Vec<AskView> = []
+    for own in marrow.record.search<AskRecord>(office.tenant, .tag("owner", owner), marrow.record.Page {})? {
+        let view = AskView {
+            id: own.id.clone(), title: own.body.title.clone(), way: own.body.way.clone(), language: own.body.language.clone(), state: "refused", link: .None, checks: [], claims: [], message: .None, created_at: own.created_at,
+        }
+        if vein.vp.find_session(office.tenant, own.body.sessionId)? is .Some(session) {
+            match session.body.state {
+                .ResponseVerified => {
+                    view.state = "verified"
+                    view.checks = [Check { name: name.clone(), is_passed: true, detail: .None } for name in CHECKS]
+                    view.claims = shown_claims(vein.vp.verified_response(office.tenant, agent.verifier, session.id)?)
+                }
+                .Error => {
+                    let why = session.body.errorMessage ?? "The answer was refused."
+                    if why.starts_with("access_denied") { view.state = "declined"; view.message = .Some("The holder said no.") } else {
+                        let at = failed_check(why)
+                        view.checks = [Check { name: CHECKS[at].clone(), is_passed: false, detail: .Some(why.clone()) }]
+                        view.message = .Some(why)
+                    }
+                }
+                _ => if session.body.expiresAt < plasma.iso_time(now_ms) { view.message = .Some("Nobody answered in time.") } else {
+                    view.state = if session.body.state is .RequestCreated { "asked" } else { "opened" }
+                    view.link = own.body.link.clone()
+                }
+            }
+        }
+        out.push(view)
+    }
+    out.sort_by_key({ one => -one.created_at })
+    say(AskViews { requests: out })
+}
+
+/// What Acme got to see.
+priv fn shown_claims(own: vein.vp.Verified) -> Vec<Claim> {
+    let out: Vec<Claim> = []
+    if own.dcql is .Some(it) { for one in it.presentations { for shown in one.1 { for credential in shown.credentials { out.append_move(claims_of(credential.format, credential.claims)) } } } }
+    if own.presentation_exchange is .Some(it) { for shown in it.presentations { for credential in shown.credentials { out.append_move(claims_of(credential.format, credential.claims)) } } }
+    out
+}
+
+fn acme_remove(owner: str, id: str) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error, vein.Error } {
+    let .Some(office) = find_office(ACME)? else { return unavailable() }
+    let found = marrow.record.find<AskRecord>(office.tenant, id)?
+    if found is .Some(own) && own.body.owner == owner {
+        let _ = vein.vp.delete_session(office.tenant, own.body.sessionId)?
+        let _ = marrow.record.delete<AskRecord>(office.tenant, id)?
+        return done()
+    }
+    problem(404, "not_found", "This request is not yours, or it is gone.")
+}

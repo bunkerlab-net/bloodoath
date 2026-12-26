@@ -1,0 +1,156 @@
+/// Faber College, which issues credentials, and Acme, which verifies them. Everybody who uses the demo shares them. Each is
+/// a tenant of its own with a DID and a certificate, made once by whichever replica is first.
+namespace heart
+
+pub const FABER: str = "faber"
+pub const ACME: str = "acme"
+/// The verifier with which Faber asks for a credential before it issues another one.
+const FABER_ASKS: str = "faber-asks"
+
+/// Where an office keeps what it is. `certificate` is PEM.
+@derive(std.Json)
+priv struct OfficeRecord { tenantId: str, did: str, didUrl: str, plainDid: str, certificate: str, key: str }
+
+impl marrow.record.Kept for OfficeRecord {
+    fn kind() -> str { "DemoOfficeRecord" }
+    fn tags(_x: Self) -> Vec<(str, str)> { [] }
+    fn uniques(_x: Self) -> Vec<(str, str)> { [] }
+}
+
+struct Office {
+    id: str,
+    tenant: plasma.Tenant,
+    did: str,
+    /// The key of the DID that signs, as a DID URL.
+    did_url: str,
+    /// A `did:key`, for JSON-LD proofs: like Credo, they don't work with the keys in a `did:webvh` document.
+    plain_did: str,
+    /// One certificate, which signs itself.
+    chain: Vec<clot.Certificate>,
+    /// The key of the certificate.
+    key: plasma.KeyRef,
+}
+
+fn office_name(id: str) -> str { if id == FABER { "Faber College" } else { "Acme" } }
+
+/// `.None` if the offices are not open yet.
+fn find_office(id: str) -> Option<Office> needs { sql.Db } fails { sql.Error } {
+    let .Some(own) = marrow.record.find<OfficeRecord>(plasma.Tenant.root(), id)? else { return .None }
+    let (.Some(tenant), .Some(key)) = (plasma.Tenant.parse(own.body.tenantId), plasma.KeyRef.parse(own.body.key)) else { return .None }
+    let read = try clot.Certificate.from_pem(own.body.certificate)
+    let .Ok(certificate) = read else { return .None };
+    .Some(Office { id: id.clone(), tenant, did: own.body.did.clone(), did_url: own.body.didUrl.clone(), plain_did: own.body.plainDid.clone(), chain: [certificate.clone()], key })
+}
+
+/// Why an office could not open. It is tried again.
+struct Closed { why: str }
+
+priv const DAY_S: i64 = 86_400
+
+priv fn certify(tenant: plasma.Tenant, key: plasma.KeyRef, public: clot.Platelet, host: str, name: str) -> clot.Certificate needs { spleen.Keys, std.sys.Clock, std.sys.Random } fails { clot.Error, spleen.Fault } {
+    let now_s = plasma.now_s()
+    let subject = clot.name_from_text("C=DE,CN=$name")?
+    let draft = clot.CertificateDraft {
+        subject: subject.clone(), issuer: subject, key: public.clone(), serial: clot.random_serial()?, not_before: now_s - DAY_S, not_after: now_s + 3_650 * DAY_S,
+        extensions: [clot.Extension.subject_alt_names([clot.GeneralName.Dns(host.clone())], false)?, clot.Extension.authority_key_id(public)],
+    }
+    clot.Certificate.build(draft, public, .ES256) { message => spleen.Keys.sign(tenant, key, .ES256, message)? }?
+}
+
+/// `host:port` as `did:webvh` wants it, and the host alone.
+fn place_of(public_url: str) -> (str, str) fails { Closed } {
+    let parsed = std.url.parse(public_url) catch { std.Malformed { .. } => fail Closed { why: "the public URL can't be read" } }
+    (if parsed.port is .Some(port) { "${parsed.host}:$port" } else { parsed.host.clone() }, parsed.host.clone())
+}
+
+priv fn closed(why: str) -> Closed { Closed { why: why.clone() } }
+
+priv fn open_office(agent: oath.Config, id: str) needs { genome.Registrars, genome.Resolvers, spleen.Keys, sql.Db, std.sys.Clock, std.sys.Random } fails { Closed } {
+    let (domain, host) = place_of(agent.public_url)?
+    let tenant = marrow.tenant.create(office_name(id)) catch { _ => fail closed("the database did not store it") }
+    // The random part keeps the address free if an earlier attempt stopped halfway.
+    let made = genome.create(tenant, genome.CreateOptions { method: .Some("webvh"), domain: .Some(domain), path: .Some("/offices/$id-${tenant.id()[..8]}") })
+    let did = made.did_state.did.clone() ?? fail Closed { why: made.did_state.reason ?? "it got no DID" }
+    let document = made.did_state.did_document.clone() ?? fail closed("its DID has no document")
+    let methods = document.methods_by_purpose([.AssertionMethod]) catch { _ => fail closed("its DID has no key to sign") }
+    if methods.is_empty() { fail closed("its DID has no key to sign") }
+    let did_url = if methods[0].id.starts_with("#") { "$did${methods[0].id}" } else { methods[0].id.clone() }
+    let plain = genome.create(tenant, genome.CreateOptions { method: .Some("key"), create_key: .Some(genome.NewKey { shape: .Ed25519 }) })
+    let plain_did = plain.did_state.did.clone() ?? fail Closed { why: plain.did_state.reason ?? "it got no did:key" }
+    let (key, public) = spleen.Keys.create(tenant, .None, .P256, .Sign) catch { e => fail closed("$e") }
+    let certificate = certify(tenant, key, public ?? fail closed("its key has no public half"), host, office_name(id)) catch { _ => fail closed("its certificate could not be made") }
+    try {
+        if id == FABER {
+            let courses = course_configurations() catch { _ => fail closed("the catalogue can't be read") }
+            let display = std.json.Value.parse("[{\"name\":\"Faber College\"}]") catch { _ => fail closed("the catalogue can't be read") }
+            let draft = vein.vci.IssuerDraft { credential_configurations_supported: courses, display: .Some(display), batch_size: .Some(10) }
+            let _ = vein.vci.create_issuer(tenant, agent.issuer, .Some(FABER), .New(.Ed25519), draft)?
+            let _ = vein.vp.create_verifier(tenant, .Some(FABER_ASKS), .None)?
+        } else { let _ = vein.vp.create_verifier(tenant, .Some(ACME), .None)? }
+    } catch {
+        Closed { why } => fail closed(why)
+        e => fail closed(e.why())
+    }
+    let record = OfficeRecord { tenantId: tenant.id(), did, didUrl: did_url, plainDid: plain_did, certificate: certificate.to_pem(), key: key.text() }
+    let stored: Option<()> = try {
+        if id == FABER { start_lists(tenant)? }
+        let _ = marrow.record.create(plasma.Tenant.root(), id, record)?
+    }
+    if stored.is_none() { fail closed("the database did not store it") }
+}
+
+priv const OPENING_MS: i64 = 60_000
+
+/// Opens the offices that don't exist, and returns whether there was one to open. Only one replica does it at a time.
+fn open_offices(agent: oath.Config) -> bool needs { genome.Registrars, genome.Resolvers, spleen.Keys, sql.Db, std.Log, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let missing: Vec<str> = []
+    for id in [FABER, ACME] { if marrow.record.find<OfficeRecord>(plasma.Tenant.root(), id)?.is_none() { missing.push(id.clone()) } }
+    if missing.is_empty() { return false }
+    let holder = plasma.new_id() catch { std.os.Errno { .. } => return false }
+    let .Some(lease) = marrow.lease.acquire("demo-offices", holder, OPENING_MS)? else { return false }
+    let did_open = true
+    for id in missing {
+        // Another replica can have finished before this one got the lease.
+        if marrow.record.find<OfficeRecord>(plasma.Tenant.root(), id)?.is_some() { continue }
+        let why = try { open_office(agent, id)?; "" } catch { Closed { why } => why }
+        if why.is_empty() { std.Log.info("an office of the demo opened", [.Str("demo.office", id.clone())]) } else {
+            std.Log.warn("an office of the demo could not open, trying again", [.Str("demo.office", id.clone()), .Str("why", why)])
+            did_open = false
+        }
+    }
+    marrow.lease.release(lease)?
+    did_open
+}
+
+/// Certificates count only if they are those of the offices. Every DID is accepted, as Credo does by default.
+layer Trusts.Offices(): vein.Trusts needs { sql.Db } {
+    fn trusted(_tenant: plasma.Tenant, signer: vein.Signer, _cause: vein.Cause) -> Option<Vec<serum.TrustedIssuer>> fails { vein.Error } {
+        if !(signer is .X509 { .. }) { return .None }
+        let out: Vec<serum.TrustedIssuer> = []
+        for id in [FABER, ACME] {
+            let own = find_office(id) catch { e => fail vein.Error.Database(e) }
+            if own is .Some(office) { out.push(.X509(capsid.Trust { issuance: office.chain.clone() })) }
+        };
+        .Some(out)
+    }
+}
+
+/// Status lists must be at `https` addresses, and a demo on one machine has only `http`. This sends requests for our own
+/// host to the address where it really is. Other hosts are not touched.
+layer Outside(public_url: str): cannula.Cannula needs { cannula.Cannula } {
+    fn send(request: cannula.Request) -> cannula.Response fails { cannula.Fault } {
+        let secure = secure_url(public_url)
+        if secure != public_url && request.url.starts_with("$secure/") {
+            let own = request.clone()
+            own.url = "$public_url${request.url[secure.len()..]}"
+            return cannula.Cannula.send(own)?
+        }
+        cannula.Cannula.send(request)?
+    }
+    fn open(request: cannula.Request) -> cannula.Socket fails { cannula.Fault } { cannula.Cannula.open(request)? }
+    fn transmit(mut socket: cannula.Socket, message: cannula.Message) fails { cannula.Fault } { cannula.Cannula.transmit(mut socket, message)? }
+    fn receive(mut socket: cannula.Socket, limit_ms: u64) -> Option<cannula.Incoming> fails { cannula.Fault } { cannula.Cannula.receive(mut socket, limit_ms)? }
+    fn close(move socket: cannula.Socket) { cannula.Cannula.close(move socket) }
+}
+
+fn secure_url(url: str) -> str { if url.starts_with("http://") { "https://${url[7..]}" } else { url.clone() } }

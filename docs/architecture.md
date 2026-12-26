@@ -70,7 +70,7 @@ A program that needs only a part, such as SD-JWT, can depend on that package alo
 
 | Package | Owns |
 | --- | --- |
-| `heart` | The program: settings, listeners, health, shutdown |
+| `heart` | The program: settings, listeners, health, shutdown. Also the API of the frontend: a person's wallet, connections, and the desks of an issuer and a verifier that everybody shares |
 | `antigen` | Accounts, passkeys, sessions, user administration |
 | `epitope` | WebAuthn checks |
 | `iris` | WebAssembly frontend |

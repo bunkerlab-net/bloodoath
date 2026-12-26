@@ -1,0 +1,389 @@
+/// A person's wallet: getting credentials with OpenID4VCI, showing them with OpenID4VP, and looking after them. Each call
+/// gets the person's tenant, so nobody reaches the wallet of somebody else.
+namespace heart
+
+/// What the wallet needs besides `oath.Body`.
+bundle Purse = { oath.Body, genome.Registrars, vein.vci.Binding }
+
+/// The longest text that somebody can paste.
+priv const MAX_TEXT: u64 = 65_536
+
+/// Keeps what a later step needs. `kind` says which step.
+priv const STEP_SCOPE: str = "demo-wallet-step"
+priv const STEP_MS: i64 = 600_000
+
+/// Makes a new key for each credential, so that two verifiers can't see that they met the same person.
+layer Binding.Fresh(): vein.vci.Binding needs { spleen.Keys, genome.Registrars } {
+    fn choose(tenant: plasma.Tenant, ask: vein.vci.BindingAsk) -> vein.vci.BindingChoice fails { vein.Error } {
+        let rules = ask.jwt ?? fail vein.Error.Refused { why: "The issuer wants a proof that this wallet can't give." }
+        let shape: spleen.KeyShape = if rules.algorithms.contains("ES256") { .P256 } else { .Ed25519 }
+        let count = std.num.clamp(ask.max_batch_size, 1, COPIES)
+        if ask.supports_jwk {
+            let keys: Vec<plasma.KeyRef> = []
+            for _ in 0..count { let (key, _) = spleen.Keys.create(tenant, .None, shape, .Sign) catch { e => fail vein.Error.Key(e) }; keys.push(key) }
+            return .Keys(keys)
+        }
+        let dids: Vec<str> = []
+        for _ in 0..count {
+            let made = genome.create(tenant, genome.CreateOptions { method: .Some("key"), create_key: .Some(genome.NewKey { shape }) })
+            let did = made.did_state.did.clone() ?? fail vein.Error.Refused { why: made.did_state.reason ?? "The wallet could not make a DID." }
+            dids.push("$did#${did["did:key:".len()..].clone()}")
+        };
+        .Dids(dids)
+    }
+}
+
+/// How many copies of a credential to get if the issuer gives several. Each is shown once.
+priv const COPIES: u64 = 3
+
+priv fn buying(agent: oath.Config) -> vein.vci.Wallet { vein.vci.Wallet { allows_http: agent.public_url.starts_with("http://") } }
+priv fn showing(agent: oath.Config) -> vein.vp.Wallet { vein.vp.Wallet { allows_http: agent.public_url.starts_with("http://") } }
+
+// Looking after credentials
+
+@derive(std.Json)
+struct Cards { cards: Vec<Card> }
+
+/// The ids of all credentials, by shelf.
+priv fn ids_on(tenant: plasma.Tenant, shelf: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let page = marrow.record.Page {}
+    match shelf {
+        "sd-jwt" => [one.id.clone() for one in marrow.record.search<serum.SdJwtVcRecord>(tenant, .Every, page)?]
+        "mdoc" => [one.id.clone() for one in marrow.record.search<capsid.MdocRecord>(tenant, .Every, page)?]
+        "w3c" => [one.id.clone() for one in marrow.record.search<tissue.W3cCredentialRecord>(tenant, .Every, page)?]
+        _ => [one.id.clone() for one in marrow.record.search<tissue.W3cV2CredentialRecord>(tenant, .Every, page)?]
+    }
+}
+
+priv fn all_cards(tenant: plasma.Tenant) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let now_ms = marrow.database_time()?
+    let out: Vec<Card> = []
+    for shelf in SHELVES { for id in ids_on(tenant, shelf)? { if card_of(tenant, shelf, id, now_ms)? is .Some(own) { out.push(own) } } }
+    out.sort_by_key({ card => -(card.issued_at ?? 0) })
+    say(Cards { cards: out })
+}
+
+/// Asks the issuer's status list. The credential itself was verified when it came.
+priv fn check_card(tenant: plasma.Tenant, shelf: str, id: str) -> http.Response needs { oath.Body } fails { sql.Error } {
+    let now_ms = marrow.database_time()?
+    let .Some(card) = card_of(tenant, shelf, id, now_ms)? else { return problem(404, "not_found", "This credential is gone.") }
+    if card.status != "unknown" { return say(card) }
+    let moment = capsid.Moment { now_ms }
+    let fault: Option<str> = match shelf {
+        "sd-jwt" => {
+            let .Some(own) = marrow.record.find<serum.SdJwtVcRecord>(tenant, id)? else { return problem(404, "not_found", "This credential is gone.") }
+            let made = serum.verify(tenant, own.body.credentialInstances[0].compactSdJwtVc, serum.VerifyOptions { moment })?
+            if made.is_valid() { .None } else if made.error is .Some(e) { .Some("$e") } else { .Some("") }
+        }
+        _ => {
+            let .Some(own) = marrow.record.find<capsid.MdocRecord>(tenant, id)? else { return problem(404, "not_found", "This credential is gone.") }
+            let read = try own.body.first()
+            let .Ok(mdoc) = read else { return unavailable() }
+            let trust: Vec<capsid.Trust> = []
+            for office in [FABER, ACME] { if find_office(office)? is .Some(it) { trust.push(capsid.Trust { issuance: it.chain.clone() }) } }
+            let report = mdoc.verify(trust, moment) { query => serum.mdoc_status(query, serum.RevocationCheck {})? }?
+            report.fault()
+        }
+    }
+    card.status = if fault is .Some(why) { if is_about_status(why) { "revoked" } else { "unknown" } } else { "valid" }
+    say(card)
+}
+
+/// Whether a reason says that the issuer took the credential back, and not only that nobody could ask.
+fn is_about_status(why: str) -> bool {
+    let text = std.text.ascii_lower_str(why)
+    (text.contains("revoked") || text.contains("status is not valid") || text.contains("invalid status")) && !text.contains("could not be fetched")
+}
+
+/// What an issuer wants to hear when the credential is gone.
+@derive(std.Json)
+priv struct ReceiptRecord { credential: str, notificationId: str, metadata: vein.vci.IssuerMetadata, tokens: vein.vci.Tokens }
+
+impl marrow.record.Kept for ReceiptRecord {
+    fn kind() -> str { "DemoReceiptRecord" }
+    fn tags(x: Self) -> Vec<(str, str)> { [("credential", x.credential.clone())] }
+    fn uniques(_x: Self) -> Vec<(str, str)> { [] }
+}
+
+priv fn remove_card(agent: oath.Config, tenant: plasma.Tenant, shelf: str, id: str) -> http.Response needs { oath.Body } fails { sql.Error } {
+    let was_there = match shelf {
+        "sd-jwt" => marrow.record.delete<serum.SdJwtVcRecord>(tenant, id)?
+        "mdoc" => marrow.record.delete<capsid.MdocRecord>(tenant, id)?
+        "w3c" => marrow.record.delete<tissue.W3cCredentialRecord>(tenant, id)?
+        "w3c-v2" => marrow.record.delete<tissue.W3cV2CredentialRecord>(tenant, id)?
+        _ => false
+    }
+    if !was_there { return problem(404, "not_found", "This credential is gone.") }
+    for one in marrow.record.search<ReceiptRecord>(tenant, .tag("credential", id), marrow.record.Page {})? {
+        // The credential is gone either way, and an old access token may not work any more.
+        tell_issuer(agent, tenant, one.body, .CredentialDeleted, "The holder removed it.")
+        let _ = marrow.record.delete<ReceiptRecord>(tenant, one.id)?
+    }
+    done()
+}
+
+priv fn tell_issuer(agent: oath.Config, tenant: plasma.Tenant, own: ReceiptRecord, event: vein.vci.NotificationEvent, why: str) needs { oath.Body } {
+    let _ = vein.vci.notify(tenant, buying(agent), own.metadata, own.tokens, own.notificationId, event, .Some(why.clone())) catch {
+        e => { std.Log.info("an issuer did not take a notification", [.Str("why", e.why())]); return }
+    }
+}
+
+// Reading what somebody pasted
+
+enum Pasted { Offer, Request, Invitation }
+
+fn kind_of(text: str) -> Pasted {
+    if text.starts_with("openid-credential-offer:") || text.contains("credential_offer=") || text.contains("credential_offer_uri=") { return .Offer }
+    if text.contains("oob=") || text.contains("_oob=") || text.contains("oobid=") || text.contains("c_i=") || text.contains("d_m=") { return .Invitation };
+    .Request
+}
+
+@derive(std.Json)
+priv struct OfferedView { title: str, format: str }
+@derive(std.Json)
+priv struct CodeView { length: u64, is_numeric: bool, description: Option<str> }
+@derive(std.Json)
+priv struct OfferSeen { issuer: str, credentials: Vec<OfferedView>, code: Option<CodeView>, asks_first: bool }
+@derive(std.Json)
+struct Disclosure { shelf: str, id: str, title: str, issuer: str, shows: Vec<Claim>, proves: Vec<str> }
+@derive(std.Json)
+struct Asked { id: str, title: str, is_needed: bool, options: Vec<Disclosure> }
+@derive(std.Json)
+struct RequestSeen { verifier: str, is_verified: bool, purpose: Option<str>, asks: Vec<Asked>, can_answer: bool }
+@derive(std.Json)
+priv struct InvitationSeen { kind: str, label: str, version: str }
+@derive(std.Json)
+priv struct SeenOffer { kind: str, offer: OfferSeen }
+@derive(std.Json)
+priv struct SeenRequest { kind: str, request: RequestSeen }
+
+/// The first `display[].name`.
+priv fn display_name(own: std.json.Value) -> Option<str> {
+    if own.get_view("display") is .Some(all) { for one in genome.elements(all.to_owned()) { if genome.member_text(one, "name") is .Some(name) { return .Some(name) } } }
+    .None
+}
+
+/// The name of a credential in its issuer's metadata.
+priv fn configuration_title(own: std.json.Value) -> str {
+    let named: Option<str> = if own.get_view("credential_metadata") is .Some(notes) { display_name(notes.to_owned()) } else { .None };
+    named ?? display_name(own) ?? genome.member_text(own, "vct") ?? genome.member_text(own, "doctype") ?? "Credential"
+}
+
+priv fn issuer_title(m: vein.vci.IssuerMetadata) -> str { display_name(m.issuer) ?? m.url() }
+
+priv fn offer_seen(own: vein.vci.ResolvedOffer) -> OfferSeen {
+    let code: Option<CodeView> = if own.tx_code() is .Some(it) {
+        .Some(CodeView { length: if it.get_view("length") is .Some(n) { n.as_u64() ?? 0 } else { 0 }, is_numeric: genome.member_text(it, "input_mode") != .Some("text"), description: genome.member_text(it, "description") })
+    } else { .None }
+    let grants = if own.offer.get_view("grants") is .Some(it) { it.to_owned() } else { genome.empty_object() }
+    OfferSeen {
+        issuer: issuer_title(own.metadata), code, asks_first: grants.get_view(PRE_AUTHORIZED).is_none(),
+        credentials: [OfferedView { title: configuration_title(one.1), format: genome.member_text(one.1, "format") ?? "" } for one in own.configurations()],
+    }
+}
+
+priv const PRE_AUTHORIZED: str = "urn:ietf:params:oauth:grant-type:pre-authorized_code"
+
+/// What the verifier would see of a credential for one of its questions.
+priv fn disclosure(tenant: plasma.Tenant, id: str, shown: Option<std.json.Value>, now_ms: i64) -> Option<Disclosure> needs { sql.Db } fails { sql.Error } {
+    for shelf in SHELVES {
+        let .Some(card) = card_of(tenant, shelf, id, now_ms)? else { continue }
+        let .Some(whole) = describe(tenant, shelf, id)? else { continue }
+        let shows = if shown is .Some(own) { claims_of(whole.format, own) } else { card.claims.clone() }
+        return .Some(Disclosure { shelf: shelf.clone(), id: id.clone(), title: card.title.clone(), issuer: card.issuer.clone(), shows, proves: [] })
+    }
+    .None
+}
+
+/// The questions of a request with the credentials that fit.
+fn request_seen(tenant: plasma.Tenant, own: vein.vp.Resolved) -> RequestSeen needs { sql.Db } fails { sql.Error } {
+    let now_ms = marrow.database_time()?
+    let asks: Vec<Asked> = []
+    let purpose: Option<str> = .None
+    if own.matches.dcql is .Some(it) {
+        for query in it.query.credentials {
+            let options: Vec<Disclosure> = []
+            if it.result.match_of(query.id) is .Some(found) {
+                for one in found.valid_credentials {
+                    let sets = one.claims.valid_claim_sets
+                    // A credential in one piece is shown as a whole, whatever was asked for.
+                    let shown: Option<std.json.Value> = if query.format is .JwtVcJson | .LdpVc { .None } else if sets.is_empty() { .Some(genome.empty_object()) } else { .Some(sets[0].output.clone()) }
+                    if disclosure(tenant, one.record, shown, now_ms)? is .Some(good) { options.push(good) }
+                }
+            }
+            let types: Vec<str> = match query.meta {
+                .SdJwt { vct_values } => vct_values.clone() ?? []
+                .Mdoc { doctype_value } => if doctype_value is .Some(name) { [name.clone()] } else { [] }
+                .W3c { type_values, .. } => if type_values.is_empty() { [] } else { type_values[0].clone() }
+            }
+            asks.push(Asked { id: query.id.clone(), title: title_of(types), is_needed: it.query.credential_sets.is_none(), options })
+        }
+    }
+    if own.matches.presentation_exchange is .Some(it) {
+        purpose = it.result.purpose.clone()
+        for requirement in it.result.requirements {
+            for entry in requirement.submission_entry {
+                let options: Vec<Disclosure> = []
+                for one in entry.verifiable_credentials { if disclosure(tenant, one.record, one.disclosed_payload, now_ms)? is .Some(good) { options.push(good) } }
+                asks.push(Asked { id: entry.input_descriptor_id.clone(), title: entry.name.clone() ?? entry.input_descriptor_id.clone(), is_needed: true, options })
+            }
+        }
+    }
+    let name: Option<str> = if own.payload.get_view("client_metadata") is .Some(notes) { genome.member_text(notes.to_owned(), "client_name") } else { .None }
+    let known = issuer_name(own.client.identifier)?
+    RequestSeen { verifier: if known == own.client.identifier { name ?? known } else { known }, is_verified: own.signed.is_some(), purpose, asks, can_answer: own.matches.can_be_satisfied() }
+}
+
+priv fn resolve_request(agent: oath.Config, tenant: plasma.Tenant, text: str) -> vein.vp.Resolved needs { Purse } fails { vein.Error } {
+    vein.vp.resolve(tenant, showing(agent), .Text(text.clone()), vein.vp.ResolveOptions {}) catch {
+        vein.vp.RequestFault { error, .. } => fail error
+        e => fail e
+    }
+}
+
+priv fn read_text(agent: oath.Config, tenant: plasma.Tenant, text: str) -> http.Response needs { Purse } fails { sql.Error, vein.Error, synapse.Fault } {
+    match kind_of(text) {
+        .Offer => say(SeenOffer { kind: "offer", offer: offer_seen(vein.vci.resolve_offer(tenant, buying(agent), text)?) })
+        .Request => say(SeenRequest { kind: "request", request: request_seen(tenant, resolve_request(agent, tenant, text)?)? })
+        .Invitation => {
+            let own = nerve.Invitation.from_url(text, agent.didcomm)?
+            say(InvitationSeen { kind: "invitation", label: own.label.clone() ?? "Somebody", version: if own.version() is .V2 { "v2" } else { "v1" } })
+        }
+    }
+}
+
+// Getting credentials
+
+/// A credential that the issuer has not decided about.
+@derive(std.Json)
+priv struct WaitingRecord { title: str, issuer: str, metadata: vein.vci.IssuerMetadata, tokens: vein.vci.Tokens, deferred: vein.vci.Deferred }
+
+impl marrow.record.Kept for WaitingRecord {
+    fn kind() -> str { "DemoWaitingRecord" }
+    fn tags(_x: Self) -> Vec<(str, str)> { [] }
+    fn uniques(_x: Self) -> Vec<(str, str)> { [] }
+}
+
+@derive(std.Json)
+priv struct Gained { cards: Vec<Card>, waiting: u64 }
+
+/// Stores what came, and tells the issuer that it did.
+priv fn keep(agent: oath.Config, tenant: plasma.Tenant, metadata: vein.vci.IssuerMetadata, got: vein.vci.Obtained) -> http.Response needs { Purse } fails { sql.Error, std.os.Errno, vein.Error } {
+    let now_ms = marrow.database_time()?
+    let cards: Vec<Card> = []
+    for one in got.credentials {
+        let id = one.store(tenant)?
+        let shelf = match one.record { .SdJwtVc(_) => "sd-jwt", .Mdoc(_) => "mdoc", .W3c(_) => "w3c", .W3cV2(_) => "w3c-v2" }
+        if one.notification_id is .Some(note) {
+            let receipt = ReceiptRecord { credential: id.clone(), notificationId: note.clone(), metadata: metadata.clone(), tokens: got.tokens.clone() }
+            tell_issuer(agent, tenant, receipt, .CredentialAccepted, "It is in the wallet.")
+            let _ = marrow.record.create(tenant, plasma.new_id()?, receipt)?
+        }
+        if card_of(tenant, shelf, id, now_ms)? is .Some(card) { cards.push(card) }
+    }
+    for one in got.deferred {
+        let _ = marrow.record.create(tenant, plasma.new_id()?, WaitingRecord { title: configuration_title(one.configuration), issuer: issuer_title(metadata), metadata: metadata.clone(), tokens: got.tokens.clone(), deferred: one.clone() })?
+    }
+    say(Gained { cards, waiting: got.deferred.len() })
+}
+
+/// What [[accept_offer]] keeps while the person decides what to show.
+@derive(std.Json)
+priv struct Halfway { resolved: vein.vci.ResolvedOffer, started: vein.vci.Started }
+
+@derive(std.Json)
+priv struct ShowFirst { request: RequestSeen, step: str }
+
+/// How the wallet calls itself. Nothing depends on it.
+priv const CLIENT: str = "oath-demo-wallet"
+
+priv fn accept_offer(agent: oath.Config, tenant: plasma.Tenant, wish: Wish) -> http.Response needs { Purse } fails { sql.Error, std.os.Errno, BadCall, vein.Error } {
+    let wallet = buying(agent)
+    if wish.step is .Some(step) { return accept_after_showing(agent, tenant, step, wish.picks ?? [])? }
+    let resolved = vein.vci.resolve_offer(tenant, wallet, need(wish.text)?)?
+    if !offer_seen(resolved).asks_first {
+        let tokens = vein.vci.request_token(tenant, wallet, resolved, .PreAuthorized { tx_code: wish.code.clone() }, .None, .None)?
+        return keep(agent, tenant, resolved.metadata, vein.vci.request_credentials(tenant, wallet, resolved, tokens, vein.vci.CredentialWish {})?)?
+    }
+    let started = vein.vci.start(tenant, wallet, resolved, vein.vci.AuthorizationAsk { client_id: CLIENT, redirect_uri: "${agent.public_url}/" })?
+    let .Presentation { authorization_request, .. } = started else { return problem(422, "needs_browser", "This issuer wants you to sign in on its own page, which this demo does not do.") }
+    let request = request_seen(tenant, resolve_request(agent, tenant, authorization_request)?)?
+    let step = plasma.new_id()?
+    let _ = marrow.once.put(tenant, STEP_SCOPE, step, std.json.encode(Halfway { resolved, started }), STEP_MS)?
+    say(ShowFirst { request, step })
+}
+
+priv fn accept_after_showing(agent: oath.Config, tenant: plasma.Tenant, step: str, picks: Vec<Picked>) -> http.Response needs { Purse } fails { sql.Error, std.os.Errno, vein.Error } {
+    let .Some(kept) = marrow.once.take(tenant, STEP_SCOPE, step)? else { return problem(410, "too_late", "This took too long. Open the offer again.") }
+    let own = std.json.decode<Halfway>(kept) catch { _ => return unavailable() }
+    let .Presentation { authorization_request, auth_session, code_verifier, dpop } = own.started else { return unavailable() }
+    let resolved = resolve_request(agent, tenant, authorization_request)?
+    let answer = vein.vp.accept(tenant, showing(agent), resolved.payload, .None, selection(resolved.matches, picks)?)?
+    if !answer.is_ok { return problem(422, "refused", refusal_in(answer)) }
+    let wallet = buying(agent)
+    let (code, key) = vein.vci.finish_presentation(tenant, wallet, own.resolved, auth_session, answer.presentation_during_issuance_session, dpop, .None)?
+    let tokens = vein.vci.request_token(tenant, wallet, own.resolved, .Code { code, client_id: CLIENT, code_verifier: code_verifier.clone(), redirect_uri: .None }, key, .None)?
+    keep(agent, tenant, own.resolved.metadata, vein.vci.request_credentials(tenant, wallet, own.resolved, tokens, vein.vci.CredentialWish {})?)?
+}
+
+@derive(std.Json)
+priv struct WaitingView { id: str, title: str, issuer: str, since: i64 }
+@derive(std.Json)
+priv struct WaitingViews { waiting: Vec<WaitingView> }
+
+priv fn fetch_waiting(agent: oath.Config, tenant: plasma.Tenant, id: str) -> http.Response needs { Purse } fails { sql.Error, std.os.Errno, vein.Error } {
+    let .Some(own) = marrow.record.find<WaitingRecord>(tenant, id)? else { return problem(404, "not_found", "Nothing is waiting under this name.") }
+    let got = vein.vci.request_deferred(tenant, buying(agent), own.body.metadata, own.body.tokens, own.body.deferred)?
+    // Two calls at once can both get here. Only the one that removes the record stores the credential.
+    if !marrow.record.delete<WaitingRecord>(tenant, id)? { return say(Gained { cards: [], waiting: 0 }) }
+    keep(agent, tenant, own.body.metadata, got)?
+}
+
+// Showing credentials
+
+/// What the person chose for a question.
+@derive(std.Json)
+struct Picked { ask: str, shelf: str, id: str }
+
+/// Without picks, the first credential that fits each question.
+fn selection(matches: vein.vp.Matches, picks: Vec<Picked>) -> vein.vp.Selection fails { vein.Error } {
+    if picks.is_empty() { return matches.select()? }
+    let usual = matches.select()?
+    let chosen: Vec<vein.vp.Pick> = []
+    for one in picks { chosen.push(matches.pick(one.ask, one.id)?) }
+    vein.vp.Selection { picks: chosen, transaction_data: usual.transaction_data.clone() }
+}
+
+priv fn refusal_in(own: vein.vp.Answered) -> str {
+    if own.server is .Some(it) { genome.member_text(it.body, "error_description") ?? genome.member_text(it.body, "error") ?? "The other side refused the answer (status ${it.status})." } else { "The other side refused the answer." }
+}
+
+@derive(std.Json)
+priv struct Outcome { is_accepted: bool, message: str }
+
+priv fn answer_request(agent: oath.Config, tenant: plasma.Tenant, wish: Wish) -> http.Response needs { Purse } fails { BadCall, vein.Error } {
+    let resolved = resolve_request(agent, tenant, need(wish.text)?)?
+    let own = vein.vp.accept(tenant, showing(agent), resolved.payload, .None, selection(resolved.matches, wish.picks ?? [])?)?
+    say(Outcome { is_accepted: own.is_ok, message: if own.is_ok { "The other side has checked it." } else { refusal_in(own) } })
+}
+
+/// The wallet's calls.
+fn about_wallet(agent: oath.Config, tenant: plasma.Tenant, action: Action, wish: Wish) -> http.Response needs { Purse } fails { sql.Error, std.os.Errno, BadCall, vein.Error, synapse.Fault } {
+    if (wish.text ?? "").len() > MAX_TEXT { fail BadCall {} }
+    match action {
+        .Cards => all_cards(tenant)?
+        .CardCheck => check_card(tenant, need(wish.shelf)?, need(wish.id)?)?
+        .CardRemove => remove_card(agent, tenant, need(wish.shelf)?, need(wish.id)?)?
+        .WalletRead => read_text(agent, tenant, need(wish.text)?)?
+        .OfferAccept => accept_offer(agent, tenant, wish)?
+        .RequestAnswer => answer_request(agent, tenant, wish)?
+        .RequestDecline => {
+            let resolved = resolve_request(agent, tenant, need(wish.text)?)?
+            let _ = vein.vp.decline(showing(agent), .Request { payload: resolved.payload.clone(), error: .None, description: .Some("The holder said no.") })?
+            done()
+        }
+        .Waiting => say(WaitingViews { waiting: [WaitingView { id: one.id.clone(), title: one.body.title.clone(), issuer: one.body.issuer.clone(), since: one.created_at } for one in marrow.record.search<WaitingRecord>(tenant, .Every, marrow.record.Page {})?] })
+        .WaitingFetch => fetch_waiting(agent, tenant, need(wish.id)?)?
+        _ => fail BadCall {}
+    }
+}

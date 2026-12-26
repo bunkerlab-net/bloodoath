@@ -1,0 +1,161 @@
+/// How the credentials of a wallet look to people: a title, an issuer, and claims as plain lines, whatever their format.
+namespace heart
+
+@derive(std.Json, Eq, Show)
+struct Claim { name: str, label: str, value: str }
+
+@derive(std.Json)
+struct Card {
+    id: str,
+    shelf: str,
+    format: str,
+    title: str,
+    issuer: str,
+    claims: Vec<Claim>,
+    issued_at: Option<i64>,
+    expires_at: Option<i64>,
+    /// `unknown` if the credential has a status and nobody has asked for it now.
+    status: str,
+}
+
+const SHELVES: [str; 4] = ["sd-jwt", "mdoc", "w3c", "w3c-v2"]
+
+fn shelf_text(own: vein.vp.Shelf) -> str { match own { .SdJwtVc => "sd-jwt", .Mdoc => "mdoc", .W3c => "w3c", .W3cV2 => "w3c-v2" } }
+
+/// `given_name` becomes `Given name`, and a name that the catalogue knows gets its label from there.
+fn claim_label(name: str) -> str {
+    let parts = name.split(".")
+    let last = parts[parts.len() - 1].clone()
+    for course in courses() { for one in course.fields { if one.name == last { return one.label.clone() } } }
+    if last == "age_over_18" { return "Over 18" }
+    let text = last.replace("_", " ")
+    if text.is_empty() { return text }
+    "${std.text.ascii_upper_str(text[..1].clone())}${text[1..].clone()}"
+}
+
+priv const MAX_LINES: u64 = 100
+
+priv fn collect(name: str, value: std.json.Value, depth: u64, mut out: Vec<Claim>) {
+    if out.len() >= MAX_LINES || depth > 8 { return }
+    let text = match value {
+        .Object { .. } => {
+            for one in genome.member_names(value) {
+                if value.get_view(one) is .Some(next) { collect(if name.is_empty() { one.clone() } else { "$name.$one" }, next.to_owned(), depth + 1, mut out) }
+            }
+            return
+        }
+        .Bool { value: is_true } => if is_true { "Yes" } else { "No" }
+        .Str { value: own } => own.clone()
+        .Null => return
+        _ => if value.is_array() { std.text.join([one.as_str() ?? one.encode() for one in genome.elements(value)], ", ") } else { value.encode() }
+    }
+    out.push(Claim { name: name.clone(), label: claim_label(name), value: text })
+}
+
+/// What a token has besides claims about its holder.
+priv const TECHNICAL: [str; 14] = ["iss", "iat", "nbf", "exp", "vct", "vct#integrity", "cnf", "status", "sub", "jti", "_sd", "_sd_alg", "aud", "nonce"]
+
+/// The claims about the holder as lines. `format` says where they are in `value`.
+fn claims_of(format: receptor.ClaimFormat, value: std.json.Value) -> Vec<Claim> {
+    let out: Vec<Claim> = []
+    match format {
+        .MsoMdoc => for space in genome.member_names(value) { if value.get_view(space) is .Some(own) { collect("", own.to_owned(), 0, mut out) } }
+        .SdJwtDc => {
+            let own = value.clone()
+            for name in TECHNICAL { genome.remove_member(mut own, name) }
+            collect("", own, 0, mut out)
+        }
+        _ => {
+            if value.get_view("credentialSubject") is .Some(subject) {
+                let all: Vec<std.json.Value> = if subject.is_array() { genome.elements(subject.to_owned()) } else { [subject.to_owned()] }
+                for one in all {
+                    let own = one.clone()
+                    genome.remove_member(mut own, "id")
+                    collect("", own, 0, mut out)
+                }
+            }
+        }
+    }
+    out
+}
+
+fn title_of(types: [str]) -> str {
+    for one in types {
+        if one == DEGREE_TYPE { return "University degree" }
+        if one == TRANSCRIPT_TYPE { return "Transcript of records" }
+        if one == LICENCE_TYPE { return "Driving licence" }
+        for course in courses() {
+            let kind = type_of(course.id)
+            if !kind.is_empty() && (one == kind || one.ends_with("#$kind")) { return course.title.clone() }
+        }
+    }
+    if types.is_empty() { "Credential" } else { types[types.len() - 1].clone() }
+}
+
+/// The name of an office, or the DID or name as it is.
+fn issuer_name(id: str) -> str needs { sql.Db } fails { sql.Error } {
+    for office in [FABER, ACME] { if find_office(office)? is .Some(own) && (own.did == id || own.plain_did == id || id.ends_with("CN=${office_name(office)}")) { return office_name(office) } }
+    id.clone()
+}
+
+/// A credential of the wallet as queries see it, or `.None` if there is no such one.
+fn describe(tenant: plasma.Tenant, shelf: str, id: str) -> Option<receptor.Credential> needs { sql.Db } fails { sql.Error } {
+    let made = match shelf {
+        "sd-jwt" => { let .Some(own) = marrow.record.find<serum.SdJwtVcRecord>(tenant, id)? else { return .None }; let it = try own.body.describe(id); if it is .Ok(good) { .Some(good.clone()) } else { .None } }
+        "mdoc" => {
+            let .Some(own) = marrow.record.find<capsid.MdocRecord>(tenant, id)? else { return .None }
+            let read: Option<receptor.Credential> = try {
+                let good = own.body.first()?.describe()?
+                receptor.Credential { id: id.clone(), format: .MsoMdoc, claims: good.claims.clone(), types: [good.doc_type.clone()], holder_bound: true }
+            }
+            read
+        }
+        "w3c" => { let .Some(own) = marrow.record.find<tissue.W3cCredentialRecord>(tenant, id)? else { return .None }; let it = try tissue.describe<tissue.W3cCredentialRecord>(own.body, id); if it is .Ok(good) { .Some(good.clone()) } else { .None } }
+        "w3c-v2" => { let .Some(own) = marrow.record.find<tissue.W3cV2CredentialRecord>(tenant, id)? else { return .None }; let it = try tissue.describe<tissue.W3cV2CredentialRecord>(own.body, id); if it is .Ok(good) { .Some(good.clone()) } else { .None } }
+        _ => .None
+    }
+    made
+}
+
+priv fn format_text(format: receptor.ClaimFormat) -> str {
+    match format {
+        .SdJwtDc => "SD-JWT VC", .MsoMdoc => "mdoc (ISO 18013-5)", .JwtVc => "W3C credential 1.1, JWT", .LdpVc => "W3C credential 1.1, JSON-LD", .SdJwtW3cVc => "W3C credential 2.0, SD-JWT",
+        _ => format.name()
+    }
+}
+
+/// Milliseconds of a member with an ISO date.
+priv fn date_in(own: std.json.Value, names: [str]) -> Option<i64> {
+    for name in names {
+        if genome.member_text(own, name) is .Some(text) {
+            let made = try std.time.parse_rfc3339(text)
+            if made is .Ok(at) { return .Some(at.ns / 1_000_000) }
+        }
+    }
+    .None
+}
+
+priv fn seconds_in(own: std.json.Value, name: str) -> Option<i64> { if own.get_view(name) is .Some(found) && found.as_i64() is .Some(s) { .Some(s * 1_000) } else { .None } }
+
+/// The card of a credential. It asks nobody whether the credential was revoked.
+fn card_of(tenant: plasma.Tenant, shelf: str, id: str, now_ms: i64) -> Option<Card> needs { sql.Db } fails { sql.Error } {
+    let .Some(own) = describe(tenant, shelf, id)? else { return .None }
+    let (issuer, issued_at, expires_at, has_status) = match own.format {
+        .MsoMdoc => {
+            let .Some(record) = marrow.record.find<capsid.MdocRecord>(tenant, id)? else { return .None }
+            let read: Option<(str, i64, i64, bool)> = try { let mdoc = record.body.first()?; (mdoc.chain()?[0].subject_text()?, mdoc.object.validity.signed, mdoc.object.validity.until, mdoc.object.status.is_some()) }
+            let .Some(it) = read else { return .None };
+            (it.0.clone(), Option.Some(it.1), Option.Some(it.2), it.3)
+        }
+        .SdJwtDc => (genome.member_text(own.claims, "iss") ?? "", seconds_in(own.claims, "iat"), seconds_in(own.claims, "exp"), own.claims.get_view("status").is_some())
+        _ => {
+            let issuer = if own.claims.get_view("issuer") is .Some(it) { it.as_str() ?? genome.member_text(it, "id") ?? "" } else { "" };
+            (issuer, date_in(own.claims, ["validFrom", "issuanceDate"]), date_in(own.claims, ["validUntil", "expirationDate"]), false)
+        }
+    }
+    let is_over = if expires_at is .Some(end) { end < now_ms } else { false };
+    .Some(Card {
+        id: id.clone(), shelf: shelf.clone(), format: format_text(own.format), title: title_of(own.types), issuer: issuer_name(issuer)?, claims: claims_of(own.format, own.claims),
+        issued_at, expires_at, status: if is_over { "expired" } else if has_status { "unknown" } else { "valid" },
+    })
+}

@@ -1,0 +1,197 @@
+/// Connections over DIDComm: with another person, with an agent elsewhere, or with one of the offices.
+namespace heart
+
+@derive(std.Json)
+priv struct ConnectionView { id: str, name: str, version: str, state: str, is_ready: bool, mediation: Option<str>, created_at: i64 }
+@derive(std.Json)
+priv struct ConnectionViews { connections: Vec<ConnectionView> }
+@derive(std.Json)
+priv struct Link { link: str }
+
+priv const MAX_CONNECTIONS: u64 = 100
+
+priv fn version_named(name: str) -> synapse.Version fails { BadCall } { match name { "v1" => .V1, "v2" => .V2, _ => fail BadCall {} } }
+
+priv fn version_name(own: synapse.Version) -> str { if own is .V2 { "v2" } else { "v1" } }
+
+priv fn connection_view(tenant: plasma.Tenant, own: marrow.record.Record<synapse.ConnectionRecord>) -> ConnectionView needs { sql.Db } fails { synapse.Fault } {
+    let mediation: Option<str> = .None
+    for role in [synapse.RECIPIENT, synapse.MEDIATOR] { if nerve.find_mediation_by_connection(tenant, own.id, role)? is .Some(it) { mediation = .Some(it.body.state.clone()) } }
+    let name = if office_of(own.body) is .Some(id) { office_name(id) } else { own.body.theirLabel.clone() ?? own.body.alias.clone() ?? "Somebody" }
+    ConnectionView {
+        id: own.id.clone(), name, version: version_name(own.body.version()), state: own.body.state.clone(),
+        is_ready: own.body.is_ready(), mediation, created_at: own.created_at,
+    }
+}
+
+// The offices
+
+@derive(std.Json)
+priv struct OfficeLine { id: str, is_ready: bool, version: str }
+@derive(std.Json)
+priv struct OfficeView { id: str, name: str, did: str, connection: Option<OfficeLine> }
+@derive(std.Json)
+priv struct OfficeViews { offices: Vec<OfficeView> }
+
+/// The wallet's own name for its connection with an office.
+priv fn office_alias(id: str) -> str { "demo-office-$id" }
+
+fn office_of(own: synapse.ConnectionRecord) -> Option<str> {
+    for id in [FABER, ACME] { if own.alias == .Some(office_alias(id)) { return .Some(id.clone()) } }
+    .None
+}
+
+/// The wallet's connection with an office.
+fn office_line(tenant: plasma.Tenant, id: str) -> Option<marrow.record.Record<synapse.ConnectionRecord>> needs { sql.Db } fails { synapse.Fault } {
+    for one in nerve.find_connections(tenant)? { if office_of(one.body) == .Some(id.clone()) { return .Some(one.clone()) } }
+    .None
+}
+
+priv fn all_offices(tenant: plasma.Tenant) -> http.Response needs { sql.Db } fails { sql.Error, synapse.Fault } {
+    let out: Vec<OfficeView> = []
+    for id in [FABER, ACME] {
+        let .Some(own) = find_office(id)? else { return unavailable() }
+        let line = office_line(tenant, id)?
+        out.push(OfficeView {
+            id: id.clone(), name: office_name(id), did: own.did.clone(),
+            connection: if line is .Some(it) { .Some(OfficeLine { id: it.id.clone(), is_ready: it.body.is_ready(), version: version_name(it.body.version()) }) } else { .None },
+        })
+    }
+    say(OfficeViews { offices: out })
+}
+
+/// The office invites and the wallet accepts, as two agents that don't know that they share a server.
+priv fn connect_office(agent: oath.Config, tenant: plasma.Tenant, name: str, office: str, version: synapse.Version) -> http.Response needs { synapse.Tools } fails { sql.Error, synapse.Fault, BadCall } {
+    if office != FABER && office != ACME { fail BadCall {} }
+    let .Some(own) = find_office(office)? else { return unavailable() }
+    if office_line(tenant, office)? is .Some(old) {
+        if old.body.version() == version { return done() }
+        nerve.delete_connection(tenant, agent.didcomm, old.id)?
+    }
+    let made = nerve.create_invitation(own.tenant, agent.didcomm, invitation_options(office_name(office), version, .None))?
+    let _ = nerve.receive_invitation(tenant, agent.didcomm, made.body.invitation()?, nerve.AcceptOptions { label: name.clone(), alias: .Some(office_alias(office)) })?
+    done()
+}
+
+priv fn invitation_options(label: str, version: synapse.Version, protocol: Option<str>) -> nerve.InvitationOptions {
+    nerve.InvitationOptions {
+        label: .Some(label.clone()), auto_accept_connection: .Some(true), version: .Some(version),
+        // Version 2 has no handshake: the first message makes the connection.
+        handshake: version is .V1, handshake_protocols: if version is .V2 { [] } else if protocol == .Some("connections") { [nerve.CONNECTIONS.clone()] } else { [nerve.DID_EXCHANGE.clone()] },
+    }
+}
+
+// Talking
+
+@derive(std.Json)
+priv struct MessageView { id: str, is_mine: bool, text: str, sent_at: str }
+@derive(std.Json)
+priv struct QuestionLine { id: str, is_mine: bool, text: str, answers: Vec<str>, given: Option<str> }
+@derive(std.Json)
+priv struct MenuOption { name: str, title: str, about: str }
+@derive(std.Json)
+priv struct MenuView { title: str, about: str, options: Vec<MenuOption> }
+@derive(std.Json)
+priv struct CallView { id: str, is_mine: bool, method: str, params: str, result: Option<str> }
+@derive(std.Json)
+priv struct Talk { messages: Vec<MessageView>, questions: Vec<QuestionLine>, menu: Option<MenuView>, calls: Vec<CallView> }
+
+priv fn talk(tenant: plasma.Tenant, id: str) -> http.Response needs { sql.Db } fails { synapse.Fault } {
+    let here = marrow.record.Query.tag("connectionId", id)
+    let messages = [MessageView { id: one.id.clone(), is_mine: one.body.role == "sender", text: one.body.content.clone(), sent_at: one.body.sentTime.clone() } for one in nerve.find_basic_messages(tenant, here)?]
+    let questions = [QuestionLine {
+        id: one.id.clone(), is_mine: one.body.role == "questioner", text: one.body.questionText.clone(), answers: [it.text.clone() for it in one.body.validResponses], given: one.body.response.clone(),
+    } for one in nerve.find_questions(tenant, here)?]
+    let menu: Option<MenuView> = .None
+    if nerve.find_active_menu(tenant, id, nerve.MENU_REQUESTER)? is .Some(own) && own.body.menu is .Some(it) {
+        menu = .Some(MenuView { title: it.title.clone(), about: it.description.clone(), options: [MenuOption { name: one.name.clone(), title: one.title.clone(), about: one.description.clone() } for one in it.options] })
+    }
+    let calls: Vec<CallView> = []
+    for one in nerve.find_calls(tenant, here)? {
+        let asked = one.body.request ?? genome.empty_object()
+        let result: Option<str> = if one.body.response is .Some(it) { .Some(if it.get_view("result") is .Some(good) { good.as_str() ?? good.encode() } else { it.encode() }) } else { .None }
+        calls.push(CallView { id: one.id.clone(), is_mine: one.body.role == "client", method: genome.member_text(asked, "method") ?? "", params: if asked.get_view("params") is .Some(it) { it.encode() } else { "" }, result })
+    }
+    say(Talk { messages, questions, menu, calls })
+}
+
+priv fn menu_option(name: str, title: str, about: str) -> nerve.ActionMenuOption { nerve.ActionMenuOption { name: name.clone(), title: title.clone(), description: about.clone() } }
+
+/// The menu that the demo sends.
+priv fn demo_menu() -> nerve.ActionMenu {
+    nerve.ActionMenu {
+        title: "What would you like to do?", description: "A menu that one side sends and the other one picks from.",
+        options: [menu_option("greet", "Say hello", "Sends a greeting"), menu_option("hours", "Ask for opening hours", "Asks when somebody is there"), menu_option("leave", "End the talk", "Says goodbye")],
+    }
+}
+
+priv fn call_method(tenant: plasma.Tenant, id: str, wish: Wish) -> http.Response needs { sql.Db, std.sys.Random } fails { std.os.Errno, synapse.Fault, BadCall } {
+    let params = std.json.Value.parse(wish.params ?? "[]") catch { _ => return problem(400, "bad_params", "The parameters must be JSON, such as [1, 2].") }
+    if !params.is_array() && !params.is_object() { return problem(400, "bad_params", "The parameters must be a list or an object.") }
+    let request = std.json.object()
+    request.push("jsonrpc", genome.text_value("2.0"))
+    request.push("id", genome.text_value(plasma.new_id()?))
+    request.push("method", genome.text_value(need(wish.method)?))
+    request.push("params", params)
+    let _ = nerve.send_drpc_request(tenant, id, request.finish())?
+    done()
+}
+
+priv fn answer_call(tenant: plasma.Tenant, id: str, result: str) -> http.Response needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let .Some(own) = nerve.find_call(tenant, id)? else { return problem(404, "not_found", "This call is gone.") }
+    let asked = own.body.request ?? genome.empty_object()
+    let response = std.json.object()
+    response.push("jsonrpc", genome.text_value("2.0"))
+    response.push("id", if asked.get_view("id") is .Some(it) { it.to_owned() } else { std.json.Value.Null })
+    response.push("result", std.json.Value.parse(result) ?? genome.text_value(result))
+    let _ = nerve.send_drpc_response(tenant, id, response.finish())?
+    done()
+}
+
+/// `name` is how the person appears to others.
+fn about_talks(agent: oath.Config, tenant: plasma.Tenant, name: str, action: Action, wish: Wish) -> http.Response needs { synapse.Tools } fails { sql.Error, std.os.Errno, BadCall, synapse.Fault } {
+    let config = agent.didcomm
+    match action {
+        .Offices => return all_offices(tenant)?
+        .OfficeConnect => return connect_office(agent, tenant, name, need(wish.office)?, version_named(wish.version ?? "v1")?)?
+        .Connections => {
+            let all: Vec<ConnectionView> = []
+            for one in nerve.find_connections(tenant)? { all.push(connection_view(tenant, one)?) }
+            all.sort_by_key({ one => -one.created_at })
+            return say(ConnectionViews { connections: all })
+        }
+        .ConnectionInvite | .ConnectionAccept => {
+            if nerve.find_connections(tenant)?.len() >= MAX_CONNECTIONS { return problem(409, "too_many", "End some of your $MAX_CONNECTIONS connections first.") }
+            if action is .ConnectionInvite {
+                let made = nerve.create_invitation(tenant, config, invitation_options(name, version_named(wish.version ?? "v1")?, wish.protocol))?
+                return say(Link { link: made.body.invitation()?.to_url(agent.public_url, config)? })
+            }
+            let made = nerve.receive_invitation_from_url(tenant, config, need(wish.text)?, nerve.AcceptOptions { label: name.clone() })?
+            let own = made.connection ?? return problem(422, "no_connection", "This invitation makes no connection.")
+            return say(connection_view(tenant, own)?)
+        }
+        .ConnectionAnswer => { let _ = nerve.send_answer(tenant, need(wish.question)?, need(wish.text)?)?; return done() }
+        .ConnectionCallAnswer => return answer_call(tenant, need(wish.id)?, need(wish.text)?)?
+        _ => {}
+    }
+    let id = need(wish.id)?
+    if synapse.find_connection(tenant, id)?.is_none() { return problem(404, "not_found", "This connection is gone.") }
+    match action {
+        .ConnectionEnd => nerve.hangup(tenant, config, id, true)?
+        .ConnectionTalk => return talk(tenant, id)?
+        .ConnectionWrite => { let _ = nerve.send_basic_message(tenant, id, need(wish.text)?)? }
+        .ConnectionPing => { let _ = nerve.send_ping(tenant, id)? }
+        .ConnectionAsk => {
+            let answers = wish.answers ?? []
+            if answers.is_empty() || answers.len() > 10 { fail BadCall {} }
+            let _ = nerve.send_question(tenant, id, need(wish.text)?, answers)?
+        }
+        .ConnectionMenuRequest => { let _ = nerve.request_menu(tenant, id)? }
+        .ConnectionMenuSend => { let _ = nerve.send_menu(tenant, config, id, demo_menu())? }
+        .ConnectionMenuPick => { let _ = nerve.perform_action(tenant, config, id, nerve.ActionMenuSelection { name: need(wish.name)? })? }
+        .ConnectionCall => return call_method(tenant, id, wish)?
+        .ConnectionMediate => { let _ = nerve.request_mediation(tenant, config, id)? }
+        _ => fail BadCall {}
+    }
+    done()
+}

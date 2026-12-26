@@ -1,5 +1,5 @@
-/// The frontend's API: JSON in, JSON out, below `/demo/api/`. `antigen` decides about accounts, and [[about_dids]] has the
-/// functions of the wallet.
+/// The frontend's API: JSON in, JSON out, below `/demo/api/`. `antigen` decides about accounts, [[about_dids]] about DIDs, and
+/// [[serve_person]] about everything else.
 ///
 /// [[answer]] knows no server, so tests call it directly. Workers run it, because it waits for the database.
 namespace heart
@@ -10,6 +10,10 @@ pub enum Action {
     PasskeyStart, PasskeyFinish, PasskeyRename, PasskeyRemove,
     People, PersonDisable, PersonEnable, PersonRole, PersonSignOut, PersonRemove, Invite, InviteBack,
     Dids, DidCreate, DidResolve, DidChange, DidEnd,
+    Cards, CardCheck, CardRemove, WalletRead, OfferAccept, RequestAnswer, RequestDecline, Waiting, WaitingFetch,
+    FaberCatalog, FaberOffer, FaberOffers, FaberApprove, FaberRevoke, FaberRemove, AcmeCatalog, AcmeAsk, AcmeRequests, AcmeRemove,
+    Offices, OfficeConnect, Connections, ConnectionInvite, ConnectionAccept, ConnectionEnd, ConnectionTalk, ConnectionWrite, ConnectionPing, ConnectionAsk, ConnectionAnswer,
+    ConnectionMenuRequest, ConnectionMenuSend, ConnectionMenuPick, ConnectionCall, ConnectionCallAnswer, ConnectionMediate,
 }
 
 pub struct Route { pub method: http.Method, pub path: str, pub action: Action }
@@ -27,6 +31,14 @@ pub fn routes() -> Vec<Route> {
         post("people", .People), post("people/disable", .PersonDisable), post("people/enable", .PersonEnable), post("people/role", .PersonRole),
         post("people/sign-out", .PersonSignOut), post("people/remove", .PersonRemove), post("people/invite", .Invite), post("people/invite-back", .InviteBack),
         post("dids", .Dids), post("dids/create", .DidCreate), post("dids/resolve", .DidResolve), post("dids/change", .DidChange), post("dids/end", .DidEnd),
+        post("wallet/cards", .Cards), post("wallet/refresh", .CardCheck), post("wallet/remove", .CardRemove), post("wallet/read", .WalletRead), post("wallet/accept-offer", .OfferAccept),
+        post("wallet/answer-request", .RequestAnswer), post("wallet/decline-request", .RequestDecline), post("wallet/waiting", .Waiting), post("wallet/fetch", .WaitingFetch),
+        post("faber/catalog", .FaberCatalog), post("faber/offer", .FaberOffer), post("faber/offers", .FaberOffers), post("faber/approve", .FaberApprove), post("faber/revoke", .FaberRevoke),
+        post("faber/remove", .FaberRemove), post("acme/catalog", .AcmeCatalog), post("acme/ask", .AcmeAsk), post("acme/requests", .AcmeRequests), post("acme/remove", .AcmeRemove),
+        post("offices", .Offices), post("offices/connect", .OfficeConnect), post("connections", .Connections), post("connections/invite", .ConnectionInvite), post("connections/accept", .ConnectionAccept),
+        post("connections/end", .ConnectionEnd), post("connections/talk", .ConnectionTalk), post("connections/write", .ConnectionWrite), post("connections/ping", .ConnectionPing),
+        post("connections/ask", .ConnectionAsk), post("connections/answer", .ConnectionAnswer), post("connections/menu/request", .ConnectionMenuRequest), post("connections/menu/send", .ConnectionMenuSend),
+        post("connections/menu/pick", .ConnectionMenuPick), post("connections/call", .ConnectionCall), post("connections/call/answer", .ConnectionCallAnswer), post("connections/mediate", .ConnectionMediate),
     ]
 }
 
@@ -60,6 +72,24 @@ struct Wish {
     key_type: Option<str>,
     variant: Option<i64>,
     url: Option<str>,
+    /// A credential of the wallet is on a shelf, under an id.
+    shelf: Option<str>,
+    step: Option<str>,
+    picks: Option<Vec<Picked>>,
+    /// At the desks. `claims` is an object at Faber's, and a list of names at Acme's.
+    credential: Option<str>,
+    question: Option<str>,
+    claims: Option<std.json.Value>,
+    flow: Option<str>,
+    language: Option<str>,
+    has_code: Option<bool>,
+    is_deferred: Option<bool>,
+    /// Of a connection.
+    office: Option<str>,
+    version: Option<str>,
+    protocol: Option<str>,
+    params: Option<str>,
+    answers: Option<Vec<str>>,
 }
 
 /// Something in the request is missing or has another type.
@@ -108,7 +138,7 @@ fn say<T: std.Json>(value: T) -> http.Response { sealed(http.Response.json(200, 
 /// JSON that `antigen` has written already.
 priv fn pass_on(json: str) -> http.Response { sealed(http.Response.text(200, json.clone()).with_content_type("application/json")) }
 
-priv fn done() -> http.Response { sealed(http.Response.empty(204)) }
+fn done() -> http.Response { sealed(http.Response.empty(204)) }
 
 fn problem(status: u16, error: str, message: str) -> http.Response { sealed(http.Response.json(status, Problem { error: error.clone(), message: message.clone() })) }
 
@@ -161,11 +191,15 @@ priv fn act(site: antigen.Config, agent: oath.Config, call: Call) -> http.Respon
     let .Some(person) = antigen.enter(token)? else {
         return problem(401, "signed_out", "Sign in first.").with_header("Set-Cookie", site.no_cookie())
     }
-    if call.action is .Dids | .DidCreate | .DidResolve | .DidChange | .DidEnd {
-        let .Some(wallet) = plasma.Tenant.parse(person.tenant_id) else { return unavailable() }
-        return about_dids(agent, wallet, call.action, wish)?
-    }
-    act_as(site, call.action, wish, token, person)?
+    if is_about_account(call.action) { return act_as(site, call.action, wish, token, person)? }
+    let .Some(wallet) = plasma.Tenant.parse(person.tenant_id) else { return unavailable() }
+    if call.action is .Dids | .DidCreate | .DidResolve | .DidChange | .DidEnd { return about_dids(agent, wallet, call.action, wish)? }
+    serve_person(agent, wallet, person.id, if person.display_name.is_empty() { person.username.clone() } else { person.display_name.clone() }, call.action, wish)?
+}
+
+priv fn is_about_account(action: Action) -> bool {
+    action is .Me | .SignOut | .SignOutElsewhere | .Leave | .PasskeyStart | .PasskeyFinish | .PasskeyRename | .PasskeyRemove | .People | .PersonDisable | .PersonEnable | .PersonRole | .PersonSignOut
+        | .PersonRemove | .Invite | .InviteBack
 }
 
 /// Sets the cookie. A session that this browser had before ends.
@@ -204,7 +238,7 @@ priv fn act_as(site: antigen.Config, action: Action, wish: Wish, token: str, per
         }
         .PersonSignOut => antigen.sign_out_person(person, need(wish.id)?)?
         .PersonRemove => antigen.remove_person(person, need(wish.id)?)?
-        .SignUpStart | .ReturnStart | .SignUpFinish | .SignInStart | .SignInFinish | .Link | .Dids | .DidCreate | .DidResolve | .DidChange | .DidEnd => fail BadCall {}
+        _ => fail BadCall {}
     }
     done()
 }

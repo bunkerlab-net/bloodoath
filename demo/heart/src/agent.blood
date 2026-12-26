@@ -1,25 +1,113 @@
-/// Where the demo joins Oath: the layers that Oath needs, and requests to it.
+/// Where the demo joins Oath: the layers that Oath needs, and everything that runs inside of them.
 namespace heart
 
 /// What the layers below are made of.
 bundle Marrow = { cannula.Cannula, spleen.Keys, sql.Db, std.Log, std.sys.Clock, std.sys.Random }
 
-/// Oath's settings for a server at this URL. The demo speaks both versions of DIDComm.
+/// Oath's settings for a server at this URL. The demo speaks both versions of DIDComm and all protocols, and passes messages
+/// on for whoever asks.
 fn agent_at(public_url: str) -> oath.Config {
     let config = oath.Config.at(public_url)
     config.didcomm.wire.didcomm_versions = [.V1, .V2]
+    config.didcomm.wire.is_mediator = true
+    config.didcomm.auto_accept_mediation_requests = true
+    config.didcomm.auto_create_connection_on_first_message = true
+    config.didcomm.spoken = nerve.Spoken { action_menu: true, question_answer: true, drpc: true }
+    // Only for a demo on one machine.
+    let is_plain = config.public_url.starts_with("http://")
+    config.issuer.allows_http = is_plain
+    config.verifier.allows_http = is_plain
     config
+}
+
+/// Something to do with Oath.
+priv enum Job {
+    Request(vein.Call),
+    Errand(oath.Lane),
+    /// `owner` is the id of the account, and `name` how others see them.
+    Person { tenant: plasma.Tenant, owner: str, name: str, action: Action, wish: Wish },
+}
+
+priv enum Done { Answered(Option<oath.Reply>), Worked(bool), Said(http.Response) }
+
+priv fn in_oath(agent: oath.Config, job: Job) -> Done needs { Marrow } fails { sql.Error, std.os.Errno, BadCall, vein.Error, synapse.Fault } {
+    provide { Outside(agent.public_url), genome.Registrars.Builtin() } {
+        provide { genome.Resolvers.Builtin(genome.Config { public_url: .Some(agent.public_url.clone()) }) } {
+            provide {
+                antibody.Registries.WebVh(), serum.TypeMetadata.Https(), tissue.Contexts.Bundled(), tissue.Grafts.Nothing(), Trusts.Offices(), vein.vp.Vetting.Nothing(), synapse.Handlers.Nothing(),
+                Issuing.Faber(agent), Authorizing.Faber(agent), vein.vci.Approving.Everything(), Binding.Fresh(),
+            } {
+                match job {
+                    .Request(call) => {
+                        if call.method == "GET" && status_file(agent, call.path)? is .Some(file) { return .Said(file) };
+                        .Answered(oath.answer(agent, call))
+                    }
+                    .Errand(lane) => {
+                        let has_opened = if lane is .Quick { open_offices(agent)? } else { false }
+                        .Worked(oath.work(agent, lane)? || has_opened)
+                    }
+                    .Person { tenant, owner, name, action, wish } => .Said(at_desk(agent, tenant, owner, name, action, wish)?)
+                }
+            }
+        }
+    }
+}
+
+priv fn at_desk(agent: oath.Config, tenant: plasma.Tenant, owner: str, name: str, action: Action, wish: Wish) -> http.Response needs { Purse } fails { sql.Error, std.os.Errno, BadCall, vein.Error, synapse.Fault } {
+    match action {
+        .FaberCatalog => faber_catalog()
+        .FaberOffer => faber_offer(agent, owner, wish)?
+        .FaberOffers => faber_offers(owner)?
+        .FaberApprove | .FaberRevoke | .FaberRemove => faber_change(owner, action, need(wish.id)?)?
+        .AcmeCatalog => acme_catalog()
+        .AcmeAsk => acme_ask(agent, owner, wish)?
+        .AcmeRequests => acme_requests(agent, owner)?
+        .AcmeRemove => acme_remove(owner, need(wish.id)?)?
+        .Cards | .CardCheck | .CardRemove | .WalletRead | .OfferAccept | .RequestAnswer | .RequestDecline | .Waiting | .WaitingFetch => about_wallet(agent, tenant, action, wish)?
+        _ => about_talks(agent, tenant, name, action, wish)?
+    }
+}
+
+/// Does what a signed-in person wants with credentials and connections. `tenant` is their wallet.
+fn serve_person(agent: oath.Config, tenant: plasma.Tenant, owner: str, name: str, action: Action, wish: Wish) -> http.Response needs { Marrow } fails { sql.Error, std.os.Errno, BadCall } {
+    try {
+        match in_oath(agent, .Person { tenant: tenant.clone(), owner: owner.clone(), name: name.clone(), action, wish: wish.clone() })? { .Said(reply) => reply.clone(), _ => unavailable() }
+    } catch {
+        // Blood catches several types by their variants only.
+        vein.Error.OAuth(own) => for_person(.OAuth(own))
+        vein.Error.Malformed { what } => for_person(.Malformed { what })
+        vein.Error.Refused { why } => for_person(.Refused { why })
+        vein.Error.Unsupported { what } => for_person(.Unsupported { what })
+        vein.Error.NotFound { what } => for_person(.NotFound { what })
+        vein.Error.Unavailable { why } => for_person(.Unavailable { why })
+        vein.Error.Finished => problem(410, "too_late", "Somebody has used this already.")
+        vein.Error.Declined { error, description } => for_person(.Declined { error, description })
+        vein.Error.Crypto(own) => for_person(.Crypto(own))
+        vein.Error.Key(own) => for_person(.Key(own))
+        vein.Error.Database(own) => fail own
+        synapse.Fault.Malformed { why } | synapse.Fault.Forged { why } | synapse.Fault.Refused { why } | synapse.Fault.Problem { why, .. } | synapse.Fault.Undeliverable { why, .. } => problem(422, "refused", why)
+        synapse.Fault.NotFound { .. } => problem(404, "not_found", "This is gone.")
+        synapse.Fault.VersionOff { .. } | synapse.Fault.UnsupportedMedia | synapse.Fault.TooLarge { .. } | synapse.Fault.NoRecipient | synapse.Fault.Undecryptable => problem(422, "refused", "This is no message that the demo can read.")
+        synapse.Fault.Expired | synapse.Fault.Repeated => problem(410, "too_late", "Somebody has used this already, or it is too old.")
+        synapse.Fault.QueueFull | synapse.Fault.Conflict => unavailable()
+        synapse.Fault.Key(own) => for_person(.Key(own))
+        synapse.Fault.Database(own) => fail own
+        _ => ?
+    }
+}
+
+priv fn for_person(e: vein.Error) -> http.Response needs { std.Log } {
+    if e.is_ours() {
+        std.Log.warn("Oath did not do what a request needs", [.Str("why", e.why())])
+        return unavailable()
+    }
+    problem(422, "refused", e.why())
 }
 
 /// Answers a request for Oath.
 fn ask_oath(agent: oath.Config, call: vein.Call) -> http.Response needs { Marrow } {
-    let reply = provide { genome.Resolvers.Builtin(genome.Config { public_url: .Some(agent.public_url.clone()) }) } {
-        provide {
-            antibody.Registries.WebVh(), serum.TypeMetadata.Https(), tissue.Contexts.Bundled(), tissue.Grafts.Nothing(),
-            vein.Trusts.Unset(), vein.vp.Vetting.Nothing(), synapse.Handlers.Nothing(),
-            vein.vci.Issuing.Nothing(), vein.vci.Authorizing.Nothing(), vein.vci.Approving.Everything(),
-        } { oath.answer(agent, call) }
-    }
+    let made: Option<Done> = try in_oath(agent, .Request(call.clone()))
+    let reply = match made { .Some(.Said(own)) => return own.clone(), .Some(.Answered(own)) => own.clone(), _ => return unavailable() }
     let .Some(own) = reply else { return refuse(404) }
     let out = http.Response.bytes(own.status, own.body.clone())
     // Without this, a browser could take a file for a page of ours.
@@ -28,15 +116,11 @@ fn ask_oath(agent: oath.Config, call: vein.Call) -> http.Response needs { Marrow
     out
 }
 
-/// Does one of Oath's errands, and returns whether there was one.
-fn work_for_oath(agent: oath.Config, lane: oath.Lane) -> bool needs { Marrow } fails { sql.Error } {
-    provide { genome.Resolvers.Builtin(genome.Config { public_url: .Some(agent.public_url.clone()) }) } {
-        provide {
-            antibody.Registries.WebVh(), serum.TypeMetadata.Https(), tissue.Contexts.Bundled(), tissue.Grafts.Nothing(),
-            vein.Trusts.Unset(), vein.vp.Vetting.Nothing(), synapse.Handlers.Nothing(),
-            vein.vci.Issuing.Nothing(), vein.vci.Authorizing.Nothing(), vein.vci.Approving.Everything(),
-        } { oath.work(agent, lane)? }
-    }
+/// Does one of Oath's errands, and returns whether there was one. If the database is away, there is none, and whoever
+/// watches the database says so.
+fn work_for_oath(agent: oath.Config, lane: oath.Lane) -> bool needs { Marrow } {
+    let made: Option<Done> = try in_oath(agent, .Errand(lane))
+    if made is .Some(.Worked(did_one)) { did_one } else { false }
 }
 
 /// A request as Oath reads it.

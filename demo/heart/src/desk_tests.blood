@@ -1,0 +1,283 @@
+/// People at the desks: everything that the frontend can ask for, with the servers behind an in-process network. Oath itself
+/// is tested in its packages, so this is about the demo's own rules.
+namespace heart
+
+priv const TOWN: str = "https://demo.example"
+
+/// Requests to our own host go to [[ask_oath]] on a database connection of their own, as in the real server.
+priv layer Loop(file: str): cannula.Cannula needs { cannula.Cannula, spleen.Keys, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    fn send(request: cannula.Request) -> cannula.Response fails { cannula.Fault } {
+        if !request.url.starts_with("$TOWN/") { fail cannula.Fault.NoAddress { host: "nobody" } }
+        let rest = request.url[TOWN.len()..].clone()
+        let parts = rest.split("?")
+        let headers: Vec<(str, str)> = []
+        for name in oath.HEADERS { if request.headers.get(name) is .Some(value) { headers.push((name.clone(), value)) } }
+        let call = vein.Call { method: if request.method == http.Method.Post { "POST" } else { "GET" }, path: parts[0].clone(), query: if parts.len() > 1 { parts[1].clone() } else { "" }, headers, body: request.body.clone() }
+        let made = provide { sql.sqlite.Open(file, trusted: true), Loop(file) } { ask_oath(agent_at(TOWN), call) } catch { _ => fail cannula.Fault.Dropped }
+        let out = http.ClientHeaders.new()
+        if made.header("Content-Type") is .Some(kind) { let _: Option<()> = try out.append("Content-Type", kind) }
+        cannula.Response { status: made.status, headers: out, body: std.slice.to_vec(made.body.as_bytes()) }
+    }
+    fn open(request: cannula.Request) -> cannula.Socket fails { cannula.Fault } { cannula.Cannula.open(request)? }
+    fn transmit(mut socket: cannula.Socket, message: cannula.Message) fails { cannula.Fault } { cannula.Cannula.transmit(mut socket, message)? }
+    fn receive(mut socket: cannula.Socket, limit_ms: u64) -> Option<cannula.Incoming> fails { cannula.Fault } { cannula.Cannula.receive(mut socket, limit_ms)? }
+    fn close(move socket: cannula.Socket) { cannula.Cannula.close(move socket) }
+}
+
+/// Asks as `who`, and gives the status and the JSON.
+priv fn at(who: str, action: Action, body: str) -> (u16, std.json.Value) needs { Marrow } {
+    let site = antigen.Config.new(TOWN) ?? antigen.Config { origin: "", rp_id: "" }
+    let made = answer(site, agent_at(TOWN), Call { action, cookie: "oath_session=$who", origin: .Some(TOWN), content_type: .Some("application/json"), body: std.bytes.of_str(body) })
+    (made.status, std.json.Value.parse(std.text.from_utf8_lossy(made.body.as_bytes())) ?? std.json.Value.Null)
+}
+
+/// The member at a path such as `cards.0.title`, as text.
+priv fn get(own: std.json.Value, path: str) -> str {
+    let here = own.clone()
+    for name in path.split(".") {
+        let next: Option<std.json.Value> = if here.is_array() {
+            let all = genome.elements(here)
+            let index = std.num.parse_u64(name) ?? 0
+            if index < all.len() { .Some(all[index].clone()) } else { .None }
+        } else if here.get_view(name) is .Some(found) { .Some(found.to_owned()) } else { .None }
+        here = next ?? return ""
+    }
+    here.as_str() ?? here.encode()
+}
+
+priv fn quoted(text: str) -> str { genome.text_value(text).encode() }
+
+/// Does it and expects status 200 or 204.
+priv fn well(who: str, action: Action, body: str) -> std.json.Value needs { Marrow, std.test.Asserts } {
+    let (status, own) = at(who, action, body)
+    std.test.assert_eq_str("$who $action $body", if status == 200 || status == 204 { "" } else { "$status ${get(own, "message")}" }, "")
+    own
+}
+
+priv fn no_from(who: str, action: Action, body: str) -> str needs { Marrow } { let (status, own) = at(who, action, body); "$status ${get(own, "error")}" }
+
+priv fn course_named(id: str) -> Course { find_course(id) ?? courses()[0].clone() }
+
+/// The form of a course, filled in with its samples.
+priv fn form(course: str) -> str {
+    let out = std.json.object()
+    if find_course(course) is .Some(own) { for one in own.fields { out.push(one.name, genome.text_value(one.sample)) } }
+    out.finish().encode()
+}
+
+/// Gets a credential into the wallet of `who`, and gives the id of the offer.
+priv fn obtain(who: str, course: str) -> str needs { Marrow, std.test.Asserts } {
+    let made = well("ann", .FaberOffer, "{\"credential\":\"$course\",\"claims\":${form(course)},\"way\":\"openid\"}")
+    let got = well(who, .OfferAccept, "{\"text\":${quoted(get(made, "link"))}}")
+    std.test.assert_eq_str("obtain $course", get(got, "cards.0.title"), course_named(course).title)
+    get(made, "id")
+}
+
+priv fn check_formats() needs { Marrow, std.test.Asserts } {
+    for course in courses() {
+        let made = well("ann", .FaberOffer, "{\"credential\":\"${course.id}\",\"claims\":${form(course.id)},\"way\":\"openid\"}")
+        let link = quoted(get(made, "link"))
+        let seen = well("bob", .WalletRead, "{\"text\":$link}")
+        std.test.assert_eq_str(course.id, "${get(seen, "kind")} ${get(seen, "offer.issuer")} ${get(seen, "offer.credentials.0.title")} ${get(seen, "offer.asks_first")}", "offer Faber College ${course.title} false")
+        let card = well("bob", .OfferAccept, "{\"text\":$link}")
+        std.test.assert_eq_str(course.id, "${get(card, "cards.0.title")}, ${get(card, "cards.0.issuer")}, ${get(card, "cards.0.format")}", "${course.title}, Faber College, ${course.format_name}")
+        // Every claim of the form is on the card, with the form's label.
+        let shown = get(card, "cards.0.claims")
+        for one in course.fields { std.test.assert_eq_str("${course.id} ${one.name}", if shown.contains("\"label\":\"${one.label}\",\"value\":\"${one.sample}\"") { "" } else { shown }, "") }
+        // Nobody can use the offer again, and Faber sees that the wallet has the credential.
+        assert no_from("eve", .OfferAccept, "{\"text\":$link}").starts_with("4")
+        std.test.assert_eq_str(course.id, get(well("ann", .FaberOffers, "{}"), "offers.0.state"), "accepted")
+    }
+    assert get(well("bob", .Cards, "{}"), "cards.5.id") != "" && get(well("eve", .Cards, "{}"), "cards.0.id") == ""
+}
+
+/// Asks with every question in every language, and lets the wallet answer.
+priv fn check_questions() needs { Marrow, std.test.Asserts } {
+    for one in questions() {
+        let course = course_named(one.course)
+        let claim = if course.id == "licence" { "age_over_18" } else { course.fields[course.fields.len() - 1].name.clone() }
+        let languages: Vec<str> = if course.format == "vc+sd-jwt" { ["dcql"] } else { ["dcql", "pex"] }
+        for language in languages {
+            let what = "${one.id} $language"
+            let asked = well("ann", .AcmeAsk, "{\"question\":\"${one.id}\",\"claims\":[\"$claim\"],\"language\":\"$language\"}")
+            let link = quoted(get(asked, "link"))
+            let seen = well("bob", .WalletRead, "{\"text\":$link}")
+            std.test.assert_eq_str(what, "${get(seen, "kind")} ${get(seen, "request.verifier")} ${get(seen, "request.is_verified")} ${get(seen, "request.can_answer")}", "request Acme true true")
+            // A format that can hold claims back shows only what was asked for.
+            let shows = get(seen, "request.asks.0.options.0.shows")
+            assert shows.contains("\"name\":")
+            if course.format == "dc+sd-jwt" || course.format == "mso_mdoc" { std.test.assert_eq_str(what, if shows.contains("given_name") { shows } else { "" }, "") }
+            // Whoever lacks the credential can say so.
+            assert get(well("eve", .WalletRead, "{\"text\":$link}"), "request.can_answer") == "false"
+            let pick = "{\"ask\":${quoted(get(seen, "request.asks.0.id"))},\"shelf\":\"${get(seen, "request.asks.0.options.0.shelf")}\",\"id\":\"${get(seen, "request.asks.0.options.0.id")}\"}"
+            let told = well("bob", .RequestAnswer, "{\"text\":$link,\"picks\":[$pick]}")
+            std.test.assert_eq_str(what, "${get(told, "is_accepted")} ${get(told, "message")}", "true The other side has checked it.")
+            let result = well("ann", .AcmeRequests, "{}")
+            std.test.assert_eq_str(what, "${get(result, "requests.0.state")} ${get(result, "requests.0.message")}", "verified null")
+            std.test.assert_eq_str(what, if get(result, "requests.0.claims").contains("\"name\":\"$claim\"") { "" } else { get(result, "requests.0.claims") }, "")
+        }
+    }
+}
+
+priv fn check_choices() needs { Marrow, std.test.Asserts } {
+    // A code that travels another way.
+    let coded = well("ann", .FaberOffer, "{\"credential\":\"library\",\"claims\":${form("library")},\"has_code\":true}")
+    let link = quoted(get(coded, "link"))
+    assert get(well("bob", .WalletRead, "{\"text\":$link}"), "offer.code.length") == "6" && get(coded, "code").len() == 6
+    assert no_from("bob", .OfferAccept, "{\"text\":$link,\"code\":\"x\"}") == "422 refused"
+    let _ = well("bob", .OfferAccept, "{\"text\":$link,\"code\":\"${get(coded, "code")}\"}")
+
+    // Faber decides later.
+    let slow = well("ann", .FaberOffer, "{\"credential\":\"library\",\"claims\":${form("library")},\"is_deferred\":true}")
+    let id = get(slow, "id")
+    assert get(well("bob", .OfferAccept, "{\"text\":${quoted(get(slow, "link"))}}"), "waiting") == "1"
+    let waiting = get(well("bob", .Waiting, "{}"), "waiting.0.id")
+    std.test.assert_eq_str("deferred", get(well("ann", .FaberOffers, "{}"), "offers.0.state"), "waiting")
+    assert get(well("bob", .WaitingFetch, "{\"id\":\"$waiting\"}"), "waiting") == "1"
+    waiting = get(well("bob", .Waiting, "{}"), "waiting.0.id")
+    assert no_from("bob", .FaberApprove, "{\"id\":\"$id\"}") == "404 not_found"
+    let _ = well("ann", .FaberApprove, "{\"id\":\"$id\"}")
+    // The issuer answers no sooner than it said.
+    std.sys.Clock.sleep(std.time.millis(1_100))
+    std.test.assert_eq_str("approved", get(well("bob", .WaitingFetch, "{\"id\":\"$waiting\"}"), "cards.0.title"), "Library card")
+    assert get(well("bob", .Waiting, "{}"), "waiting") == "[]" && no_from("bob", .WaitingFetch, "{\"id\":\"$waiting\"}") == "404 not_found"
+
+    // Faber wants to see the degree first.
+    let first = quoted(get(well("ann", .FaberOffer, "{\"credential\":\"transcript\",\"claims\":${form("transcript")},\"flow\":\"show-first\"}"), "link"))
+    assert get(well("bob", .WalletRead, "{\"text\":$first}"), "offer.asks_first") == "true"
+    let asked = well("bob", .OfferAccept, "{\"text\":$first}")
+    std.test.assert_eq_str("show first", "${get(asked, "request.verifier")}, ${get(asked, "request.asks.0.title")}, ${get(asked, "request.can_answer")}", "Faber College, University degree, true")
+    let step = "{\"text\":$first,\"step\":\"${get(asked, "step")}\"}"
+    std.test.assert_eq_str("show first", get(well("bob", .OfferAccept, step), "cards.0.title"), "Transcript of records")
+    assert no_from("bob", .OfferAccept, step) == "410 too_late"
+
+    // The holder can say no.
+    let no = quoted(get(well("ann", .AcmeAsk, "{\"question\":\"degree\",\"claims\":[]}"), "link"))
+    let _ = well("bob", .RequestDecline, "{\"text\":$no}")
+    std.test.assert_eq_str("declined", get(well("ann", .AcmeRequests, "{}"), "requests.0.state"), "declined")
+}
+
+/// A credential that was revoked is still in the wallet, and no verifier takes it.
+priv fn check_revocation() needs { Marrow, std.test.Asserts } {
+    for (course, question, claim) in [("degree", "degree", "degree"), ("licence", "adult", "age_over_18")] {
+        let offer = obtain("carl", course)
+        let cards = well("carl", .Cards, "{}")
+        let place = "{\"shelf\":\"${get(cards, "cards.0.shelf")}\",\"id\":\"${get(cards, "cards.0.id")}\"}"
+        std.test.assert_eq_str(course, "${get(cards, "cards.0.status")} ${get(well("carl", .CardCheck, place), "status")}", "unknown valid")
+        assert no_from("carl", .FaberRevoke, "{\"id\":\"$offer\"}") == "404 not_found"
+        let _ = well("ann", .FaberRevoke, "{\"id\":\"$offer\"}")
+        std.test.assert_eq_str(course, get(well("carl", .CardCheck, place), "status"), "revoked")
+        let link = quoted(get(well("ann", .AcmeAsk, "{\"question\":\"$question\",\"claims\":[\"$claim\"]}"), "link"))
+        std.test.assert_eq_str(course, get(well("carl", .RequestAnswer, "{\"text\":$link}"), "is_accepted"), "false")
+        let result = well("ann", .AcmeRequests, "{}")
+        std.test.assert_eq_str(course, "${get(result, "requests.0.state")}, ${get(result, "requests.0.checks.0.name")}, ${get(result, "requests.0.checks.0.is_passed")}", "refused, The issuer has not revoked it, false")
+        let _ = well("carl", .CardRemove, place)
+        assert no_from("carl", .CardRemove, place) == "404 not_found"
+    }
+    // The issuer hears that the holder removed a credential.
+    let _ = obtain("carl", "library")
+    let cards = well("carl", .Cards, "{}")
+    let _ = well("carl", .CardRemove, "{\"shelf\":\"${get(cards, "cards.0.shelf")}\",\"id\":\"${get(cards, "cards.0.id")}\"}")
+    // The first event for a credential counts, as OpenID4VCI wants it, so it stays accepted for Faber.
+    std.test.assert_eq_str("removed", get(well("ann", .FaberOffers, "{}"), "offers.0.state"), "accepted")
+}
+
+priv fn check_refusals() needs { Marrow, std.test.Asserts } {
+    for (body, why) in [
+        ("{}", "400 bad_request"), ("{\"credential\":\"crown\",\"claims\":{}}", "400 bad_request"), ("{\"credential\":\"degree\",\"claims\":{}}", "400 bad_request"),
+        ("{\"credential\":\"degree\",\"claims\":{\"given_name\":\"a\",\"family_name\":\"b\",\"degree\":\"c\",\"graduated\":\"soon\"}}", "400 bad_request"),
+        ("{\"credential\":\"library\",\"claims\":${form("library")},\"flow\":\"show-first\"}", "400 bad_request"),
+    ] { std.test.assert_eq_str(body, no_from("ann", .FaberOffer, body), why) }
+    for body in ["{}", "{\"question\":\"age\"}", "{\"question\":\"degree\",\"claims\":[\"iban\"]}", "{\"question\":\"degree\",\"claims\":[7]}", "{\"question\":\"member\",\"language\":\"pex\"}"] {
+        std.test.assert_eq_str(body, no_from("ann", .AcmeAsk, body), "400 bad_request")
+    }
+    for text in ["", "hello", "openid4vp://?client_id=x", "openid-credential-offer://?credential_offer=%7B%7D", "https://nobody.example/?credential_offer_uri=https://nobody.example/o"] {
+        assert no_from("ann", .WalletRead, "{\"text\":${quoted(text)}}").starts_with("4") || no_from("ann", .WalletRead, "{\"text\":${quoted(text)}}") == "503 unavailable"
+    }
+    // Nobody sees or changes what others made at the desks.
+    assert get(well("bob", .FaberOffers, "{}"), "offers") == "[]" && get(well("bob", .AcmeRequests, "{}"), "requests") == "[]"
+    for (list, path, action) in [(Action.FaberOffers, "offers.0.id", Action.FaberRemove), (.AcmeRequests, "requests.0.id", .AcmeRemove)] {
+        let own = "{\"id\":\"${get(well("ann", list, "{}"), path)}\"}"
+        assert no_from("bob", action, own) == "404 not_found"
+        let _ = well("ann", action, own)
+        assert no_from("ann", action, own) == "404 not_found"
+    }
+    assert !is_adult("2008-12-27", "2026-12-26T00:00:00Z") && is_adult("2008-12-26", "2026-12-26T00:00:00Z") && !is_adult("", "2026-12-26T00:00:00Z")
+    assert is_date("2026-12-26") && !is_date("2026-13-01") && !is_date("26.12.2026")
+}
+
+/// Lets the outbox send what waits, until nothing does.
+priv fn settle() needs { Marrow } { for _ in 0..200 { if !work_for_oath(agent_at(TOWN), .Quick) { return } } }
+
+priv fn check_talks() needs { Marrow, std.test.Asserts } {
+    for version in ["v1", "v2"] {
+        let link = quoted(get(well("ann", .ConnectionInvite, "{\"version\":\"$version\"}"), "link"))
+        std.test.assert_eq_str(version, "${get(well("bob", .WalletRead, "{\"text\":$link}"), "kind")} ${get(well("bob", .WalletRead, "{\"text\":$link}"), "version")}", "invitation $version")
+        let his = get(well("bob", .ConnectionAccept, "{\"text\":$link}"), "id")
+        settle()
+        let _ = well("bob", .ConnectionWrite, "{\"id\":\"$his\",\"text\":\"Hello Ann\"}")
+        settle()
+        let all = well("ann", .Connections, "{}")
+        let hers = get(all, "connections.0.id")
+        std.test.assert_eq_str(version, "${get(all, "connections.0.version")} ${get(all, "connections.0.is_ready")} ${get(well("ann", .ConnectionTalk, "{\"id\":\"$hers\"}"), "messages.0.text")}", "$version true Hello Ann")
+        // Nobody else has this connection.
+        assert no_from("eve", .ConnectionTalk, "{\"id\":\"$hers\"}") == "404 not_found"
+
+        if version == "v1" {
+            let _ = well("ann", .ConnectionAsk, "{\"id\":\"$hers\",\"text\":\"Tea?\",\"answers\":[\"Yes\",\"No\"]}")
+            let _ = well("ann", .ConnectionMenuSend, "{\"id\":\"$hers\"}")
+            let _ = well("ann", .ConnectionCall, "{\"id\":\"$hers\",\"method\":\"add\",\"params\":\"[1, 2]\"}")
+            let _ = well("ann", .ConnectionPing, "{\"id\":\"$hers\"}")
+            settle()
+            let talk = well("bob", .ConnectionTalk, "{\"id\":\"$his\"}")
+            std.test.assert_eq_str("talk", "${get(talk, "questions.0.text")} ${get(talk, "menu.options.0.title")} ${get(talk, "calls.0.method")}${get(talk, "calls.0.params")}", "Tea? Say hello add[1,2]")
+            let _ = well("bob", .ConnectionAnswer, "{\"question\":\"${get(talk, "questions.0.id")}\",\"text\":\"Yes\"}")
+            let _ = well("bob", .ConnectionCallAnswer, "{\"id\":\"${get(talk, "calls.0.id")}\",\"text\":\"3\"}")
+            let _ = well("bob", .ConnectionMenuPick, "{\"id\":\"$his\",\"name\":\"greet\"}")
+            settle()
+            let told = well("ann", .ConnectionTalk, "{\"id\":\"$hers\"}")
+            std.test.assert_eq_str("told", "${get(told, "questions.0.given")} ${get(told, "calls.0.result")}", "Yes 3")
+        }
+        let _ = well("bob", .ConnectionEnd, "{\"id\":\"$his\"}")
+        settle()
+        assert no_from("bob", .ConnectionTalk, "{\"id\":\"$his\"}") == "404 not_found"
+    }
+    for version in ["v1", "v2"] {
+        let _ = well("eve", .OfficeConnect, "{\"office\":\"faber\",\"version\":\"$version\"}")
+        settle()
+        let offices = well("eve", .Offices, "{}")
+        std.test.assert_eq_str("office", "${get(offices, "offices.0.name")} ${get(offices, "offices.0.connection.version")} ${get(offices, "offices.1.connection")}", "Faber College $version null")
+    }
+}
+
+priv fn person_of(name: str) needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    antigen.account.create(name, name, name, marrow.tenant.create(name)?, .User)?
+    antigen.account.open_session(std.enc.base64_str(std.crypto.sha256(name), .UrlNoPad), name, 600_000)?
+}
+
+/// The offices open once, whoever comes first, and before that the desks say that they are closed.
+priv fn open_town() needs { Marrow, std.test.Asserts } fails { sql.Error, std.os.Errno } {
+    let _ = marrow.migrate()?
+    let _ = antigen.migrate()?
+    for name in ["ann", "bob", "carl", "eve"] { person_of(name)? }
+    assert no_from("ann", .FaberOffers, "{}") == "503 unavailable"
+    assert work_for_oath(agent_at(TOWN), .Quick) && find_office(FABER)?.is_some() && find_office(ACME)?.is_some()
+    let first = (find_office(FABER)? ?? fail sql.Error.NotFound).did.clone()
+    settle()
+    assert (find_office(FABER)? ?? fail sql.Error.NotFound).did == first
+}
+
+test "a person gets, shows, loses and talks at the desks" {
+    provide { std.sys.Host, std.Log.Null, vial.Keys.Memory(), cannula.Cannula.Canned([]) } {
+        let file = vial.sqlite([])?
+        provide { sql.sqlite.Open(file, trusted: true), Loop(file) } {
+            open_town()?
+            check_formats()
+            check_questions()
+            check_choices()
+            check_revocation()
+            check_refusals()
+            check_talks()
+        }
+    }
+}

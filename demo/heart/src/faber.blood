@@ -1,0 +1,431 @@
+/// The desk of Faber College: what it issues, offers, approval and revocation.
+///
+/// An offer belongs to the person who made it, although it is in Faber's tenant. So every function here takes the owner,
+/// and finds nothing of anybody else.
+namespace heart
+
+@derive(std.Json)
+struct Field { name: str, label: str, kind: str, sample: str }
+
+/// Something that Faber issues.
+struct Course {
+    id: str,
+    title: str,
+    /// Its name in OpenID4VCI.
+    format: str,
+    /// For developers.
+    format_name: str,
+    about: str,
+    can_be_revoked: bool = false,
+    /// The course that somebody must have before.
+    needs: Option<str> = .None,
+    fields: Vec<Field>,
+}
+
+priv fn field(name: str, label: str, sample: str, kind: str = "text") -> Field { Field { name: name.clone(), label: label.clone(), kind: kind.clone(), sample: sample.clone() } }
+
+const DEGREE_TYPE: str = "urn:oath:demo:degree"
+priv const TRANSCRIPT_TYPE: str = "urn:oath:demo:transcript"
+const LICENCE_TYPE: str = "org.iso.18013.5.1.mDL"
+const LICENCE_SPACE: str = "org.iso.18013.5.1"
+/// Terms of the JSON-LD credentials that no published context has.
+priv const TERMS: str = "{\"@vocab\":\"https://oath.example/terms#\"}"
+
+fn courses() -> Vec<Course> {
+    let (given, family) = (field("given_name", "Given name", "Erika"), field("family_name", "Family name", "Mustermann"))
+    [
+        Course {
+            id: "degree", title: "University degree", format: "dc+sd-jwt", format_name: "SD-JWT VC", can_be_revoked: true,
+            about: "The holder can show each claim on its own, for example the degree without the name.",
+            fields: [given.clone(), family.clone(), field("degree", "Degree", "Bachelor of Science"), field("graduated", "Graduated", "2026-06-30", "date")],
+        },
+        Course {
+            id: "transcript", title: "Transcript of records", format: "dc+sd-jwt", format_name: "SD-JWT VC", can_be_revoked: true, needs: .Some("degree"),
+            about: "Faber can ask to see the degree before it issues this one.",
+            fields: [given.clone(), family.clone(), field("grade", "Grade", "1.7", "number")],
+        },
+        Course {
+            id: "licence", title: "Driving licence", format: "mso_mdoc", format_name: "mdoc (ISO 18013-5)", can_be_revoked: true,
+            about: "The format of mobile driving licences. It also says whether the holder is over 18, without the date of birth.",
+            fields: [given.clone(), family.clone(), field("birth_date", "Date of birth", "1998-04-12", "date"), field("document_number", "Number", "F-123456")],
+        },
+        Course {
+            id: "library", title: "Library card", format: "jwt_vc_json", format_name: "W3C credential 1.1, JWT",
+            about: "A W3C credential as one signed token. It is always shown as a whole.",
+            fields: [field("name", "Name", "Erika Mustermann"), field("member", "Member number", "4711")],
+        },
+        Course {
+            id: "badge", title: "Course badge", format: "ldp_vc", format_name: "W3C credential 1.1, JSON-LD",
+            about: "A W3C credential whose signature covers its meaning as linked data.",
+            fields: [field("name", "Name", "Erika Mustermann"), field("course", "Course", "Introduction to Blood")],
+        },
+        Course {
+            id: "membership", title: "Alumni membership", format: "vc+sd-jwt", format_name: "W3C credential 2.0, SD-JWT",
+            about: "The current W3C data model, with claims that can be shown one by one.",
+            fields: [field("name", "Name", "Erika Mustermann"), field("since", "Member since", "2026-07-01", "date")],
+        },
+    ]
+}
+
+fn find_course(id: str) -> Option<Course> {
+    for one in courses() { if one.id == id { return .Some(one.clone()) } }
+    .None
+}
+
+/// The credential configurations in Faber's metadata.
+fn course_configurations() -> std.json.Value fails { std.json.Bad } {
+    let out = std.json.object()
+    for one in courses() {
+        let (kind, methods, algorithms) = match one.format {
+            "dc+sd-jwt" => ("\"vct\":\"${if one.id == "degree" { DEGREE_TYPE } else { TRANSCRIPT_TYPE }}\"", "\"jwk\",\"did:key\",\"did:jwk\"", "\"ES256\",\"EdDSA\"")
+            "mso_mdoc" => ("\"doctype\":\"$LICENCE_TYPE\"", "\"cose_key\"", "\"ES256\"")
+            "ldp_vc" => ("\"credential_definition\":{\"@context\":[\"https://www.w3.org/2018/credentials/v1\",$TERMS],\"type\":[\"VerifiableCredential\",\"${type_of(one.id)}\"]}", "\"did:key\"", "\"EdDSA\"")
+            _ => ("\"credential_definition\":{\"type\":[\"VerifiableCredential\",\"${type_of(one.id)}\"]}", "\"did:key\",\"did:jwk\"", "\"ES256\",\"EdDSA\"")
+        }
+        out.push(one.id, std.json.Value.parse("""
+            {"format":"${one.format}",$kind,"scope":"${one.id}","cryptographic_binding_methods_supported":[$methods],
+             "proof_types_supported":{"jwt":{"proof_signing_alg_values_supported":[$algorithms]}},"credential_metadata":{"display":[{"name":"${one.title}"}]}}
+            """)?)
+    }
+    out.finish()
+}
+
+/// The type of a course that is a W3C credential.
+fn type_of(id: str) -> str { match id { "library" => "LibraryCard", "badge" => "CourseBadge", "membership" => "AlumniMembership", _ => "" } }
+
+// Status lists
+
+/// Credentials with a DID as the issuer have the first list, and those with a certificate the second one, because each list
+/// needs the same signer as its credentials. The first is a JWT, and the second a CWT, as mdocs want it.
+priv const LISTS: [str; 2] = ["did", "certificate"]
+/// How many credentials a list has room for.
+priv const PLACES: u64 = 131_072
+
+@derive(std.Json)
+priv struct ListRecord {
+    /// The next free place.
+    next: u64,
+    /// Those that were revoked.
+    revoked: Vec<u64>,
+    /// `.None` until somebody asks for it. A CWT is in base64.
+    token: Option<str>,
+    signedAt: i64 = 0,
+}
+
+/// How long a signed list is good for. It is signed again after half of that.
+priv const LIST_MS: i64 = 86_400_000
+
+impl marrow.record.Kept for ListRecord {
+    fn kind() -> str { "DemoStatusListRecord" }
+    fn tags(_x: Self) -> Vec<(str, str)> { [] }
+    fn uniques(_x: Self) -> Vec<(str, str)> { [] }
+}
+
+fn start_lists(tenant: plasma.Tenant) needs { sql.Db } fails { sql.Error } { for id in LISTS { let _ = marrow.record.create(tenant, id, ListRecord { next: 0, revoked: [], token: .None })? } }
+
+priv fn list_of(course: Course) -> str { if course.format == "mso_mdoc" { "certificate" } else { "did" } }
+
+priv fn list_url(agent: oath.Config, id: str) -> str { "${secure_url(agent.public_url)}/offices/faber/status/$id" }
+
+/// The list as a file, signed when it is asked for the first time after a change. Two replicas can both sign it, which
+/// gives two good files.
+fn status_file(agent: oath.Config, path: str) -> Option<http.Response> needs { Marrow, genome.Resolvers } fails { sql.Error } {
+    let id = if path.starts_with("/offices/faber/status/") { path["/offices/faber/status/".len()..].clone() } else { return .None }
+    let .Some(office) = find_office(FABER)? else { return .None }
+    let .Some(own) = marrow.record.find<ListRecord>(office.tenant, id)? else { return .None }
+    let is_fresh = own.body.signedAt + LIST_MS / 2 > marrow.database_time()?
+    let kept: Option<str> = if is_fresh { own.body.token.clone() } else { .None }
+    let text = kept ?? sign_list(agent, office, id, own) catch { e => {
+        let kind = "$e"
+        std.Log.warn("the status list could not be signed", [.Str("error.type", kind)])
+        return .Some(unavailable())
+    } }
+    let out = if id == "did" { http.Response.text(200, text).with_content_type("application/statuslist+jwt") } else {
+        let bytes = std.enc.base64_decode_vec(text, .Standard) catch { _ => return .Some(unavailable()) }
+        http.Response.bytes(200, bytes).with_content_type("application/statuslist+cwt")
+    };
+    .Some(out.with_header("Cache-Control", "no-store"))
+}
+
+priv fn sign_list(agent: oath.Config, office: Office, id: str, move own: marrow.record.Record<ListRecord>) -> str needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock } fails { serum.Error } {
+    let list = serum.StatusList.new(PLACES, 1)?
+    for place in own.body.revoked { list.set(place, 1)? }
+    let signer: serum.ListSigner = if id == "did" { .Did { did_url: office.did_url.clone() } } else { .X5c { chain: office.chain.clone(), key: office.key.clone() } }
+    // Without a `ttl` nobody keeps the list, so a revocation counts at once.
+    let now_ms = marrow.database_time() catch { e => fail serum.Error.Database(e) }
+    let made = serum.create_status_list(office.tenant, serum.ListDraft { uri: list_url(agent, id), list, signer, format: if id == "did" { .Jwt } else { .Cwt }, issued_at_ms: now_ms - 1_000, expires_at_ms: .Some(now_ms + LIST_MS) })?
+    let text = match made { .Jwt(jwt) => jwt.clone(), .Cwt(bytes) => std.enc.base64_str(bytes, .Standard) }
+    own.body.token = .Some(text.clone())
+    own.body.signedAt = now_ms
+    // If the list changed meanwhile, this token is already old. Whoever asks next gets a new one.
+    let _: Option<()> = try marrow.record.save(office.tenant, mut own)
+    text
+}
+
+// Offers
+
+@derive(std.Json)
+struct OfferRecord {
+    owner: str,
+    course: str,
+    title: str,
+    way: str,
+    claims: std.json.Value,
+    /// Its place in the status list.
+    place: Option<u64> = .None,
+    isDeferred: bool = false,
+    isApproved: bool = false,
+    isRevoked: bool = false,
+    sessionId: str,
+    link: Option<str> = .None,
+    code: Option<str> = .None,
+}
+
+impl marrow.record.Kept for OfferRecord {
+    fn kind() -> str { "DemoOfferRecord" }
+    fn tags(x: Self) -> Vec<(str, str)> { [("owner", x.owner.clone()), ("sessionId", x.sessionId.clone())] }
+    fn uniques(_x: Self) -> Vec<(str, str)> { [] }
+}
+
+@derive(std.Json)
+priv struct CourseView { id: str, title: str, format: str, about: str, ways: Vec<str>, can_be_revoked: bool, needs: Option<str>, claims: Vec<Field> }
+@derive(std.Json)
+priv struct Courses { credentials: Vec<CourseView> }
+
+fn faber_catalog() -> http.Response {
+    say(Courses { credentials: [CourseView {
+        id: one.id.clone(), title: one.title.clone(), format: one.format_name.clone(), about: one.about.clone(), ways: ["openid"], can_be_revoked: one.can_be_revoked, needs: one.needs.clone(),
+        claims: one.fields.clone(),
+    } for one in courses()] })
+}
+
+/// How long an offer is good for.
+priv const OFFER_S: i64 = 3_600
+priv const MAX_CLAIM: u64 = 200
+
+/// The claims of the form, each checked for what the format needs.
+priv fn read_claims(course: Course, given: std.json.Value) -> std.json.Value fails { BadCall } {
+    let out = std.json.object()
+    for one in course.fields {
+        let text = genome.member_text(given, one.name) ?? fail BadCall {}
+        if text.is_empty() || text.len() > MAX_CLAIM { fail BadCall {} }
+        if one.kind == "date" && !is_date(text) { fail BadCall {} }
+        out.push(one.name, genome.text_value(text))
+    }
+    out.finish()
+}
+
+/// `2026-12-26`. Which days a month has does not matter here.
+fn is_date(text: str) -> bool {
+    let own: [u8] = text
+    if own.len != 10 { return false }
+    for i in 0..10 {
+        let is_right = if i == 4 || i == 7 { own[i] == '-' } else { own[i] >= '0' && own[i] <= '9' }
+        if !is_right { return false }
+    }
+    text[5..7] >= "01" && text[5..7] <= "12" && text[8..10] >= "01" && text[8..10] <= "31"
+}
+
+@derive(std.Json)
+priv struct MadeOffer { id: str, link: Option<str>, code: Option<str> }
+
+fn faber_offer(agent: oath.Config, owner: str, wish: Wish) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, BadCall, vein.Error } {
+    let course = find_course(need(wish.credential)?) ?? fail BadCall {}
+    let claims = read_claims(course, wish.claims ?? genome.empty_object())?
+    let .Some(office) = find_office(FABER)? else { return unavailable() }
+    if marrow.record.count<OfferRecord>(office.tenant, .tag("owner", owner))? >= MAX_OFFERS { return problem(409, "too_many", "Remove some of your $MAX_OFFERS offers first.") }
+    let place: Option<u64> = if course.can_be_revoked {
+        let list = marrow.record.change<ListRecord>(office.tenant, list_of(course), |mut own| -> () { own.next += 1 })?
+        if list.body.next > PLACES { return unavailable() };
+        .Some(list.body.next - 1)
+    } else { .None }
+    let id = plasma.new_id()?
+    let notes: std.Map<str, std.json.Value> = std.Map.new()
+    notes.insert("offer", genome.text_value(id))
+    let shows_first = wish.flow == .Some("show-first")
+    if shows_first && course.needs.is_none() { fail BadCall {} }
+    let draft = vein.vci.OfferDraft {
+        configuration_ids: [course.id.clone()], version: .V1, issuance_metadata: notes, expiration_in_seconds: .Some(OFFER_S),
+        pre_authorized: if shows_first { .None } else { .Some(vein.vci.PreAuthorizedFlow { tx_code: if wish.has_code ?? false { .Some(vein.vci.TxCode { length: 6, description: .Some("Faber shows it next to the offer") }) } else { .None } }) },
+        authorization_code: if shows_first { .Some(vein.vci.AuthorizationCodeFlow { requires_presentation: true }) } else { .None },
+    }
+    let made = vein.vci.create_credential_offer(office.tenant, agent.issuer, FABER, draft)?
+    let _ = marrow.record.create(office.tenant, id, OfferRecord {
+        owner: owner.clone(), course: course.id.clone(), title: course.title.clone(), way: "openid", claims, place, isDeferred: wish.is_deferred ?? false,
+        sessionId: made.session.id.clone(), link: .Some(made.credential_offer.clone()), code: made.tx_code.clone(),
+    })?
+    say(MadeOffer { id, link: .Some(made.credential_offer.clone()), code: made.tx_code.clone() })
+}
+
+/// Each keeps a session and a place in a list.
+const MAX_OFFERS: u64 = 200
+
+@derive(std.Json)
+priv struct OfferView {
+    id: str, title: str, way: str, state: str, message: Option<str>, link: Option<str>, code: Option<str>, can_approve: bool, can_revoke: bool, created_at: i64,
+}
+@derive(std.Json)
+priv struct Offers { offers: Vec<OfferView> }
+
+/// What the session says, in words for people.
+priv fn offer_state(own: OfferRecord, session: Option<vein.vci.OpenId4VcIssuanceSessionRecord>, now_ms: i64) -> (str, Option<str>) {
+    if own.isRevoked { return ("revoked", .None) }
+    let .Some(found) = session else { return ("failed", .Some("The offer ended.")) }
+    for one in found.notifications {
+        match one.event ?? "" {
+            "credential_accepted" => return ("accepted", .None)
+            "credential_deleted" => return ("deleted", one.eventDescription.clone())
+            "credential_failure" => return ("failed", one.eventDescription.clone())
+            _ => {}
+        }
+    }
+    match found.state {
+        .Completed => ("issued", .None)
+        .Error => ("failed", found.errorMessage.clone())
+        _ => if !found.transactions.is_empty() { ("waiting", .None) } else if found.expiresAt < plasma.iso_time(now_ms) { ("failed", .Some("The offer ran out.")) } else if found.state is .OfferCreated { ("offered", .None) } else { ("opened", .None) }
+    }
+}
+
+fn faber_offers(owner: str) -> http.Response needs { sql.Db } fails { sql.Error, vein.Error } {
+    let .Some(office) = find_office(FABER)? else { return unavailable() }
+    let now_ms = marrow.database_time()?
+    let out: Vec<OfferView> = []
+    for own in marrow.record.search<OfferRecord>(office.tenant, .tag("owner", owner), marrow.record.Page {})? {
+        let session = vein.vci.find_session(office.tenant, own.body.sessionId)?
+        let (state, message) = offer_state(own.body, if session is .Some(found) { .Some(found.body.clone()) } else { .None }, now_ms)
+        let is_out = state == "issued" || state == "accepted"
+        out.push(OfferView {
+            id: own.id.clone(), title: own.body.title.clone(), way: own.body.way.clone(), state: state.clone(), message,
+            link: if state == "offered" { own.body.link.clone() } else { .None }, code: if state == "offered" || state == "opened" { own.body.code.clone() } else { .None },
+            can_approve: own.body.isDeferred && !own.body.isApproved && state != "failed", can_revoke: is_out && own.body.place.is_some(), created_at: own.created_at,
+        })
+    }
+    out.sort_by_key({ one => -one.created_at })
+    say(Offers { offers: out })
+}
+
+/// The offer, if it is this person's.
+priv fn own_offer(office: Office, owner: str, id: str) -> Option<marrow.record.Record<OfferRecord>> needs { sql.Db } fails { sql.Error } {
+    let found = marrow.record.find<OfferRecord>(office.tenant, id)?
+    if found is .Some(own) && own.body.owner == owner { .Some(own.clone()) } else { .None }
+}
+
+fn faber_change(owner: str, action: Action, id: str) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error, vein.Error } {
+    let .Some(office) = find_office(FABER)? else { return unavailable() }
+    let .Some(own) = own_offer(office, owner, id)? else { return problem(404, "not_found", "This offer is not yours, or it is gone.") }
+    match action {
+        .FaberApprove => { let _ = marrow.record.change<OfferRecord>(office.tenant, id, |mut it| -> () { it.isApproved = true })? }
+        .FaberRevoke => {
+            let .Some(place) = own.body.place else { return problem(409, "not_revocable", "This credential has no status, so it can't be revoked.") }
+            let course = find_course(own.body.course) ?? return unavailable()
+            let _ = marrow.record.change<ListRecord>(office.tenant, list_of(course), |mut it| -> () { if !it.revoked.contains(place) { it.revoked.push(place) }; it.token = .None })?
+            let _ = marrow.record.change<OfferRecord>(office.tenant, id, |mut it| -> () { it.isRevoked = true })?
+        }
+        _ => {
+            let _ = vein.vci.delete_session(office.tenant, own.body.sessionId, false)?
+            let _ = marrow.record.delete<OfferRecord>(office.tenant, id)?
+        }
+    }
+    done()
+}
+
+// Issuing
+
+priv fn fault(why: str) -> vein.Error { .Refused { why: why.clone() } }
+
+/// Finds the form that somebody filled in for this session.
+priv fn form_of(tenant: plasma.Tenant, session: marrow.record.Record<vein.vci.OpenId4VcIssuanceSessionRecord>) -> marrow.record.Record<OfferRecord> needs { sql.Db } fails { vein.Error } {
+    let note = try session.body.issuanceMetadata.get("offer")
+    let id = if note is .Ok(own) { own.as_str() ?? "" } else { "" }
+    let found = marrow.record.find<OfferRecord>(tenant, id) catch { e => fail vein.Error.Database(e) }
+    found ?? fail fault("the offer was removed")
+}
+
+priv const YEAR_MS: i64 = 31_536_000_000
+
+priv fn credential_for(agent: oath.Config, office: Office, course: Course, own: OfferRecord, key: vein.vci.BoundKey, now_ms: i64) -> vein.vci.Draft fails { vein.Error } {
+    let claims = own.claims
+    if course.format == "mso_mdoc" {
+        let items: Vec<(str, cbor.Value)> = []
+        for one in course.fields { items.push((one.name.clone(), cbor.Value.Text { v: genome.member_text(claims, one.name) ?? "" })) }
+        items.push(("age_over_18", cbor.Value.Bool { v: is_adult(genome.member_text(claims, "birth_date") ?? "", plasma.iso_time(now_ms)) }))
+        let draft = capsid.Draft {
+            doc_type: LICENCE_TYPE, spaces: [capsid.Elements { space: LICENCE_SPACE, items }], device_key: key.key(), valid_until: now_ms + YEAR_MS, signed: .Some(now_ms - 1_000), valid_from: .Some(now_ms - 1_000),
+            status: if own.place is .Some(place) { .Some(capsid.Status { list: .Some(capsid.StatusListEntry { uri: list_url(agent, "certificate"), index: place }) }) } else { .None },
+        }
+        return .Mdoc { draft, key: office.key.clone(), chain: office.chain.clone() }
+    }
+    if course.format == "dc+sd-jwt" {
+        let payload = claims.clone()
+        genome.put_member(mut payload, "vct", genome.text_value(if course.id == "degree" { DEGREE_TYPE } else { TRANSCRIPT_TYPE }))
+        genome.put_member(mut payload, "iat", std.json.Value.from_i64(now_ms / 1_000 - 1))
+        genome.put_member(mut payload, "exp", std.json.Value.from_i64((now_ms + YEAR_MS) / 1_000))
+        if own.place is .Some(place) {
+            let status = std.json.Value.parse("{\"status_list\":{\"idx\":$place,\"uri\":\"${list_url(agent, "did")}\"}}") catch { _ => fail fault("the status could not be written") }
+            genome.put_member(mut payload, "status", status)
+        }
+        let frame = std.json.object()
+        frame.push("_sd", genome.texts_value([one.name.clone() for one in course.fields]))
+        return .SdJwtVc { payload, issuer: .Did { did_url: office.did_url.clone() }, holder: .Some(key.holder()?), frame: .Some(frame.finish()) }
+    }
+    let subject = match key { .Did { did_url, .. } => (genome.parse_did(did_url) ?? fail fault("the DID of the holder can't be read")).did.clone(), .Jwk { .. } => fail fault("this credential is bound to a DID") }
+    let holder = std.json.object()
+    holder.push("id", genome.text_value(subject))
+    for one in course.fields { holder.push(one.name, genome.text_value(genome.member_text(claims, one.name) ?? "")) }
+    let is_new = course.format == "vc+sd-jwt"
+    let (did, did_url) = if course.format == "ldp_vc" { (office.plain_did.clone(), "${office.plain_did}#${office.plain_did["did:key:".len()..]}") } else { (office.did.clone(), office.did_url.clone()) }
+    let (from, to) = (plasma.iso_time((now_ms / 1_000 - 1) * 1_000), plasma.iso_time((now_ms / 1_000) * 1_000 + YEAR_MS))
+    let (context, dates) = if is_new { ("https://www.w3.org/ns/credentials/v2", "\"validFrom\":\"$from\",\"validUntil\":\"$to\"") } else { ("https://www.w3.org/2018/credentials/v1", "\"issuanceDate\":\"$from\",\"expirationDate\":\"$to\"") }
+    let credential = tissue.Credential.parse("""
+        {"@context":["$context",$TERMS],"type":["VerifiableCredential","${type_of(course.id)}"],"issuer":"$did",$dates,"credentialSubject":${holder.finish().encode()}}
+        """) catch { e => fail fault("the credential can't be written: $e") };
+    .W3c {
+        credential, verification_method: did_url, holder: if is_new { .Some(key.holder()?) } else { .None },
+        frame: if is_new { .Some(std.json.Value.parse("{\"credentialSubject\":{\"_sd\":[\"name\",\"since\"]}}") catch { _ => fail fault("the frame can't be read") }) } else { .None },
+    }
+}
+
+/// Both are ISO dates, so 18 years later is the same text with another year.
+fn is_adult(born: str, now: str) -> bool {
+    let year = std.num.parse_u64(born[..std.num.min(4, born.len())].clone()) ?? return false
+    "${year + 18}${born[4..].clone()}" <= now[..10].clone()
+}
+
+/// How long a wallet waits before it asks again whether somebody at the desk has approved.
+priv const ASK_AGAIN_S: i64 = 1
+
+layer Issuing.Faber(agent: oath.Config): vein.vci.Issuing needs { sql.Db, std.sys.Random } {
+    fn issue(tenant: plasma.Tenant, ask: vein.vci.CredentialAsk) -> vein.vci.Decision fails { vein.Error } {
+        let own = form_of(tenant, ask.session)?
+        if own.body.isDeferred && !own.body.isApproved { return .Later { transaction_id: plasma.new_id() catch { std.os.Errno { .. } => fail fault("the system gave no random bytes") }, interval_s: ASK_AGAIN_S } }
+        issue_all(agent, own.body, ask.binding.keys)?
+    }
+    fn issue_deferred(tenant: plasma.Tenant, ask: vein.vci.DeferredAsk) -> vein.vci.Decision fails { vein.Error } {
+        let own = form_of(tenant, ask.session)?
+        if !own.body.isApproved { return .Later { transaction_id: ask.transaction_id.clone(), interval_s: ASK_AGAIN_S } }
+        issue_all(agent, own.body, ask.binding.keys)?
+    }
+}
+
+priv fn issue_all(agent: oath.Config, own: OfferRecord, keys: [vein.vci.BoundKey]) -> vein.vci.Decision needs { sql.Db } fails { vein.Error } {
+    let found = find_office(FABER) catch { e => fail vein.Error.Database(e) }
+    let office = found ?? fail fault("the office is closed")
+    let course = find_course(own.course) ?? fail fault("nobody issues this any more")
+    let now_ms = marrow.database_time() catch { e => fail vein.Error.Database(e) }
+    let out: Vec<vein.vci.Draft> = []
+    for key in keys { out.push(credential_for(agent, office, course, own, key, now_ms)?) };
+    .Credentials(out)
+}
+
+/// Asks for the credential that a course needs.
+layer Authorizing.Faber(agent: oath.Config): vein.vci.Authorizing needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } {
+    fn presentation(tenant: plasma.Tenant, _session: marrow.record.Record<vein.vci.OpenId4VcIssuanceSessionRecord>, _configuration_ids: Vec<str>, scopes: Vec<str>) -> vein.vci.PresentationAsk fails { vein.Error } {
+        let found = find_office(FABER) catch { e => fail vein.Error.Database(e) }
+        let office = found ?? fail fault("the office is closed")
+        let query = std.json.Value.parse("{\"credentials\":[{\"id\":\"degree\",\"format\":\"dc+sd-jwt\",\"meta\":{\"vct_values\":[\"$DEGREE_TYPE\"]},\"claims\":[{\"path\":[\"degree\"]}]}]}") catch { _ => fail fault("the query can't be read") }
+        let request = vein.vp.create_request(tenant, agent.verifier, FABER_ASKS, vein.vp.RequestDraft { signer: .Did { did_url: office.did_url.clone() }, dcql: .Some(query) })?
+        vein.vci.PresentationAsk { request, scopes: scopes.clone() }
+    }
+    fn chain(_tenant: plasma.Tenant, _session: marrow.record.Record<vein.vci.OpenId4VcIssuanceSessionRecord>, _server: vein.vci.AuthorizationServerConfig, _configuration_ids: Vec<str>) -> Option<vein.vci.ChainParameters> fails { vein.Error } { .None }
+    fn begin(_tenant: plasma.Tenant, _ask: vein.vci.DynamicAsk) -> Option<vein.vci.DynamicSession> fails { vein.Error } { .None }
+}
