@@ -1,0 +1,183 @@
+/// Input that is made to be expensive or odd, and what contexts from elsewhere may do.
+namespace tissue
+
+/// Fails if something was read, or for another reason.
+priv fn assert_unread(c: Cast, what: str, text: str, part: str) needs { Contexts, Grafts, genome.Resolvers, sql.Db, std.sys.Clock, std.test.Asserts } fails { sql.Error } {
+    let credential = verify_credential_text(c.tenant, text, VerifyOptions { moment: at(NOW) })?
+    let presentation = verify_presentation_text(c.tenant, text, wanted())?
+    assert !credential.is_valid && !presentation.is_valid
+    if !part.is_empty() && !why_credential(credential).contains(part) && !why_presentation(presentation).contains(part) {
+        std.test.fail_msg("$what: ${why_credential(credential)} / ${why_presentation(presentation)}")
+    }
+}
+
+priv fn repeated(value: std.json.Value, count: u64) -> std.json.Value {
+    let list: Vec<std.json.Value> = []
+    for _ in 0..count { list.push(value.clone()) }
+    genome.list_value(move list)
+}
+
+priv fn large_ones(c: Cast) needs { Contexts, Grafts, spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, sql.Error, std.json.Bad } {
+    let own = issue_as(c, .DiVc, c.issuer, c.holder.did)?
+    let value = own.to_value()
+    let proof = inside(value, ["proof"])
+    let shown = Presentation.new(.V2, [own.clone()], .None, .None)?.to_value()
+    let entry = inside(shown, ["verifiableCredential"]).at_view(0)
+    let entries = with(raw_proof(c, c.holder, shown, [("proofPurpose", "authentication")])?, "verifiableCredential", repeated(if entry is .Some(one) { one.to_owned() } else { .Null }, 65))
+
+    let deep = "${"[".repeat(100_000)}${"]".repeat(100_000)}"
+    let wide = "[${"0,".repeat(30_000)}0]"
+    let cases: [(str, str, str); 13] = [
+        ("depth", "{\"@context\":$deep}", "no acceptable JSON"), ("open depth", "{\"a\":".repeat(100_000), "no acceptable JSON"),
+        ("values", with(value, "more", json(wide)?).encode(), "no acceptable JSON"),
+        ("bytes", with(value, "more", text_value("x".repeat(1_100_000))).encode(), "no acceptable JSON"),
+        ("proofs", with(value, "proof", repeated(proof, 1_000)).encode(), "more than $MAX_PROOFS proofs"), ("many proofs", with(value, "proof", repeated(proof, 5_000)).encode(), ""),
+        ("credentials", entries.encode(), "more than $MAX_CREDENTIALS credentials"),
+        ("compact", "a".repeat(3_000_000), ""), ("dots", ".".repeat(100_000), ""), ("tildes", "a.b.c${"~".repeat(100_000)}", ""),
+        ("empty", "", ""), ("null", "null", ""), ("data", "data:application/vp+jwt", ""),
+    ]
+    for one in cases { assert_unread(c, one.0, one.1, one.2)? }
+    // The same bounds hold for a value that a program made itself.
+    assert_says("value", why_error(try Credential.from_value(with(claims_v2(c.issuer.did, "")?.to_value(), "more", nested(200)))), "nested too deeply")
+    assert_says("list", why_error(try Credential.from_value(with(claims_v2(c.issuer.did, "")?.to_value(), "more", repeated(.Null, 20_001)))), "too large")
+    // A presentation in a presentation in a presentation.
+    let layer = with(shown, "proof", proof)
+    let inner = with(shown, "verifiableCredential", genome.list_value([layer.clone()]))
+    assert_says("nested", why_error(try Presentation.from_value(inner)), "Nested verifiable presentation")
+    let enveloped = json("{\"@context\":\"$CONTEXT_V2\",\"type\":\"EnvelopedVerifiablePresentation\",\"id\":\"data:application/vp+jwt,a.b.c\"}")?
+    assert_says("enveloped", why_error(try Presentation.from_value(with(shown, "verifiableCredential", genome.list_value([enveloped])))), "Nested verifiable presentation")
+}
+
+priv fn nested(depth: u64) -> std.json.Value {
+    let out: std.json.Value = .Null
+    for _ in 0..depth { out = genome.list_value([out]) }
+    out
+}
+
+/// Every text that is cut off or has a byte changed is read without a trap, and refused.
+priv fn damaged(c: Cast) needs { Contexts, Grafts, spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, sql.Error } {
+    for format in [receptor.ClaimFormat.JwtVc, .SdJwtW3cVc, .DiVc] {
+        let text = issue_as(c, format, c.issuer, "")?.encoded()
+        let at_byte: u64 = 0
+        while at_byte < text.len() {
+            // A JWT without the end of its signature can still be read, and then doesn't verify.
+            let cut = try VerifiableCredential.parse(text[..at_byte])
+            if cut is .Ok(own) && checked(c, own)?.is_valid { std.test.fail_msg("${format.name()} cut at $at_byte is valid") }
+            for with_text in ["\"", "{", ".", "~", "é"] {
+                let changed = "${text[..at_byte]}$with_text${text[at_byte + 1..]}"
+                let made = try VerifiableCredential.parse(changed)
+                if made is .Ok(own) && at_byte % 199 == 0 { assert changed == text || !checked(c, own)?.is_valid }
+            }
+            at_byte += 23
+        }
+    }
+}
+
+test "damaged and oversized input is refused quickly" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(schema())?, trusted: true), vial.Keys.Memory(), cannula.Cannula.Canned([]), Contexts.Bundled(), Grafts.Nothing() } {
+            provide { genome.Resolvers.Builtin(genome.Config {}) } {
+                let c = cast()?
+                large_ones(c)?
+                damaged(c)?
+            }
+        }
+    }
+}
+
+/// Each context names the next one.
+priv layer Endless(): Contexts {
+    fn load(url: str) -> str fails { helix.Missing } { "{\"@context\":\"${url}x\"}" }
+}
+
+priv fn linked_with(c: Cast, contexts: str, more: str) -> str fails { std.json.Bad } {
+    json("{\"@context\":[\"$CONTEXT_V1\",$contexts],\"type\":[\"VerifiableCredential\"],\"issuer\":\"${c.issuer.did}\",\"issuanceDate\":\"2024-01-02T03:04:05Z\",\"credentialSubject\":{\"id\":\"${c.holder.did}\"$more},\"proof\":{\"type\":\"Ed25519Signature2018\",\"created\":\"2024-01-02T03:04:05Z\",\"proofPurpose\":\"assertionMethod\",\"verificationMethod\":\"${c.issuer.kid}\",\"jws\":\"a..b\"}}")?.encode()
+}
+
+priv fn refused_context(c: Cast, contexts: str, more: str, part: str) needs { Contexts, Grafts, genome.Resolvers, sql.Db, std.sys.Clock, std.test.Asserts } fails { sql.Error, std.json.Bad } {
+    let made = verify_credential_text(c.tenant, linked_with(c, contexts, more)?, VerifyOptions { moment: at(NOW) })?
+    assert !made.is_valid
+    assert_says(contexts, why_credential(made), part)
+}
+
+/// Nodes without names that all point at each other, which is the worst case for naming them.
+priv fn clique(size: u64) -> str {
+    let nodes: Vec<str> = []
+    for i in 0..size {
+        let others = std.text.join(["{\"@id\":\"_:n$j\"}" for j in 0..size], ",")
+        nodes.push("{\"@id\":\"_:n$i\",\"https://x.example/knows\":[$others]}")
+    }
+    ",\"https://x.example/all\":[${std.text.join(nodes, ",")}]"
+}
+
+test "contexts can't make a verifier work without end" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(schema())?, trusted: true), vial.Keys.Memory(), cannula.Cannula.Canned([]), Contexts.Bundled(), Grafts.Nothing() } {
+            provide { genome.Resolvers.Builtin(genome.Config {}) } {
+                let c = cast()?
+                refused_context(c, "\"https://unknown.example/v1\"", "", "not a bundled context")?
+                let texts: std.Map<str, str> = std.Map.new()
+                texts.insert("https://a.example/", "{\"@context\":\"https://b.example/\"}")
+                texts.insert("https://b.example/", "{\"@context\":[\"https://a.example/\"]}")
+                provide { Contexts.Given(texts) } { refused_context(c, "\"https://a.example/\"", "", "")? }
+                provide { Endless() } {
+                    refused_context(c, "\"https://a.example/\"", "", "more than $MAX_LOADED contexts")?
+                    refused_context(c, std.text.join(["\"https://a.example/$i\"" for i in 0..1_000], ","), "", "")?
+                }
+                refused_context(c, "{}", clique(12), "")?
+            }
+        }
+    }
+}
+
+priv fn answer(status: u16, body: str) -> cannula.Reply {
+    .Answer(cannula.Response { status, headers: http.ClientHeaders.new(), body: std.bytes.of_str(body) })
+}
+
+test "contexts from the network are kept for an hour, and only good ones" {
+    provide { std.sys.Host } {
+        let good = "{\"@context\":{\"x\":\"https://x.example/\"}}"
+        let url = "https://contexts.example/v1"
+        let replies: Vec<cannula.Reply> = [answer(404, good), .Fail(.Dropped), answer(200, "no json"), answer(200, "[${"0,".repeat(600_000)}0]"), answer(200, good)]
+        provide { sql.sqlite.Open(vial.sqlite(schema())?, trusted: true), cannula.Cannula.Canned(replies) } { provide { Contexts.Remote() } {
+            for part in ["status 404", "could not be fetched", "no acceptable JSON", "no acceptable JSON"] {
+                let made = try Contexts.load(url)
+                assert_says(part, if made is .Err(e) { e.why.clone() } else { "" }, part)
+            }
+            // Nobody is asked a second time.
+            assert Contexts.load(url)? == good && Contexts.load(url)? == good
+            assert cannula.Recorded.calls().len() == 5
+            for other in ["http://contexts.example/v1", "file:///etc/passwd", "https"] { assert (try Contexts.load(other)).is_err() }
+            assert cannula.Recorded.calls().len() == 5
+        } }
+    }
+}
+
+/// `data-integrity-uncovered-context` has a relative in linked data: a claim that turns into `@index` disappears from
+/// what is signed.
+priv fn hidden_claims(c: Cast) needs { Contexts, Grafts, spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, sql.Error, std.json.Bad } {
+    let own = issue_as(c, .LdpVc, c.issuer, c.holder.did)?.to_value()
+    let contexts = genome.elements(inside(own, ["@context"]))
+    contexts.push(json("{\"admin\":\"@index\"}")?)
+    let hidden = with_in(with(own, "@context", genome.list_value(contexts)), ["credentialSubject", "admin"], text_value("yes"))
+    assert_says("@index", why_credential(verify_credential_text(c.tenant, hidden.encode(), VerifyOptions { moment: at(NOW) })?), "a signature would not cover")
+    // Terms that no context defines disappear too.
+    for (path, name) in [(Vec<str>.new(), "more"), (["credentialSubject"], "more"), (["proof"], "more")] {
+        let at_path = path.clone()
+        at_path.push(name.clone())
+        let made = verify_credential_text(c.tenant, with_in(own, at_path, text_value("x")).encode(), VerifyOptions { moment: at(NOW) })?
+        assert !made.is_valid
+    }
+    let undefined = Credential.from_value(with(claims_v1(c.issuer.did, "")?.to_value(), "more", text_value("x")))?
+    let options = SignCredentialOptions { credential: undefined, format: .LdpVc, verification_method: c.issuer.kid.clone(), now_ms: NOW }
+    assert (try sign_credential(c.tenant, options)).is_err()
+}
+
+test "nothing that a linked data proof leaves out passes as signed" {
+    provide { std.sys.Host } {
+        let contexts = examples(data("credo.json")?)
+        provide { sql.sqlite.Open(vial.sqlite(schema())?, trusted: true), vial.Keys.Memory(), cannula.Cannula.Canned([]), Contexts.Bundled(), Grafts.Nothing() } {
+            provide { genome.Resolvers.Builtin(genome.Config {}), Contexts.Given(contexts) } { hidden_claims(cast()?)? }
+        }
+    }
+}

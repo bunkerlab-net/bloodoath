@@ -1,0 +1,187 @@
+/// Signing credentials and presentations in every format, as `signCredential` and `signPresentation` of Credo's
+/// `W3cCredentialsApi` and `W3cV2CredentialsApi`.
+namespace tissue
+
+/// A credential to be signed.
+pub struct SignCredentialOptions {
+    pub credential: Credential,
+    /// `jwt_vc` or `ldp_vc` for version 1.1, and `vc+jwt`, `vc+sd-jwt` or `di_vc` for 2.0.
+    pub format: receptor.ClaimFormat,
+    /// A key of a DID of ours for assertions, as a DID URL. The DID must be the issuer.
+    pub verification_method: str,
+    /// For JWT and SD-JWT. Without it, the first algorithm of the key.
+    pub alg: Option<clot.Seal> = .None,
+    /// For `ldp_vc`, such as `Ed25519Signature2020`. Without it, the type of the verification method decides.
+    pub proof_type: Option<str> = .None,
+    /// For `di_vc`. Without it, the key decides.
+    pub cryptosuite: Option<str> = .None,
+    /// Whom to bind to with `cnf`. For `vc+jwt` and `vc+sd-jwt`.
+    pub holder: Option<serum.Holder> = .None,
+    /// For `vc+sd-jwt`: Credo's `IDisclosureFrame`. See `serum.Draft.frame`.
+    pub frame: Option<std.json.Value> = .None,
+    pub hash: plasma.HashName = .Sha256,
+    pub now_ms: i64,
+}
+
+/// The claims that can't be held back. A verifier would not know that a credential has ended, or whose it is.
+priv const PROTECTED: [str; 9] = ["@context", "type", "issuer", "validFrom", "validUntil", "credentialStatus", "credentialSchema", "relatedResource", "cnf"]
+
+fn is_protected(name: str) -> bool { PROTECTED.any({ own => own == name }) }
+
+fn check_frame(frame: Option<std.json.Value>) fails { Error } {
+    let .Some(own) = frame else { return }
+    let named = genome.member_names(own)
+    if own.get_view("_sd") is .Some(list) { for one in as_texts(list) { named.push(one.clone()) } }
+    for name in named { if is_protected(name) { fail refused("'$name' property cannot be selectively disclosed") } }
+}
+
+/// Signs a JWT, and gives it in the compact form.
+fn sign_jwt(tenant: plasma.Tenant, by: serum.Signatory, typ: str, kid: str, payload: std.json.Value) -> str needs { spleen.Keys } fails { Error } {
+    serum.sign_token(tenant, by, jose_header(typ, by, kid), payload) catch { e => fail of_token(e) }
+}
+
+fn jose_header(typ: str, by: serum.Signatory, kid: str) -> std.json.Value {
+    object_of([("typ", text_value(typ)), ("alg", text_value(by.seal.name())), ("kid", text_value(kid))])
+}
+
+/// Signs a credential.
+pub fn sign_credential(tenant: plasma.Tenant, options: SignCredentialOptions) -> VerifiableCredential
+    needs { Contexts, spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { Error }
+{
+    let credential = options.credential
+    let wanted: Model = match options.format {
+        .JwtVc | .LdpVc => .V1
+        .JwtW3cVc | .SdJwtW3cVc | .DiVc => .V2
+        other => fail unsupported("signing a credential as '${other.name()}'")
+    }
+    if credential.model != wanted { fail refused("the format '${options.format.name()}' is for another version of the data model") }
+    // Nobody would accept a credential that somebody else than its issuer signed.
+    let signer = read_did(options.verification_method)?.did
+    if bare_did(credential.issuer_id()) != signer { fail refused("the verification method is not one of the issuer '${excerpt(credential.issuer_id())}'") }
+    let text = match options.format {
+        .JwtVc => {
+            let by = signatory(tenant, options.verification_method, [.AssertionMethod], options.alg)?
+            sign_jwt(tenant, by, "JWT", options.verification_method, claims_from_credential(credential)?)?
+        }
+        .LdpVc => return VerifiableCredential.from_value(sign_linked(tenant, credential.to_value(), LinkedDraft {
+            verification_method: options.verification_method.clone(), proof_type: options.proof_type.clone(), purpose: .AssertionMethod,
+            created: w3c_date(options.now_ms), challenge: .None, domain: .None,
+        })?)?
+        .DiVc => {
+            let whole = credential.to_value()
+            let proof = create_proof(tenant, whole, ProofDraft { verification_method: options.verification_method.clone(), cryptosuite: options.cryptosuite.clone() })?
+            genome.put_member(mut whole, "proof", proof)
+            return VerifiableCredential.from_value(whole)?
+        }
+        _ => {
+            let by = signatory(tenant, options.verification_method, [.AssertionMethod], options.alg)?
+            let payload = credential.to_value()
+            genome.put_member(mut payload, "iat", number_value(std.i64.div_floor(options.now_ms, 1_000)))
+            genome.remove_member(mut payload, "cnf")
+            if options.holder is .Some(holder) {
+                // This also finds a binding that nobody could use.
+                let _ = bound_key(tenant, holder)?
+                genome.put_member(mut payload, "cnf", match holder {
+                    .Did { did_url } => object_of([("kid", text_value(did_url))])
+                    .Jwk { jwk, .. } => object_of([("jwk", jwk.clone())])
+                })
+            }
+            if options.format is .JwtW3cVc { sign_jwt(tenant, by, "vc+jwt", options.verification_method, payload)? } else {
+                check_frame(options.frame)?
+                let draft = serum.Draft { header: jose_header("vc+sd-jwt", by, options.verification_method), payload, frame: options.frame.clone(), hash: options.hash }
+                serum.issue(tenant, by, draft) catch { e => fail of_token(e) }
+            }
+        }
+    }
+    VerifiableCredential.parse(text)?
+}
+
+/// A presentation to be signed.
+pub struct SignPresentationOptions {
+    pub presentation: Presentation,
+    /// `jwt_vp` or `ldp_vp` for version 1.1, and `vp+jwt`, `vp+sd-jwt` or `di_vp` for 2.0.
+    pub format: receptor.ClaimFormat,
+    /// A key of a DID of ours for authentication. `vp+jwt` and `vp+sd-jwt` find the key themselves, by the rules that
+    /// verifiers have, and `di_vp` does so if there is none here.
+    pub verification_method: Option<str> = .None,
+    /// The verifier's nonce.
+    pub challenge: str,
+    /// For whom the presentation is.
+    pub domain: Option<str> = .None,
+    pub alg: Option<clot.Seal> = .None,
+    pub proof_type: Option<str> = .None,
+    pub cryptosuite: Option<str> = .None,
+    /// For `vp+sd-jwt`.
+    pub frame: Option<std.json.Value> = .None,
+    pub hash: plasma.HashName = .Sha256,
+    pub now_ms: i64,
+}
+
+/// Signs a presentation with the credentials in it.
+pub fn sign_presentation(tenant: plasma.Tenant, options: SignPresentationOptions) -> VerifiablePresentation
+    needs { Contexts, spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { Error }
+{
+    let presentation = options.presentation
+    let wanted: Model = match options.format {
+        .JwtVp | .LdpVp => .V1
+        .JwtW3cVp | .SdJwtW3cVp | .DiVp => .V2
+        other => fail unsupported("signing a presentation as '${other.name()}'")
+    }
+    if presentation.model != wanted { fail refused("the format '${options.format.name()}' is for another version of the data model") }
+    if options.challenge.is_empty() { fail refused("a presentation needs a challenge") }
+    let text = match options.format {
+        .JwtVp => {
+            let kid = options.verification_method ?? fail refused("the verification method is missing")
+            for one in presentation.credentials { if !(one.format() is .JwtVc) { fail refused("presentations in jwt_vp format can only contain credentials in jwt_vc format") } }
+            let by = signatory(tenant, kid, [.Authentication], options.alg)?
+            let payload = claims_from_presentation(presentation)
+            genome.put_member(mut payload, "nonce", text_value(options.challenge))
+            if options.domain is .Some(domain) { genome.put_member(mut payload, "aud", text_value(domain)) }
+            sign_jwt(tenant, by, "JWT", kid, payload)?
+        }
+        .LdpVp => {
+            for one in presentation.credentials { if !(one.format() is .LdpVc) { fail refused("presentations in ldp_vp format can only contain credentials in ldp_vc format") } }
+            let method = options.verification_method.clone() ?? fail refused("the verification method is missing")
+            let draft = LinkedDraft {
+                verification_method: method, proof_type: options.proof_type.clone(), purpose: .Authentication,
+                created: w3c_date(options.now_ms), challenge: .Some(options.challenge.clone()), domain: options.domain.clone(),
+            }
+            return VerifiablePresentation.from_value(sign_linked(tenant, presentation.to_value(), draft)?)?
+        }
+        .DiVp => {
+            let method = options.verification_method.clone() ?? resolve_presenter(tenant, presentation)?.kid
+            let whole = presentation.to_value()
+            let proof = create_proof(tenant, whole, ProofDraft {
+                verification_method: method, purpose: .Authentication, cryptosuite: options.cryptosuite.clone(), challenge: .Some(options.challenge.clone()),
+                domain: if options.domain is .Some(domain) { [domain.clone()] } else { [] },
+            })?
+            genome.put_member(mut whole, "proof", proof)
+            return VerifiablePresentation.from_value(whole)?
+        }
+        _ => {
+            let presenter = resolve_presenter(tenant, presentation)?
+            let payload = presentation.to_value()
+            genome.put_member(mut payload, "nonce", text_value(options.challenge))
+            if options.domain is .Some(domain) { genome.put_member(mut payload, "aud", text_value(domain)) }
+            genome.put_member(mut payload, "iat", number_value(std.i64.div_floor(options.now_ms, 1_000)))
+            let contexts: Vec<std.json.Value> = if payload.get_view("@context") is .Some(own) { as_list(own) } else { [] }
+            if !contexts.any({ one => one.as_str() == .Some(UNDEFINED_TERMS) }) {
+                contexts.push(text_value(UNDEFINED_TERMS))
+                genome.put_member(mut payload, "@context", genome.list_value(move contexts))
+            }
+            if options.format is .JwtW3cVp { sign_jwt(tenant, presenter.by, "vp+jwt", presenter.kid, payload)? } else {
+                check_frame(options.frame)?
+                let draft = serum.Draft { header: jose_header("vp+sd-jwt", presenter.by, presenter.kid), payload, frame: options.frame.clone(), hash: options.hash }
+                serum.issue(tenant, presenter.by, draft) catch { e => fail of_token(e) }
+            }
+        }
+    }
+    VerifiablePresentation.parse(text)?
+}
+
+/// The same credential with a part of its claims (`applyDisclosuresForPaths` and `present`). Only `vc+sd-jwt` can
+/// hold something back.
+pub fn VerifiableCredential.disclose(v: VerifiableCredential, choice: serum.Choice) -> VerifiableCredential fails { Error } {
+    let .SdJwt(own) = v.secured else { fail unsupported("holding back claims of a credential of the format '${v.format().name()}'") }
+    VerifiableCredential.parse(own.disclose(choice) catch { e => fail of_token(e) })?
+}

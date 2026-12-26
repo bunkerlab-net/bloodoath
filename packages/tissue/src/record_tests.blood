@@ -1,0 +1,225 @@
+/// Stored credentials, their copies, and what a query sees of them. The parts with a database also run on PostgreSQL,
+/// see `scripts/test-marrow.sh`.
+namespace tissue
+
+priv fn tags_named(tags: [(str, str)], name: str) -> str {
+    let out: Vec<str> = []
+    for one in tags { if one.0 == name { out.push(one.1.clone()) } }
+    out.sort()
+    std.text.join(out, " ")
+}
+
+test "a record has Credo's tags" {
+    provide { std.sys.Host } {
+        let credo = data("credo.json")?
+        let contexts = examples(credo)
+        provide { Contexts.Bundled() } { provide { Contexts.Given(contexts) } {
+            let signed = VerifiableCredential.from_value(inside(credo, ["linked", "Ed25519Signature2018Fixtures", "TEST_LD_DOCUMENT_SIGNED"]))?
+            let record = W3cCredentialRecord.new([signed.clone()])?
+            let tags = marrow.record.Kept.tags(record)
+            let issuer = text_in(credo, ["linked", "Ed25519Signature2018Fixtures", "TEST_LD_DOCUMENT_SIGNED", "issuer"])
+            for (name, want) in [
+                ("claimFormat", "ldp_vc"), ("issuerId", issuer), ("subjectIds", ""), ("cryptosuites", ""), ("schemaIds", ""), ("multiInstanceState", "SingleInstanceUnused"),
+                ("contexts", "https://www.w3.org/2018/credentials/examples/v1 https://www.w3.org/2018/credentials/v1"), ("proofTypes", "Ed25519Signature2018"), ("givenId", ""),
+                ("types", "UniversityDegreeCredential VerifiableCredential"),
+                ("expandedTypes", "https://example.org/examples#UniversityDegreeCredential https://www.w3.org/2018/credentials#VerifiableCredential"),
+            ] { std.test.assert_eq_str(name, tags_named(tags, name), want) }
+
+            let jwt = VerifiableCredential.parse(text_in(credo, ["jwt_v2", "CredoEs256DidJwkJwtVc"]))?
+            let second = marrow.record.Kept.tags(W3cV2CredentialRecord.new([jwt.clone()])?)
+            assert tags_named(second, "claimFormat") == "vc+jwt" && tags_named(second, "algs") == "ES256" && tags_named(second, "proofTypes").is_empty()
+            assert_says("version", why_error(try W3cCredentialRecord.new([jwt.clone()])), "other version")
+            assert_says("empty", why_error(try W3cCredentialRecord.new([])), "needs a credential")
+            let sd_jwt = VerifiableCredential.parse(text_in(credo, ["sd_jwt", "CredoEs256DidJwkJwtVc"]))?
+            assert_says("formats", why_error(try W3cV2CredentialRecord.new([jwt, sd_jwt])), "same format and type")
+        } }
+    }
+}
+
+priv fn kept(c: Cast) needs { Contexts, spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, sql.Error } {
+    let formats: [receptor.ClaimFormat; 3] = [.JwtW3cVc, .SdJwtW3cVc, .DiVc]
+    for i in 0..formats.len {
+        // The tokens have no salt, and Ed25519 has one signature for each message. So each copy needs an id.
+        let copies: Vec<VerifiableCredential> = []
+        for n in 0..3 {
+            let credential = Credential.from_value(with(claims_v2(c.issuer.did, c.holder.did)?.to_value(), "id", text_value("urn:copy:$n")))?
+            copies.push(sign_credential(c.tenant, SignCredentialOptions { credential, format: formats[i], verification_method: c.issuer.kid.clone(), now_ms: NOW })?)
+        }
+        let _ = marrow.record.create(c.tenant, "batch-$i", W3cV2CredentialRecord.new(copies)?)?
+    }
+    let twice = with(claims_v1(c.issuer.did, c.holder.did)?.to_value(), "type", genome.texts_value(["VerifiableCredential", "VerifiableCredential"]))
+    let old = sign_credential(c.tenant, SignCredentialOptions { credential: Credential.from_value(twice)?, format: .JwtVc, verification_method: c.issuer.kid.clone(), now_ms: NOW })?
+    let _ = marrow.record.create(c.tenant, "old", W3cCredentialRecord.new([old.clone()])?)?
+
+    for (name, value, count) in [("issuerId", c.issuer.did.clone(), 3u64), ("subjectIds", c.holder.did.clone(), 3), ("subjectIds", c.other.did.clone(), 0), ("claimFormat", "di_vc", 1), ("types", "ExampleCredential", 3), ("algs", "EdDSA", 2), ("cryptosuites", EDDSA_JCS, 1)] {
+        let found = marrow.record.search<W3cV2CredentialRecord>(c.tenant, .Tag { name: name.clone(), value: value.clone() }, marrow.record.Page {})?
+        if found.len() != count { std.test.fail_msg("$name = $value finds ${found.len()}") }
+    }
+    let other = plasma.Tenant.parse("0123456789abcdef0123456789abcdef") ?? fail refused("the tenant")
+    assert marrow.record.find<W3cV2CredentialRecord>(other, "batch-0")?.is_none()
+
+    // Three copies: two new ones, then the first, and then it is used.
+    for i in 0..formats.len {
+        let id = "batch-$i"
+        let seen: Vec<str> = []
+        for round in 0u64..4 {
+            let copy = use_instance<W3cV2CredentialRecord>(c.tenant, id, .NewOrFirst)?
+            assert copy.is_reused == (round == 3) && copy.is_last_new == (round == 2) && copy.credential.format() == formats[i]
+            let text = copy.credential.encoded()
+            assert seen.contains(text) == (round == 3)
+            seen.push(text)
+        }
+        for mode in [capsid.UseMode.New, .NewIfReceivedInBatch] { assert_says("$i", why_error(try use_instance<W3cV2CredentialRecord>(c.tenant, id, mode)), "still unused") }
+        let state = marrow.record.find<W3cV2CredentialRecord>(c.tenant, id)? ?? fail refused("the record is gone")
+        assert state.body.multiInstanceState is .MultiInstanceFirstUsed && state.body.credentialInstances.len() == 1
+    }
+    for round in 0u64..2 {
+        let copy = use_instance<W3cCredentialRecord>(c.tenant, "old", .NewIfReceivedInBatch)?
+        assert copy.is_reused == (round == 1) && copy.credential.encoded() == old.encoded()
+    }
+    assert_says("absent", why_error(try use_instance<W3cCredentialRecord>(c.tenant, "absent", .First)), "was not found")
+    // Somebody who read the record before can't put a copy back.
+    let body = W3cV2CredentialRecord.new([issue_as(c, .JwtW3cVc, c.issuer, "")?, issue_as(c, .JwtW3cVc, c.issuer, "")?])?
+    let stale = marrow.record.create(c.tenant, "race", body)?
+    let _ = use_instance<W3cV2CredentialRecord>(c.tenant, "race", .New)?
+    let saved: Option<()> = try marrow.record.save(c.tenant, mut stale)
+    assert saved.is_none()
+    assert marrow.record.delete<W3cCredentialRecord>(c.tenant, "old")? && marrow.record.find<W3cCredentialRecord>(c.tenant, "old")?.is_none()
+}
+
+test "stored credentials are found, and each copy is given out once, on both databases" {
+    provide { std.sys.Host } {
+        let contexts = examples(data("credo.json")?)
+        provide { sql.sqlite.Open(vial.sqlite(schema())?, trusted: true), vial.Keys.Memory(), cannula.Cannula.Canned([]), Contexts.Bundled() } {
+            provide { genome.Resolvers.Builtin(genome.Config {}), Contexts.Given(contexts) } { kept(cast()?)? }
+        }
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool), vial.Keys.Memory(), cannula.Cannula.Canned([]), Contexts.Bundled() } {
+                let _ = marrow.migrate()?
+                provide { genome.Resolvers.Builtin(genome.Config {}), Contexts.Given(contexts) } { kept(cast()?)? }
+            }
+        }
+    }
+}
+
+priv fn dcql(c: Cast, format: str, meta: str, claims: str, credential: receptor.Credential) -> bool needs { std.test.Asserts } fails { receptor.Fault } {
+    let query = receptor.dcql.parse_text("{\"credentials\":[{\"id\":\"a\",\"format\":\"$format\",\"meta\":$meta,\"claims\":$claims}]}", receptor.Limits {})?
+    receptor.dcql.match_credentials(query, [credential.clone()], receptor.Limits {})?.can_be_satisfied
+}
+
+priv fn queries(c: Cast) needs { Contexts, Grafts, spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, sql.Error, receptor.Fault, std.json.Bad } {
+    let v1_types = "{\"type_values\":[[\"https://example.org/examples#UniversityDegreeCredential\"]]}"
+    let v2_types = "{\"type_values\":[[\"ExampleCredential\"]]}"
+    let degree = "[{\"path\":[\"credentialSubject\",\"degree\",\"type\"],\"values\":[\"BachelorDegree\"]}]"
+    let name = "[{\"path\":[\"credentialSubject\",\"name\"],\"values\":[\"Jane Doe\"]}]"
+
+    for format in [receptor.ClaimFormat.JwtVc, .LdpVc] {
+        for (subject, is_bound) in [(c.holder.did.clone(), true), ("", false)] {
+            let record = W3cCredentialRecord.new([issue_as(c, format, c.issuer, subject)?])?
+            let own = describe(record, "r-1")?
+            assert own.id == "r-1" && own.format == format && own.holder_bound == is_bound && own.selective.is_empty()
+            let (wire, meta) = if format is .JwtVc { ("jwt_vc_json", "{\"type_values\":[[\"UniversityDegreeCredential\"]]}") } else { ("ldp_vc", v1_types.clone()) }
+            // A query wants a holder unless it says otherwise.
+            assert dcql(c, wire, meta, degree, own)? == is_bound
+            assert !dcql(c, wire, meta, "[{\"path\":[\"credentialSubject\",\"degree\",\"type\"],\"values\":[\"Other\"]}]", own)?
+            assert !dcql(c, wire, "{\"type_values\":[[\"Other\"]]}", degree, own)?
+            assert (own.jwt_payload is .Some(_)) == (format is .JwtVc)
+            if format is .LdpVc { assert own.proof_types.len() == 1 && own.proof_types[0] == "Ed25519Signature2018" }
+        }
+    }
+    for format in [receptor.ClaimFormat.JwtW3cVc, .SdJwtW3cVc, .DiVc] {
+        let record = W3cV2CredentialRecord.new([issue_as(c, format, c.issuer, c.holder.did)?])?
+        let own = describe(record, "r-2")?
+        assert own.holder_bound && is_same(inside(own.claims, ["credentialSubject", "name"]), text_value("Jane Doe"))
+        if format is .DiVc {
+            assert own.format is .LdpVc && own.proof_types[0] == "DataIntegrityProof.eddsa-jcs-2022" && own.types.contains("https://www.w3.org/2018/credentials#VerifiableCredential")
+            assert dcql(c, "ldp_vc", "{\"type_values\":[[\"https://www.w3.org/2018/credentials#VerifiableCredential\"]]}", name, own)?
+        } else {
+            // DCQL has no name for `vc+jwt`, so no query finds one.
+            let is_known = format is .SdJwtW3cVc
+            assert own.format == format && dcql(c, if is_known { "vc+sd-jwt" } else { "jwt_vc_json" }, v2_types, name, own)? == is_known
+        }
+        // `cnf` binds too, also without a subject.
+        if !(format is .DiVc) {
+            let bound = sign_credential(c.tenant, SignCredentialOptions { credential: claims_v2(c.issuer.did, "")?, format, verification_method: c.issuer.kid.clone(), holder: .Some(.Did { did_url: c.holder.kid.clone() }), now_ms: NOW })?
+            assert describe(W3cV2CredentialRecord.new([bound])?, "r-3")?.holder_bound
+        }
+        assert !describe(W3cV2CredentialRecord.new([issue_as(c, format, c.issuer, "")?])?, "r-4")?.holder_bound
+    }
+
+    // The claims of an SD-JWT that can be shown one by one.
+    let framed = sign_credential(c.tenant, SignCredentialOptions {
+        credential: claims_v2(c.issuer.did, c.holder.did)?, format: .SdJwtW3cVc, verification_method: c.issuer.kid.clone(),
+        frame: .Some(json("{\"_sd\":[\"custom\"],\"credentialSubject\":{\"_sd\":[\"name\"],\"degree\":{\"_sd\":[\"level\"]}}}")?), now_ms: NOW,
+    })?
+    let own = describe(W3cV2CredentialRecord.new([framed.clone()])?, "r-5")?
+    let paths = [std.text.join([if step is .Key { name } { name.clone() } else { "[]" } for step in path], ".") for path in own.selective]
+    paths.sort()
+    std.test.assert_eq_str("selective", std.text.join(paths, " "), "credentialSubject.degree.level credentialSubject.name custom")
+    let definition = receptor.pex.parse_text("{\"id\":\"p\",\"input_descriptors\":[{\"id\":\"d\",\"constraints\":{\"fields\":[{\"path\":[\"$.vc.credentialSubject.degree.type\",\"$.credentialSubject.degree.type\"],\"filter\":{\"type\":\"string\",\"const\":\"BachelorDegree\"}}]}}]}", receptor.Limits {})?
+    for format in [receptor.ClaimFormat.JwtVc, .LdpVc] {
+        let mine = describe(W3cCredentialRecord.new([issue_as(c, format, c.issuer, c.holder.did)?])?, "r-6")?
+        assert receptor.pex.match_credentials(definition, [mine], receptor.Limits {})?.are_requirements_satisfied
+    }
+    assert !receptor.pex.match_credentials(definition, [own], receptor.Limits {})?.are_requirements_satisfied
+
+    // What a verifier sees. `dcql-holder-binding`: only the presenter's own proof makes a credential bound.
+    let mixed = present_as(c, .JwtW3cVp, c.holder, [framed.disclose(.Paths([]))?, issue_as(c, .DiVc, c.issuer, "")?], .Some(c.holder.did.clone()))?
+    let result = verify_presentation(c.tenant, mixed, wanted())?
+    let seen = mixed.describe(result, [])?
+    assert seen.len() == 2 && seen[0].id == "0" && seen[0].holder_bound && !seen[1].holder_bound && seen[1].format is .LdpVc
+    assert inside(seen[0].claims, ["custom"]).is_null() && seen[0].selective.is_empty()
+    let failed = verify_presentation(c.tenant, mixed, VerifyPresentationOptions { moment: at(NOW), challenge: "other" })?
+    assert_says("invalid", why_error(try mixed.describe(failed, [])), "is not valid")
+}
+
+test "queries see every format, and who holds it" {
+    provide { std.sys.Host } {
+        let contexts = examples(data("credo.json")?)
+        provide { sql.sqlite.Open(vial.sqlite(schema())?, trusted: true), vial.Keys.Memory(), cannula.Cannula.Canned([]), Contexts.Bundled(), Grafts.Nothing() } {
+            provide { genome.Resolvers.Builtin(genome.Config {}), Contexts.Given(contexts) } { queries(cast()?)? }
+        }
+    }
+}
+
+/// As `antibody` adds its cryptosuite. It accepts a `proofValue` that says so.
+priv layer AnonCreds(): Grafts {
+    fn knows(cryptosuite: str) -> bool { cryptosuite == ANONCREDS }
+    fn check_credential(_tenant: plasma.Tenant, credential: std.json.Value, _moment: capsid.Moment) fails { Error } { if text_in(credential, ["proof", "proofValue"]) != "good" { fail refused("the graft refuses") } }
+    fn check_presentation(_tenant: plasma.Tenant, presentation: std.json.Value, challenge: str, _moment: capsid.Moment) fails { Error } { if text_in(presentation, ["proof", "proofValue"]) != challenge { fail refused("the graft refuses") } }
+}
+
+priv fn grafted(document: std.json.Value, purpose: str, value: str) -> std.json.Value {
+    with(document, "proof", object_of([("type", text_value("DataIntegrityProof")), ("cryptosuite", text_value(ANONCREDS)), ("proofPurpose", text_value(purpose)), ("verificationMethod", text_value("did:web:issuer.example/cred-def/1")), ("proofValue", text_value(value))]))
+}
+
+test "another package can check a cryptosuite of its own" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(schema())?, trusted: true), cannula.Cannula.Canned([]), Contexts.Bundled(), Grafts.Nothing() } {
+            provide { genome.Resolvers.Builtin(genome.Config {}) } {
+                let tenant = plasma.Tenant.root()
+                let base = json("{\"@context\":[\"$CONTEXT_V1\"],\"type\":[\"VerifiableCredential\"],\"issuer\":\"did:web:issuer.example\",\"issuanceDate\":\"2024-01-02T03:04:05Z\",\"credentialSubject\":{\"name\":\"Jane\"}}")?
+                let own = grafted(base, "assertionMethod", "good")
+                let shown = grafted(Presentation.new(.V1, [VerifiableCredential.from_value(own)?], .None, .None)?.to_value(), "authentication", "n-1")
+                let options = VerifyOptions { moment: at(NOW) }
+                assert_says("nobody", why_credential(verify_credential_text(tenant, own.encode(), options)?), "anoncreds W3C credential path")
+                assert_says("nobody", why_presentation(verify_presentation_text(tenant, shown.encode(), wanted())?), "anoncreds W3C credential path")
+                provide { AnonCreds() } {
+                    std.test.assert_eq_str("credential", why_credential(verify_credential_text(tenant, own.encode(), options)?), "")
+                    assert_says("bad", why_credential(verify_credential_text(tenant, grafted(base, "assertionMethod", "bad").encode(), options)?), "the graft refuses")
+                    let distrust = verify_credential_text(tenant, own.encode(), VerifyOptions { moment: at(NOW), trust: .Dids(["did:web:other.example"]) })?
+                    assert_says("trust", why_credential(distrust), "is not trusted")
+                    // Nothing else may stand beside its proof.
+                    let two = with(own, "proof", genome.list_value([inside(own, ["proof"]), with(without(inside(own, ["proof"]), "cryptosuite"), "created", text_value("2024-01-02T03:04:05Z"))]))
+                    assert !verify_credential_text(tenant, two.encode(), options)?.is_valid
+                    let made = verify_presentation_text(tenant, shown.encode(), wanted())?
+                    std.test.assert_eq_str("presentation", why_presentation(made), "")
+                    assert made.credentials[0].is_bound
+                    assert !verify_presentation_text(tenant, shown.encode(), VerifyPresentationOptions { moment: at(NOW), challenge: "n-2" })?.is_valid
+                }
+            }
+        }
+    }
+}

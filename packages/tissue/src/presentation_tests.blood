@@ -1,0 +1,358 @@
+/// Presentations of every format, and above all who may show a credential.
+namespace tissue
+
+/// The formats of presentations, each with the credentials that it can hold.
+priv fn pairs() -> Vec<(receptor.ClaimFormat, Vec<receptor.ClaimFormat>)> {
+    let all: Vec<receptor.ClaimFormat> = [.JwtW3cVc, .SdJwtW3cVc, .DiVc]
+    [(.JwtVp, [.JwtVc]), (.LdpVp, [.LdpVc]), (.JwtW3cVp, all.clone()), (.SdJwtW3cVp, all.clone()), (.DiVp, all)]
+}
+
+priv fn issued(c: Cast, formats: [receptor.ClaimFormat], subject: str) -> Vec<VerifiableCredential>
+    needs { Contexts, spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { Error }
+{
+    let out: Vec<VerifiableCredential> = []
+    for format in formats { out.push(issue_as(c, format, c.issuer, subject)?) }
+    out
+}
+
+/// Signs a presentation as anybody, also as somebody who may not. `kid` is the key that it claims to be signed with.
+priv fn raw_presentation(c: Cast, format: receptor.ClaimFormat, by: Party, kid: str, credentials: Vec<VerifiableCredential>, holder: Option<str>) -> str
+    needs { Contexts, spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock } fails { Error }
+{
+    let own = Presentation.new(if format is .JwtVp | .LdpVp { .V1 } else { .V2 }, credentials, holder, .None)?
+    match format {
+        .LdpVp => raw_linked(c, by, own.to_value(), .Authentication)?.encode()
+        .DiVp => raw_proof(c, by, own.to_value(), [
+            ("proofPurpose", "authentication"), ("verificationMethod", kid.clone()), ("challenge", "n-1"), ("domain", "https://verifier.example"),
+        ])?.encode()
+        _ => {
+            let claims = if format is .JwtVp { claims_from_presentation(own) } else { own.to_value() }
+            claims = with(with(claims, "nonce", text_value("n-1")), "aud", text_value("https://verifier.example"))
+            match format {
+                .JwtVp => raw_jwt(c, by, kid, "JWT", claims)?
+                .JwtW3cVp => raw_jwt(c, by, kid, "vp+jwt", claims)?
+                _ => "${raw_jwt(c, by, kid, "vp+sd-jwt", claims)?}~"
+            }
+        }
+    }
+}
+
+priv fn shown(c: Cast, text: str) -> PresentationResult needs { Contexts, Grafts, genome.Resolvers, sql.Db, std.sys.Clock } fails { sql.Error } {
+    verify_presentation_text(c.tenant, text, wanted())?
+}
+
+priv fn right_ones(c: Cast) needs { Contexts, Grafts, spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, sql.Error, std.Malformed, std.json.Bad } {
+    for pair in pairs() {
+        let format = pair.0
+        let what = format.name()
+        let own = present_as(c, format, c.holder, issued(c, pair.1, c.holder.did)?, .Some(c.holder.did.clone()))?
+        assert own.format() == format
+        let text = own.encoded()
+        let made = shown(c, text)?
+        std.test.assert_eq_str(what, why_presentation(made), "")
+        std.test.assert_eq_str(what, made.signer ?? "", c.holder.kid)
+        assert made.credentials.len() == pair.1.len() && made.credentials.all({ one => one.is_bound })
+
+        // Another verifier, or another request.
+        let options: [(str, VerifyPresentationOptions); 3] = [
+            ("challenge", VerifyPresentationOptions { moment: at(NOW), challenge: "n-2", domain: .Some("https://verifier.example") }),
+            ("no challenge", VerifyPresentationOptions { moment: at(NOW), challenge: "", domain: .Some("https://verifier.example") }),
+            ("domain", VerifyPresentationOptions { moment: at(NOW), challenge: "n-1", domain: .Some("https://other.example") }),
+        ]
+        for one in options {
+            let bad = verify_presentation_text(c.tenant, text, one.1)?
+            if bad.is_valid || !bad.credentials.is_empty() { std.test.fail_msg("$what: a wrong ${one.0} passes") }
+        }
+        // Trust is about the issuers.
+        for (name, is_fine) in [(c.issuer.did.clone(), true), (c.holder.did.clone(), false)] {
+            let result = verify_presentation_text(c.tenant, text, VerifyPresentationOptions { moment: at(NOW), challenge: "n-1", trust: .Dids([name.clone()]) })?
+            assert result.is_valid == is_fine && result.validations.all_valid()
+        }
+        // A year later, the credentials have ended.
+        assert !verify_presentation_text(c.tenant, text, VerifyPresentationOptions { moment: at(NOW + 31_536_000_000), challenge: "n-1" })?.is_valid
+
+        let changed: Vec<str> = []
+        if own.secured is .Embedded {
+            let value = own.to_value()
+            let proof = inside(value, ["proof"])
+            changed.push(with(value, "holder", text_value(c.other.did)).encode())
+            changed.push(with(value, "id", text_value("urn:uuid:1")).encode())
+            changed.push(with(value, "proof", with(proof, "challenge", text_value("n-2"))).encode())
+            changed.push(without(value, "proof").encode())
+        } else {
+            changed.push(with_payload(text, with(payload_of(text)?, "extra", text_value("x"))))
+            changed.push(bent(text))
+        }
+        for i in 0..changed.len() { if shown(c, changed[i])?.is_valid { std.test.fail_msg("$what: change $i passes") } }
+        // A presentation for `n-1` that says so only outside of the signature.
+        let later = VerifyPresentationOptions { moment: at(NOW), challenge: "n-2" }
+        if own.secured is .Embedded { assert !verify_presentation_text(c.tenant, changed[2], later)?.is_valid }
+        if format is .JwtW3cVp | .SdJwtW3cVp {
+            let uri = own.to_data_uri()?
+            assert uri.starts_with("data:application/${format.name()},") && shown(c, uri)?.is_valid
+            // `w3c-v2-sd-jwt-presentation-fixes`
+            let payload = payload_of(text)?
+            assert payload.get_view("iat").is_some() && own.presentation.to_value().encode().contains(UNDEFINED_TERMS)
+        }
+    }
+}
+
+test "every presentation verifies for its verifier, and for no other" {
+    provide { std.sys.Host } {
+        let contexts = examples(data("credo.json")?)
+        provide { sql.sqlite.Open(vial.sqlite(schema())?, trusted: true), vial.Keys.Memory(), cannula.Cannula.Canned([]), Contexts.Bundled(), Grafts.Nothing() } {
+            provide { genome.Resolvers.Builtin(genome.Config {}), Contexts.Given(contexts) } { right_ones(cast()?)? }
+        }
+    }
+}
+
+priv fn thieves(c: Cast) needs { Contexts, Grafts, spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, sql.Error } {
+    for pair in pairs() {
+        let format = pair.0
+        let what = format.name()
+        let stolen = issued(c, pair.1, c.holder.did)?
+        for holder in [Option<str>.None, .Some(c.other.did.clone())] {
+            let made = shown(c, raw_presentation(c, format, c.other, c.other.kid, stolen, holder)?)?
+            assert !made.is_valid && made.validations.all_valid()
+            for one in made.credentials {
+                assert one.validations.of("credentialSubjectAuthentication") == .Some(false) && !one.is_bound
+                assert_says(what, why_credential(one), "does not authenticate credential subject")
+            }
+        }
+        // Naming the right holder doesn't help.
+        let named = shown(c, raw_presentation(c, format, c.other, c.other.kid, stolen, .Some(c.holder.did.clone()))?)?
+        assert !named.is_valid
+        assert_says(what, why_presentation(named), if format is .JwtVp { "but its 'iss' is" } else { "holder" })
+        if !(format is .LdpVp) {
+            let forged = shown(c, raw_presentation(c, format, c.other, c.holder.kid, stolen, .Some(c.holder.did.clone()))?)?
+            assert forged.validations.of("presentationSignature") == .Some(false)
+        }
+        // Nobody is named in this one, so anybody can show it, and the result says so.
+        let free = shown(c, raw_presentation(c, format, c.other, c.other.kid, issued(c, pair.1, "")?, .None)?)?
+        std.test.assert_eq_str(what, why_presentation(free), "")
+        assert free.credentials.all({ one => !one.is_bound })
+    }
+}
+
+test "only the subject can show a credential" {
+    provide { std.sys.Host } {
+        let contexts = examples(data("credo.json")?)
+        provide { sql.sqlite.Open(vial.sqlite(schema())?, trusted: true), vial.Keys.Memory(), cannula.Cannula.Canned([]), Contexts.Bundled(), Grafts.Nothing() } {
+            provide { genome.Resolvers.Builtin(genome.Config {}), Contexts.Given(contexts) } { thieves(cast()?)? }
+        }
+    }
+}
+
+/// `ldp-vp-holder-binding-proofs` and `ldp-vp-holder-binding-subject-ids`.
+priv fn linked_thieves(c: Cast) needs { Contexts, Grafts, spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, sql.Error, std.json.Bad } {
+    let stolen: Vec<VerifiableCredential> = [issue_as(c, .LdpVc, c.issuer, c.holder.did)?]
+    // Credo 0.7.5 looks at the keys of all proofs, also of those that are wrong.
+    let own = raw_linked(c, c.other, Presentation.new(.V1, stolen, .None, .None)?.to_value(), .Authentication)?
+    let proof = inside(own, ["proof"])
+    let claimed = with(proof, "verificationMethod", text_value(c.holder.kid))
+    for proofs in [[proof.clone(), claimed.clone()], [claimed.clone(), proof.clone()]] {
+        let made = shown(c, with(own, "proof", genome.list_value(proofs.to_vec())).encode())?
+        assert !made.is_valid
+        assert_says("two proofs", why_presentation(made), "does not authenticate credential subject")
+    }
+    // A proof of the holder's own, for something else than logging in.
+    let other_use = with(raw_linked(c, c.holder, Presentation.new(.V1, stolen, .None, .None)?.to_value(), .AssertionMethod)?, "id", text_value("urn:uuid:1"))
+    assert_says("purpose", why_presentation(shown(c, other_use.encode())?), "another purpose")
+
+    // Credo 0.7.5 looks only for `id`, so a subject with another name for it belongs to nobody.
+    let aliased = json("{\"@context\":[\"$CONTEXT_V1\",{\"who\":\"@id\",\"name\":\"https://schema.org/name\"}],\"type\":[\"VerifiableCredential\"],\"issuer\":\"${c.issuer.did}\",\"issuanceDate\":\"2024-01-02T03:04:05Z\",\"credentialSubject\":{\"who\":\"${c.holder.did}\",\"name\":\"Jane\"}}")?
+    let signed = VerifiableCredential.from_value(raw_linked(c, c.issuer, aliased, .AssertionMethod)?)?
+    std.test.assert_eq_str("alias", why_credential(checked(c, signed)?), "")
+    assert signed.credential.subject_ids().is_empty()
+    assert_says("alias", why_presentation(shown(c, raw_presentation(c, .LdpVp, c.other, c.other.kid, [signed.clone()], .None)?)?), "does not authenticate credential subject")
+    let right = shown(c, raw_presentation(c, .LdpVp, c.holder, c.holder.kid, [signed], .None)?)?
+    assert right.is_valid && right.credentials[0].is_bound
+}
+
+test "a linked data presentation counts only right proofs and real subjects" {
+    provide { std.sys.Host } {
+        let contexts = examples(data("credo.json")?)
+        provide { sql.sqlite.Open(vial.sqlite(schema())?, trusted: true), vial.Keys.Memory(), cannula.Cannula.Canned([]), Contexts.Bundled(), Grafts.Nothing() } {
+            provide { genome.Resolvers.Builtin(genome.Config {}), Contexts.Given(contexts) } { linked_thieves(cast()?)? }
+        }
+    }
+}
+
+priv fn bound_to(c: Cast, format: receptor.ClaimFormat, move holder: serum.Holder, subject: str) -> VerifiableCredential
+    needs { Contexts, spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { Error }
+{
+    sign_credential(c.tenant, SignCredentialOptions { credential: claims_v2(c.issuer.did, subject)?, format, verification_method: c.issuer.kid.clone(), holder: .Some(holder), now_ms: NOW })?
+}
+
+priv fn holder_jwk(of: Party) -> serum.Holder fails { Error, std.json.Bad } {
+    let jwk = clot.Jwk { key: of.public.clone(), kid: .None, alg: .None, usage: .None, x5c: [], x5t: .None, x5t_s256: .None }.to_json()
+    let claims = json("{\"cnf\":{\"jwk\":$jwk}}")?
+    (serum.read_holder(claims) catch { e => fail of_token(e) }) ?? fail malformed("no cnf")
+}
+
+/// `w3c-v2-holder-binding`: Credo 0.7.5 lets anybody show a credential that is bound with `cnf`.
+priv fn bound_ones(c: Cast) needs { Contexts, Grafts, spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, sql.Error, std.json.Bad } {
+    // Another DID that has the holder's key.
+    let twin = Party { did: "did:web:twin.example", kid: "did:web:twin.example#k", key: c.holder.key.clone(), public: c.holder.public.clone() }
+    site(c.tenant, twin.did, "https://w3id.org/security/multikey/v1", [
+        Listed { name: "k", kind: "Multikey", controller: twin.did.clone(), key: twin.key.clone(), public: twin.public.clone(), uses: [.Authentication] },
+        Listed { name: "sign", kind: "Multikey", controller: twin.did.clone(), key: twin.key.clone(), public: twin.public.clone(), uses: [.AssertionMethod] },
+    ])?
+    for format in [receptor.ClaimFormat.JwtW3cVc, .SdJwtW3cVc] {
+        for (name, holder) in [("kid", serum.Holder.Did { did_url: c.holder.kid.clone() }), ("jwk", holder_jwk(c.holder)?)] {
+            let what = "${format.name()} with $name"
+            let own = bound_to(c, format, holder.clone(), "")?
+            for outer in [receptor.ClaimFormat.JwtW3cVp, .SdJwtW3cVp, .DiVp] {
+                let right = shown(c, raw_presentation(c, outer, c.holder, c.holder.kid, [own.clone()], .None)?)?
+                std.test.assert_eq_str(what, why_presentation(right), "")
+                assert right.credentials[0].is_bound && right.credentials[0].validations.of("holderBinding") == .Some(true)
+                let wrong = shown(c, raw_presentation(c, outer, c.other, c.other.kid, [own.clone()], .None)?)?
+                assert !wrong.is_valid && wrong.credentials[0].validations.of("holderBinding") == .Some(false)
+                assert_says(what, why_presentation(wrong), "bound to a different key")
+            }
+            // The key is right, but `kid` names a DID, and a JWK does not.
+            let same_key = shown(c, raw_presentation(c, .JwtW3cVp, twin, twin.kid, [own.clone()], .None)?)?
+            if name == "jwk" { assert same_key.is_valid } else { assert_says(what, why_presentation(same_key), "is signed by did") }
+        }
+    }
+    // The subject shows it, but with another key than the bound one.
+    let two = bound_to(c, .JwtW3cVc, .Did { did_url: c.other.kid.clone() }, c.holder.did)?
+    let made = shown(c, raw_presentation(c, .JwtW3cVp, c.holder, c.holder.kid, [two], .None)?)?
+    assert made.credentials[0].validations.of("credentialSubjectAuthentication") == .Some(true) && made.credentials[0].validations.of("holderBinding") == .Some(false)
+    // A key for assertions proves nothing about a holder.
+    assert_says("purpose", why_error(try bound_to(c, .JwtW3cVc, .Did { did_url: "${twin.did}#sign" }, "")), "sign")
+    let odd = with(claims_v2(c.issuer.did, "")?.to_value(), "cnf", json("{\"x5c\":[\"AA\"]}")?)
+    let unknown = VerifiableCredential.parse(raw_jwt(c, c.issuer, c.issuer.kid, "vc+jwt", odd)?)?
+    assert !shown(c, raw_presentation(c, .JwtW3cVp, c.other, c.other.kid, [unknown], .None)?)?.is_valid
+    // The issuer must not let a holder hide the binding.
+    let hidden = SignCredentialOptions { credential: claims_v2(c.issuer.did, "")?, format: .SdJwtW3cVc, verification_method: c.issuer.kid.clone(), holder: .Some(.Did { did_url: c.holder.kid.clone() }), frame: .Some(json("{\"_sd\":[\"cnf\"]}")?), now_ms: NOW }
+    assert_says("cnf", why_error(try sign_credential(c.tenant, hidden)), "cannot be selectively disclosed")
+}
+
+test "a credential with cnf needs the key that it names" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(schema())?, trusted: true), vial.Keys.Memory(), cannula.Cannula.Canned([]), Contexts.Bundled(), Grafts.Nothing() } {
+            provide { genome.Resolvers.Builtin(genome.Config {}) } { bound_ones(cast()?)? }
+        }
+    }
+}
+
+priv fn with_binding(c: Cast, own: VerifiableCredential, by: Party, audience: str, nonce: str) -> VerifiableCredential needs { spleen.Keys } fails { Error } {
+    let holder = serum.Signatory.new(by.key, by.public) catch { e => fail of_token(e) }
+    let payload = object_of([("iat", number_value(NOW / 1_000)), ("aud", text_value(audience)), ("nonce", text_value(nonce))])
+    VerifiableCredential.parse(serum.bind_key(c.tenant, own.encoded(), .Sha256, holder, payload) catch { e => fail of_token(e) })?
+}
+
+priv fn key_bindings(c: Cast) needs { Contexts, Grafts, spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, sql.Error } {
+    let own = bound_to(c, .SdJwtW3cVc, .Did { did_url: c.holder.kid.clone() }, "")?
+    let site_name = "https://verifier.example"
+    let expected = serum.Expected { audience: site_name.clone(), nonce: "n-1" }
+    for (what, by, audience, nonce, is_fine) in [
+        ("right", c.holder.clone(), site_name.clone(), "n-1", true), ("nonce", c.holder.clone(), site_name.clone(), "n-2", false),
+        ("audience", c.holder.clone(), "https://other.example", "n-1", false), ("key", c.other.clone(), site_name.clone(), "n-1", false),
+    ] {
+        let bound = with_binding(c, own, by, audience, nonce)?
+        let alone = verify_credential(c.tenant, bound, VerifyOptions { moment: at(NOW), key_binding: .Some(expected.clone()) })?
+        if alone.is_valid != is_fine { std.test.fail_msg("$what alone: ${why_credential(alone)}") }
+        let within = shown(c, raw_presentation(c, .JwtW3cVp, c.holder, c.holder.kid, [bound], .None)?)?
+        if within.is_valid != is_fine { std.test.fail_msg("$what in a presentation: ${why_presentation(within)}") }
+    }
+    // Asked for, but not there.
+    assert !verify_credential(c.tenant, own, VerifyOptions { moment: at(NOW), key_binding: .Some(expected) })?.is_valid
+    let bound = with_binding(c, own, c.holder, site_name, "n-1")?
+    let nameless = verify_presentation_text(c.tenant, raw_presentation(c, .JwtW3cVp, c.holder, c.holder.kid, [bound], .None)?, VerifyPresentationOptions { moment: at(NOW), challenge: "n-1" })?
+    assert_says("no domain", why_presentation(nameless), "no domain is provided")
+}
+
+test "a key binding is for one verifier and one challenge" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(schema())?, trusted: true), vial.Keys.Memory(), cannula.Cannula.Canned([]), Contexts.Bundled(), Grafts.Nothing() } {
+            provide { genome.Resolvers.Builtin(genome.Config {}) } { key_bindings(cast()?)? }
+        }
+    }
+}
+
+priv fn asked(credentials: Vec<VerifiableCredential>, holder: Option<str>) -> SignPresentationOptions fails { Error } {
+    SignPresentationOptions { presentation: Presentation.new(.V2, credentials, holder, .None)?, format: .JwtW3cVp, challenge: "n-1", domain: .Some("https://verifier.example"), now_ms: NOW }
+}
+
+/// `w3c-v2-holder-signing-key`: whatever is signed here also verifies.
+priv fn choices(c: Cast) needs { Contexts, Grafts, spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, sql.Error, std.json.Bad } {
+    let did = "did:web:two.example"
+    site(c.tenant, did, "https://w3id.org/security/multikey/v1", [
+        Listed { name: "a", kind: "Multikey", controller: did.clone(), key: c.other.key.clone(), public: c.other.public.clone(), uses: [.Authentication] },
+        Listed { name: "b", kind: "Multikey", controller: did.clone(), key: c.second.key.clone(), public: c.second.public.clone(), uses: [.Authentication] },
+        Listed { name: "s", kind: "Multikey", controller: did.clone(), key: c.issuer.key.clone(), public: c.issuer.public.clone(), uses: [.AssertionMethod] },
+    ])?
+    let plain = issue_as(c, .JwtW3cVc, c.issuer, "")?
+    let of_two = issue_as(c, .JwtW3cVc, c.issuer, did)?
+    let of_holder = issue_as(c, .JwtW3cVc, c.issuer, c.holder.did)?
+    let at_b = bound_to(c, .JwtW3cVc, .Did { did_url: "$did#b" }, "")?
+    let at_a = bound_to(c, .SdJwtW3cVc, .Did { did_url: "$did#a" }, "")?
+    let jwk_b = bound_to(c, .JwtW3cVc, holder_jwk(c.second)?, "")?
+
+    let right: Vec<(str, Vec<VerifiableCredential>, Option<str>, str)> = [
+        ("subject", [of_holder.clone(), plain.clone()], .None, c.holder.kid.clone()),
+        ("cnf.kid", [at_b.clone()], .None, "$did#b"),
+        ("cnf.kid of the subject", [of_two.clone(), at_b.clone()], .Some(did.clone()), "$did#b"),
+        ("cnf.jwk with a holder", [jwk_b.clone(), plain.clone()], .Some(did.clone()), "$did#b"),
+        ("holder", [plain.clone()], .Some(c.holder.did.clone()), c.holder.kid.clone()),
+    ]
+    for one in right {
+        let made = sign_presentation(c.tenant, asked(one.1, one.2)?)?
+        let result = shown(c, made.encoded())?
+        std.test.assert_eq_str(one.0, why_presentation(result), "")
+        std.test.assert_eq_str(one.0, result.signer ?? "", one.3)
+    }
+    let wrong: Vec<(str, Vec<VerifiableCredential>, Option<str>, str)> = [
+        ("nobody", [plain.clone()], .None, "presentation.holder is missing"),
+        ("a jwk alone", [jwk_b.clone()], .None, "presentation.holder is missing"),
+        ("two keys", [of_two.clone()], .None, "Unable to deterministically resolve signer key"),
+        ("two bindings", [at_a.clone(), at_b.clone()], .None, "bound to more than one key"),
+        ("two subjects", [of_two.clone(), of_holder.clone()], .None, "do not share a credentialSubject.id"),
+        ("another holder", [of_holder.clone()], .Some(did.clone()), "is not a credentialSubject.id"),
+        ("another DID", [at_b.clone()], .Some(c.holder.did.clone()), "is not the did"),
+        ("somebody else", [plain.clone()], .Some("did:key:z6MkvePyWAApUVeDboZhNbckaWHnqtD6pCETd6xoqGbcpEBV"), "is not a did created by this agent"),
+        ("no DID", [plain.clone()], .Some("https://holder.example"), "is not a valid did"),
+    ]
+    for one in wrong { assert_says(one.0, why_error(try sign_presentation(c.tenant, asked(one.1, one.2)?)), one.3) }
+}
+
+test "a presentation is signed with the key that verifiers want, or not at all" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(schema())?, trusted: true), vial.Keys.Memory(), cannula.Cannula.Canned([]), Contexts.Bundled(), Grafts.Nothing() } {
+            provide { genome.Resolvers.Builtin(genome.Config {}) } { choices(cast()?)? }
+        }
+    }
+}
+
+/// `w3c-trusted-issuers-per-credential` and `w3c-v2-trusted-issuers`.
+priv fn trusts(c: Cast) needs { Contexts, Grafts, spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, sql.Error } {
+    let (first, second) = (c.issuer.did.clone(), c.second.did.clone())
+    for (outer, inner) in [(receptor.ClaimFormat.JwtVp, receptor.ClaimFormat.JwtVc), (.JwtW3cVp, .DiVc), (.DiVp, .SdJwtW3cVc)] {
+        let text = raw_presentation(c, outer, c.holder, c.holder.kid, [issue_as(c, inner, c.issuer, c.holder.did)?, issue_as(c, inner, c.second, c.holder.did)?], .None)?
+        let cases: Vec<(str, Trust, bool, bool)> = [
+            ("both", .Dids([first.clone(), second.clone()]), true, true),
+            ("one for all", .Dids([first.clone()]), true, false),
+            ("each its own", .Each([.Some([first.clone()]), .Some([second.clone()])]), true, true),
+            ("swapped", .Each([.Some([second.clone()]), .Some([first.clone()])]), false, false),
+            ("everybody for one", .Each([.Some([first.clone()]), .None]), true, true),
+            ("nobody", .Each([.Some([]), .None]), false, true),
+            ("an entry is missing", .Each([.None]), true, false),
+        ]
+        for one in cases {
+            let made = verify_presentation_text(c.tenant, text, VerifyPresentationOptions { moment: at(NOW), challenge: "n-1", trust: one.1 })?
+            if made.credentials.len() != 2 || made.credentials[0].is_valid != one.2 || made.credentials[1].is_valid != one.3 || made.is_valid != (one.2 && one.3) {
+                std.test.fail_msg("${outer.name()}, ${one.0}: ${why_presentation(made)}")
+            }
+        }
+    }
+}
+
+test "each credential has its own trusted issuers" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(schema())?, trusted: true), vial.Keys.Memory(), cannula.Cannula.Canned([]), Contexts.Bundled(), Grafts.Nothing() } {
+            provide { genome.Resolvers.Builtin(genome.Config {}), Contexts.Given(examples(data("credo.json")?)) } { trusts(cast()?)? }
+        }
+    }
+}

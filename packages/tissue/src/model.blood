@@ -1,0 +1,427 @@
+/// The data model: credentials and presentations of version 1.1 and 2.0, with the rules of Credo's classes. The JSON
+/// stays as it came, so members that nobody knows are kept.
+namespace tissue
+
+pub const CONTEXT_V1: str = "https://www.w3.org/2018/credentials/v1"
+pub const CONTEXT_V2: str = "https://www.w3.org/ns/credentials/v2"
+/// Credo 0.8 adds it to presentations, because `nonce` has no meaning in the context of 2.0.
+pub const UNDEFINED_TERMS: str = "https://www.w3.org/ns/credentials/undefined-terms/v2"
+
+/// The version of the Verifiable Credentials Data Model.
+@derive(Copy, Eq, Show)
+pub enum Model { V1, V2 }
+
+pub fn Model.context(m: Model) -> str { match m { .V1 => CONTEXT_V1, .V2 => CONTEXT_V2 } }
+
+/// The version that the first context names.
+fn model_of(value: std.json.Value) -> Model fails { Error } {
+    if !value.is_object() { fail malformed("a credential or presentation must be an object") }
+    let .Some(context) = value.get_view("@context") else { fail malformed("there is no @context") }
+    let first: Option<str> = if context.at_view(0) is .Some(own) { own.as_str() } else { .None }
+    if first == .Some(CONTEXT_V1) { return .V1 }
+    if first == .Some(CONTEXT_V2) { return .V2 }
+    fail malformed("@context must be an array of strings or objects, where the first item is the verifiable credential context URL")
+}
+
+/// The rule for `@context`: the context of the model first, then addresses and objects.
+fn check_context(value: std.json.Value, model: Model) fails { Error } {
+    let .Some(context) = value.get_view("@context") else { fail malformed("there is no @context") }
+    let items = genome.elements(context)
+    if items.is_empty() || items[0].as_str() != .Some(model.context()) { fail malformed("@context must be an array that starts with '${model.context()}'") }
+    for one in items {
+        let is_fine = one.is_object() || (if one.as_str() is .Some(text) { is_web(text) } else { false })
+        if !is_fine { fail malformed("@context entries must be URLs or JSON objects") }
+    }
+}
+
+priv fn check_type(value: std.json.Value, wanted: str) fails { Error } {
+    let .Some(own) = value.get_view("type") else { fail malformed("there is no type") }
+    let names = as_texts(own)
+    if own.is_object() || names.len() != as_list(own).len() || !names.contains(wanted) { fail malformed("type must be '$wanted' or an array of strings which includes it") }
+}
+
+priv fn check_id(value: std.json.Value, what: str, is_required: bool) fails { Error } {
+    let .Some(own) = present(value, "id") else {
+        if is_required { fail malformed("$what must have an id") }
+        return
+    }
+    if !is_uri(own.as_str() ?? "") { fail malformed("the id of $what must be a URI") }
+}
+
+/// An address, or an object whose `id` is one.
+priv fn check_party(value: std.json.Value, name: str, is_required: bool) fails { Error } {
+    let .Some(own) = present(value, name) else {
+        if is_required { fail malformed("$name is missing") }
+        return
+    }
+    if !is_uri(id_of(own) ?? "") { fail malformed("$name must be a URI or an object with an id property which is a URI") }
+}
+
+priv fn check_date(value: std.json.Value, name: str, is_required: bool) fails { Error } {
+    let .Some(own) = present(value, name) else {
+        if is_required { fail malformed("$name is missing") }
+        return
+    }
+    if read_date(own.as_str() ?? "").is_none() { fail malformed("$name must be a date of RFC 3339") }
+}
+
+/// Objects with a `type`, and an `id` where there must be one.
+priv fn check_parts(value: std.json.Value, name: str, needs_id: bool) fails { Error } {
+    let .Some(own) = present(value, name) else { return }
+    for one in as_list(own) {
+        if !one.is_object() { fail malformed("$name must be an object or an array of objects") }
+        check_id(one, name, needs_id)?
+        if genome.member_text(one, "type").is_none() { fail malformed("$name must have a type, which is a string") }
+    }
+}
+
+/// `name` and `description` of 2.0: a text, or texts with their language.
+priv fn check_wording(value: std.json.Value, name: str) fails { Error } {
+    let .Some(own) = present(value, name) else { return }
+    if own.is_str() { return }
+    for one in as_list(own) {
+        if genome.member_text(one, "@value").is_none() { fail malformed("$name must be a string, or objects with an @value") }
+        if present(one, "@language") is .Some(language) && !language.is_str() { fail malformed("the @language of $name must be a string") }
+        if present(one, "@direction") is .Some(direction) && direction.as_str() != .Some("ltr") && direction.as_str() != .Some("rtl") {
+            fail malformed("the @direction of $name must be 'ltr' or 'rtl'")
+        }
+    }
+}
+
+priv fn check_forbidden(value: std.json.Value) fails { Error } {
+    for name in ["vc", "vp"] { if value.get_view(name).is_some() { fail malformed("$name is forbidden") } }
+}
+
+/// The claims of a credential, without what makes them trustworthy.
+pub struct Credential { pub model: Model, priv json: std.json.Value }
+
+/// Reads and checks a credential. Its first context says which version it is. A proof inside of it is kept.
+pub fn Credential.from_value(value: std.json.Value) -> Credential fails { Error } {
+    check_value(value)?
+    let model = model_of(value)?
+    check_context(value, model)?
+    check_type(value, "VerifiableCredential")?
+    check_id(value, "a credential", false)?
+    check_party(value, "issuer", true)?
+    let .Some(subject) = present(value, "credentialSubject") else { fail malformed("credentialSubject is missing") }
+    let subjects = as_list(subject)
+    if subjects.is_empty() { fail malformed("at least one credential subject is required") }
+    for one in subjects {
+        if !one.is_object() { fail malformed("credentialSubject must be an object or an array of objects") }
+        if model is .V2 { check_id(one, "a credentialSubject", false)? }
+        else if present(one, "id") is .Some(own) && !own.is_str() { fail malformed("the id of a credentialSubject must be a string") }
+    }
+    check_parts(value, "credentialSchema", true)?
+    match model {
+        .V1 => {
+            check_date(value, "issuanceDate", true)?
+            check_date(value, "expirationDate", false)?
+            if present(value, "credentialStatus") is .Some(status) && !status.is_object() { fail malformed("credentialStatus must be an object") }
+            check_parts(value, "credentialStatus", true)?
+        }
+        .V2 => {
+            check_date(value, "validFrom", false)?
+            check_date(value, "validUntil", false)?
+            for name in ["credentialStatus", "evidence", "termsOfUse", "refreshService"] { check_parts(value, name, false)? }
+            for name in ["name", "description"] { check_wording(value, name)? }
+            check_forbidden(value)?
+        }
+    }
+    Credential { model, json: value.clone() }
+}
+
+/// [[Credential.from_value]] of a JSON text.
+pub fn Credential.parse(text: str) -> Credential fails { Error } { Credential.from_value(read_json(text, "the credential")?)? }
+
+pub fn Credential.to_value(c: Credential) -> std.json.Value { c.json.clone() }
+
+pub fn Credential.id(c: Credential) -> Option<str> { genome.member_text(c.json, "id") }
+
+pub fn Credential.types(c: Credential) -> Vec<str> { if c.json.get_view("type") is .Some(own) { as_texts(own) } else { [] } }
+
+/// The contexts that are addresses.
+pub fn Credential.contexts(c: Credential) -> Vec<str> { if c.json.get_view("@context") is .Some(own) { as_texts(own) } else { [] } }
+
+pub fn Credential.issuer_id(c: Credential) -> str { if c.json.get_view("issuer") is .Some(own) { id_of(own) ?? "" } else { "" } }
+
+priv fn ids_in(value: std.json.Value, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if present(value, name) is .Some(own) { for one in as_list(own) { if genome.member_text(one, "id") is .Some(id) && !id.is_empty() { out.push(id) } } }
+    out
+}
+
+/// The ids of its subjects. Without one, anybody can show the credential.
+pub fn Credential.subject_ids(c: Credential) -> Vec<str> { ids_in(c.json, "credentialSubject") }
+
+pub fn Credential.schema_ids(c: Credential) -> Vec<str> { ids_in(c.json, "credentialSchema") }
+
+fn Credential.has_status(c: Credential) -> bool { present(c.json, "credentialStatus").is_some() }
+
+/// Fails unless the credential is valid now. The dates of version 1.1 are `issuanceDate` and `expirationDate`.
+fn Credential.check_period(c: Credential, moment: capsid.Moment) fails { Error } {
+    let (first, last) = match c.model { .V1 => ("issuanceDate", "expirationDate"), .V2 => ("validFrom", "validUntil") }
+    let (now, skew) = (seconds_of(moment), skew_of(moment))
+    let begins = period_end(c.json, first)?
+    let ends = period_end(c.json, last)?
+    if begins is .Some(from) && ends is .Some(until) && from > until { fail refused("Credential $first must be temporally equal to or before $last") }
+    if begins is .Some(from) && from - skew > now { fail refused("Credential is not valid yet based on $first") }
+    if ends is .Some(until) && until + skew < now { fail refused("Credential is no longer valid based on $last") }
+}
+
+priv fn period_end(value: std.json.Value, name: str) -> Option<i64> fails { Error } {
+    let .Some(own) = present(value, name) else { return .None }
+    let .Some(stamp) = read_date(own.as_str() ?? "") else { fail refused("Credential $name must be a valid date") }
+    // JavaScript can't read a leap second, so 0.7.5 ignores such a date. A credential could then never end.
+    if stamp.is_leap { fail refused("Credential $name must be a valid date") }
+    .Some(stamp.seconds)
+}
+
+/// How a credential or a presentation is secured.
+pub enum Secured {
+    /// `jwt_vc`, `vc+jwt`, `jwt_vp` and `vp+jwt`.
+    Jwt(serum.Token),
+    /// `vc+sd-jwt` and `vp+sd-jwt`.
+    SdJwt(serum.SdJwt),
+    /// `ldp_vc`, `di_vc`, `ldp_vp` and `di_vp`: the proofs are in the JSON.
+    Embedded,
+}
+
+/// A credential that was read. Only [[verify_credential]] says whether it is genuine.
+pub struct VerifiableCredential { pub credential: Credential, pub secured: Secured }
+
+pub fn VerifiableCredential.format(v: VerifiableCredential) -> receptor.ClaimFormat {
+    match v.secured {
+        .Jwt(_) => if v.credential.model is .V1 { .JwtVc } else { .JwtW3cVc }
+        .SdJwt(_) => .SdJwtW3cVc
+        .Embedded => if v.credential.model is .V1 { .LdpVc } else { .DiVc }
+    }
+}
+
+/// As it is sent and stored: the compact form, or JSON.
+pub fn VerifiableCredential.encoded(v: VerifiableCredential) -> str {
+    match v.secured {
+        .Jwt(own) => own.text.clone()
+        .SdJwt(own) => compact_of(own)
+        .Embedded => v.credential.json.encode()
+    }
+}
+
+/// A string in the compact form, or an object.
+pub fn VerifiableCredential.to_value(v: VerifiableCredential) -> std.json.Value {
+    if v.secured is .Embedded { v.credential.json.clone() } else { text_value(v.encoded()) }
+}
+
+fn compact_of(s: serum.SdJwt) -> str {
+    let out = s.without_key_binding()
+    if s.key_binding is .Some(own) { out.push(own.text) }
+    out
+}
+
+/// The proofs in a document.
+fn proofs_of(value: std.json.Value) -> Vec<std.json.Value> { if present(value, "proof") is .Some(own) { as_list(own) } else { [] } }
+
+/// The one cryptosuite with which `antibody` secures credentials of 1.1. See [[Grafts]].
+pub const ANONCREDS: str = "anoncreds-2023"
+
+priv fn check_proofs(value: std.json.Value, model: Model) fails { Error } {
+    let proofs = proofs_of(value)
+    if proofs.is_empty() { fail malformed("there is no proof") }
+    if proofs.len() > MAX_PROOFS { fail malformed("there are more than $MAX_PROOFS proofs") }
+    for proof in proofs {
+        let kind = genome.member_text(proof, "type") ?? fail malformed("a proof must have a type")
+        if model is .V2 {
+            if kind != "DataIntegrityProof" { fail malformed("All proofs must have type 'DataIntegrityProof'") }
+            continue
+        }
+        for name in ["proofPurpose", "verificationMethod"] { if genome.member_text(proof, name).is_none() { fail malformed("a proof must have a $name") } }
+        if proof.get_view("cryptosuite") is .Some(suite) {
+            if kind != "DataIntegrityProof" || suite.as_str() != .Some(ANONCREDS) { fail unsupported("W3C credential proofs only support DataIntegrityProof with cryptosuite $ANONCREDS") }
+        } else if genome.member_text(proof, "created").is_none() { fail malformed("a proof must have a created date") }
+    }
+}
+
+/// Reads a credential in any format, in the compact form or as JSON text.
+pub fn VerifiableCredential.parse(text: str) -> VerifiableCredential fails { Error } {
+    let own = text.trim()
+    if own.starts_with("{") { return VerifiableCredential.from_value(read_json(own, "the credential")?)? }
+    if own.contains("~") { return read_sd_jwt_credential(own)? }
+    let token = serum.Token.parse(own) catch { e => fail of_token(e) }
+    check_registered(token.payload)?
+    if token.payload.get_view("vc").is_some() { return VerifiableCredential { credential: credential_from_claims(token.payload)?, secured: .Jwt(token) } }
+    let credential = Credential.from_value(without_registered(token.payload))?
+    if !(credential.model is .V2) { fail malformed("a JWT with a credential of version 1.1 needs the claim 'vc'") }
+    check_jose(token, token.payload, "vc+jwt", "vc", .Some(credential.issuer_id()))?
+    VerifiableCredential { credential, secured: .Jwt(token) }
+}
+
+priv fn read_sd_jwt_credential(text: str) -> VerifiableCredential fails { Error } {
+    let sd_jwt = serum.SdJwt.parse(text) catch { e => fail of_token(e) }
+    if sd_jwt.token.typ() == .Some("vp+sd-jwt") { fail malformed("this is a W3C SD-JWT VP, but a W3C SD-JWT VC was expected") }
+    check_registered(sd_jwt.claims)?
+    let credential = Credential.from_value(sd_jwt.claims)?
+    if !(credential.model is .V2) { fail unsupported("a credential of version 1.1 as SD-JWT") }
+    check_jose(sd_jwt.token, sd_jwt.claims, "vc+sd-jwt", "vc", .Some(credential.issuer_id()))?
+    VerifiableCredential { credential, secured: .SdJwt(sd_jwt) }
+}
+
+/// Reads a credential from JSON: a string in the compact form, or an object with proofs.
+pub fn VerifiableCredential.from_value(value: std.json.Value) -> VerifiableCredential fails { Error } {
+    if value.as_str() is .Some(text) { return VerifiableCredential.parse(text)? }
+    let credential = Credential.from_value(value)?
+    check_proofs(value, credential.model)?
+    VerifiableCredential { credential, secured: .Embedded }
+}
+
+/// A presentation without its signature.
+pub struct Presentation {
+    pub model: Model,
+    /// In their order.
+    pub credentials: Vec<VerifiableCredential>,
+    priv json: std.json.Value,
+}
+
+/// An entry of `verifiableCredential` in version 2.0.
+priv fn entry_of(credential: VerifiableCredential) -> std.json.Value {
+    let kind = match credential.secured { .Embedded => return credential.credential.json.clone(), .Jwt(_) => "vc+jwt", .SdJwt(_) => "vc+sd-jwt" }
+    object_of([
+        ("@context", text_value(CONTEXT_V2)), ("id", text_value("data:application/$kind,${credential.encoded()}")), ("type", text_value("EnvelopedVerifiableCredential")),
+    ])
+}
+
+priv fn has_type(value: std.json.Value, name: str) -> bool { if value.get_view("type") is .Some(own) { as_texts(own).contains(name) } else { false } }
+
+/// Reads an entry of `verifiableCredential` in version 2.0.
+priv fn read_entry(value: std.json.Value) -> VerifiableCredential fails { Error } {
+    let has_proof = value.get_view("proof").is_some()
+    if has_type(value, "EnvelopedVerifiablePresentation") || (has_proof && has_type(value, "VerifiablePresentation")) {
+        fail unsupported("Nested verifiable presentation entries are not supported in VC 2.0 presentations")
+    }
+    if has_proof {
+        let made = VerifiableCredential.from_value(value)?
+        if !(made.credential.model is .V2) { fail unsupported("a credential of version 1.1 in a presentation of version 2.0") }
+        return made
+    }
+    if !has_type(value, "EnvelopedVerifiableCredential") { fail malformed("Unsupported verifiableCredential entry shape") }
+    let context = value.get_view("@context") ?? fail malformed("an enveloped credential must have a @context")
+    if context.as_str() != .Some(CONTEXT_V2) { check_context(value, .V2)? }
+    let made = from_data_uri(genome.member_text(value, "id") ?? "", "vc")?
+    VerifiableCredential.parse(made)?
+}
+
+/// The token in an address like `data:application/vc+jwt,..`, whose form must be the one that the address names.
+priv fn from_data_uri(uri: str, kind: str) -> str fails { Error } {
+    if !uri.starts_with("data:") { fail malformed("the id of an enveloped credential or presentation is not a valid data URI") }
+    let comma = uri.find(",") catch { NotFound { .. } => fail malformed("the data URI is missing its comma separator") }
+    let media = uri[5..comma].clone()
+    let body = uri[comma + 1..].clone()
+    if media != "application/$kind+jwt" && media != "application/$kind+sd-jwt" { fail unsupported("an enveloped credential or presentation of type '${excerpt(media)}'") }
+    if body.starts_with("{") || body.contains("~") != media.ends_with("+sd-jwt") { fail malformed("the data URI holds something else than its media type says") }
+    body
+}
+
+/// Makes a presentation. All credentials must be of the same version of the data model.
+pub fn Presentation.new(model: Model, credentials: Vec<VerifiableCredential>, holder: Option<str>, id: Option<str>) -> Presentation fails { Error } {
+    let entries: Vec<std.json.Value> = []
+    for one in credentials {
+        if one.credential.model != model { fail refused("a presentation holds only credentials of its own version") }
+        entries.push(if model is .V1 { one.to_value() } else { entry_of(one) })
+    }
+    let members: Vec<(str, std.json.Value)> = [("@context", genome.texts_value([model.context()])), ("type", genome.texts_value(["VerifiablePresentation"]))]
+    if id is .Some(own) { members.push(("id", text_value(own))) }
+    if holder is .Some(own) { members.push(("holder", text_value(own))) }
+    if !entries.is_empty() || model is .V1 { members.push(("verifiableCredential", genome.list_value(move entries))) }
+    Presentation.from_value(object_of(move members))?
+}
+
+/// Reads and checks a presentation with its credentials. A proof inside of it is kept.
+pub fn Presentation.from_value(value: std.json.Value) -> Presentation fails { Error } {
+    check_value(value)?
+    let model = model_of(value)?
+    check_context(value, model)?
+    check_type(value, "VerifiablePresentation")?
+    check_id(value, "a presentation", false)?
+    check_party(value, "holder", false)?
+    let credentials: Vec<VerifiableCredential> = []
+    if present(value, "verifiableCredential") is .Some(own) {
+        let entries = as_list(own)
+        if entries.is_empty() { fail malformed("verifiableCredential must not be empty") }
+        if entries.len() > MAX_CREDENTIALS { fail malformed("there are more than $MAX_CREDENTIALS credentials") }
+        for one in entries {
+            let made = if model is .V1 { VerifiableCredential.from_value(one)? } else { read_entry(one)? }
+            if made.credential.model != model { fail refused("a presentation holds only credentials of its own version") }
+            credentials.push(made)
+        }
+    } else if model is .V1 { fail malformed("verifiableCredential is missing") }
+    if model is .V2 { check_forbidden(value)? }
+    Presentation { model, credentials, json: value.clone() }
+}
+
+pub fn Presentation.to_value(p: Presentation) -> std.json.Value { p.json.clone() }
+
+pub fn Presentation.id(p: Presentation) -> Option<str> { genome.member_text(p.json, "id") }
+
+/// The holder that it names. Nothing if it names none.
+pub fn Presentation.holder_id(p: Presentation) -> Option<str> { if present(p.json, "holder") is .Some(own) { id_of(own) } else { .None } }
+
+/// A presentation that was read. Only [[verify_presentation]] says whether it is genuine.
+pub struct VerifiablePresentation { pub presentation: Presentation, pub secured: Secured }
+
+pub fn VerifiablePresentation.format(v: VerifiablePresentation) -> receptor.ClaimFormat {
+    match v.secured {
+        .Jwt(_) => if v.presentation.model is .V1 { .JwtVp } else { .JwtW3cVp }
+        .SdJwt(_) => .SdJwtW3cVp
+        .Embedded => if v.presentation.model is .V1 { .LdpVp } else { .DiVp }
+    }
+}
+
+pub fn VerifiablePresentation.encoded(v: VerifiablePresentation) -> str {
+    match v.secured {
+        .Jwt(own) => own.text.clone()
+        .SdJwt(own) => compact_of(own)
+        .Embedded => v.presentation.json.encode()
+    }
+}
+
+/// A string in the compact form, or an object, as in the `vp_token` of OpenID4VP.
+pub fn VerifiablePresentation.to_value(v: VerifiablePresentation) -> std.json.Value {
+    if v.secured is .Embedded { v.presentation.json.clone() } else { text_value(v.encoded()) }
+}
+
+/// The address `data:application/vp+jwt,..` of a presentation of version 2.0.
+pub fn VerifiablePresentation.to_data_uri(v: VerifiablePresentation) -> str fails { Error } {
+    match v.format() {
+        .JwtW3cVp => "data:application/vp+jwt,${v.encoded()}"
+        .SdJwtW3cVp => "data:application/vp+sd-jwt,${v.encoded()}"
+        _ => fail unsupported("a data URI for this kind of presentation")
+    }
+}
+
+/// Reads a presentation in any format: the compact form, a data URI, or JSON text.
+pub fn VerifiablePresentation.parse(text: str) -> VerifiablePresentation fails { Error } {
+    let own = text.trim()
+    if own.starts_with("{") { return VerifiablePresentation.from_value(read_json(own, "the presentation")?)? }
+    if own.starts_with("data:") { return VerifiablePresentation.parse(from_data_uri(own, "vp")?)? }
+    if own.contains("~") {
+        let sd_jwt = serum.SdJwt.parse(own) catch { e => fail of_token(e) }
+        check_registered(sd_jwt.claims)?
+        let presentation = Presentation.from_value(sd_jwt.claims)?
+        if !(presentation.model is .V2) { fail unsupported("a presentation of version 1.1 as SD-JWT") }
+        check_jose(sd_jwt.token, sd_jwt.claims, "vp+sd-jwt", "vp", presentation.holder_id())?
+        return VerifiablePresentation { presentation, secured: .SdJwt(sd_jwt) }
+    }
+    let token = serum.Token.parse(own) catch { e => fail of_token(e) }
+    check_registered(token.payload)?
+    if token.payload.get_view("vp").is_some() { return VerifiablePresentation { presentation: presentation_from_claims(token.payload)?, secured: .Jwt(token) } }
+    let presentation = Presentation.from_value(without_registered(token.payload))?
+    if !(presentation.model is .V2) { fail malformed("a JWT with a presentation of version 1.1 needs the claim 'vp'") }
+    check_jose(token, token.payload, "vp+jwt", "vp", presentation.holder_id())?
+    VerifiablePresentation { presentation, secured: .Jwt(token) }
+}
+
+/// Reads a presentation from JSON: a string, or an object with proofs.
+pub fn VerifiablePresentation.from_value(value: std.json.Value) -> VerifiablePresentation fails { Error } {
+    if value.as_str() is .Some(text) { return VerifiablePresentation.parse(text)? }
+    let presentation = Presentation.from_value(value)?
+    check_proofs(value, presentation.model)?
+    VerifiablePresentation { presentation, secured: .Embedded }
+}

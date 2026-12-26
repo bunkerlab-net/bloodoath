@@ -1,0 +1,178 @@
+/// How the claims of a JWT and the credential inside of it must agree (VC Data Model 1.1, section 6.3.1, and
+/// VC-JOSE-COSE).
+namespace tissue
+
+priv const REGISTERED: [str; 7] = ["iss", "sub", "aud", "exp", "nbf", "iat", "jti"]
+
+/// The types of the registered claims, as Credo's `JwtPayload` wants them.
+fn check_registered(claims: std.json.Value) fails { Error } {
+    for name in ["iss", "sub", "jti"] { if present(claims, name) is .Some(own) && !own.is_str() { fail malformed("JWT payload $name must be a string") } }
+    if present(claims, "aud") is .Some(own) && as_texts(own).len() != as_list(own).len() { fail malformed("JWT payload aud must be a string or an array of strings") }
+    for name in ["exp", "nbf", "iat"] {
+        let .Some(own) = present(claims, name) else { continue }
+        if !((own.as_f64() ?? -1.0) >= 0.0) { fail malformed("JWT payload $name must be a positive number") }
+    }
+}
+
+/// The payload of a token of version 2.0 without the claims of JWT, which are no part of the credential.
+fn without_registered(payload: std.json.Value) -> std.json.Value {
+    let members: Vec<(str, std.json.Value)> = []
+    if payload is .Object { keys, values } {
+        for i in 0..keys.len() { if !REGISTERED.any({ own => own == keys.get(i) }) { members.push((keys.get(i).clone(), values.get(i).clone())) } }
+    }
+    object_of(move members)
+}
+
+/// The rules of VC-JOSE-COSE for the header, and for `iss` if there is one. `party` is the issuer or the holder.
+fn check_jose(token: serum.Token, claims: std.json.Value, typ: str, cty: str, party: Option<str>) fails { Error } {
+    if token.header.get_view("typ") is .Some(own) && own.as_str() != .Some(typ.clone()) { fail malformed("the 'typ' header must be '$typ'") }
+    if token.header.get_view("cty") is .Some(own) && own.as_str() != .Some(cty.clone()) { fail malformed("the 'cty' header must be '$cty'") }
+    if genome.member_text(claims, "iss") is .Some(iss) && !iss.is_empty() && party is .Some(own) {
+        if iss != own { fail malformed("the claim 'iss' and the ${if cty == "vc" { "issuer" } else { "holder" }} differ") }
+    }
+}
+
+/// What VC-JOSE-COSE says a token SHOULD do and this one does not. Credo logs it.
+fn conflicts_of(token: serum.Token, claims: std.json.Value, id: Option<str>, subjects: Option<Vec<str>>) -> Vec<str> {
+    let out: Vec<str> = []
+    if genome.member_text(token.header, "iss") is .Some(head) && genome.member_text(claims, "iss") is .Some(own) && head != own { out.push("JOSE header iss conflicts with payload iss") }
+    if genome.member_text(claims, "jti") is .Some(jti) && id is .Some(own) && jti != own { out.push("jti claim conflicts with the id") }
+    if genome.member_text(claims, "sub") is .Some(sub) && subjects is .Some(all) && !all.contains(sub) { out.push("sub claim does not match any credentialSubject.id") }
+    out
+}
+
+/// A credential of version 1.1 as claims of a JWT (`getJwtPayloadFromCredential`). What a claim says is taken out of
+/// `vc`.
+fn claims_from_credential(credential: Credential) -> std.json.Value fails { Error } {
+    let vc = credential.to_value()
+    let members: Vec<(str, std.json.Value)> = []
+    let issued = read_date(genome.member_text(vc, "issuanceDate") ?? "") ?? fail malformed("JWT VCs must have a valid issuance date")
+    if issued.is_leap || issued.seconds < 0 { fail malformed("JWT VCs must have a valid issuance date") }
+    members.push(("nbf", number_value(issued.seconds)))
+    genome.remove_member(mut vc, "issuanceDate")
+    if present(vc, "expirationDate") is .Some(own) && read_date(own.as_str() ?? "") is .Some(ends) && !ends.is_leap && ends.seconds >= 0 {
+        members.push(("exp", number_value(ends.seconds)))
+        genome.remove_member(mut vc, "expirationDate")
+    }
+    members.push(("iss", text_value(credential.issuer_id())))
+    take_id(mut vc, "issuer")
+    if credential.id() is .Some(id) {
+        members.push(("jti", text_value(id)))
+        genome.remove_member(mut vc, "id")
+    }
+    let .Some(subject) = present(vc, "credentialSubject") else { fail malformed("credentialSubject is missing") }
+    let subjects = as_list(subject)
+    if subjects.len() != 1 { fail unsupported("JWT VCs must have exactly one credential subject") }
+    if genome.member_text(subjects[0], "id") is .Some(id) && !id.is_empty() {
+        members.push(("sub", text_value(id)))
+        let rest = subjects[0].clone()
+        genome.remove_member(mut rest, "id")
+        genome.put_member(mut vc, "credentialSubject", if subject.is_array() { genome.list_value([rest]) } else { rest })
+    }
+    let out = object_of([("vc", vc)])
+    for one in members { genome.put_member(mut out, one.0, one.1) }
+    out
+}
+
+/// Removes a party that is an address, or the `id` of one that is an object.
+priv fn take_id(mut value: std.json.Value, name: str) {
+    let .Some(own) = present(value, name) else { return }
+    if own.is_object() {
+        genome.remove_member(mut own, "id")
+        if own.len() > 0 {
+            genome.put_member(mut value, name, own)
+            return
+        }
+    }
+    genome.remove_member(mut value, name)
+}
+
+/// Fails if `vc` has its own date and it is another one than the claim, compared in whole seconds.
+priv fn check_same_date(vc: std.json.Value, name: str, claim: Option<f64>, claim_name: str) fails { Error } {
+    let .Some(own) = present(vc, name) else { return }
+    let .Some(text) = own.as_str() else { fail malformed("JWT vc.$name must be a string") }
+    let stamp = read_date(text)
+    let is_equal = stamp is .Some(at) && claim is .Some(seconds) && at.seconds == seconds.floor().to_i64()
+    if !is_equal { fail refused("JWT $claim_name and vc.$name do not match") }
+}
+
+/// The credential of version 1.1 in the claims of a JWT (`getCredentialFromJwtPayload`).
+fn credential_from_claims(claims: std.json.Value) -> Credential fails { Error } {
+    let .Some(vc) = present(claims, "vc") else { fail malformed("JWT does not contain a valid 'vc' claim") }
+    if !vc.is_object() { fail malformed("JWT does not contain a valid 'vc' claim") }
+    let nbf = if present(claims, "nbf") is .Some(own) { own.as_f64() ?? 0.0 } else { 0.0 }
+    let iss = genome.member_text(claims, "iss") ?? ""
+    if !(nbf > 0.0) || iss.is_empty() { fail malformed("JWT does not contain valid 'nbf' and 'iss' claims") }
+    let exp: Option<f64> = if present(claims, "exp") is .Some(own) { own.as_f64() } else { .None }
+    let sub = genome.member_text(claims, "sub")
+    let jti = genome.member_text(claims, "jti")
+
+    let .Some(subject) = present(vc, "credentialSubject") else { fail malformed("JWT VC does not have a valid credential subject") }
+    let subjects = as_list(subject)
+    if subjects.len() != 1 { fail unsupported("JWT VCs must have exactly one credential subject") }
+    if !subjects[0].is_object() { fail malformed("JWT VCs must have a credential subject of type object") }
+    if present(vc, "id") is .Some(own) && own.as_str() != jti { fail refused("JWT jti and vc.id do not match") }
+    if present(vc, "issuer") is .Some(own) && (own.is_str() || own.get_view("id").is_some()) && id_of(own) != .Some(iss.clone()) { fail refused("JWT iss and vc.issuer(.id) do not match") }
+    check_same_date(vc, "issuanceDate", .Some(nbf), "nbf")?
+    check_same_date(vc, "expirationDate", exp, "exp")?
+    if present(subjects[0], "id") is .Some(own) && own.as_str() != sub { fail refused("JWT sub and vc.credentialSubject.id do not match") }
+
+    let whole = vc.clone()
+    genome.put_member(mut whole, "issuanceDate", text_value(date_of(nbf) ?? fail malformed("JWT nbf is no date")))
+    if exp is .Some(at) { genome.put_member(mut whole, "expirationDate", text_value(date_of(at) ?? fail malformed("JWT exp is no date"))) }
+    put_id(mut whole, "issuer", iss)
+    if jti is .Some(id) { genome.put_member(mut whole, "id", text_value(id)) }
+    if sub is .Some(id) {
+        let own = subjects[0].clone()
+        genome.put_member(mut own, "id", text_value(id))
+        genome.put_member(mut whole, "credentialSubject", if subject.is_array() { genome.list_value([own]) } else { own })
+    }
+    let made = Credential.from_value(whole)?
+    if !(made.model is .V1) { fail unsupported("a credential of version 2.0 in the claim 'vc'") }
+    made
+}
+
+/// Sets a party: the `id` of an object, or the address itself.
+priv fn put_id(mut value: std.json.Value, name: str, id: str) {
+    if present(value, name) is .Some(own) && own.is_object() {
+        let party = own.clone()
+        genome.put_member(mut party, "id", text_value(id))
+        genome.put_member(mut value, name, party)
+        return
+    }
+    genome.put_member(mut value, name, text_value(id))
+}
+
+/// A presentation of version 1.1 as claims of a JWT (`getJwtPayloadFromPresentation`).
+fn claims_from_presentation(presentation: Presentation) -> std.json.Value {
+    let vp = presentation.to_value()
+    let members: Vec<(str, std.json.Value)> = []
+    if presentation.holder_id() is .Some(holder) {
+        members.push(("iss", text_value(holder)))
+        take_id(mut vp, "holder")
+    }
+    if presentation.id() is .Some(id) {
+        members.push(("jti", text_value(id)))
+        genome.remove_member(mut vp, "id")
+    }
+    let out = object_of([("vp", vp)])
+    for one in members { genome.put_member(mut out, one.0, one.1) }
+    out
+}
+
+/// The presentation of version 1.1 in the claims of a JWT (`getPresentationFromJwtPayload`).
+fn presentation_from_claims(claims: std.json.Value) -> Presentation fails { Error } {
+    let .Some(vp) = present(claims, "vp") else { fail malformed("JWT does not contain a valid 'vp' claim") }
+    if !vp.is_object() { fail malformed("JWT does not contain a valid 'vp' claim") }
+    if (genome.member_text(claims, "nonce") ?? "").is_empty() { fail malformed("JWT payload does not contain required claim 'nonce'") }
+    let jti = genome.member_text(claims, "jti")
+    let iss = genome.member_text(claims, "iss")
+    if present(vp, "id") is .Some(own) && own.as_str() != jti { fail refused("JWT jti and vp.id do not match") }
+    if present(vp, "holder") is .Some(own) && (own.is_str() || own.get_view("id").is_some()) && id_of(own) != iss { fail refused("JWT iss and vp.holder(.id) do not match") }
+    let whole = vp.clone()
+    if jti is .Some(id) { genome.put_member(mut whole, "id", text_value(id)) }
+    if iss is .Some(id) { genome.put_member(mut whole, "holder", text_value(id)) }
+    let made = Presentation.from_value(whole)?
+    if !(made.model is .V1) { fail unsupported("a presentation of version 2.0 in the claim 'vp'") }
+    made
+}

@@ -1,0 +1,251 @@
+/// Whose key signed something, and which of our keys signs.
+namespace tissue
+
+/// Who signed: a key, and the DID whose document lists and controls it.
+pub struct Signer { pub did: str, pub did_url: str, pub key: clot.Platelet }
+
+fn of_did(why: genome.Fault) -> Error { .Did(why.clone()) }
+
+/// Fails unless `text` is a DID URL.
+fn read_did(text: str) -> genome.Did fails { Error } {
+    genome.parse_did(text) ?? fail refused("'${excerpt(text)}' is no DID. Only did identifiers are supported")
+}
+
+fn did_document(tenant: plasma.Tenant, did_url: str) -> genome.DidDocument needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { Error } {
+    let _ = read_did(did_url)?
+    genome.resolve_did_document(tenant, did_url) catch {
+        genome.Fault.Invalid { why } => fail Error.Did(.Invalid { why })
+        genome.Fault.NotFound { why } => fail Error.Did(.NotFound { why })
+        genome.Fault.Unsupported { why } => fail Error.Did(.Unsupported { why })
+        e => fail Error.Database(e)
+    }
+}
+
+/// The method that a DID URL names, if the DID allows it for this and controls it itself.
+///
+/// A document can name anybody as the controller of its keys. Without this check, a key would speak for a DID that
+/// knows nothing about it (Controlled Identifiers 1.0, section 3.3).
+fn signer_method(document: genome.DidDocument, did_url: str, allowed: [genome.Relationship]) -> genome.VerificationMethod fails { Error } {
+    let method = document.dereference_key(did_url, allowed) catch { e => fail of_did(e) }
+    if method.controller != document.id() {
+        fail refused("Verification method '${method.id}' is controlled by '${method.controller}', not by the DID document '${document.id()}' it is listed in")
+    }
+    method
+}
+
+/// The whole DID URL of a method. Documents such as those of `did:jwk` name theirs relative to the DID.
+fn full_id(did: str, reference: str) -> str {
+    let own = genome.relative_id(did, reference)
+    if own.starts_with("did:") { own } else { "$did$own" }
+}
+
+fn signer_of(document: genome.DidDocument, method: genome.VerificationMethod) -> Signer fails { Error } {
+    let did = document.id()
+    Signer { did_url: full_id(did, method.id), key: genome.public_key_of(method) catch { e => fail of_did(e) }, did }
+}
+
+/// The signer that a DID URL names (`resolveSigner`).
+fn resolve_signer(tenant: plasma.Tenant, did_url: str, allowed: [genome.Relationship]) -> Signer
+    needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { Error }
+{
+    let document = did_document(tenant, did_url)?
+    signer_of(document, signer_method(document, did_url, allowed)?)?
+}
+
+/// The signer of a JWT (`resolveJwtSigner`), from its `kid`, or from `iss` if that DID has just one key for the
+/// algorithm. An `iss` must be the signer.
+fn resolve_jwt_signer(tenant: plasma.Tenant, token: serum.Token, iss: Option<str>, allowed: genome.Relationship) -> Signer
+    needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { Error }
+{
+    let kid = genome.member_text(token.header, "kid") ?? ""
+    let signer = if kid.starts_with("#") {
+        let own = iss ?? ""
+        if !own.starts_with("did:") { fail refused("JWT 'iss' MUST be a did when 'kid' is a relative did url") }
+        resolve_signer(tenant, "$own$kid", [allowed])?
+    } else if kid.starts_with("did:") { resolve_signer(tenant, kid, [allowed])? } else {
+        let own = iss ?? fail refused("JWT 'iss' MUST be present in payload when no 'kid' is specified")
+        let document = did_document(tenant, own)?
+        let found: Vec<genome.VerificationMethod> = []
+        for method in document.methods_by_purpose([allowed]) catch { e => fail of_did(e) } {
+            let key = try genome.public_key_of(method)
+            if key is .Ok(read) && read.seals().contains(token.seal()) { found.push(method.clone()) }
+        }
+        if found.len() != 1 {
+            fail refused("${if found.is_empty() { "No" } else { "Multiple" }} verification methods found for signer '${excerpt(own)}' and alg '${token.seal().name()}'. Unable to determine which public key is associated with the JWT.")
+        }
+        signer_of(document, signer_method(document, found[0].id, [allowed])?)?
+    }
+    if iss is .Some(own) && !own.is_empty() && own != signer.did { fail refused("JWT is signed by '${signer.did}', but its 'iss' is '${excerpt(own)}'") }
+    signer
+}
+
+/// Whom to trust as the issuer of a credential.
+pub enum Trust {
+    /// Every DID whose signature is right, as Credo without trusted issuers.
+    Everybody,
+    /// These DIDs. An empty list trusts nobody.
+    Dids(Vec<str>),
+    /// For each credential of a presentation its own list, in their order. `.None` is everybody. A credential without
+    /// an entry is refused. This takes the place of Credo's callback: read the presentation, and decide for each.
+    Each(Vec<Option<Vec<str>>>),
+}
+
+/// The list for one credential.
+fn Trust.for_credential(t: Trust, at: u64) -> Option<Vec<str>> {
+    match t {
+        .Everybody => .None
+        .Dids(list) => .Some(list.clone())
+        .Each(lists) => if lists.get_view(at) is .Some(own) { own.to_owned() } else { .Some([]) }
+    }
+}
+
+fn bare_did(text: str) -> str { if genome.parse_did(text) is .Some(own) { own.did.clone() } else { text.clone() } }
+
+fn check_trusted(did: str, trusted: Option<Vec<str>>) fails { Error } {
+    let .Some(list) = trusted else { return }
+    if !list.any({ one => bare_did(one) == bare_did(did) }) { fail refused("Signer did '${excerpt(did)}' is not trusted. Unable to verify signature.") }
+}
+
+/// The key that a `cnf` names, and the DID that has it. The key of a DID must be one for authentication, because a
+/// holder proves with it who they are.
+struct Bound { key: clot.Platelet, did: Option<str>, kid: Option<str> }
+
+fn bound_key(tenant: plasma.Tenant, holder: serum.Holder) -> Bound needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { Error } {
+    match holder {
+        .Jwk { key, .. } => Bound { key: key.clone(), did: .None, kid: .None }
+        .Did { did_url } => {
+            let signer = resolve_signer(tenant, did_url, [.Authentication])?
+            Bound { key: signer.key.clone(), did: .Some(signer.did.clone()), kid: .Some(did_url.clone()) }
+        }
+    }
+}
+
+/// The claims that can have a `cnf`. Credentials with proofs have none.
+fn claims_with_binding(credential: VerifiableCredential) -> Option<std.json.Value> {
+    if credential.credential.model is .V1 { return .None }
+    match credential.secured {
+        .Jwt(own) => .Some(own.payload.clone())
+        .SdJwt(own) => .Some(own.claims.clone())
+        .Embedded => .None
+    }
+}
+
+/// The `cnf` of a credential (`parseHolderBindingFromCredential`).
+fn holder_binding(credential: VerifiableCredential) -> Option<serum.Holder> fails { Error } {
+    let .Some(claims) = claims_with_binding(credential) else { return .None }
+    serum.read_holder(claims) catch { e => fail of_token(e) }
+}
+
+/// The key of a DID of ours, for signing. `alg` must be one of the key's algorithms.
+fn signatory(tenant: plasma.Tenant, did_url: str, allowed: [genome.Relationship], alg: Option<clot.Seal>) -> serum.Signatory
+    needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { Error }
+{
+    signatory_of(own_key(tenant, did_url, allowed)?, alg)?
+}
+
+fn own_key(tenant: plasma.Tenant, did_url: str, allowed: [genome.Relationship]) -> genome.CreatedKey needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { Error } {
+    if read_did(did_url)?.fragment.is_none() { fail refused("didUrl '${excerpt(did_url)}' does not contain a '#'. Unable to derive key from did document") }
+    genome.resolve_verification_method_from_created_did(tenant, did_url, allowed) catch {
+        genome.Fault.Invalid { why } => fail Error.Did(.Invalid { why })
+        genome.Fault.NotFound { why } => fail Error.Did(.NotFound { why })
+        genome.Fault.Unsupported { why } => fail Error.Did(.Unsupported { why })
+        e => fail Error.Database(e)
+    }
+}
+
+fn signatory_of(own: genome.CreatedKey, alg: Option<clot.Seal>) -> serum.Signatory fails { Error } {
+    let key = own.key_ref ?? fail refused("the record of the DID does not say where the key is")
+    let made = serum.Signatory.new(key, own.key) catch { e => fail of_token(e) }
+    if alg is .Some(wanted) {
+        if !own.key.seals().contains(wanted) { fail refused("the algorithm ${wanted.name()} does not fit the key of the verification method") }
+        made.seal = wanted
+    }
+    made
+}
+
+/// The signer of a presentation of version 2.0 as a JWT or SD-JWT, with the absolute DID URL for `kid`.
+struct Presenter { by: serum.Signatory, kid: str }
+
+/// Chooses the key that every verifier will accept (`resolvePresentationSigner` of Credo 0.8), and fails if there is
+/// none, instead of making a presentation that is refused:
+///
+/// - The DID is the `holder`, or else the subject that all credentials share, or else the DID of their `cnf.kid`.
+/// - It must be a subject of each credential that has subjects, and the DID of each `cnf.kid`.
+/// - The key is the one of `cnf`, or else the only one of ours for authentication.
+fn resolve_presenter(tenant: plasma.Tenant, presentation: Presentation) -> Presenter needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { Error } {
+    let subjects: Vec<Vec<str>> = []
+    let bindings: Vec<serum.Holder> = []
+    let bound_dids: Vec<str> = []
+    for one in presentation.credentials {
+        let ids = one.credential.subject_ids()
+        if !ids.is_empty() { subjects.push(ids) }
+        if holder_binding(one)? is .Some(binding) {
+            if binding is .Did { did_url } {
+                let did = read_did(did_url)?.did
+                if !bound_dids.contains(did) { bound_dids.push(did) }
+            }
+            bindings.push(binding)
+        }
+    }
+    let named = presentation.holder_id()
+    let party = if named.is_some() { "holder" } else { "signer" }
+    let wanted = named ?? choose_did(subjects, bound_dids)?
+    if !wanted.starts_with("did:") { fail refused("Presentation $party '${excerpt(wanted)}' is not a valid did") }
+
+    let created = genome.resolve_created_did_document_with_keys(tenant, wanted) catch {
+        genome.Fault.NotFound { .. } => fail refused("Presentation $party '${excerpt(wanted)}' is not a did created by this agent")
+        genome.Fault.Invalid { why } => fail Error.Did(.Invalid { why })
+        genome.Fault.Unsupported { why } => fail Error.Did(.Unsupported { why })
+        e => fail Error.Database(e)
+    }
+    // The methods come from what a verifier sees. Our record only knows where the keys are.
+    let document = did_document(tenant, wanted)?
+    let did = document.id()
+    if named.is_some() && did != wanted { fail refused("Presentation holder '${excerpt(wanted)}' is not the id of its did document '$did'") }
+    if subjects.any({ ids => !ids.contains(did) }) { fail refused("Presentation $party '$did' is not a credentialSubject.id of every presentation credential that has one") }
+
+    let ours: Vec<genome.VerificationMethod> = []
+    for method in document.methods_by_purpose([.Authentication]) catch { e => fail of_did(e) } {
+        if method.controller != did || bare_did(full_id(did, method.id)) != did { continue }
+        if genome.kms_key_id_for(did, method, created.keys).is_some() { ours.push(method.clone()) }
+    }
+    if ours.is_empty() { fail refused("Unable to determine signer key for presentation $party '$did'. No locally controlled authentication verification method found.") }
+
+    let keys: Vec<clot.Platelet> = []
+    for binding in bindings {
+        let bound = bound_key(tenant, binding)?
+        if bound.did is .Some(own) && own != did { fail refused("Presentation $party '$did' is not the did '$own' of credential cnf.kid '${bound.kid ?? ""}'") }
+        if !keys.any({ one => one.equals(bound.key) }) { keys.push(bound.key) }
+    }
+    if keys.len() > 1 { fail refused("Unable to determine signer key for presentation $party '$did'. The presentation credentials are bound to more than one key.") }
+    let fitting: Vec<genome.VerificationMethod> = []
+    for method in ours {
+        if keys.is_empty() { fitting.push(method.clone()); continue }
+        let key = try genome.public_key_of(method)
+        if key is .Ok(read) && read.equals(keys[0]) { fitting.push(method.clone()) }
+    }
+    if fitting.is_empty() { fail refused("Unable to determine signer key for presentation $party '$did'. The presentation credentials are bound to a key that is not a locally controlled authentication verification method of the $party.") }
+    if fitting.len() > 1 { fail refused("Unable to deterministically resolve signer key for presentation $party '$did'. Multiple locally controlled authentication verification methods found, and the presentation credentials do not say which one.") }
+    let method = fitting[0].clone()
+    let key_ref: Option<plasma.KeyRef> = if genome.kms_key_id_for(did, method, created.keys) is .Some(text) { plasma.KeyRef.parse(text) } else { .None }
+    let public = genome.public_key_of(method) catch { e => fail of_did(e) }
+    let kid = full_id(did, method.id)
+    Presenter { by: signatory_of(genome.CreatedKey { method, key: public, key_ref }, .None)?, kid }
+}
+
+/// The DID that all credentials allow, if they allow just one.
+priv fn choose_did(subjects: [Vec<str>], bound: [str]) -> str fails { Error } {
+    if subjects.len > 0 {
+        let shared: Vec<str> = []
+        for id in subjects[0] { if subjects.all({ ids => ids.contains(id) }) && !shared.contains(id) { shared.push(id.clone()) } }
+        if shared.is_empty() { fail refused("Unable to determine signer from presentation credentials, and presentation.holder is missing. The credentials do not share a credentialSubject.id.") }
+        if shared.len() == 1 { return shared[0].clone() }
+        let both: Vec<str> = []
+        for id in shared { if bound.any({ one => one == id }) { both.push(id.clone()) } }
+        if both.len() == 1 { return both[0].clone() }
+        fail refused("Unable to determine signer from presentation credentials, and presentation.holder is missing. The credentials share more than one credentialSubject.id, and their cnf does not select one.")
+    }
+    if bound.len == 0 { fail refused("Unable to determine signer from presentation credentials, and presentation.holder is missing") }
+    if bound.len > 1 { fail refused("Unable to determine signer from presentation credentials. Multiple distinct holder bindings found and presentation.holder is missing.") }
+    bound[0].clone()
+}

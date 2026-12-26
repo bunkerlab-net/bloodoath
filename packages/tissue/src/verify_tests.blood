@@ -1,0 +1,258 @@
+/// Credentials of every format: that ours verify, and what must be refused.
+namespace tissue
+
+/// The formats of credentials.
+priv const FORMATS: [receptor.ClaimFormat; 5] = [.JwtVc, .LdpVc, .JwtW3cVc, .SdJwtW3cVc, .DiVc]
+
+/// Copies of a credential that say something else than its issuer signed.
+priv fn changes(own: VerifiableCredential) -> Vec<(str, str)> fails { std.Malformed, std.json.Bad } {
+    let text = own.encoded()
+    let out: Vec<(str, str)> = []
+    if own.secured is .Embedded {
+        let value = own.to_value()
+        out.push(("subject", with_in(value, ["credentialSubject", "id"], text_value("did:example:mallory")).encode()))
+        out.push(("added claim", with_in(value, ["credentialSubject", "admin"], genome.bool_value(true)).encode()))
+        out.push(("added member", with(value, "extra", text_value("x")).encode()))
+        out.push(("added type", with(value, "type", genome.texts_value(["VerifiableCredential", "Other"])).encode()))
+        out.push(("removed member", without(value, "id").encode()))
+        let proof = inside(value, ["proof"])
+        let name = if proof.get_view("jws").is_some() { "jws" } else { "proofValue" }
+        let wrong = text_value(bent(text_in(proof, [name.clone()])))
+        out.push(("signature", with_in(value, ["proof", name.clone()], wrong).encode()))
+        out.push(("proof option", with_in(value, ["proof", "nonce"], text_value("n")).encode()))
+        out.push(("purpose", with_in(value, ["proof", "proofPurpose"], text_value("authentication")).encode()))
+        out.push(("no proof", without(value, "proof").encode()))
+        return out
+    }
+    let payload = payload_of(text)?
+    let path: [str] = if payload.get_view("vc").is_some() { ["vc", "credentialSubject", "admin"] } else { ["credentialSubject", "admin"] }
+    out.push(("added claim", with_payload(text, with_in(payload, path, genome.bool_value(true)))))
+    out.push(("added member", with_payload(text, with(payload, "extra", text_value("x")))))
+    out.push(("signature", bent(text)))
+    out
+}
+
+priv fn every_format(c: Cast) needs { Contexts, Grafts, spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, sql.Error, std.Malformed, std.json.Bad } {
+    for format in FORMATS {
+        for by in [c.issuer.clone(), c.second.clone()] {
+            let what = "${format.name()} by ${by.public.key_type()}"
+            let made = try issue_as(c, format, by, c.holder.did)
+            if format is .LdpVc && by.did == c.second.did {
+                // The suites are for Ed25519.
+                assert_says(what, why_error(made), "No signature suite supports")
+                continue
+            }
+            let own = made?
+            assert own.format() == format
+            let result = checked(c, own)?
+            std.test.assert_eq_str(what, why_credential(result), "")
+            std.test.assert_eq_str(what, result.signer ?? "", by.kid)
+            // The text is all that a verifier gets.
+            let again = VerifiableCredential.parse(own.encoded())?
+            assert is_same(again.credential.to_value(), own.credential.to_value())
+            for one in changes(own)? {
+                let bad = verify_credential_text(c.tenant, one.1, VerifyOptions { moment: at(NOW) })?
+                if bad.is_valid || bad.error.is_none() { std.test.fail_msg("$what: ${one.0} passes") }
+            }
+            let distrust = verify_credential(c.tenant, own, VerifyOptions { moment: at(NOW), trust: .Dids([c.other.did.clone()]) })?
+            assert_says(what, why_credential(distrust), "is not trusted")
+            assert !verify_credential(c.tenant, own, VerifyOptions { moment: at(NOW), trust: .Dids([]) })?.is_valid
+            assert verify_credential(c.tenant, own, VerifyOptions { moment: at(NOW), trust: .Dids([by.did.clone()]) })?.is_valid
+        }
+    }
+}
+
+test "every format verifies, and any change is refused" {
+    provide { std.sys.Host } {
+        let contexts = examples(data("credo.json")?)
+        provide { sql.sqlite.Open(vial.sqlite(schema())?, trusted: true), vial.Keys.Memory(), cannula.Cannula.Canned([]), Contexts.Bundled(), Grafts.Nothing() } {
+            provide { genome.Resolvers.Builtin(genome.Config {}), Contexts.Given(contexts) } { every_format(cast()?)? }
+        }
+    }
+}
+
+priv fn times(c: Cast) needs { Contexts, Grafts, spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, sql.Error } {
+    // The credentials are valid from 2024-01-02T03:04:05Z to 2026-01-02T03:04:05Z.
+    let first: i64 = 1_704_164_645_000
+    let last: i64 = 1_767_323_045_000
+    for format in FORMATS {
+        let own = issue_as(c, format, c.issuer, c.holder.did)?
+        // The tokens of 2.0 also have an `iat`, which is later than the first date.
+        let has_iat = format is .JwtW3cVc | .SdJwtW3cVc
+        // A JWT has ended at its `exp` already (RFC 7519, section 4.1.4), and `validUntil` is the last valid moment.
+        let has_exp = format is .JwtVc
+        for (moment, skew, is_fine) in [(first, 0i64, !has_iat), (first - 1_000, 0, false), (first - 1_000, 5, !has_iat), (last, 0, !has_exp), (last - 1_000, 0, true), (last + 1_000, 0, false), (last + 1_000, 5, true), (last + 6_000, 5, false)] {
+            let made = verify_credential(c.tenant, own, VerifyOptions { moment: capsid.Moment { now_ms: moment, skew_s: skew } })?
+            if made.is_valid != is_fine { std.test.fail_msg("${format.name()} at $moment with $skew: ${why_credential(made)}") }
+        }
+    }
+}
+
+test "a credential is refused before its first and after its last moment" {
+    provide { std.sys.Host } {
+        let contexts = examples(data("credo.json")?)
+        provide { sql.sqlite.Open(vial.sqlite(schema())?, trusted: true), vial.Keys.Memory(), cannula.Cannula.Canned([]), Contexts.Bundled(), Grafts.Nothing() } {
+            provide { genome.Resolvers.Builtin(genome.Config {}), Contexts.Given(contexts) } { times(cast()?)? }
+        }
+    }
+}
+
+priv fn wrong_keys(c: Cast) needs { Contexts, Grafts, spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, sql.Error, std.json.Bad } {
+    let v1 = claims_v1(c.issuer.did, c.holder.did)?
+    let v2 = claims_v2(c.issuer.did, c.holder.did)?
+
+    // Signing refuses it already.
+    for format in FORMATS {
+        let options = SignCredentialOptions { credential: if format is .JwtVc | .LdpVc { v1.clone() } else { v2.clone() }, format, verification_method: c.other.kid.clone(), now_ms: NOW }
+        assert_says(format.name(), why_error(try sign_credential(c.tenant, options)), "not one of the issuer")
+    }
+    let wrong_alg = SignCredentialOptions { credential: v2.clone(), format: .JwtW3cVc, verification_method: c.issuer.kid.clone(), alg: .Some(.ES256), now_ms: NOW }
+    assert_says("alg", why_error(try sign_credential(c.tenant, wrong_alg)), "does not fit the key")
+
+    // A right signature by somebody who is not the issuer.
+    let by_other: [(str, str); 6] = [
+        ("jwt_vc", raw_jwt(c, c.other, c.other.kid, "JWT", claims_from_credential(v1)?)?),
+        ("vc+jwt", raw_jwt(c, c.other, c.other.kid, "vc+jwt", v2.to_value())?),
+        ("vc+sd-jwt", "${raw_jwt(c, c.other, c.other.kid, "vc+sd-jwt", v2.to_value())?}~"),
+        ("ldp_vc", raw_linked(c, c.other, v1.to_value(), .AssertionMethod)?.encode()),
+        ("ldp_vc by both", raw_linked(c, c.other, raw_linked(c, c.issuer, v1.to_value(), .AssertionMethod)?, .AssertionMethod)?.encode()),
+        ("di_vc", raw_proof(c, c.other, v2.to_value(), [])?.encode()),
+    ]
+    for one in by_other {
+        let made = verify_credential_text(c.tenant, one.1, VerifyOptions { moment: at(NOW) })?
+        if made.is_valid { std.test.fail_msg("${one.0} by somebody else passes") }
+        assert_says(one.0, why_credential(made), if one.0 == "jwt_vc" { "but its 'iss' is" } else { "issuer" })
+    }
+
+    // The key of somebody else under the name of the issuer's.
+    let forged: [(str, str); 3] = [
+        ("vc+jwt", raw_jwt(c, c.other, c.issuer.kid, "vc+jwt", v2.to_value())?),
+        ("another algorithm", raw_jwt(c, c.second, c.issuer.kid, "vc+jwt", v2.to_value())?),
+        ("di_vc", raw_proof(c, c.other, v2.to_value(), [("verificationMethod", c.issuer.kid.clone())])?.encode()),
+    ]
+    for one in forged {
+        let made = verify_credential_text(c.tenant, one.1, VerifyOptions { moment: at(NOW) })?
+        if made.is_valid || made.validations.of("signature") != .Some(false) { std.test.fail_msg("${one.0} with a wrong key passes") }
+    }
+    let unsigned = "${base64url("{\"alg\":\"none\",\"typ\":\"vc+jwt\"}")}.${base64url(v2.to_value().encode())}."
+    assert !verify_credential_text(c.tenant, unsigned, VerifyOptions { moment: at(NOW) })?.is_valid
+
+    // Cryptosuites.
+    for (suite, by, part) in [("ecdsa-rdfc-2019", c.second.clone(), "No cryptosuite class registered"), (EDDSA_JCS, c.second.clone(), "only supports Ed25519 keys"), (ECDSA_JCS, c.issuer.clone(), "only supports P-256 and P-384 keys")] {
+        let document = claims_v2(by.did, c.holder.did)?.to_value()
+        let made = verify_credential_text(c.tenant, raw_proof(c, by, document, [("cryptosuite", suite.clone())])?.encode(), VerifyOptions { moment: at(NOW) })?
+        assert !made.is_valid
+        assert_says(suite, why_credential(made), part)
+    }
+    let linked = raw_linked(c, c.issuer, v1.to_value(), .AssertionMethod)?
+    for (kind, suite) in [("DataIntegrityProof", EDDSA_JCS), ("DataIntegrityProof", ANONCREDS), ("Ed25519Signature2018", ANONCREDS), ("RsaSignature2018", "")] {
+        let proof = with(inside(linked, ["proof"]), "type", text_value(kind))
+        if !suite.is_empty() { proof = with(proof, "cryptosuite", text_value(suite)) }
+        let made = verify_credential_text(c.tenant, with(linked, "proof", proof).encode(), VerifyOptions { moment: at(NOW) })?
+        assert !made.is_valid
+        assert_says("$kind $suite", why_credential(made), "support")
+    }
+}
+
+test "a key of another DID, another algorithm and an unknown cryptosuite are refused" {
+    provide { std.sys.Host } {
+        let contexts = examples(data("credo.json")?)
+        provide { sql.sqlite.Open(vial.sqlite(schema())?, trusted: true), vial.Keys.Memory(), cannula.Cannula.Canned([]), Contexts.Bundled(), Grafts.Nothing() } {
+            provide { genome.Resolvers.Builtin(genome.Config {}), Contexts.Given(contexts) } { wrong_keys(cast()?)? }
+        }
+    }
+}
+
+priv fn listed(c: Cast, name: str, controller: str, uses: [genome.Relationship]) -> Listed {
+    Listed { name: name.clone(), kind: "Multikey", controller: controller.clone(), key: c.issuer.key.clone(), public: c.issuer.public.clone(), uses: uses.to_vec() }
+}
+
+/// `w3c-signer-controller`: Credo 0.7.5 takes any key that a DID document lists, also one that somebody else controls.
+priv fn relationships(c: Cast) needs { Contexts, Grafts, spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, sql.Error, std.json.Bad } {
+    let did = "did:web:keys.example"
+    site(c.tenant, did, "https://w3id.org/security/multikey/v1", [
+        listed(c, "own", did, [.AssertionMethod, .Authentication]), listed(c, "login", did, [.Authentication]), listed(c, "sign", did, [.AssertionMethod]),
+        listed(c, "foreign", c.other.did, [.AssertionMethod, .Authentication]),
+    ])?
+    let document = claims_v2(did, "")?.to_value()
+    for (name, part) in [("own", ""), ("sign", ""), ("login", "login"), ("foreign", "is controlled by"), ("absent", "absent")] {
+        let by = Party { did: did.clone(), kid: "$did#$name", key: c.issuer.key.clone(), public: c.issuer.public.clone() }
+        for text in [raw_jwt(c, by, by.kid, "vc+jwt", document)?, "${raw_jwt(c, by, by.kid, "vc+sd-jwt", document)?}~", raw_proof(c, by, document, [])?.encode()] {
+            let made = why_credential(verify_credential_text(c.tenant, text, VerifyOptions { moment: at(NOW) })?)
+            if part.is_empty() { std.test.assert_eq_str(name, made, "") } else { assert_says(name, made, part) }
+        }
+    }
+    // Without a `kid`, the issuer must have one key only. Two of the four can sign here.
+    let signatory = serum.Signatory.new(c.issuer.key, c.issuer.public) catch { e => fail of_token(e) }
+    let header = without(jose_header("vc+jwt", signatory, ""), "kid")
+    let claims = with(document, "iss", text_value(did))
+    let nameless = serum.sign_token(c.tenant, signatory, header, claims) catch { e => fail of_token(e) }
+    assert_says("no kid", why_credential(verify_credential_text(c.tenant, nameless, VerifyOptions { moment: at(NOW) })?), "Multiple verification methods")
+    // `did:key` has just one.
+    let single = with(claims_v2(c.issuer.did, "")?.to_value(), "iss", text_value(c.issuer.did))
+    let sole = serum.sign_token(c.tenant, signatory, header, single) catch { e => fail of_token(e) }
+    std.test.assert_eq_str("one key", why_credential(verify_credential_text(c.tenant, sole, VerifyOptions { moment: at(NOW) })?), "")
+}
+
+test "a key must be the DID's own and for this purpose" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(schema())?, trusted: true), vial.Keys.Memory(), cannula.Cannula.Canned([]), Contexts.Bundled(), Grafts.Nothing() } {
+            provide { genome.Resolvers.Builtin(genome.Config {}) } { relationships(cast()?)? }
+        }
+    }
+}
+
+priv fn framed(c: Cast, credential: Credential, frame: str) -> SignCredentialOptions fails { std.json.Bad } {
+    SignCredentialOptions { credential: credential.clone(), format: .SdJwtW3cVc, verification_method: c.issuer.kid.clone(), frame: .Some(json(frame)?), now_ms: NOW }
+}
+
+priv fn held_back(c: Cast) needs { Contexts, Grafts, spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, sql.Error, std.json.Bad } {
+    let credential = Credential.from_value(with(claims_v2(c.issuer.did, c.holder.did)?.to_value(), "credentialStatus", json("{\"type\":\"Example\",\"id\":\"https://status.example/1\"}")?))?
+    for frame in ["{\"_sd\":[\"validUntil\"]}", "{\"_sd\":[\"credentialStatus\"]}", "{\"_sd\":[\"issuer\"]}", "{\"credentialStatus\":{\"_sd\":[\"id\"]}}"] {
+        assert_says(frame, why_error(try sign_credential(c.tenant, framed(c, credential, frame)?)), "cannot be selectively disclosed")
+        // Another issuer may do it. Then a holder could hide it, so it is refused even when it is shown.
+        let by = serum.Signatory.new(c.issuer.key, c.issuer.public) catch { e => fail of_token(e) }
+        let draft = serum.Draft { header: jose_header("vc+sd-jwt", by, c.issuer.kid), payload: credential.to_value(), frame: .Some(json(frame)?), hash: .Sha256 }
+        let text = serum.issue(c.tenant, by, draft) catch { e => fail of_token(e) }
+        assert_says(frame, why_credential(verify_credential_text(c.tenant, text, VerifyOptions { moment: at(NOW) })?), "cannot be selectively disclosed")
+    }
+    let own = sign_credential(c.tenant, framed(c, credential, "{\"_sd\":[\"custom\"],\"credentialSubject\":{\"_sd\":[\"name\",\"degree\"]}}")?)?
+    assert own.credential.to_value().get_view("custom").is_some()
+    let less = own.disclose(.Paths([[.Key { name: "credentialSubject" }, .Key { name: "name" }]]))?
+    std.test.assert_eq_str("disclosed", why_credential(checked(c, less)?), "")
+    let shown = less.credential.to_value()
+    assert shown.get_view("custom").is_none() && text_in(shown, ["credentialSubject", "name"]) == "Jane Doe" && inside(shown, ["credentialSubject", "degree"]).is_null()
+    // A disclosure of another credential.
+    let foreign = sign_credential(c.tenant, framed(c, credential, "{\"_sd\":[\"custom\"]}")?)?.encoded().split("~")[1].clone()
+    assert !verify_credential_text(c.tenant, "${less.encoded()}$foreign~", VerifyOptions { moment: at(NOW) })?.is_valid
+}
+
+test "a holder can hold back only what a verifier can do without" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(schema())?, trusted: true), vial.Keys.Memory(), cannula.Cannula.Canned([]), Contexts.Bundled(), Grafts.Nothing() } {
+            provide { genome.Resolvers.Builtin(genome.Config {}) } { held_back(cast()?)? }
+        }
+    }
+}
+
+priv fn statuses(c: Cast) needs { Contexts, Grafts, spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, sql.Error, std.json.Bad } {
+    let status = json("{\"type\":\"CredentialStatusList2017\",\"id\":\"https://status.example/1\"}")?
+    for format in [receptor.ClaimFormat.JwtVc, .JwtW3cVc, .SdJwtW3cVc, .DiVc] {
+        let is_v1 = format is .JwtVc
+        let bare = if is_v1 { claims_v1(c.issuer.did, "")? } else { claims_v2(c.issuer.did, "")? }
+        let credential = Credential.from_value(with(bare.to_value(), "credentialStatus", status))?
+        let own = sign_credential(c.tenant, SignCredentialOptions { credential, format, verification_method: c.issuer.kid.clone(), now_ms: NOW })?
+        for (asked, is_fine) in [(Option<bool>.None, !is_v1), (.Some(true), false), (.Some(false), true)] {
+            let made = verify_credential(c.tenant, own, VerifyOptions { moment: at(NOW), checks_status: asked })?
+            assert made.validations.of("credentialStatus") == .Some(is_fine) && made.is_valid == is_fine
+        }
+    }
+}
+
+test "a status that nobody can check is refused by default for version 1.1" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(schema())?, trusted: true), vial.Keys.Memory(), cannula.Cannula.Canned([]), Contexts.Bundled(), Grafts.Nothing() } {
+            provide { genome.Resolvers.Builtin(genome.Config {}) } { statuses(cast()?)? }
+        }
+    }
+}

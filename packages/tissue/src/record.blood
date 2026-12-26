@@ -1,0 +1,242 @@
+/// `W3cCredentialRecord` and `W3cV2CredentialRecord`: the credentials that a holder keeps, and how they look to a query.
+/// Names in JSON are Credo's, and the rules for several copies are those of `capsid`.
+namespace tissue
+
+/// One copy. No record says where a key is, because all are bound to a DID, or to a key that the presentation shows.
+@derive(std.Json)
+pub struct W3cInstance {
+    /// A text in the compact form. An `ldp_vc` is an object, and a `di_vc` is JSON in a text, as in Credo.
+    pub credential: std.json.Value,
+}
+
+/// A stored credential of version 1.1. Use `marrow.record` to find, change and delete it.
+@derive(std.Json)
+pub struct W3cCredentialRecord {
+    pub credentialInstances: Vec<W3cInstance>,
+    pub multiInstanceState: capsid.InstanceState = .SingleInstanceUsed,
+    /// The types as whole addresses, for `ldp_vc`.
+    pub expandedTypes: Vec<str> = [],
+    /// Tags of the application, besides Credo's own.
+    pub tags: std.Map<str, str> = std.Map.new(),
+}
+
+/// A stored credential of version 2.0.
+@derive(std.Json)
+pub struct W3cV2CredentialRecord {
+    pub credentialInstances: Vec<W3cInstance>,
+    pub multiInstanceState: capsid.InstanceState = .SingleInstanceUsed,
+    /// The types as whole addresses, for `di_vc`. Empty if a context could not be loaded.
+    pub expandedTypes: Vec<str> = [],
+    pub tags: std.Map<str, str> = std.Map.new(),
+}
+
+priv fn push_all(mut out: Vec<(str, str)>, name: str, values: [str]) { for one in values { out.push((name.clone(), one.clone())) } }
+
+/// Credo's tags. A list has one entry for each element.
+priv fn tags_of(instances: [W3cInstance], state: capsid.InstanceState, expanded: [str], own: std.Map<str, str>) -> Vec<(str, str)> {
+    let out = own.entries()
+    out.push(("multiInstanceState", state.name()))
+    push_all(mut out, "expandedTypes", expanded)
+    let first = try first_of(instances)
+    let .Ok(made) = first else { return out }
+    let credential = made.credential
+    out.push(("issuerId", credential.issuer_id()))
+    push_all(mut out, "subjectIds", credential.subject_ids())
+    push_all(mut out, "schemaIds", credential.schema_ids())
+    push_all(mut out, "contexts", credential.contexts())
+    push_all(mut out, "types", credential.types())
+    if credential.id() is .Some(id) { out.push(("givenId", id)) }
+    out.push(("claimFormat", made.format().name()))
+    match made.secured {
+        .Jwt(token) => out.push(("algs", token.seal().name()))
+        .SdJwt(sd_jwt) => out.push(("algs", sd_jwt.token.seal().name()))
+        .Embedded => {
+            for proof in proofs_of(credential.to_value()) {
+                if credential.model is .V1 && genome.member_text(proof, "type") is .Some(kind) { out.push(("proofTypes", kind)) }
+                if genome.member_text(proof, "cryptosuite") is .Some(suite) { out.push(("cryptosuites", suite)) }
+            }
+        }
+    }
+    out
+}
+
+impl marrow.record.Kept for W3cCredentialRecord {
+    fn kind() -> str { "W3cCredentialRecord" }
+    fn tags(x: Self) -> Vec<(str, str)> { tags_of(x.credentialInstances, x.multiInstanceState, x.expandedTypes, x.tags) }
+    fn uniques(_x: Self) -> Vec<(str, str)> { [] }
+}
+
+impl marrow.record.Kept for W3cV2CredentialRecord {
+    fn kind() -> str { "W3cV2CredentialRecord" }
+    fn tags(x: Self) -> Vec<(str, str)> { tags_of(x.credentialInstances, x.multiInstanceState, x.expandedTypes, x.tags) }
+    fn uniques(_x: Self) -> Vec<(str, str)> { [] }
+}
+
+priv fn first_of(instances: [W3cInstance]) -> VerifiableCredential fails { Error } {
+    if instances.len == 0 { fail malformed("the record has no credential") }
+    VerifiableCredential.from_value(instances[0].credential)?
+}
+
+/// The copies as a record holds them. All must be of one version, format and type, and nobody has shown them.
+priv fn instances_of(copies: [VerifiableCredential], model: Model) -> Vec<W3cInstance> fails { Error } {
+    if copies.len == 0 { fail refused("a record needs a credential") }
+    let out: Vec<W3cInstance> = []
+    for one in copies {
+        if one.credential.model != model { fail refused("the record is for credentials of the other version") }
+        if one.format() != copies[0].format() || one.credential.types() != copies[0].credential.types() { fail refused("the copies in a record must have the same format and type") }
+        if one.secured is .SdJwt(own) && own.key_binding.is_some() { fail refused("a presentation can't be stored as a credential") }
+        out.push(W3cInstance { credential: if one.format() is .DiVc { text_value(one.encoded()) } else { one.to_value() } })
+    }
+    out
+}
+
+priv fn first_state(count: u64) -> capsid.InstanceState { if count == 1 { .SingleInstanceUnused } else { .MultiInstanceFirstUnused } }
+
+/// A new record. `ldp_vc` needs its expanded types, so a context that can't be loaded is a failure, as in Credo.
+pub fn W3cCredentialRecord.new(copies: [VerifiableCredential]) -> W3cCredentialRecord needs { Contexts } fails { Error } {
+    let instances = instances_of(copies, .V1)?
+    let expanded: Vec<str> = if copies[0].format() is .LdpVc { expanded_types(copies[0].credential)? } else { [] }
+    W3cCredentialRecord { credentialInstances: instances, multiInstanceState: first_state(copies.len), expandedTypes: expanded }
+}
+
+/// A new record. The cryptosuites of `di_vc` need no context, so it is stored also if one can't be loaded.
+pub fn W3cV2CredentialRecord.new(copies: [VerifiableCredential]) -> W3cV2CredentialRecord needs { Contexts } fails { Error } {
+    let instances = instances_of(copies, .V2)?
+    let expanded: Vec<str> = if copies[0].format() is .DiVc { (try expanded_types(copies[0].credential)).ok() ?? [] } else { [] }
+    W3cV2CredentialRecord { credentialInstances: instances, multiInstanceState: first_state(copies.len), expandedTypes: expanded }
+}
+
+/// What both records have in common.
+pub trait Folder {
+    /// The copy to match queries with. It never leaves the record.
+    fn first(x: Self) -> VerifiableCredential fails { Error }
+    /// Whether [[use_instance]] finds a copy.
+    fn can_use(x: Self, mode: capsid.UseMode) -> bool
+    fn take(mut x: Self, mode: capsid.UseMode) -> Option<Taken>
+    fn types(x: Self) -> Vec<str>
+}
+
+/// A copy out of a record.
+pub struct Taken { pub credential: std.json.Value, pub is_reused: bool, pub is_last_new: bool }
+
+impl Folder for W3cCredentialRecord {
+    fn first(x: Self) -> VerifiableCredential fails { Error } { first_of(x.credentialInstances)? }
+    fn can_use(x: Self, mode: capsid.UseMode) -> bool { is_usable(x.credentialInstances.len(), x.multiInstanceState, mode) }
+    fn take(mut x: Self, mode: capsid.UseMode) -> Option<Taken> { take_copy(mut x.credentialInstances, mut x.multiInstanceState, mode) }
+    fn types(x: Self) -> Vec<str> { x.expandedTypes.clone() }
+}
+
+impl Folder for W3cV2CredentialRecord {
+    fn first(x: Self) -> VerifiableCredential fails { Error } { first_of(x.credentialInstances)? }
+    fn can_use(x: Self, mode: capsid.UseMode) -> bool { is_usable(x.credentialInstances.len(), x.multiInstanceState, mode) }
+    fn take(mut x: Self, mode: capsid.UseMode) -> Option<Taken> { take_copy(mut x.credentialInstances, mut x.multiInstanceState, mode) }
+    fn types(x: Self) -> Vec<str> { x.expandedTypes.clone() }
+}
+
+priv fn is_unused(s: capsid.InstanceState) -> bool { s is .SingleInstanceUnused | .MultiInstanceFirstUnused }
+
+priv fn is_single(s: capsid.InstanceState) -> bool { s is .SingleInstanceUnused | .SingleInstanceUsed }
+
+priv fn is_usable(count: u64, state: capsid.InstanceState, mode: capsid.UseMode) -> bool {
+    match mode {
+        .First | .NewOrFirst => count > 0
+        .New => count > 1 || is_unused(state)
+        .NewIfReceivedInBatch => count > 1 || is_single(state) || is_unused(state)
+    }
+}
+
+/// Takes a copy. The first one always stays, for queries and as the last resort.
+priv fn take_copy(mut instances: Vec<W3cInstance>, mut state: capsid.InstanceState, mode: capsid.UseMode) -> Option<Taken> {
+    if instances.is_empty() || !is_usable(instances.len(), state, mode) { return .None }
+    if instances.len() > 1 && !(mode is .First) {
+        let .Some(copy) = (try instances.pop()).ok() else { return .None }
+        return .Some(Taken { credential: copy.credential, is_reused: false, is_last_new: false })
+    }
+    let is_new = is_unused(state)
+    if is_new { state = if is_single(state) { .SingleInstanceUsed } else { .MultiInstanceFirstUsed } }
+    .Some(Taken { credential: instances[0].credential.clone(), is_reused: !is_new, is_last_new: is_new })
+}
+
+/// A copy to show.
+pub struct Instance {
+    pub credential: VerifiableCredential,
+    /// Whether somebody has seen it before.
+    pub is_reused: bool,
+    /// Whether no other unused copy is left.
+    pub is_last_new: bool,
+}
+
+/// How often to start again if somebody else takes a copy at the same time.
+priv const ATTEMPTS: u64 = 50
+
+/// Takes a copy of a stored credential to show it (`useInstanceFromCredentialRecord`), for example
+/// `use_instance<W3cCredentialRecord>(tenant, id, .NewOrFirst)`. A new copy is removed from the record before it is
+/// returned, so no two requests get the same one.
+pub fn use_instance<T: Folder + marrow.record.Kept + std.Json>(tenant: plasma.Tenant, id: str, mode: capsid.UseMode) -> Instance needs { sql.Db } fails { Error } {
+    for _ in 0..ATTEMPTS {
+        let found = marrow.record.find<T>(tenant, id) catch { e => fail Error.Database(e) }
+        let .Some(record) = found else { fail Error.NotFound { what: "the credential record" } }
+        let .Some(taken) = Folder.take(mut record.body, mode) else { fail refused("the record has no copy that is still unused") }
+        if !taken.is_reused {
+            let is_saved = try {
+                marrow.record.save(tenant, mut record)?
+                true
+            } catch {
+                marrow.Conflict { .. } => false
+                e => fail Error.Database(e)
+            }
+            if !is_saved { continue }
+        }
+        return Instance { credential: VerifiableCredential.from_value(taken.credential)?, is_reused: taken.is_reused, is_last_new: taken.is_last_new }
+    }
+    fail Error.Database(.Busy)
+}
+
+/// Describes a stored credential for DCQL and Presentation Exchange.
+pub fn describe<T: Folder>(record: T, id: str) -> receptor.Credential fails { Error } {
+    let own = Folder.first(record)?
+    let has_key = holder_binding(own)?.is_some()
+    outline(own, id, Folder.types(record), has_key || !own.credential.subject_ids().is_empty())
+}
+
+/// Describes the credentials of a presentation that was verified, with the ids `0`, `1` and so on. `result` is the one
+/// of [[verify_presentation]], and `types` the expanded types of each `ldp_vc` and `di_vc`, or nothing.
+///
+/// Fails for a presentation that is not valid. A credential is bound to its holder only if the presenter proved it.
+pub fn VerifiablePresentation.describe(p: VerifiablePresentation, result: PresentationResult, types: [Vec<str>]) -> Vec<receptor.Credential> fails { Error } {
+    let own = p.presentation.credentials
+    if !result.is_valid || result.credentials.len() != own.len() { fail refused("the presentation is not valid") }
+    let out: Vec<receptor.Credential> = []
+    for i in 0..own.len() {
+        let expanded: Vec<str> = if i < types.len { types[i].clone() } else { [] }
+        out.push(outline(own[i], "$i", expanded, result.credentials[i].is_bound))
+    }
+    out
+}
+
+/// What a query can ask about a credential.
+///
+/// Credo gives DCQL a `di_vc` as an `ldp_vc`, and Presentation Exchange has no format for it. So its description has
+/// the format `ldp_vc`, and its `proof_types` say what it is.
+priv fn outline(own: VerifiableCredential, id: str, expanded: [str], is_bound: bool) -> receptor.Credential {
+    let value = own.credential.to_value()
+    let proof_types: Vec<str> = []
+    let selective: Vec<Vec<receptor.Step>> = []
+    let jwt_payload: Option<std.json.Value> = .None
+    match own.secured {
+        .Jwt(token) => if own.credential.model is .V1 { jwt_payload = .Some(token.payload.clone()) }
+        .SdJwt(sd_jwt) => selective = [one.path.clone() for one in sd_jwt.places]
+        .Embedded => {
+            for proof in proofs_of(value) {
+                let kind = genome.member_text(proof, "type") ?? ""
+                proof_types.push(if genome.member_text(proof, "cryptosuite") is .Some(suite) { "$kind.$suite" } else { kind })
+            }
+        }
+    }
+    let format = own.format()
+    receptor.Credential {
+        id: id.clone(), format: if format is .DiVc { .LdpVc } else { format }, claims: value, jwt_payload,
+        types: if own.secured is .Embedded { expanded.to_vec() } else { own.credential.types() },
+        proof_types, holder_bound: is_bound, selective,
+    }
+}

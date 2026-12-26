@@ -1,0 +1,226 @@
+/// What the tests of this package share.
+namespace tissue
+
+/// 2025-06-15T15:06:40Z
+const NOW: i64 = 1_750_000_000_000
+
+fn at(now_ms: i64) -> capsid.Moment { capsid.Moment { now_ms } }
+
+fn json(text: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(text)? }
+
+/// The migrations, for `vial.sqlite`.
+fn schema() -> Vec<str> { [m.up.clone() for m in marrow.migrations()] }
+
+/// A file of `testdata/`.
+fn data(name: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    json(std.sys.Fs.read_text("packages/tissue/testdata/$name")?)?
+}
+
+/// A value inside of another one, or `null`.
+fn inside(value: std.json.Value, path: [str]) -> std.json.Value {
+    let own = value.clone()
+    for name in path {
+        let next: std.json.Value = if own.get_view(name) is .Some(found) { found.to_owned() } else { .Null }
+        own = next
+    }
+    own
+}
+
+fn text_in(value: std.json.Value, path: [str]) -> str { inside(value, path).as_str() ?? "" }
+
+/// The same object with another member.
+fn with(value: std.json.Value, name: str, member: std.json.Value) -> std.json.Value {
+    let own = value.clone()
+    genome.put_member(mut own, name, member)
+    own
+}
+
+fn without(value: std.json.Value, name: str) -> std.json.Value {
+    let own = value.clone()
+    genome.remove_member(mut own, name)
+    own
+}
+
+/// Contexts of Credo's examples that `helix` does not have.
+fn examples(credo: std.json.Value) -> std.Map<str, str> {
+    let out: std.Map<str, str> = std.Map.new()
+    let all = inside(credo, ["contexts"])
+    for name in genome.member_names(all) { out.insert(name.clone(), inside(all, [name.clone()]).encode()) }
+    out
+}
+
+/// Somebody with one key and one DID of ours.
+struct Party { did: str, kid: str, key: plasma.KeyRef, public: clot.Platelet }
+
+/// Stores a DID of ours. `document` is for methods that don't derive it from the key.
+fn own_did(tenant: plasma.Tenant, did: str, document: Option<genome.DidDocument>, keys: [(str, plasma.KeyRef)]) needs { genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { Error } {
+    let all: Vec<genome.DidDocumentKey> = [genome.DidDocumentKey { kms_key_id: one.1.text(), relative_id: one.0.clone() } for one in keys]
+    let stored = try {
+        genome.import_did(tenant, did, document, all, false)?
+        ""
+    } catch {
+        genome.Fault.Invalid { why } => why
+        genome.Fault.NotFound { why } => why
+        genome.Fault.Unsupported { why } => why
+        marrow.Conflict { .. } => "conflict"
+        e => fail Error.Database(e)
+    }
+    if !stored.is_empty() { fail refused("the DID could not be stored: $stored") }
+}
+
+fn new_key(tenant: plasma.Tenant, shape: spleen.KeyShape) -> (plasma.KeyRef, clot.Platelet) needs { spleen.Keys } fails { Error } {
+    let (key, public) = spleen.Keys.create(tenant, .None, shape, .Sign) catch { e => fail Error.Key(e) }
+    (key, public ?? fail refused("the key has no public half"))
+}
+
+/// Somebody with a `did:key`.
+fn person(tenant: plasma.Tenant, shape: spleen.KeyShape) -> Party needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { Error } {
+    let (key, public) = new_key(tenant, shape)?
+    let did = genome.did_key_of(public)
+    let name = did["did:key:".len()..].clone()
+    own_did(tenant, did, .None, [("#$name", key.clone())])?
+    Party { kid: "$did#$name", did, key, public }
+}
+
+/// The verification method of a key, as a test wants it.
+struct Listed { name: str, kind: str, controller: str, key: plasma.KeyRef, public: clot.Platelet, uses: Vec<genome.Relationship> }
+
+/// Somebody with a `did:web`, whose document says what the test wants. Its record answers instead of a server.
+fn site(tenant: plasma.Tenant, did: str, context: str, methods: [Listed]) needs { genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { Error } {
+    let document = genome.DidDocument.new(did)
+    document.add_context(context)
+    let keys: Vec<(str, plasma.KeyRef)> = []
+    for one in methods {
+        let id = "$did#${one.name}"
+        let method = if one.kind == genome.ED25519_2020 { genome.VerificationMethod.ed25519_2020(id, one.controller, one.public) catch { e => fail of_did(e) } }
+            else if one.kind == genome.ED25519_2018 { genome.VerificationMethod.ed25519_2018(id, one.controller, one.public) catch { e => fail of_did(e) } }
+            else { genome.VerificationMethod.multikey(id, one.controller, one.public) }
+        document.add_verification_method(method)
+        for use_of in one.uses { document.add_reference(use_of, id) }
+        keys.push(("#${one.name}", one.key.clone()))
+    }
+    own_did(tenant, did, .Some(document), keys)?
+}
+
+/// Somebody with a `did:web` and one key with the type of 2020.
+fn person_2020(tenant: plasma.Tenant, name: str) -> Party needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { Error } {
+    let (key, public) = new_key(tenant, .Ed25519)?
+    let did = "did:web:$name.example"
+    site(tenant, did, "https://w3id.org/security/suites/ed25519-2020/v1", [Listed {
+        name: "k", kind: genome.ED25519_2020, controller: did.clone(), key: key.clone(), public: public.clone(), uses: [.AssertionMethod, .Authentication],
+    }])?
+    Party { kid: "$did#k", did, key, public }
+}
+
+/// The people of the tests.
+struct Cast { tenant: plasma.Tenant, issuer: Party, second: Party, holder: Party, other: Party }
+
+fn cast() -> Cast needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { Error } {
+    let tenant = plasma.Tenant.root()
+    Cast { issuer: person(tenant, .Ed25519)?, second: person(tenant, .P256)?, holder: person(tenant, .Ed25519)?, other: person(tenant, .Ed25519)?, tenant }
+}
+
+/// A credential of version 1.1. `subject` is empty for one that anybody can show.
+fn claims_v1(issuer: str, subject: str) -> Credential fails { Error } {
+    let id = if subject.is_empty() { "" } else { "\"id\":\"$subject\"," }
+    Credential.parse("{\"@context\":[\"$CONTEXT_V1\",\"https://www.w3.org/2018/credentials/examples/v1\"],\"id\":\"urn:uuid:58172aac-d8ba-11ed-83dd-0b3aef56cc33\",\"type\":[\"VerifiableCredential\",\"UniversityDegreeCredential\"],\"issuer\":\"$issuer\",\"issuanceDate\":\"2024-01-02T03:04:05Z\",\"expirationDate\":\"2026-01-02T03:04:05Z\",\"credentialSubject\":{$id\"degree\":{\"type\":\"BachelorDegree\",\"name\":\"Bachelor of Science and Arts\"}}}")?
+}
+
+/// A credential of version 2.0 with members that the standard doesn't know.
+fn claims_v2(issuer: str, subject: str) -> Credential fails { Error } {
+    let id = if subject.is_empty() { "" } else { "\"id\":\"$subject\"," }
+    Credential.parse("{\"@context\":[\"$CONTEXT_V2\"],\"id\":\"urn:uuid:58172aac-d8ba-11ed-83dd-0b3aef56cc34\",\"type\":[\"VerifiableCredential\",\"ExampleCredential\"],\"issuer\":{\"id\":\"$issuer\",\"name\":\"Example\"},\"validFrom\":\"2024-01-02T03:04:05Z\",\"validUntil\":\"2026-01-02T03:04:05Z\",\"credentialSubject\":{$id\"name\":\"Jane Doe\",\"degree\":{\"level\":3}},\"custom\":{\"n\":[1,2]}}")?
+}
+
+fn issue_as(c: Cast, format: receptor.ClaimFormat, by: Party, subject: str) -> VerifiableCredential
+    needs { Contexts, spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { Error }
+{
+    let credential = if format is .JwtVc | .LdpVc { claims_v1(by.did, subject)? } else { claims_v2(by.did, subject)? }
+    sign_credential(c.tenant, SignCredentialOptions { credential, format, verification_method: by.kid.clone(), now_ms: NOW })?
+}
+
+fn present_as(c: Cast, format: receptor.ClaimFormat, by: Party, credentials: Vec<VerifiableCredential>, holder: Option<str>) -> VerifiablePresentation
+    needs { Contexts, spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { Error }
+{
+    let model: Model = if format is .JwtVp | .LdpVp { .V1 } else { .V2 }
+    sign_presentation(c.tenant, SignPresentationOptions {
+        presentation: Presentation.new(model, credentials, holder, .None)?, format, verification_method: .Some(by.kid.clone()),
+        challenge: "n-1", domain: .Some("https://verifier.example"), now_ms: NOW,
+    })?
+}
+
+fn wanted() -> VerifyPresentationOptions { VerifyPresentationOptions { moment: at(NOW), challenge: "n-1", domain: .Some("https://verifier.example") } }
+
+fn checked(c: Cast, own: VerifiableCredential) -> CredentialResult needs { Contexts, Grafts, genome.Resolvers, sql.Db, std.sys.Clock } fails { sql.Error } {
+    verify_credential(c.tenant, own, VerifyOptions { moment: at(NOW) })?
+}
+
+/// Why something is not valid, or nothing.
+fn why_credential(r: CredentialResult) -> str { if r.error is .Some(e) { e.why() } else if r.is_valid { "" } else { "no reason" } }
+
+fn why_presentation(r: PresentationResult) -> str { if r.error is .Some(e) { e.why() } else if r.is_valid { "" } else { "no reason" } }
+
+/// Fails unless `text` says why, so that a test doesn't pass for another reason.
+fn assert_says(what: str, text: str, part: str) needs { std.test.Asserts } {
+    if text.is_empty() || !text.contains(part) { std.test.assert_eq_str(what, text, "..$part..") }
+}
+
+fn why_error<T>(made: Result<T, Error>) -> str { if made is .Err(e) { e.why() } else { "" } }
+
+/// A signature that is wrong in one place, in a token or in a proof value.
+fn bent(text: str) -> str {
+    let at = text.len() - 10
+    let own = text[at..at + 1].clone()
+    "${text[0..at]}${if own == "A" { "B" } else { "A" }}${text[at + 1..]}"
+}
+
+/// Signs any claims with any key. The public functions refuse to make what a verifier must refuse.
+fn raw_jwt(c: Cast, by: Party, kid: str, typ: str, payload: std.json.Value) -> str needs { spleen.Keys } fails { Error } {
+    let own = serum.Signatory.new(by.key, by.public) catch { e => fail of_token(e) }
+    sign_jwt(c.tenant, own, typ, kid, payload)?
+}
+
+/// The document with a Data Integrity proof that has any members.
+fn raw_proof(c: Cast, by: Party, document: std.json.Value, members: [(str, str)]) -> std.json.Value needs { spleen.Keys } fails { Error } {
+    let bare = without(document, "proof")
+    let proof = object_of([
+        ("type", text_value("DataIntegrityProof")), ("cryptosuite", text_value(cryptosuite_for(by.public) ?? "")),
+        ("verificationMethod", text_value(by.kid)), ("proofPurpose", text_value("assertionMethod")),
+    ])
+    if bare.get_view("@context") is .Some(own) { proof = with(proof, "@context", own.to_owned()) }
+    for one in members { proof = with(proof, one.0, text_value(one.1)) }
+    let seal = by.public.seals()[0]
+    let message = hash_data(bare, proof, if seal is .ES384 { .Sha384 } else { .Sha256 })?
+    let signature = spleen.Keys.sign(c.tenant, by.key, seal, message) catch { e => fail Error.Key(e) }
+    with(bare, "proof", with(proof, "proofValue", text_value(plasma.multibase(signature))))
+}
+
+/// The document with a linked data proof by anybody of ours.
+fn raw_linked(c: Cast, by: Party, document: std.json.Value, purpose: genome.Relationship) -> std.json.Value
+    needs { Contexts, spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock } fails { Error }
+{
+    let is_answer = purpose is .Authentication
+    sign_linked(c.tenant, document, LinkedDraft {
+        verification_method: by.kid.clone(), proof_type: .None, purpose, created: w3c_date(NOW),
+        challenge: if is_answer { .Some("n-1") } else { .None }, domain: if is_answer { .Some("https://verifier.example") } else { .None },
+    })?
+}
+
+/// The claims of a token or of an SD-JWT, without its disclosures.
+fn payload_of(text: str) -> std.json.Value fails { std.Malformed, std.json.Bad } {
+    let parts = text.split("~")[0].split(".")
+    json(std.text.from_utf8(std.enc.base64_decode_vec(parts[1], .UrlNoPad)?)?)?
+}
+
+/// The token with other claims and the old signature.
+fn with_payload(text: str, payload: std.json.Value) -> str {
+    let head = text.split("~")[0].clone()
+    let parts = head.split(".")
+    "${parts[0]}.${base64url(payload.encode())}.${parts[2]}${text[head.len()..]}"
+}
+
+/// The value with another member some levels down.
+fn with_in(value: std.json.Value, path: [str], member: std.json.Value) -> std.json.Value {
+    if path.len == 0 { return member.clone() }
+    with(value, path[0], with_in(inside(value, [path[0].clone()]), path[1..], member))
+}

@@ -1,0 +1,206 @@
+/// The rules of the data model, of the claims of a JWT, and of VC-JOSE-COSE, with Credo's cases.
+namespace tissue
+
+priv const BASE_V1: str = "{\"@context\":[\"https://www.w3.org/2018/credentials/v1\"],\"id\":\"http://example.edu/credentials/3732\",\"type\":[\"VerifiableCredential\",\"UniversityDegreeCredential\"],\"issuer\":\"https://example.edu/issuers/14\",\"issuanceDate\":\"2010-01-01T19:23:24Z\",\"credentialSubject\":{\"id\":\"did:example:ebfeb1f712ebc6f1c276e12ec21\"},\"expirationDate\":\"2010-01-01T19:23:24Z\"}"
+priv const BASE_V2: str = "{\"@context\":[\"https://www.w3.org/ns/credentials/v2\"],\"id\":\"http://example.edu/credentials/3732\",\"type\":[\"VerifiableCredential\"],\"issuer\":\"https://example.edu/issuers/14\",\"validFrom\":\"2010-01-01T19:23:24Z\",\"validUntil\":\"2010-01-01T19:23:24Z\",\"credentialSubject\":{\"id\":\"did:example:ebfeb1f712ebc6f1c276e12ec21\"},\"credentialStatus\":{\"id\":\"https://example.org/status/1\",\"type\":\"StatusList2021Entry\"},\"someProperty\":{\"deep\":[1,null]}}"
+
+/// A member, a value for it, and whether that is allowed.
+priv struct Rule { name: str, value: str, is_fine: bool }
+
+priv fn good(name: str, value: str) -> Rule { Rule { name: name.clone(), value: value.clone(), is_fine: true } }
+
+priv fn bad(name: str, value: str) -> Rule { Rule { name: name.clone(), value: value.clone(), is_fine: false } }
+
+priv fn check_rules(what: str, base: str, rules: [Rule], reads: fn(std.json.Value) -> str) needs { std.test.Asserts } fails { std.json.Bad } {
+    let own = json(base)?
+    std.test.assert_eq_str("$what base", reads(own), "")
+    for rule in rules {
+        let changed = if rule.value.is_empty() { without(own, rule.name) } else { with(own, rule.name, json(rule.value)?) }
+        let why = reads(changed)
+        if why.is_empty() != rule.is_fine { std.test.fail_msg("$what: ${rule.name} = ${rule.value}: $why") }
+    }
+}
+
+priv fn why_credential_value(value: std.json.Value) -> str { why_error(try Credential.from_value(value)) }
+
+priv fn why_presentation_value(value: std.json.Value) -> str { why_error(try Presentation.from_value(value)) }
+
+test "a credential of each version keeps the rules of its data model" {
+    provide { std.sys.Host } {
+        check_rules("1.1", BASE_V1, [
+            bad("@context", ""), bad("@context", "[]"), bad("@context", "[\"https://www.w3.org/2018/credentials/examples/v1\",\"$CONTEXT_V1\"]"), bad("@context", "{\"some\":\"property\"}"),
+            good("@context", "[\"$CONTEXT_V1\",{\"a\":\"https://a.example/\"}]"), bad("@context", "[\"$CONTEXT_V1\",\"no url\"]"), bad("@context", "[\"$CONTEXT_V1\",1]"),
+            good("id", ""), good("id", "\"urn:uuid:1\""), bad("id", "\"f8c7d9c9-3f9f-4d1d-9c0d-5b3b5d7b8f5c\""), bad("id", "10"),
+            bad("type", ""), bad("type", "[]"), bad("type", "[\"SomeType\"]"), bad("type", "{\"some\":\"prop\"}"), bad("type", "[\"VerifiableCredential\",{}]"), good("type", "\"VerifiableCredential\""),
+            bad("issuer", ""), bad("issuer", "\"f8c7d9c9-3f9f-4d1d-9c0d-5b3b5d7b8f5c\""), bad("issuer", "{\"id\":\"f8c7d9c9\"}"), bad("issuer", "{\"name\":\"x\"}"), good("issuer", "{\"id\":\"urn:uri\",\"name\":\"x\"}"),
+            bad("issuanceDate", ""), bad("issuanceDate", "\"2020\""), good("issuanceDate", "\"2020-01-01T00:00:00.123+01:00\""), good("expirationDate", ""), bad("expirationDate", "\"2020\""),
+            bad("credentialSchema", "{}"), bad("credentialSchema", "[{}]"), good("credentialSchema", "{\"id\":\"https://a.example/\",\"type\":\"validType\"}"), bad("credentialSchema", "{\"id\":\"some-random-id\",\"type\":\"validType\"}"),
+            good("credentialSchema", "[{\"id\":\"https://a.example/\",\"type\":\"validType\"}]"), bad("credentialSchema", "{\"id\":\"https://a.example/\"}"),
+            bad("credentialSubject", ""), bad("credentialSubject", "\"x\""), bad("credentialSubject", "[]"), good("credentialSubject", "[{\"id\":\"did:example:1\"},{\"a\":1}]"),
+            bad("credentialStatus", "[]"), bad("credentialStatus", "{\"type\":\"x\"}"), good("credentialStatus", "{\"type\":\"x\",\"id\":\"https://a.example/\"}"),
+        ], why_credential_value)?
+        check_rules("2.0", BASE_V2, [
+            bad("@context", ""), bad("@context", "[]"), bad("@context", "[\"https://www.w3.org/2018/credentials/examples/v1\",\"$CONTEXT_V2\"]"), bad("@context", "{\"some\":\"property\"}"),
+            good("id", ""), bad("id", "\"f8c7d9c9-3f9f-4d1d-9c0d-5b3b5d7b8f5c\""), bad("type", "[\"SomeType\"]"), bad("type", "{\"some\":\"prop\"}"),
+            bad("issuer", "\"f8c7d9c9-3f9f-4d1d-9c0d-5b3b5d7b8f5c\""), bad("issuer", "{\"id\":\"f8c7d9c9\"}"), good("issuer", "{\"id\":\"urn:uri\"}"),
+            good("validFrom", ""), good("validUntil", ""), bad("validFrom", "\"2020\""), bad("validUntil", "\"2020\""), bad("validUntil", "5"),
+            bad("credentialSchema", "{}"), bad("credentialSchema", "[{}]"), good("credentialSchema", "[{\"id\":\"https://a.example/\",\"type\":\"validType\"}]"),
+            bad("credentialSubject", "[]"), bad("credentialSubject", "{\"id\":\"some-random-id\"}"), good("credentialSubject", "{\"id\":\"urn:x\",\"degree\":{}}"),
+            good("credentialStatus", "[{\"type\":\"a\"},{\"type\":\"b\"}]"), bad("credentialStatus", "{\"id\":\"https://a.example/\"}"),
+            good("name", "\"x\""), good("name", "[{\"@value\":\"x\",\"@language\":\"en\",\"@direction\":\"ltr\"}]"), bad("name", "{\"@language\":\"en\"}"), bad("description", "{\"@value\":\"x\",\"@direction\":\"up\"}"),
+            bad("vc", "{}"), bad("vp", "{}"),
+        ], why_credential_value)?
+        // What nobody knows is kept.
+        for base in [BASE_V1, BASE_V2] { assert is_same(Credential.parse(base)?.to_value(), json(base)?) }
+    }
+}
+
+priv fn compact_as(c: Cast, typ: str, header: [(str, str)], claims: std.json.Value) -> str needs { spleen.Keys } fails { Error } {
+    let by = serum.Signatory.new(c.issuer.key, c.issuer.public) catch { e => fail of_token(e) }
+    let head = jose_header(typ, by, c.issuer.kid)
+    for one in header { head = if one.1.is_empty() { without(head, one.0) } else { with(head, one.0, text_value(one.1)) } }
+    let token = serum.sign_token(c.tenant, by, head, claims) catch { e => fail of_token(e) }
+    if typ.ends_with("+sd-jwt") { "$token~" } else { token }
+}
+
+priv fn why_text(text: str, is_credential: bool) -> str { if is_credential { why_error(try VerifiableCredential.parse(text)) } else { why_error(try VerifiablePresentation.parse(text)) } }
+
+priv fn jose_cases(c: Cast) needs { Contexts, spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, std.json.Bad } {
+    let credential = claims_v2(c.issuer.did, c.holder.did)?.to_value()
+    let presentation = Presentation.new(.V2, [issue_as(c, .JwtW3cVc, c.issuer, c.holder.did)?], .Some(c.issuer.did.clone()), .Some("urn:uuid:1"))?.to_value()
+    for (typ, claims, forbidden) in [("vc+jwt", credential.clone(), "vc"), ("vc+sd-jwt", credential.clone(), "vc"), ("vp+jwt", presentation.clone(), "vp"), ("vp+sd-jwt", presentation.clone(), "vp")] {
+        let is_credential = typ.starts_with("vc")
+        let headers: [([(str, str); 2], bool); 6] = [
+            ([("typ", ""), ("cty", "")], true), ([("cty", if is_credential { "vc" } else { "vp" }), ("x", "y")], true), ([("cty", "other"), ("x", "y")], false),
+            ([("typ", "JWT"), ("x", "y")], false), ([("typ", if is_credential { "vp+jwt" } else { "vc+jwt" }), ("x", "y")], false), ([("iss", "did:example:1"), ("x", "y")], true),
+        ]
+        for one in headers {
+            let why = why_text(compact_as(c, typ, one.0, claims)?, is_credential)
+            if why.is_empty() != one.1 { std.test.fail_msg("$typ with ${one.0[0].0} = ${one.0[0].1}: $why") }
+        }
+        let payloads: [(str, str, bool); 9] = [
+            ("iss", "\"${c.issuer.did}\"", true), ("iss", "\"did:example:1\"", false), ("jti", "\"urn:other\"", true), ("sub", "\"did:example:1\"", true), (forbidden.clone(), "{}", false),
+            ("exp", "\"soon\"", false), ("nbf", "-1", false), ("aud", "[1]", false), ("aud", "[\"a\",\"b\"]", true),
+        ]
+        for one in payloads {
+            let why = why_text(compact_as(c, typ, [], with(claims, one.0, json(one.1)?))?, is_credential)
+            if why.is_empty() != one.2 { std.test.fail_msg("$typ with ${one.0} = ${one.1}: $why") }
+        }
+        // Each reader takes only its own kind.
+        assert !why_text(compact_as(c, typ, [], claims)?, !is_credential).is_empty()
+        // An SD-JWT ends in `~`, and a JWT has none.
+        let text = compact_as(c, typ, [], claims)?
+        let other = if typ.ends_with("+sd-jwt") { text[..text.len() - 1].clone() } else { "$text~" }
+        assert !why_text(other, is_credential).is_empty()
+    }
+    // VC-JOSE-COSE says SHOULD for these. They are told and don't make a credential wrong.
+    let odd = VerifiableCredential.parse(compact_as(c, "vc+jwt", [("iss", "did:example:1")], with(with(with(credential, "iss", text_value(c.issuer.did)), "jti", text_value("urn:other")), "sub", text_value("did:example:1")))?)?
+    provide { Grafts.Nothing() } {
+        let made = checked(c, odd) catch { e => fail Error.Database(e) }
+        assert made.is_valid && made.warnings.len() == 3
+    }
+}
+
+test "the headers and claims of a token must fit what is inside" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(schema())?, trusted: true), vial.Keys.Memory(), cannula.Cannula.Canned([]), Contexts.Bundled() } {
+            provide { genome.Resolvers.Builtin(genome.Config {}) } { jose_cases(cast()?)? }
+        }
+    }
+}
+
+test "a credential of version 1.1 and the claims of its JWT agree" {
+    provide { std.sys.Host } {
+        // Credo's `credentialTransformer.test.ts`. 1262373804 is 2010-01-01T19:23:24Z.
+        let credential = Credential.parse("{\"@context\":[\"$CONTEXT_V1\"],\"type\":[\"VerifiableCredential\"],\"credentialSubject\":{\"id\":\"https://text.com\"},\"issuanceDate\":\"2010-01-01T19:23:24Z\",\"expirationDate\":\"2010-01-01T19:23:24Z\",\"issuer\":\"did:example:123\",\"id\":\"urn:123\"}")?
+        let claims = claims_from_credential(credential)?
+        assert is_same(claims, json("{\"vc\":{\"@context\":[\"$CONTEXT_V1\"],\"type\":[\"VerifiableCredential\"],\"credentialSubject\":{}},\"nbf\":1262373804,\"exp\":1262373804,\"iss\":\"did:example:123\",\"sub\":\"https://text.com\",\"jti\":\"urn:123\"}")?)
+        assert is_same(credential_from_claims(claims)?.to_value(), credential.to_value())
+        // An issuer with more than an id keeps the rest.
+        let named = Credential.from_value(with(credential.to_value(), "issuer", json("{\"id\":\"did:example:123\",\"name\":\"x\"}")?))?
+        assert is_same(credential_from_claims(claims_from_credential(named)?)?.to_value(), named.to_value())
+        let two = Credential.from_value(with(credential.to_value(), "credentialSubject", json("[{\"a\":1},{\"b\":2}]")?))?
+        assert_says("two subjects", why_error(try claims_from_credential(two)), "exactly one credential subject")
+
+        let cases: [([str; 2], str, str); 14] = [
+            (["vc", ""], "", "valid 'vc' claim"), (["vc", ""], "\"invalid\"", "valid 'vc' claim"), (["nbf", ""], "", "valid 'nbf' and 'iss' claims"), (["iss", ""], "", "valid 'nbf' and 'iss' claims"),
+            (["vc", "credentialSubject"], "", "does not have a valid credential subject"), (["vc", "credentialSubject"], "[]", "exactly one credential subject"),
+            (["vc", "credentialSubject"], "[{},{}]", "exactly one credential subject"), (["vc", "credentialSubject"], "[10]", "credential subject of type object"),
+            (["vc", "id"], "\"13\"", "JWT jti and vc.id do not match"), (["vc", "issuer"], "{\"id\":\"did:example:1\"}", "JWT iss and vc.issuer(.id) do not match"),
+            (["vc", "issuanceDate"], "\"2010-01-01T19:23:25Z\"", "JWT nbf and vc.issuanceDate do not match"), (["vc", "expirationDate"], "10", "JWT vc.expirationDate must be a string"),
+            (["vc", "credentialSubject"], "{\"id\":\"did:example:1\"}", "JWT sub and vc.credentialSubject.id do not match"), (["vc", "type"], "[\"Other\"]", "type must be"),
+        ]
+        for one in cases {
+            let path: Vec<str> = if one.0[1].is_empty() { [one.0[0].clone()] } else { [one.0[0].clone(), one.0[1].clone()] }
+            let name = path[path.len() - 1].clone()
+            let parent = inside(claims, path.view_of()[..path.len() - 1])
+            let changed = with_in(claims, path.view_of()[..path.len() - 1], if one.1.is_empty() { without(parent, name) } else { with(parent, name, json(one.1)?) })
+            assert_says("${one.0[1]} ${one.1}", why_error(try credential_from_claims(changed)), one.2)
+        }
+        // `jwt-vc-date-floor`: a claim with a fraction is the same second as the text.
+        let fraction = with(with(claims, "nbf", json("1262373804.7")?), "vc", with(inside(claims, ["vc"]), "issuanceDate", text_value("2010-01-01T19:23:24.7Z")))
+        assert text_in(credential_from_claims(fraction)?.to_value(), ["issuanceDate"]) == "2010-01-01T19:23:24Z"
+        // Times that are no date.
+        for text in ["1e300", "253402300800"] { assert (try credential_from_claims(with(claims, "exp", json(text)?))).is_err() }
+    }
+}
+
+priv fn presentation_rules(c: Cast) needs { Contexts, spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, std.json.Bad } {
+    let v1 = Presentation.new(.V1, [issue_as(c, .JwtVc, c.issuer, c.holder.did)?], .Some(c.holder.did.clone()), .Some("urn:uuid:1"))?
+    let jwt = inside(v1.to_value(), ["verifiableCredential"]).encode()
+    let v2 = Presentation.new(.V2, [issue_as(c, .JwtW3cVc, c.issuer, c.holder.did)?, issue_as(c, .DiVc, c.issuer, c.holder.did)?], .Some(c.holder.did.clone()), .Some("urn:uuid:1"))?
+    let both = genome.elements(inside(v2.to_value(), ["verifiableCredential"]))
+    let shared = [
+        bad("@context", ""), bad("@context", "[]"), bad("@context", "[\"https://a.example/\"]"), good("id", ""), bad("id", "\"no-uri\""), bad("type", "[\"Other\"]"), good("type", "\"VerifiablePresentation\""),
+        good("holder", ""), bad("holder", "\"no-uri\""), bad("holder", "{\"id\":\"no-uri\"}"), good("holder", "{\"id\":\"did:example:1\",\"name\":\"x\"}"), bad("verifiableCredential", "[]"), bad("verifiableCredential", "[{}]"), bad("verifiableCredential", "[\"x\"]"),
+    ]
+    check_rules("1.1", v1.to_value().encode(), shared, why_presentation_value)?
+    check_rules("1.1", v1.to_value().encode(), [bad("verifiableCredential", ""), bad("verifiableCredential", both[1].encode()), good("verifiableCredential", genome.elements(json(jwt)?)[0].encode())], why_presentation_value)?
+    check_rules("2.0", v2.to_value().encode(), shared, why_presentation_value)?
+    let entry = both[0].clone()
+    let uri = text_in(entry, ["id"])
+    let bare = uri[5..].clone()
+    check_rules("2.0", v2.to_value().encode(), [
+        good("verifiableCredential", ""), good("verifiableCredential", entry.encode()), bad("verifiableCredential", jwt), bad("vp", "{}"),
+        good("verifiableCredential", with(entry, "@context", json("[\"$CONTEXT_V2\",\"https://a.example/\"]")?).encode()), bad("verifiableCredential", with(entry, "@context", json("[\"https://a.example/\"]")?).encode()),
+        bad("verifiableCredential", without(entry, "@context").encode()), bad("verifiableCredential", with(entry, "type", text_value("EnvelopedVerifiablePresentation")).encode()),
+        bad("verifiableCredential", with(entry, "id", text_value(bare)).encode()), bad("verifiableCredential", with(entry, "id", text_value(uri.replace("vc+jwt", "vc+sd-jwt"))).encode()),
+        bad("verifiableCredential", with(entry, "id", text_value(uri.replace("vc+jwt", "jwt"))).encode()), bad("verifiableCredential", with(entry, "id", text_value(uri.replace(",", ";"))).encode()),
+    ], why_presentation_value)?
+    assert v2.credentials.len() == 2 && v2.credentials[1].format() is .DiVc
+    // The versions don't mix.
+    assert_says("mixed", why_error(try Presentation.new(.V2, [issue_as(c, .JwtVc, c.issuer, "")?], .None, .None)), "own version")
+
+    // Credo's `presentationTransformer.test.ts`.
+    let claims = with(claims_from_presentation(v1), "nonce", text_value("n"))
+    assert inside(claims, ["vp", "id"]).is_null() && inside(claims, ["vp", "holder"]).is_null() && text_in(claims, ["jti"]) == "urn:uuid:1" && text_in(claims, ["iss"]) == c.holder.did
+    assert is_same(presentation_from_claims(claims)?.to_value(), v1.to_value())
+    for (changed, part) in [
+        (without(claims, "vp"), "valid 'vp' claim"), (with(claims, "vp", text_value("x")), "valid 'vp' claim"), (without(claims, "nonce"), "required claim 'nonce'"),
+        (with_in(claims, ["vp", "id"], text_value("urn:2")), "JWT jti and vp.id do not match"), (with_in(claims, ["vp", "holder"], text_value("did:example:1")), "JWT iss and vp.holder(.id) do not match"),
+        (with_in(claims, ["vp", "type"], text_value("Other")), "type must be"),
+    ] { assert_says(part, why_error(try presentation_from_claims(changed)), part) }
+}
+
+test "a presentation keeps the rules of its data model" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(schema())?, trusted: true), vial.Keys.Memory(), cannula.Cannula.Canned([]), Contexts.Bundled() } {
+            provide { genome.Resolvers.Builtin(genome.Config {}) } { presentation_rules(cast()?)? }
+        }
+    }
+}
+
+test "dates are read for every year and refused if they don't exist" {
+    provide { std.sys.Host } {
+        // Seconds from `date -u -d .. +%s`.
+        for (text, seconds) in [("1970-01-01T00:00:00Z", 0i64), ("2000-02-29T12:00:00Z", 951_825_600), ("9999-12-31T23:59:59Z", 253_402_300_799), ("1969-12-31T23:59:59Z", -1), ("2020-01-01T00:00:00+01:00", 1_577_833_200), ("0001-01-01T00:00:00Z", -62_135_596_800)] {
+            let made = read_date(text) ?? Stamp { seconds: 1, is_leap: false, is_strict: false }
+            if made.seconds != seconds { std.test.fail_msg("$text is ${made.seconds}") }
+        }
+        for text in ["", "2020", "2020-01-01", "2020-13-01T00:00:00Z", "2020-00-01T00:00:00Z", "1900-02-29T00:00:00Z", "2020-01-01T24:00:00Z", "2020-01-01T00:60:00Z", "2020-01-01T00:00:00", "2020-01-01T00:00:00.Z", "2020-01-01T00:00:00Zx", "2020-01-01T00:00:00+1:00", "+2020-01-01T00:00:00Z", "２０20-01-01T00:00:00Z"] {
+            if read_date(text).is_some() { std.test.fail_msg("'$text' is read") }
+        }
+        assert date_of(253_402_300_799.0) == .Some("9999-12-31T23:59:59Z") && date_of(253_402_300_800.0).is_none() && date_of(-1.0).is_none()
+        assert date_of(1_262_373_804.9) == .Some("2010-01-01T19:23:24Z")
+    }
+}

@@ -1,0 +1,537 @@
+/// Whether credentials and presentations are genuine, current, from whom they say, and shown by their holder. One
+/// function each for all formats, as Credo's services route them.
+namespace tissue
+
+/// Proofs of cryptosuites that another package has. `antibody` can add `anoncreds-2023`:
+///
+///     pub layer Grafts.AnonCreds(): tissue.Grafts needs { tissue.Grafts, .. } {
+///         fn knows(cryptosuite: str) -> bool { cryptosuite == tissue.ANONCREDS || Grafts.knows(cryptosuite) }
+///         ..
+///     }
+///
+/// Such a credential of version 1.1 is a `VerifiableCredential` with the format `ldp_vc`, and is stored like the others.
+pub service Grafts {
+    fn knows(cryptosuite: str) -> bool
+    /// Fails unless the issuer that the credential names made its proof.
+    fn check_credential(tenant: plasma.Tenant, credential: std.json.Value, moment: capsid.Moment) fails { Error }
+    /// Fails unless the presentation, with all of its credentials, answers this challenge.
+    fn check_presentation(tenant: plasma.Tenant, presentation: std.json.Value, challenge: str, moment: capsid.Moment) fails { Error }
+}
+
+/// No other cryptosuites.
+pub layer Grafts.Nothing(): Grafts {
+    fn knows(_cryptosuite: str) -> bool { false }
+    fn check_credential(_tenant: plasma.Tenant, _credential: std.json.Value, _moment: capsid.Moment) fails { Error } { fail no_graft() }
+    fn check_presentation(_tenant: plasma.Tenant, _presentation: std.json.Value, _challenge: str, _moment: capsid.Moment) fails { Error } { fail no_graft() }
+}
+
+priv fn no_graft() -> Error { unsupported("W3C credential proof with cryptosuite $ANONCREDS must be verified through the anoncreds W3C credential path, not the generic linked-data verifier") }
+
+/// The result of one check (`SingleValidationResult`).
+pub struct Check { pub is_valid: bool, pub error: Option<Error> }
+
+fn Check.good() -> Check { Check { is_valid: true, error: .None } }
+
+fn Check.bad(e: Error) -> Check { Check { is_valid: false, error: .Some(e.clone()) } }
+
+/// The result of something that was tried. A failure of the database says nothing about a credential.
+fn check_of(made: Result<(), Error>) -> Check fails { sql.Error } {
+    match made { .Ok(_) => Check.good(), .Err(.Database(e)) => fail e, .Err(e) => Check.bad(e) }
+}
+
+/// The checks with their names in Credo, in the order in which they were made. What was not reached is missing.
+pub struct Checks { pub made: Vec<(str, Check)> }
+
+fn Checks.new() -> Checks { Checks { made: [] } }
+
+fn Checks.add(mut c: Checks, name: str, check: Check) { c.made.push((name.clone(), check.clone())) }
+
+/// Whether all that were made are valid.
+pub fn Checks.all_valid(c: Checks) -> bool { c.made.all({ one => one.1.is_valid }) }
+
+/// The result of one, or nothing if it was not made.
+pub fn Checks.of(c: Checks, name: str) -> Option<bool> {
+    for one in c.made { if one.0 == name { return .Some(one.1.is_valid) } }
+    .None
+}
+
+fn Checks.first_error(c: Checks) -> Option<Error> {
+    for one in c.made { if !one.1.is_valid { return one.1.error.clone() } }
+    .None
+}
+
+/// The checks as JSON, like Credo's `validations`.
+pub fn Checks.to_value(c: Checks) -> std.json.Value {
+    let members: Vec<(str, std.json.Value)> = []
+    for one in c.made {
+        let own: Vec<(str, std.json.Value)> = [("isValid", genome.bool_value(one.1.is_valid))]
+        if one.1.error is .Some(e) { own.push(("error", text_value(e.why()))) }
+        members.push((one.0.clone(), object_of(move own)))
+    }
+    object_of(move members)
+}
+
+/// Whether a credential is genuine.
+///
+/// The names of the checks: `dataModel`, `validityPeriod` (2.0), `credentialStatus`, `signature`, `issuerIsSigner`, and
+/// inside of a presentation `credentialSubjectAuthentication` and `holderBinding` (2.0). Credo has one check `vcJs` for
+/// `ldp_vc`. Here, such credentials have the same checks as the others.
+pub struct CredentialResult {
+    pub is_valid: bool,
+    pub validations: Checks,
+    /// Why it is not valid.
+    pub error: Option<Error>,
+    /// The issuer's key, as a DID URL, if it was found.
+    pub signer: Option<str>,
+    /// Whether whoever presented the credential proved to be its subject or to have the key of its `cnf`. Always false
+    /// for a credential on its own, and for one that names neither.
+    pub is_bound: bool,
+    /// What its token SHOULD do by VC-JOSE-COSE and does not. Credo logs it.
+    pub warnings: Vec<str>,
+}
+
+pub fn CredentialResult.to_value(r: CredentialResult) -> std.json.Value {
+    let out = object_of([("isValid", genome.bool_value(r.is_valid)), ("validations", r.validations.to_value())])
+    if r.error is .Some(e) { genome.put_member(mut out, "error", text_value(e.why())) }
+    out
+}
+
+/// How to verify a credential.
+pub struct VerifyOptions {
+    pub moment: capsid.Moment,
+    /// Whom to trust. For a credential on its own, [[Trust.Each]] has its first entry.
+    pub trust: Trust = .Everybody,
+    /// Whether to refuse a credential with a `credentialStatus`, which nobody can check here, as in Credo. The default
+    /// is Credo's: yes for version 1.1, and no for 2.0.
+    pub checks_status: Option<bool> = .None,
+    /// Requires a key binding of a `vc+sd-jwt` on its own.
+    pub key_binding: Option<serum.Expected> = .None,
+}
+
+/// Verifies a credential in any format. Everything that is wrong with it is in the result, also a server that does
+/// not answer. It fails only if the database does.
+pub fn verify_credential(tenant: plasma.Tenant, credential: VerifiableCredential, options: VerifyOptions) -> CredentialResult
+    needs { Contexts, Grafts, genome.Resolvers, sql.Db, std.sys.Clock } fails { sql.Error }
+{
+    examine(tenant, credential, options.trust.for_credential(0), options, options.key_binding)?.result
+}
+
+/// [[verify_credential]] of a text. One that can't be read is not valid.
+pub fn verify_credential_text(tenant: plasma.Tenant, text: str, options: VerifyOptions) -> CredentialResult
+    needs { Contexts, Grafts, genome.Resolvers, sql.Db, std.sys.Clock } fails { sql.Error }
+{
+    let read = try VerifiableCredential.parse(text)
+    match move read { .Ok(own) => verify_credential(tenant, own, options)?, .Err(e) => unreadable(e) }
+}
+
+priv fn unreadable(e: Error) -> CredentialResult {
+    let checks = Checks.new()
+    checks.add("dataModel", Check.bad(e))
+    conclude(move checks, .None, [])
+}
+
+priv fn conclude(move checks: Checks, signer: Option<str>, warnings: Vec<str>) -> CredentialResult {
+    CredentialResult { is_valid: !checks.made.is_empty() && checks.all_valid(), error: checks.first_error(), validations: checks, signer: signer.clone(), is_bound: false, warnings: warnings.clone() }
+}
+
+/// A result, and the ids of the subjects that the signature covers.
+priv struct Examined { result: CredentialResult, subjects: Vec<str> }
+
+priv fn examine(tenant: plasma.Tenant, own: VerifiableCredential, trusted: Option<Vec<str>>, options: VerifyOptions, binding: Option<serum.Expected>) -> Examined
+    needs { Contexts, Grafts, genome.Resolvers, sql.Db, std.sys.Clock } fails { sql.Error }
+{
+    let credential = own.credential
+    let checks = Checks.new()
+    let subjects = credential.subject_ids()
+
+    // What the credential says about itself costs nothing, so it is first.
+    let model = check_of(try check_claims(own, options.moment))?
+    checks.add("dataModel", model)
+    if !model.is_valid { return Examined { result: conclude(move checks, .None, []), subjects } }
+    let warnings = credential_conflicts(own)
+    if credential.model is .V2 { checks.add("validityPeriod", check_of(try credential.check_period(options.moment))?) }
+    let checks_status = options.checks_status ?? (credential.model is .V1)
+    checks.add("credentialStatus", if checks_status && credential.has_status() { Check.bad(unsupported("Verifying credential status for W3C credentials")) } else { Check.good() })
+    // Nothing is fetched for a credential that is refused anyway.
+    if !checks.all_valid() { return Examined { result: conclude(move checks, .None, warnings), subjects } }
+
+    let signer: Option<str> = .None
+    let signed = match own.secured {
+        .Jwt(token) => try check_token(tenant, token, token.payload, trusted, mut signer)
+        .SdJwt(sd_jwt) => try check_sd_jwt(tenant, own, sd_jwt, trusted, options.moment, binding, mut signer)
+        .Embedded => if credential.model is .V1 {
+            let made = try check_linked_proofs(tenant, own, trusted, options.moment, mut signer)
+            match move made { .Ok(found) => { subjects = found; Result<(), Error>.Ok(()) }, .Err(e) => Result<(), Error>.Err(e) }
+        } else { try check_integrity(tenant, own, trusted, options.moment, mut signer) }
+    }
+    checks.add("signature", check_of(signed)?)
+    if signer is .Some(did_url) {
+        let issuer = credential.issuer_id()
+        let is_same_party = bare_did(did_url) == issuer || (credential.model is .V1 && bare_did(did_url) == bare_did(issuer))
+        checks.add("issuerIsSigner", if is_same_party { Check.good() } else {
+            Check.bad(refused("Credential is signed using verification method ${excerpt(did_url)}, while the issuer of the credential is '${excerpt(issuer)}'"))
+        })
+    }
+    Examined { result: conclude(move checks, signer, warnings), subjects }
+}
+
+/// The checks that need no key: the claims of the token, and what must never be held back.
+priv fn check_claims(own: VerifiableCredential, moment: capsid.Moment) fails { Error } {
+    match own.secured {
+        .Jwt(token) => check_times(token.payload, moment)?
+        .SdJwt(sd_jwt) => {
+            check_times(sd_jwt.claims, moment)?
+            for place in sd_jwt.places { if place.path[0] is .Key { name } && is_protected(name) { fail refused("'$name' property cannot be selectively disclosed") } }
+            for name in genome.member_names(sd_jwt.token.payload) {
+                if is_protected(name) && sd_jwt.token.payload.get_view(name) is .Some(value) && has_digests(value) { fail refused("parts of '$name' cannot be selectively disclosed") }
+            }
+        }
+        .Embedded => if own.credential.model is .V1 {
+            check_linked_credential(own.credential)?
+            own.credential.check_period(moment)?
+        }
+    }
+}
+
+priv fn check_times(claims: std.json.Value, moment: capsid.Moment) fails { Error } {
+    let fault = serum.time_fault(claims, moment) catch { e => fail of_token(e) }
+    if fault is .Some(own) { fail refused(match own { .IssuedLater => "JWT issued in the future (iat)", .NotYet => "JWT not valid yet (nbf)", .Expired => "JWT expired (exp)" }) }
+}
+
+/// Whether a signed value has digests anywhere inside.
+priv fn has_digests(value: std.json.Value) -> bool {
+    match value {
+        .Object { keys, values } => {
+            for i in 0..keys.len() { if keys.get(i) == "_sd" || keys.get(i) == "..." || has_digests(values.get(i)) { return true } }
+            false
+        }
+        .List { items } => {
+            for i in 0..items.len() { if has_digests(items.get(i)) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn credential_conflicts(own: VerifiableCredential) -> Vec<str> {
+    if own.credential.model is .V1 { return [] }
+    match own.secured {
+        .Jwt(token) => conflicts_of(token, token.payload, own.credential.id(), .Some(own.credential.subject_ids()))
+        .SdJwt(sd_jwt) => conflicts_of(sd_jwt.token, sd_jwt.claims, own.credential.id(), .Some(own.credential.subject_ids()))
+        .Embedded => []
+    }
+}
+
+priv fn check_token(tenant: plasma.Tenant, token: serum.Token, claims: std.json.Value, trusted: Option<Vec<str>>, mut found: Option<str>)
+    needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { Error }
+{
+    let signer = resolve_jwt_signer(tenant, token, genome.member_text(claims, "iss"), .AssertionMethod)?
+    found = .Some(signer.did_url.clone())
+    check_trusted(signer.did, trusted)?
+    token.check_signature(signer.key) catch { e => fail of_token(e) }
+}
+
+priv fn check_sd_jwt(tenant: plasma.Tenant, own: VerifiableCredential, sd_jwt: serum.SdJwt, trusted: Option<Vec<str>>, moment: capsid.Moment, binding: Option<serum.Expected>, mut found: Option<str>)
+    needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { Error }
+{
+    check_token(tenant, sd_jwt.token, sd_jwt.claims, trusted, mut found)?
+    let .Some(expected) = binding else { return }
+    let holder = holder_binding(own)? ?? fail refused("the credential has no 'cnf', so nobody can make a key binding for it")
+    let key = bound_key(tenant, holder)?.key
+    sd_jwt.check_key_binding(key, expected, moment) catch { e => fail of_token(e) }
+}
+
+/// The names of the cryptosuites, if a proof has one.
+priv fn suites_of(value: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for proof in proofs_of(value) { if genome.member_text(proof, "cryptosuite") is .Some(name) { out.push(name) } }
+    out
+}
+
+/// Whether another package has to check the proofs. Fails if nobody can, or if there are other proofs beside them.
+priv fn is_grafted(value: std.json.Value) -> bool needs { Grafts } fails { Error } {
+    let suites = suites_of(value)
+    if suites.is_empty() { return false }
+    if suites.len() != proofs_of(value).len() || !suites.all({ name => Grafts.knows(name) }) { fail no_graft() }
+    true
+}
+
+/// Checks an `ldp_vc`, and gives the ids of its subjects.
+priv fn check_linked_proofs(tenant: plasma.Tenant, own: VerifiableCredential, trusted: Option<Vec<str>>, moment: capsid.Moment, mut found: Option<str>) -> Vec<str>
+    needs { Contexts, Grafts, genome.Resolvers, sql.Db, std.sys.Clock } fails { Error }
+{
+    let value = own.credential.to_value()
+    let issuer = own.credential.issuer_id()
+    if !issuer.starts_with("did:") { fail refused("Credential issuer '${excerpt(issuer)}' is not a did. Only did issuers are supported.") }
+    check_trusted(issuer, trusted)?
+    if is_grafted(value)? {
+        Grafts.check_credential(tenant, value, moment)?
+        return own.credential.subject_ids()
+    }
+    // Every proof must be by the issuer. One of somebody else could mean that they vouch for it, and nobody checks that.
+    for proof in proofs_of(value) {
+        let method = genome.member_text(proof, "verificationMethod") ?? ""
+        if bare_did(method) != bare_did(issuer) {
+            fail refused("The proof verification method '${excerpt(method)}' does not match the credential issuer did '${bare_did(issuer)}'.")
+        }
+    }
+    let made = verify_linked(tenant, value, LinkedCheck { purpose: .AssertionMethod, challenge: .None, domain: .None })?
+    found = .Some(made.signers[0].did_url.clone())
+    made.subjects
+}
+
+/// The one of several signers that a document names, or the only one (`resolveDataIntegritySigner`).
+priv fn choose_signer(signers: [Signer], expected: Option<str>) -> Signer fails { Error } {
+    let first = signers[0].did_url.clone()
+    if signers.all({ one => one.did_url == first }) { return signers[0].clone() }
+    let wanted = expected ?? fail refused("Data Integrity secured document contains multiple proofs with different verification methods. Unable to determine the signer.")
+    for one in signers { if one.did == wanted { return one.clone() } }
+    fail refused("Data Integrity secured document contains multiple proofs, none of which is signed by '${excerpt(wanted)}'")
+}
+
+/// Fails if a proof has another `@context` than the document. The cryptosuites allow contexts that were added after
+/// signing, and such a context can change what the credential says.
+priv fn check_covered(value: std.json.Value) fails { Error } {
+    let .Some(context) = value.get_view("@context") else { fail issue(.ProofVerification, "Missing top-level @context in secured document") }
+    for proof in proofs_of(value) {
+        let .Some(own) = proof.get_view("@context") else { continue }
+        if !is_same(genome.list_value(as_list(own)), genome.list_value(as_list(context))) { fail issue(.ProofVerification, "The @context has a value that the proof does not cover") }
+    }
+}
+
+priv fn check_integrity(tenant: plasma.Tenant, own: VerifiableCredential, trusted: Option<Vec<str>>, moment: capsid.Moment, mut found: Option<str>)
+    needs { Contexts, genome.Resolvers, sql.Db, std.sys.Clock } fails { Error }
+{
+    let value = own.credential.to_value()
+    let issuer = own.credential.issuer_id()
+    let made = check_document(tenant, value, ProofCheck { moment, purpose: .Some("assertionMethod") })?
+    check_covered(value)?
+    check_integrity_context(value)?
+    let signer = choose_signer(made.1, .Some(issuer))?
+    found = .Some(signer.did_url.clone())
+    check_trusted(signer.did, trusted)?
+}
+
+/// How to verify a presentation.
+pub struct VerifyPresentationOptions {
+    pub moment: capsid.Moment,
+    /// The nonce that the verifier made. It must use each one only once.
+    pub challenge: str,
+    /// The verifier's own name. Without it, a presentation for somebody else is accepted, so always set it if the
+    /// protocol has one.
+    pub domain: Option<str> = .None,
+    /// Whose credentials to accept.
+    pub trust: Trust = .Everybody,
+    /// See [[VerifyOptions.checks_status]].
+    pub checks_status: Option<bool> = .None,
+}
+
+/// Whether a presentation is genuine.
+pub struct PresentationResult {
+    pub model: Model,
+    /// The presentation and all of its credentials.
+    pub is_valid: bool,
+    /// The checks of the presentation itself: `dataModel`, `presentationSignature` and `holderIsSigner`.
+    pub validations: Checks,
+    /// One for each credential, in their order. Empty if the presentation itself is wrong.
+    pub credentials: Vec<CredentialResult>,
+    pub error: Option<Error>,
+    /// The holder's key as a DID URL.
+    pub signer: Option<str>,
+    pub warnings: Vec<str>,
+}
+
+/// The shape of `W3cVerifyPresentationResult` for version 1.1, and `W3cV2VerifyPresentationResult` for 2.0.
+pub fn PresentationResult.to_value(r: PresentationResult) -> std.json.Value {
+    let list = genome.list_value([one.to_value() for one in r.credentials])
+    let own = r.validations.to_value()
+    let out = match r.model {
+        .V1 => {
+            genome.put_member(mut own, "credentials", list)
+            object_of([("isValid", genome.bool_value(r.is_valid)), ("validations", own)])
+        }
+        .V2 => object_of([
+            ("isValid", genome.bool_value(r.is_valid)),
+            ("presentation", object_of([("isValid", genome.bool_value(!r.validations.made.is_empty() && r.validations.all_valid())), ("validations", own)])),
+            ("credentialEntries", list),
+        ])
+    }
+    if r.error is .Some(e) { genome.put_member(mut out, "error", text_value(e.why())) }
+    out
+}
+
+priv fn failed_presentation(model: Model, move checks: Checks, signer: Option<str>, warnings: Vec<str>) -> PresentationResult {
+    PresentationResult { model, is_valid: false, error: checks.first_error(), validations: checks, credentials: [], signer: signer.clone(), warnings: warnings.clone() }
+}
+
+/// Verifies a presentation in any format, with every credential in it. It fails only if the database does.
+///
+/// Each credential must be shown by its subject, if it names one, and with the key of its `cnf`, if it has one. A
+/// credential with neither can be shown by anybody: look at [[CredentialResult.is_bound]].
+pub fn verify_presentation(tenant: plasma.Tenant, own: VerifiablePresentation, options: VerifyPresentationOptions) -> PresentationResult
+    needs { Contexts, Grafts, genome.Resolvers, sql.Db, std.sys.Clock } fails { sql.Error }
+{
+    let presentation = own.presentation
+    let checks = Checks.new()
+    let claims = check_of(try check_presentation_claims(own, options))?
+    checks.add("dataModel", claims)
+    if !claims.is_valid { return failed_presentation(presentation.model, move checks, .None, []) }
+    let warnings: Vec<str> = if presentation.model is .V1 { [] } else {
+        match own.secured {
+            .Jwt(token) => conflicts_of(token, token.payload, presentation.id(), .None)
+            .SdJwt(sd_jwt) => conflicts_of(sd_jwt.token, sd_jwt.claims, presentation.id(), .None)
+            .Embedded => []
+        }
+    }
+
+    let is_foreign = false
+    if own.secured is .Embedded && presentation.model is .V1 {
+        let made = try is_grafted(presentation.to_value())
+        match move made { .Ok(yes) => is_foreign = yes, .Err(e) => { checks.add("presentationSignature", Check.bad(e)); return failed_presentation(.V1, move checks, .None, warnings) } }
+    }
+    if is_foreign { return verify_grafted(tenant, own, options, move checks)? }
+
+    let signers: Vec<Signer> = []
+    let signed = check_of(try check_presentation_proof(tenant, own, options, mut signers))?
+    checks.add("presentationSignature", signed)
+    if signers.is_empty() { return failed_presentation(presentation.model, move checks, .None, warnings) }
+    let holder = presentation.holder_id()
+    let signer_url: Option<str> = .Some(signers[0].did_url.clone())
+    if holder is .Some(name) {
+        let is_holder = signers.any({ one => one.did == name || (presentation.model is .V1 && one.did == bare_did(name)) })
+        checks.add("holderIsSigner", if is_holder { Check.good() } else {
+            Check.bad(refused("Presentation is signed using verification method ${excerpt(signers[0].did_url)}, while the holder of the presentation is '${excerpt(name)}'"))
+        })
+    } else { checks.add("holderIsSigner", Check.good()) }
+    // The credentials of a presentation that is refused anyway are not worth the work.
+    if !checks.all_valid() { return failed_presentation(presentation.model, move checks, signer_url, warnings) }
+
+    let results: Vec<CredentialResult> = []
+    for i in 0..presentation.credentials.len() {
+        results.push(verify_entry(tenant, own, presentation.credentials[i], signers, options.trust.for_credential(i), options)?)
+    }
+    let is_valid = results.all({ one => one.is_valid })
+    let error: Option<Error> = .None
+    for one in results { if error.is_none() { error = one.error.clone() } }
+    PresentationResult { model: presentation.model, is_valid, validations: checks, credentials: results, error, signer: signer_url, warnings }
+}
+
+/// [[verify_presentation]] of a text. One that can't be read is not valid.
+pub fn verify_presentation_text(tenant: plasma.Tenant, text: str, options: VerifyPresentationOptions) -> PresentationResult
+    needs { Contexts, Grafts, genome.Resolvers, sql.Db, std.sys.Clock } fails { sql.Error }
+{
+    let read = try VerifiablePresentation.parse(text)
+    match move read {
+        .Ok(own) => verify_presentation(tenant, own, options)?
+        .Err(e) => {
+            let checks = Checks.new()
+            checks.add("dataModel", Check.bad(e))
+            failed_presentation(.V2, move checks, .None, [])
+        }
+    }
+}
+
+/// The claims of the token: its times, the nonce and the audience.
+priv fn check_presentation_claims(own: VerifiablePresentation, options: VerifyPresentationOptions) fails { Error } {
+    if options.challenge.is_empty() { fail refused("a verifier needs a challenge") }
+    let claims = match own.secured { .Jwt(token) => token.payload.clone(), .SdJwt(sd_jwt) => sd_jwt.claims.clone(), .Embedded => return }
+    check_times(claims, options.moment)?
+    if genome.member_text(claims, "nonce") != .Some(options.challenge.clone()) { fail refused("JWT payload 'nonce' does not match the challenge") }
+    if options.domain is .Some(domain) {
+        let audience: Vec<str> = if claims.get_view("aud") is .Some(given) { as_texts(given) } else { [] }
+        if !audience.contains(domain) { fail refused("JWT payload 'aud' does not include domain '${excerpt(domain)}'") }
+    }
+}
+
+/// The signature of the presentation itself. `signers` gets those whose proof is right.
+priv fn check_presentation_proof(tenant: plasma.Tenant, own: VerifiablePresentation, options: VerifyPresentationOptions, mut signers: Vec<Signer>)
+    needs { Contexts, genome.Resolvers, sql.Db, std.sys.Clock } fails { Error }
+{
+    match own.secured {
+        .Jwt(token) => check_presenter(tenant, token, token.payload, mut signers)?
+        .SdJwt(sd_jwt) => check_presenter(tenant, sd_jwt.token, sd_jwt.claims, mut signers)?
+        .Embedded => {
+            let value = own.presentation.to_value()
+            if own.presentation.model is .V1 {
+                for one in own.presentation.credentials { if !(one.format() is .LdpVc) { fail refused("presentations in ldp_vp format can only contain credentials in ldp_vc format") } }
+                signers = verify_linked(tenant, value, LinkedCheck { purpose: .Authentication, challenge: .Some(options.challenge.clone()), domain: options.domain.clone() })?.signers
+                return
+            }
+            let made = check_document(tenant, value, ProofCheck {
+                moment: options.moment, purpose: .Some("authentication"), challenge: .Some(options.challenge.clone()),
+                domain: if options.domain is .Some(domain) { [domain.clone()] } else { [] },
+            })?
+            check_covered(value)?
+            check_integrity_context(value)?
+            signers = [choose_signer(made.1, own.presentation.holder_id())?]
+        }
+    }
+}
+
+priv fn check_presenter(tenant: plasma.Tenant, token: serum.Token, claims: std.json.Value, mut signers: Vec<Signer>) needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { Error } {
+    let signer = resolve_jwt_signer(tenant, token, genome.member_text(claims, "iss"), .Authentication)?
+    token.check_signature(signer.key) catch { e => fail of_token(e) }
+    signers = [signer]
+}
+
+/// Verifies a credential, and that the presenter is its holder.
+priv fn verify_entry(tenant: plasma.Tenant, outer: VerifiablePresentation, own: VerifiableCredential, signers: [Signer], trusted: Option<Vec<str>>, options: VerifyPresentationOptions) -> CredentialResult
+    needs { Contexts, Grafts, genome.Resolvers, sql.Db, std.sys.Clock } fails { sql.Error }
+{
+    if outer.format() is .JwtVp && !(own.format() is .JwtVc) {
+        return unreadable(refused("Credential is of format ldp_vc. presentations in jwt_vp format can only contain credentials in jwt_vc format"))
+    }
+    let binding: Option<serum.Expected> = .None
+    if own.secured is .SdJwt(sd_jwt) && sd_jwt.key_binding.is_some() {
+        let .Some(domain) = options.domain else { return unreadable(refused("Credential has a KB-JWT, but no domain is provided to verify its audience")) }
+        binding = .Some(serum.Expected { audience: domain.clone(), nonce: options.challenge.clone() })
+    }
+    let made = examine(tenant, own, trusted, VerifyOptions { moment: options.moment, checks_status: options.checks_status }, binding)?
+    let result = made.result
+    if !result.is_valid { return result }
+
+    let is_v1 = own.credential.model is .V1
+    let has_subject = !made.subjects.is_empty()
+    let is_subject = made.subjects.any({ id => signers.any({ one => one.did == id || (is_v1 && one.did == bare_did(id)) }) })
+    result.validations.add("credentialSubjectAuthentication", if !has_subject || is_subject { Check.good() } else {
+        Check.bad(refused("Credential has one or more credentialSubject ids, but presentation does not authenticate credential subject"))
+    })
+    let has_key = false
+    if !is_v1 {
+        let bound = check_of(try check_holder_key(tenant, own, signers[0], mut has_key))?
+        result.validations.add("holderBinding", bound)
+    }
+    result.is_valid = result.validations.all_valid()
+    result.error = result.validations.first_error()
+    result.is_bound = result.is_valid && (has_subject || has_key)
+    result
+}
+
+/// Fails unless the signer of the presentation has the key in `cnf`, and is the DID that its `kid` names.
+priv fn check_holder_key(tenant: plasma.Tenant, own: VerifiableCredential, signer: Signer, mut has_key: bool) needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { Error } {
+    let .Some(holder) = holder_binding(own)? else { return }
+    has_key = true
+    let bound = bound_key(tenant, holder)?
+    if !bound.key.equals(signer.key) { fail refused("Credential is bound to a different key than verification method ${excerpt(signer.did_url)} that signed the presentation") }
+    if bound.did is .Some(did) && did != signer.did { fail refused("Credential is bound to cnf.kid '${excerpt(bound.kid ?? "")}' of did '$did', but the presentation is signed by did '${signer.did}'") }
+}
+
+/// A presentation whose proofs another package checks. It answers for everything but trust.
+priv fn verify_grafted(tenant: plasma.Tenant, own: VerifiablePresentation, options: VerifyPresentationOptions, move checks: Checks) -> PresentationResult needs { Grafts } fails { sql.Error } {
+    let credentials = own.presentation.credentials
+    let results: Vec<CredentialResult> = []
+    checks.add("presentationSignature", check_of(try Grafts.check_presentation(tenant, own.presentation.to_value(), options.challenge, options.moment))?)
+    if !checks.all_valid() { return failed_presentation(.V1, move checks, .None, []) }
+    for i in 0..credentials.len() {
+        let own_checks = Checks.new()
+        own_checks.add("issuerIsSigner", check_of(try check_trusted(credentials[i].credential.issuer_id(), options.trust.for_credential(i)))?)
+        let result = conclude(move own_checks, .None, [])
+        // The proof is made with the holder's link secret.
+        result.is_bound = result.is_valid
+        results.push(result)
+    }
+    let is_valid = results.all({ one => one.is_valid })
+    let error: Option<Error> = .None
+    for one in results { if error.is_none() { error = one.error.clone() } }
+    PresentationResult { model: .V1, is_valid, validations: checks, credentials: results, error, signer: .None, warnings: [] }
+}

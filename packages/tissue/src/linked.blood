@@ -1,0 +1,414 @@
+/// Linked data proofs for version 1.1: `Ed25519Signature2018` and `Ed25519Signature2020`, as Credo makes and checks
+/// them with `vc-js` and `jsonld-signatures`, and the contexts that JSON-LD needs.
+namespace tissue
+
+/// Where contexts come from that `helix` does not have.
+pub service Contexts {
+    /// The JSON text of the document at `url`.
+    fn load(url: str) -> str fails { helix.Missing }
+}
+
+/// None. A document with another context than Credo's own is refused. This is the safest choice, because a context
+/// decides what a credential means.
+pub layer Contexts.Bundled(): Contexts {
+    fn load(url: str) -> str fails { helix.Missing } { fail helix.Missing { why: "'${excerpt(url)}' is not a bundled context" } }
+}
+
+/// Contexts that the application has, by their address. Others come from the layer below.
+pub layer Contexts.Given(own: view std.Map<str, str>): Contexts needs { Contexts } {
+    fn load(url: str) -> str fails { helix.Missing } { if own.get_view(url) is .Some(text) { text.to_owned() } else { Contexts.load(url)? } }
+}
+
+/// From `https` addresses, as Credo does. A document stays in the database for an hour, for all tenants.
+pub layer Contexts.Remote(): Contexts needs { cannula.Cannula, sql.Db } {
+    fn load(url: str) -> str fails { helix.Missing } { load_remote(url)? }
+}
+
+priv const CONTEXT_SCOPE: str = "tissue.context"
+priv const KEPT_MS: i64 = 3_600_000
+priv const MAX_CONTEXT: u64 = 1_000_000
+
+priv fn load_remote(url: str) -> str needs { cannula.Cannula, sql.Db } fails { helix.Missing } {
+    if !url.starts_with("https://") { fail helix.Missing { why: "a context must be at an https address" } }
+    let kept = marrow.cache.get(plasma.Tenant.root(), CONTEXT_SCOPE, url) catch { _ => fail helix.Missing { why: "the database did not answer" } }
+    if kept is .Some(text) { return text }
+    let request = cannula.Request.get(url).with_header("Accept", "application/ld+json, application/json") catch { _ => fail helix.Missing { why: "the request could not be made" } }
+    let response = cannula.Cannula.send(request) catch { e => fail helix.Missing { why: "the context could not be fetched (${e.name()})" } }
+    if !response.is_ok() { fail helix.Missing { why: "the context could not be fetched (status ${response.status})" } }
+    let text = response.text() catch { std.Malformed { .. } => fail helix.Missing { why: "the context is no text" } }
+    if text.len() > MAX_CONTEXT || (try read_json(text, "the context")).is_err() { fail helix.Missing { why: "the context is no acceptable JSON" } }
+    marrow.cache.set(plasma.Tenant.root(), CONTEXT_SCOPE, url, text, KEPT_MS) catch { _ => fail helix.Missing { why: "the database did not answer" } }
+    text
+}
+
+/// The most contexts of one document that `helix` does not have.
+priv const MAX_LOADED: u64 = 8
+
+/// Contexts that were loaded for one document, so that its calls of `helix` need no database and no network.
+struct Shelf { texts: std.Map<str, str> }
+
+fn Shelf.new() -> Shelf { Shelf { texts: std.Map.new() } }
+
+priv const ABSENT: str = "absent:"
+
+priv layer Shelved(move texts: std.Map<str, str>): helix.Contexts {
+    fn load(url: str) -> str fails { helix.Missing } {
+        if helix.bundled(url) is .Some(text) { return text }
+        if texts.get_view(url) is .Some(text) { return text.to_owned() }
+        fail helix.Missing { why: "$ABSENT$url" }
+    }
+}
+
+priv enum Work { Canonical, Expanded, Compacted }
+
+priv fn work_on(document: std.json.Value, work: Work, shelf: Shelf) -> std.json.Value fails { helix.Fault } {
+    let texts = shelf.texts.clone()
+    provide { helix.Contexts = Shelved(move texts) } {
+        match work {
+            .Canonical => text_value(helix.canonize(document.clone(), helix.Options { dialect: .Credo })?)
+            .Expanded => helix.expand(document.clone(), helix.Options { dialect: .Credo })?
+            .Compacted => helix.compact(document.clone(), genome.texts_value([CONTEXT_V2]), helix.Options { compact_to_relative: false })?
+        }
+    }
+}
+
+/// Calls `helix`, and loads each context that it misses. Only `helix` knows which contexts a document needs.
+priv fn process(document: std.json.Value, work: Work, mut shelf: Shelf) -> std.json.Value needs { Contexts } fails { Error } {
+    loop {
+        let made = try work_on(document, work, shelf)
+        let fault = match move made { .Ok(own) => return own, .Err(e) => e }
+        let missing: Option<str> = if fault is .Unloadable { why, .. } && why.starts_with(ABSENT) { .Some(why[ABSENT.len()..].clone()) } else { .None }
+        let .Some(url) = missing else { fail Error.Linked(fault) }
+        if shelf.texts.len() >= MAX_LOADED { fail refused("the document needs more than $MAX_LOADED contexts that are not known") }
+        let text = Contexts.load(url) catch { e => fail Error.Linked(.Unloadable { url: excerpt(url), why: e.why }) }
+        shelf.texts.insert(url, text)
+    }
+}
+
+priv fn has_index(value: std.json.Value) -> bool {
+    match value {
+        .Object { keys, values } => {
+            for i in 0..keys.len() { if keys.get(i) == "@index" || has_index(values.get(i)) { return true } }
+            false
+        }
+        .List { items } => {
+            for i in 0..items.len() { if has_index(items.get(i)) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+/// The expanded form of a document, as one object. It refuses `@index`.
+///
+/// RDF has no `@index`, and no safe mode complains. So whoever has a signed credential could add a context in which a
+/// claim is another name for `@index`, and then the claim, and the signature would still be right.
+priv fn expanded(document: std.json.Value, mut shelf: Shelf) -> std.json.Value needs { Contexts } fails { Error } {
+    let all = process(document, .Expanded, mut shelf)?
+    if has_index(all) { fail refused("the document has a member that a signature would not cover (@index)") }
+    let .Some(own) = all.at_view(0) else { fail malformed("the document says nothing") }
+    own.to_owned()
+}
+
+priv const VOCABULARY: str = "https://www.w3.org/2018/credentials#"
+
+/// Fails if a member of the data model, such as `expirationDate`, has another name in the JSON.
+///
+/// The signature covers what a name means and not the name. So whoever has a credential could add a context with
+/// another name for its last day or its status, and all checks that read the JSON would find none.
+priv fn check_names(document: std.json.Value, whole: std.json.Value) fails { Error } {
+    for address in genome.member_names(whole) {
+        if !address.starts_with(VOCABULARY) { continue }
+        let name = address[VOCABULARY.len()..].clone()
+        if document.get_view(name).is_none() { fail refused("'${excerpt(name)}' has another name in the document") }
+    }
+}
+
+/// The types of a credential as whole addresses, as DCQL asks for them (`getExpandedTypesForCredential`).
+pub fn expanded_types(credential: Credential) -> Vec<str> needs { Contexts } fails { Error } {
+    let bare = credential.to_value()
+    if credential.model is .V2 { genome.remove_member(mut bare, "proof") }
+    let shelf = Shelf.new()
+    let whole = process(bare, .Expanded, mut shelf)?
+    if whole.at_view(0) is .Some(own) && own.get_view("@type") is .Some(types) { as_texts(types) } else { [] }
+}
+
+/// A linked data signature suite (`SignatureSuiteRegistry`).
+@derive(Copy, Eq, Show)
+pub enum LinkedSuite { Ed25519Signature2018, Ed25519Signature2020 }
+
+pub fn LinkedSuite.name(s: LinkedSuite) -> str { match s { .Ed25519Signature2018 => "Ed25519Signature2018", .Ed25519Signature2020 => "Ed25519Signature2020" } }
+
+/// The one type of verification method that the suite takes (`getVerificationMethodTypesByProofType`).
+pub fn LinkedSuite.method_type(s: LinkedSuite) -> str { match s { .Ed25519Signature2018 => genome.ED25519_2018, .Ed25519Signature2020 => genome.ED25519_2020 } }
+
+pub fn LinkedSuite.parse(name: str) -> Option<LinkedSuite> {
+    for one in [LinkedSuite.Ed25519Signature2018, .Ed25519Signature2020] { if one.name() == name { return .Some(one) } }
+    .None
+}
+
+/// The suite for a verification method, if there is one.
+pub fn linked_suite_for(method: genome.VerificationMethod) -> Option<LinkedSuite> {
+    for one in [LinkedSuite.Ed25519Signature2018, .Ed25519Signature2020] { if one.method_type() == method.kind { return .Some(one) } }
+    .None
+}
+
+priv const ED25519_2020_CONTEXT: str = "https://w3id.org/security/suites/ed25519-2020/v1"
+priv const SECURITY_V2: str = "https://w3id.org/security/v2"
+
+fn LinkedSuite.context(s: LinkedSuite) -> str { match s { .Ed25519Signature2018 => genome.ED25519_2018_CONTEXT, .Ed25519Signature2020 => ED25519_2020_CONTEXT } }
+
+priv fn has(contexts: [str], url: str) -> bool { contexts.any({ one => one == url }) }
+
+/// Whether the contexts define the terms of the suite. Those of the 2018 suite and of credentials contradict each other.
+priv fn LinkedSuite.is_defined(s: LinkedSuite, contexts: [str]) -> bool {
+    match s {
+        .Ed25519Signature2020 => has(contexts, ED25519_2020_CONTEXT)
+        .Ed25519Signature2018 => {
+            let has_own = has(contexts, genome.ED25519_2018_CONTEXT)
+            let has_other = has(contexts, CONTEXT_V1) || has(contexts, SECURITY_V2)
+            has_own != has_other
+        }
+    }
+}
+
+priv fn contexts_of(document: std.json.Value) -> Vec<str> { if document.get_view("@context") is .Some(own) { as_texts(own) } else { [] } }
+
+/// Fails unless the suite takes this method of this document (`assertVerificationMethod`).
+priv fn check_method(suite: LinkedSuite, document: genome.DidDocument, method: genome.VerificationMethod) fails { Error } {
+    if method.kind != suite.method_type() {
+        fail refused("Unsupported verification method type '${excerpt(method.kind)}' for proof type '${suite.name()}'. Verification method type MUST be '${suite.method_type()}'.")
+    }
+    if !suite.is_defined(document.context()) { fail refused("The '@context' of the verification method (key) MUST contain the context url \"${suite.context()}\".") }
+    let whole = document.to_value()
+    for relationship in genome.Relationship.all() {
+        let .Some(list) = whole.get_view(relationship.member()) else { continue }
+        for one in as_list(list) {
+            if one.get_view("revoked").is_none() { continue }
+            if genome.relative_id(document.id(), genome.member_text(one, "id") ?? "") == genome.relative_id(document.id(), method.id) { fail refused("The verification method has been revoked.") }
+        }
+    }
+}
+
+/// The hash of the document without its proofs.
+fn document_hash(document: std.json.Value, mut shelf: Shelf) -> Vec<u8> needs { Contexts } fails { Error } {
+    let bare = document.clone()
+    genome.remove_member(mut bare, "proof")
+    canonical_hash(bare, mut shelf)?
+}
+
+priv fn canonical_hash(value: std.json.Value, mut shelf: Shelf) -> Vec<u8> needs { Contexts } fails { Error } {
+    let text = process(value, .Canonical, mut shelf)?.as_str() ?? ""
+    plasma.HashName.digest(.Sha256, text)
+}
+
+/// What the suites sign: the hash of the proof without its value, then the one of the document.
+priv fn linked_message(document: std.json.Value, proof: std.json.Value, hash: [u8], mut shelf: Shelf) -> Vec<u8> needs { Contexts } fails { Error } {
+    let config = proof.clone()
+    for name in ["jws", "signatureValue", "proofValue"] { genome.remove_member(mut config, name) }
+    if document.get_view("@context") is .Some(own) { genome.put_member(mut config, "@context", own.to_owned()) }
+    let _ = expanded(config, mut shelf)?
+    let out = canonical_hash(config, mut shelf)?
+    out.append_copy(hash.to_vec())
+    out
+}
+
+/// The header of a detached JWS whose payload is not in base64url (RFC 7797), as Credo writes it.
+priv const JWS_HEADER: str = "{\"alg\":\"EdDSA\",\"b64\":false,\"crit\":[\"b64\"]}"
+
+priv fn detached(header: str, message: [u8]) -> Vec<u8> {
+    let out = std.bytes.of_str("$header.")
+    out.append_copy(message.to_vec())
+    out
+}
+
+/// Who signs a linked data proof, and how.
+struct LinkedDraft {
+    verification_method: str,
+    /// Without it, the type of the verification method decides.
+    proof_type: Option<str>,
+    purpose: genome.Relationship,
+    created: str,
+    challenge: Option<str>,
+    domain: Option<str>,
+}
+
+/// Adds a proof to a document, next to those that it has.
+fn sign_linked(tenant: plasma.Tenant, document: std.json.Value, draft: LinkedDraft) -> std.json.Value
+    needs { Contexts, spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock } fails { Error }
+{
+    let asked: Option<LinkedSuite> = if draft.proof_type is .Some(name) { .Some(LinkedSuite.parse(name) ?? fail unsupported("The requested proofType ${excerpt(name)}")) } else { .None }
+    let own = own_key(tenant, draft.verification_method, [draft.purpose])?
+    let suite = asked ?? linked_suite_for(own.method) ?? fail unsupported("No signature suite supports the verification method type '${excerpt(own.method.kind)}'")
+    check_method(suite, did_document(tenant, draft.verification_method)?, own.method)?
+    let by = signatory_of(own, .Some(.EdDSA))?
+
+    let whole = document.clone()
+    let contexts = contexts_of(document)
+    if !suite.is_defined(contexts) && !contexts.contains(suite.context()) {
+        let all: Vec<std.json.Value> = if document.get_view("@context") is .Some(given) { as_list(given) } else { [] }
+        all.push(text_value(suite.context()))
+        genome.put_member(mut whole, "@context", genome.list_value(move all))
+    }
+    let members: Vec<(str, std.json.Value)> = [
+        ("verificationMethod", text_value(draft.verification_method)), ("type", text_value(suite.name())),
+        ("created", text_value(draft.created)), ("proofPurpose", text_value(draft.purpose.member())),
+    ]
+    if draft.challenge is .Some(text) { members.push(("challenge", text_value(text))) }
+    if draft.domain is .Some(text) { members.push(("domain", text_value(text))) }
+    let proof = object_of(move members)
+
+    let shelf = Shelf.new()
+    let bare = whole.clone()
+    genome.remove_member(mut bare, "proof")
+    check_names(bare, expanded(bare, mut shelf)?)?
+    let message = linked_message(whole, proof, document_hash(whole, mut shelf)?, mut shelf)?
+    match suite {
+        .Ed25519Signature2018 => {
+            let header = base64url(JWS_HEADER)
+            let signature = sign_checked(tenant, by, detached(header, message))?
+            genome.put_member(mut proof, "jws", text_value("$header..${base64url(signature)}"))
+        }
+        .Ed25519Signature2020 => genome.put_member(mut proof, "proofValue", text_value(plasma.multibase(sign_checked(tenant, by, message)?)))
+    }
+    let before = proofs_of(whole)
+    if before.is_empty() { genome.put_member(mut whole, "proof", proof) } else {
+        before.push(proof)
+        genome.put_member(mut whole, "proof", genome.list_value(move before))
+    }
+    whole
+}
+
+/// What a linked data proof must say.
+struct LinkedCheck { purpose: genome.Relationship, challenge: Option<str>, domain: Option<str> }
+
+/// Checks one proof, and says who made it.
+priv fn check_linked(tenant: plasma.Tenant, document: std.json.Value, proof: std.json.Value, hash: [u8], check: LinkedCheck, mut shelf: Shelf) -> Signer
+    needs { Contexts, genome.Resolvers, sql.Db, std.sys.Clock } fails { Error }
+{
+    let kind = genome.member_text(proof, "type") ?? ""
+    let suite = LinkedSuite.parse(kind) ?? fail unsupported("the proof type '${excerpt(kind)}'")
+    if !suite.is_defined(contexts_of(document)) { fail refused("the document does not have the @context of the proof type '${suite.name()}'") }
+    // A proof can bring a context of its own, which could swap the meaning of the challenge and the domain.
+    if proof.get_view("@context") is .Some(own) {
+        let is_equal = if document.get_view("@context") is .Some(given) { is_same(genome.list_value(as_list(own)), genome.list_value(as_list(given))) } else { false }
+        if !is_equal { fail refused("the proof has another @context than the document") }
+    }
+    if genome.member_text(proof, "proofPurpose") != .Some(check.purpose.member()) { fail refused("the proof is for another purpose than '${check.purpose.member()}'") }
+    if check.challenge is .Some(wanted) && !says(proof, "challenge", wanted) { fail refused("The challenge is not as expected") }
+    if check.domain is .Some(wanted) && !says(proof, "domain", wanted) { fail refused("The domain is not as expected") }
+
+    let did_url = genome.member_text(proof, "verificationMethod") ?? fail malformed("No \"verificationMethod\" found in proof")
+    let owner = did_document(tenant, did_url)?
+    let method = signer_method(owner, did_url, [check.purpose])?
+    check_method(suite, owner, method)?
+    let signer = signer_of(owner, method)?
+    if !(signer.key.kind() is .Ed25519) { fail refused("the key of the verification method is no Ed25519 key") }
+
+    let message = linked_message(document, proof, hash, mut shelf)?
+    let signature: Vec<u8> = match suite {
+        .Ed25519Signature2018 => {
+            let parts = (genome.member_text(proof, "jws") ?? "").split(".")
+            if parts.len() != 3 || !parts[1].is_empty() { fail malformed("The proof does not include a valid \"jws\" property") }
+            check_header(parts[0])?
+            message = detached(parts[0], message)
+            std.enc.base64_decode_vec(parts[2], .UrlNoPad) catch { _ => fail malformed("The proof does not include a valid \"jws\" property") }
+        }
+        .Ed25519Signature2020 => plasma.multibase_decode(genome.member_text(proof, "proofValue") ?? "") catch { _ => fail malformed("The proof does not include a valid \"proofValue\" property") }
+    }
+    if (try signer.key.verify(.EdDSA, message, signature)).is_err() { fail refused("Invalid signature.") }
+    signer
+}
+
+priv fn check_header(encoded: str) fails { Error } {
+    let bytes: Option<Vec<u8>> = try std.enc.base64_decode_vec(encoded, .UrlNoPad)
+    let header = read_json(bytes ?? fail malformed("Could not parse JWS header"), "the JWS header")?
+    let expected = std.json.Value.parse(JWS_HEADER) catch { _ => fail malformed("Could not parse JWS header") }
+    if !is_same(header, expected) { fail refused("Invalid JWS header parameters for Ed25519Signature2018.") }
+}
+
+/// The proofs of a document that are right. `subjects` are the ids of its `credentialSubject` in the signed data,
+/// whatever the JSON calls them.
+struct LinkedVerdict { signers: Vec<Signer>, subjects: Vec<str> }
+
+priv fn first_fault(faults: [Error]) -> Error {
+    if faults.len == 0 { refused("No matching proofs found in the given document.") } else { faults[0].clone() }
+}
+
+/// Verifies the proofs that are for the purpose. As in Credo, one that is right is enough, so the result says which
+/// signers count.
+fn verify_linked(tenant: plasma.Tenant, document: std.json.Value, check: LinkedCheck) -> LinkedVerdict
+    needs { Contexts, genome.Resolvers, sql.Db, std.sys.Clock } fails { Error }
+{
+    let shelf = Shelf.new()
+    let bare = document.clone()
+    genome.remove_member(mut bare, "proof")
+    let whole = expanded(bare, mut shelf)?
+    check_names(bare, whole)?
+    let subjects: Vec<str> = []
+    if whole.get_view("https://www.w3.org/2018/credentials#credentialSubject") is .Some(own) {
+        for one in genome.elements(own) { if genome.member_text(one, "@id") is .Some(id) { subjects.push(id) } }
+    }
+    let hash = canonical_hash(bare, mut shelf)?
+    let signers: Vec<Signer> = []
+    let faults: Vec<Error> = []
+    for proof in proofs_of(document) {
+        let made = try check_linked(tenant, document, proof, hash, check, mut shelf)
+        match made {
+            .Ok(signer) => signers.push(signer.clone())
+            .Err(e) => {
+                if e is .Database(own) { fail Error.Database(own) }
+                faults.push(e.clone())
+            }
+        }
+    }
+    if signers.is_empty() { fail first_fault(faults) }
+    LinkedVerdict { signers, subjects }
+}
+
+/// The rules of `vc-js` for a credential beyond those of the data model.
+fn check_linked_credential(credential: Credential) fails { Error } {
+    let value = credential.to_value()
+    if !is_absolute(credential.issuer_id()) { fail malformed("\"issuer\" must be a URI") }
+    if present(value, "credentialSubject") is .Some(own) {
+        for one in as_list(own) {
+            if one.len() == 0 { fail malformed("\"credentialSubject\" must make a claim") }
+            if present(one, "id") is .Some(id) && !is_absolute(id.as_str() ?? "") { fail malformed("\"credentialSubject.id\" must be a URI") }
+        }
+    }
+    for name in ["termsOfUse", "evidence"] {
+        let .Some(own) = present(value, name) else { continue }
+        for one in as_list(own) { if one.get_view("type").is_none() { fail malformed("property \"$name\" must have property type") } }
+    }
+}
+
+/// Whether a document of version 2.0 has a sound context (`W3cV2DataIntegrityContextValidator`, section 4.6): that of
+/// credentials comes first, and no part of the document brings its own. As in Credo, a document with such a part is
+/// still accepted if JSON-LD can write it with the one context.
+fn check_integrity_context(document: std.json.Value) needs { Contexts } fails { Error } {
+    let first = if document.get_view("@context") is .Some(own) { as_list(own) } else { fail issue(.ProofVerification, "Missing top-level @context in secured document") }
+    let is_first = !first.is_empty() && first[0].as_str() == .Some(CONTEXT_V2)
+    if is_first && !has_nested_context(document, 0) { return }
+    let shelf = Shelf.new()
+    let _ = process(document, .Compacted, mut shelf) catch {
+        Error.Linked(e) => fail issue_with(.ProofVerification, "Context recompaction failed (§4.6 step 3.1)", e.code())
+        e => fail e
+    }
+}
+
+priv fn has_nested_context(value: std.json.Value, depth: u64) -> bool {
+    match value {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys.get(i) == "@context" && depth > 0 { return true }
+                if has_nested_context(values.get(i), depth + 1) { return true }
+            }
+            false
+        }
+        .List { items } => {
+            for i in 0..items.len() { if has_nested_context(items.get(i), depth + 1) { return true } }
+            false
+        }
+        _ => false
+    }
+}

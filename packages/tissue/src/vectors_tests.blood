@@ -1,0 +1,127 @@
+/// The published vectors of the two Data Integrity cryptosuites, and credentials that real Credo and `vc.js` made.
+/// `NOTICE` says where each comes from.
+namespace tissue
+
+/// The key pair of a vector, from its two Multikeys. The first byte of the private one says which kind it is.
+priv fn imported(tenant: plasma.Tenant, private_text: str, public_text: str) -> (plasma.KeyRef, clot.Platelet) needs { spleen.Keys } fails { Error, std.Malformed, clot.Error, std.json.Bad } {
+    let secret = plasma.multibase_decode(private_text)?
+    let bytes = plasma.multibase_decode(public_text)?
+    let point = bytes.view_of()[2..]
+    let public = if secret[0] == 0x80 { clot.Platelet.ed25519(point)? } else if secret[0] == 0x86 { clot.Platelet.ec(.P256, point)? } else { clot.Platelet.ec(.P384, point)? }
+    let whole = json(clot.Jwk { key: public.clone(), kid: .None, alg: .None, usage: .None, x5c: [], x5t: .None, x5t_s256: .None }.to_json())?
+    let key = clot.Thrombin.from_jwk(with(whole, "d", text_value(base64url(secret.view_of()[2..]))).encode())?
+    defer key.wipe()
+    (spleen.Keys.import(tenant, .None, key, .Sign) catch { e => fail Error.Key(e) }, public)
+}
+
+priv fn vector(w3c: std.json.Value, name: str, key_member: str, tenant: plasma.Tenant)
+    needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, sql.Error, std.Malformed, clot.Error, std.json.Bad }
+{
+    let document = inside(w3c, [name.clone()])
+    let proof = inside(document, ["proof"])
+    let check = ProofCheck { moment: at(NOW), purpose: .Some("assertionMethod") }
+    let made = verify_proof(tenant, document, check)?
+    std.test.assert_eq_str("$name: the published proof", std.text.join([one.title.clone() for one in made.errors], ","), "")
+    assert made.verified && made.verified_document.is_some() && made.signers.len() == 1
+
+    // The same key and the same options.
+    let pair = inside(w3c, ["${name}_key"])
+    let (key, public) = imported(tenant, text_in(pair, [key_member.clone()]), text_in(pair, ["publicKeyMultibase"]))?
+    let method = text_in(proof, ["verificationMethod"])
+    let did = method.split("#")[0].clone()
+    std.test.assert_eq_str("$name: the key", genome.did_key_of(public), did)
+    own_did(tenant, did, .None, [("#${method.split("#")[1]}", key)])?
+    let own = create_proof(tenant, without(document, "proof"), ProofDraft { verification_method: method, created: .Some("2023-02-24T23:36:38Z") })?
+    // Ed25519 has one signature for each message, and ECDSA has many.
+    if name == "eddsa" { std.test.assert_eq_str("the proof value", text_in(own, ["proofValue"]), text_in(proof, ["proofValue"])) }
+    assert is_same(without(own, "proofValue"), without(proof, "proofValue"))
+    assert verify_proof(tenant, with(document, "proof", own), check)?.verified
+
+    // Any change shows.
+    let changed: [std.json.Value; 6] = [
+        with(document, "name", text_value("Other")), with(document, "added", text_value("x")), without(document, "description"),
+        with(document, "proof", with(proof, "created", text_value("2023-02-24T23:36:39Z"))),
+        with(document, "proof", with(proof, "nonce", text_value("n"))),
+        with(document, "proof", with(proof, "proofValue", text_value(bent(text_in(proof, ["proofValue"]))))),
+    ]
+    for i in 0..changed.len { if verify_proof(tenant, changed[i], check)?.verified { std.test.fail_msg("$name: change $i passes") } }
+}
+
+test "the vectors of eddsa-jcs-2022 and ecdsa-jcs-2019" {
+    provide { std.sys.Host } {
+        let w3c = data("w3c.json")?
+        provide { sql.sqlite.Open(vial.sqlite(schema())?, trusted: true), vial.Keys.Memory(), cannula.Cannula.Canned([]) } { provide { genome.Resolvers.Builtin(genome.Config {}) } {
+            let tenant = plasma.Tenant.root()
+            vector(w3c, "eddsa", "privateKeyMultibase", tenant)?
+            vector(w3c, "p256", "secretKeyMultibase", tenant)?
+            vector(w3c, "p384", "secretKeyMultibase", tenant)?
+        } }
+    }
+}
+
+priv struct Fixture { name: str, text: str }
+
+priv fn fixture(credo: std.json.Value, group: str, name: str) -> Fixture {
+    let own = inside(credo, [group.clone(), name.clone()])
+    Fixture { name: "$group.$name", text: own.as_str() ?? own.encode() }
+}
+
+priv const CREDO_CHALLENGE: str = "daf942ad-816f-45ee-a9fc-facd08e5abca"
+
+priv fn credo_credentials(credo: std.json.Value) needs { Contexts, Grafts, genome.Resolvers, sql.Db, std.sys.Clock, std.test.Asserts } fails { sql.Error, std.json.Bad } {
+    let tenant = plasma.Tenant.root()
+    let signed = Fixture { name: "linked", text: inside(credo, ["linked", "Ed25519Signature2018Fixtures", "TEST_LD_DOCUMENT_SIGNED"]).encode() }
+    for one in [fixture(credo, "jwt_v1", "CredoEs256DidJwkJwtVc"), fixture(credo, "transmute", "didKeyTransmuteJwtVc"), fixture(credo, "jwt_v2", "CredoEs256DidJwkJwtVc"), fixture(credo, "sd_jwt", "CredoEs256DidJwkJwtVc"), signed] {
+        let made = verify_credential_text(tenant, one.text, VerifyOptions { moment: at(NOW) })?
+        std.test.assert_eq_str(one.name, why_credential(made), "")
+        assert made.signer.is_some() && !made.is_bound
+        for name in ["dataModel", "credentialStatus", "signature", "issuerIsSigner"] { if made.validations.of(name) != .Some(true) { std.test.fail_msg("${one.name}: no check $name") } }
+        let other = verify_credential_text(tenant, one.text, VerifyOptions { moment: at(NOW), trust: .Dids(["did:key:z6MkvePyWAApUVeDboZhNbckaWHnqtD6pCETd6xoqGbcpEBV"]) })?
+        assert_says(one.name, why_credential(other), "is not trusted")
+        assert !other.is_valid
+    }
+    let bad = inside(credo, ["linked", "Ed25519Signature2018Fixtures", "TEST_LD_DOCUMENT_BAD_SIGNED"]).encode()
+    assert_says("bad", why_credential(verify_credential_text(tenant, bad, VerifyOptions { moment: at(NOW) })?), "Invalid signature")
+}
+
+priv fn credo_presentations(credo: std.json.Value) needs { Contexts, Grafts, genome.Resolvers, sql.Db, std.sys.Clock, std.test.Asserts } fails { sql.Error, std.json.Bad } {
+    let tenant = plasma.Tenant.root()
+    let options = VerifyPresentationOptions { moment: at(NOW), challenge: CREDO_CHALLENGE, domain: .Some("example.com") }
+    for group in ["jwt_v1", "jwt_v2", "sd_jwt"] {
+        let one = fixture(credo, group, "CredoEs256DidKeyJwtVp")
+        let made = verify_presentation_text(tenant, one.text, options)?
+        std.test.assert_eq_str(one.name, why_presentation(made), "")
+        assert made.credentials.len() == 1 && made.credentials[0].is_bound
+        for (name, text) in [("nonce", "other"), ("aud", CREDO_CHALLENGE)] {
+            let other = VerifyPresentationOptions { moment: at(NOW), challenge: text.clone(), domain: .Some("unexpected.example.com") }
+            let refused = verify_presentation_text(tenant, one.text, other)?
+            assert refused.validations.of("dataModel") == .Some(false)
+            assert_says(one.name, why_presentation(refused), "'$name'")
+        }
+    }
+    // The presenter is not the subject.
+    let foreign = verify_presentation_text(tenant, text_in(credo, ["transmute", "didKeyTransmuteJwtVp"]), VerifyPresentationOptions { moment: at(NOW), challenge: "123", domain: .Some("example.com") })?
+    assert foreign.validations.all_valid() && !foreign.is_valid
+    assert foreign.credentials[0].validations.of("signature") == .Some(true) && foreign.credentials[0].validations.of("credentialSubjectAuthentication") == .Some(false)
+
+    let linked = inside(credo, ["linked", "Ed25519Signature2018Fixtures", "TEST_VP_DOCUMENT_SIGNED"])
+    let asked = VerifyPresentationOptions { moment: at(NOW), challenge: "7bf32d0b-39d4-41f3-96b6-45de52988e4c" }
+    let made = verify_presentation_text(tenant, linked.encode(), asked)?
+    std.test.assert_eq_str("linked presentation", why_presentation(made), "")
+    // Nobody is named as its subject, so nobody proved anything.
+    assert made.credentials.len() == 1 && !made.credentials[0].is_bound
+    assert text_in(made.to_value(), ["error"]).is_empty() && genome.elements(inside(made.to_value(), ["validations", "credentials"])).len() == 1
+}
+
+test "credentials and presentations that Credo made" {
+    provide { std.sys.Host } {
+        let credo = data("credo.json")?
+        let contexts = examples(credo)
+        provide { sql.sqlite.Open(vial.sqlite(schema())?, trusted: true), cannula.Cannula.Canned([]), Contexts.Bundled(), Grafts.Nothing() } {
+            provide { genome.Resolvers.Builtin(genome.Config {}), Contexts.Given(contexts) } {
+                credo_credentials(credo)?
+                credo_presentations(credo)?
+            }
+        }
+    }
+}

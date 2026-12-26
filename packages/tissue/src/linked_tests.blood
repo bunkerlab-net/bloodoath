@@ -1,0 +1,83 @@
+/// Linked data proofs: both suites, and what JSON-LD could hide.
+namespace tissue
+
+priv fn why_value(c: Cast, value: std.json.Value) -> str needs { Contexts, Grafts, genome.Resolvers, sql.Db, std.sys.Clock } fails { sql.Error } {
+    why_credential(verify_credential_text(c.tenant, value.encode(), VerifyOptions { moment: at(NOW) })?)
+}
+
+priv fn suite_2020(c: Cast) needs { Contexts, Grafts, spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, sql.Error, std.json.Bad } {
+    let issuer = person_2020(c.tenant, "issuer")?
+    let holder = person_2020(c.tenant, "holder")?
+    let own = issue_as(c, .LdpVc, issuer, holder.did)?
+    let value = own.to_value()
+    std.test.assert_eq_str("2020", why_value(c, value)?, "")
+    assert text_in(value, ["proof", "type"]) == "Ed25519Signature2020" && text_in(value, ["proof", "proofValue"]).starts_with("z")
+    // The context of the suite is added, because the proof has no meaning without it.
+    assert own.credential.contexts().contains("https://w3id.org/security/suites/ed25519-2020/v1")
+    for one in [with_in(value, ["proof", "proofValue"], text_value(bent(text_in(value, ["proof", "proofValue"])))), with_in(value, ["proof", "created"], text_value("2020-01-01T00:00:00Z")), with(value, "id", text_value("urn:uuid:2"))] {
+        assert_says("changed", why_value(c, one)?, "Invalid signature")
+    }
+    let shown = present_as(c, .LdpVp, holder, [own], .Some(holder.did.clone()))?
+    std.test.assert_eq_str("2020 presentation", why_presentation(verify_presentation(c.tenant, shown, wanted())?), "")
+
+    // A suite takes one type of method, and the two suites have different ones.
+    for (by, kind, part) in [(issuer.clone(), "Ed25519Signature2018", "MUST be"), (c.issuer.clone(), "Ed25519Signature2020", "MUST be"), (c.issuer.clone(), "JsonWebSignature2020", "not supported")] {
+        let options = SignCredentialOptions { credential: claims_v1(by.did, "")?, format: .LdpVc, verification_method: by.kid.clone(), proof_type: .Some(kind.clone()), now_ms: NOW }
+        assert_says(kind, why_error(try sign_credential(c.tenant, options)), part)
+    }
+    // The signature of one suite under the name of the other.
+    assert !why_value(c, with_in(value, ["proof", "type"], text_value("Ed25519Signature2018")))?.is_empty()
+}
+
+priv fn suite_2018(c: Cast) needs { Contexts, Grafts, spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, sql.Error, std.json.Bad } {
+    let value = issue_as(c, .LdpVc, c.issuer, "")?.to_value()
+    let jws = text_in(value, ["proof", "jws"])
+    let signature = jws.split(".")[2].clone()
+    for (text, part) in [
+        ("${base64url("{\"alg\":\"none\",\"b64\":false,\"crit\":[\"b64\"]}")}..$signature", "Invalid JWS header parameters"), ("${base64url("{\"alg\":\"EdDSA\"}")}..$signature", "Invalid JWS header parameters"),
+        ("${base64url("{\"alg\":\"EdDSA\",\"b64\":false,\"crit\":[\"b64\"],\"x\":1}")}..$signature", "Invalid JWS header parameters"),
+        (signature.clone(), "valid \"jws\""), (jws.replace("..", ".e30."), "valid \"jws\""), ("", "valid \"jws\""),
+    ] { assert_says(text, why_value(c, with_in(value, ["proof", "jws"], text_value(text)))?, part) }
+
+    // `ldp-non-did-issuer-trust`: with such an issuer, Credo 0.7.5 leaves out the check of trusted issuers.
+    let web = raw_linked(c, c.issuer, claims_v1("https://issuer.example", "")?.to_value(), .AssertionMethod)?
+    assert_says("https issuer", why_value(c, web)?, "Only did issuers are supported")
+    // One right proof of the issuer is enough, as in Credo.
+    let two = with(value, "proof", genome.list_value([with(inside(value, ["proof"]), "jws", text_value(bent(jws))), inside(value, ["proof"])]))
+    std.test.assert_eq_str("one of two", why_value(c, two)?, "")
+}
+
+/// Credo 0.7.5 and its 0.8.0 alpha accept an ended credential whose last day has another name.
+priv fn renamed(c: Cast) needs { Contexts, Grafts, spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, sql.Error, std.json.Bad } {
+    let base = with(claims_v1(c.issuer.did, "")?.to_value(), "credentialStatus", json("{\"id\":\"https://status.example/1\",\"type\":\"https://status.example/Type\"}")?)
+    let ended = raw_linked(c, c.issuer, with(base, "expirationDate", text_value("2025-01-01T00:00:00Z")), .AssertionMethod)?
+    assert_says("ended", why_value(c, ended)?, "no longer valid")
+    let contexts = genome.elements(inside(ended, ["@context"]))
+    contexts.push(json("{\"until\":{\"@id\":\"https://www.w3.org/2018/credentials#expirationDate\",\"@type\":\"http://www.w3.org/2001/XMLSchema#dateTime\"},\"state\":{\"@id\":\"https://www.w3.org/2018/credentials#credentialStatus\",\"@type\":\"@id\"}}")?)
+    let wide = with(ended, "@context", genome.list_value(contexts))
+    let no_end = with(without(wide, "expirationDate"), "until", inside(wide, ["expirationDate"]))
+    // This is why the signature can't help: both are the same to it.
+    let shelf = Shelf.new()
+    assert document_hash(no_end, mut shelf)? == document_hash(ended, mut shelf)?
+    let no_status = with(without(no_end, "credentialStatus"), "state", inside(wide, ["credentialStatus"]))
+    // Without the other names, the changed contexts do no harm: the same data is signed.
+    let fresh = verify_credential_text(c.tenant, wide.encode(), VerifyOptions { moment: at(NOW - 31_536_000_000), checks_status: .Some(false) })?
+    std.test.assert_eq_str("wide", why_credential(fresh), "")
+    assert_says("status", why_value(c, no_status)?, "has another name in the document")
+    let past = verify_credential_text(c.tenant, no_end.encode(), VerifyOptions { moment: at(NOW), checks_status: .Some(false) })?
+    assert_says("end", why_credential(past), "'expirationDate' has another name in the document")
+}
+
+test "linked data proofs of both suites, and names that hide something" {
+    provide { std.sys.Host } {
+        let contexts = examples(data("credo.json")?)
+        provide { sql.sqlite.Open(vial.sqlite(schema())?, trusted: true), vial.Keys.Memory(), cannula.Cannula.Canned([]), Contexts.Bundled(), Grafts.Nothing() } {
+            provide { genome.Resolvers.Builtin(genome.Config {}), Contexts.Given(contexts) } {
+                let c = cast()?
+                suite_2020(c)?
+                suite_2018(c)?
+                renamed(c)?
+            }
+        }
+    }
+}

@@ -1,0 +1,390 @@
+/// Data Integrity proofs (VC Data Integrity 1.0) for any JSON document, as Credo's `W3cDataIntegrityApi`, with the
+/// cryptosuites `eddsa-jcs-2022` and `ecdsa-jcs-2019`.
+namespace tissue
+
+/// The kinds of errors that the specification names.
+@derive(Copy, Eq, Show)
+pub enum IssueCode { Parsing, ProofGeneration, ProofVerification, ProofTransformation, InvalidDomain, InvalidChallenge }
+
+/// The address of the kind (`W3cDataIntegrityProcessingErrorCode`).
+pub fn IssueCode.url(c: IssueCode) -> str {
+    match c {
+        .Parsing => "https://www.w3.org/ns/credentials#PARSING_ERROR"
+        .ProofGeneration => "https://w3id.org/security#PROOF_GENERATION_ERROR"
+        .ProofVerification => "https://w3id.org/security#PROOF_VERIFICATION_ERROR"
+        .ProofTransformation => "https://w3id.org/security#PROOF_TRANSFORMATION_ERROR"
+        .InvalidDomain => "https://w3id.org/security#INVALID_DOMAIN_ERROR"
+        .InvalidChallenge => "https://w3id.org/security#INVALID_CHALLENGE_ERROR"
+    }
+}
+
+/// One thing that is wrong (`W3cDataIntegrityProcessingIssue`).
+@derive(Eq, Show)
+pub struct Issue { pub code: IssueCode, pub title: str, pub detail: Option<str> }
+
+fn issue(code: IssueCode, title: str) -> Error { .Integrity { issues: [Issue { code, title: title.clone(), detail: .None }] } }
+
+fn issue_with(code: IssueCode, title: str, detail: str) -> Error { .Integrity { issues: [Issue { code, title: title.clone(), detail: .Some(excerpt(detail)) }] } }
+
+/// All text of an error, for people.
+pub fn Error.why(e: Error) -> str {
+    match e {
+        .Malformed { what } => what.clone()
+        .Refused { why } => why.clone()
+        .Unsupported { what } => "not supported: $what"
+        .NotFound { what } => "$what was not found"
+        .Integrity { issues } => std.text.join([if one.detail is .Some(own) { "[${one.code.url()}] ${one.title}: $own" } else { "[${one.code.url()}] ${one.title}" } for one in issues], "\n")
+        .Did(own) => own.why()
+        own => "$own"
+    }
+}
+
+/// What a cryptosuite does with one kind of key.
+priv struct Recipe { suite: str, hash: plasma.HashName, seal: clot.Seal, length: u64 }
+
+/// The suites differ in nothing but this. The curve decides, because `ecdsa-jcs-2019` takes a hash of the key's size.
+priv fn recipe_of(key: clot.Platelet) -> Option<Recipe> {
+    match key.kind() {
+        .Ed25519 => .Some(Recipe { suite: EDDSA_JCS, hash: .Sha256, seal: .EdDSA, length: 64 })
+        .Ec { curve: .P256 } => .Some(Recipe { suite: ECDSA_JCS, hash: .Sha256, seal: .ES256, length: 64 })
+        .Ec { curve: .P384 } => .Some(Recipe { suite: ECDSA_JCS, hash: .Sha384, seal: .ES384, length: 96 })
+        _ => .None
+    }
+}
+
+pub const EDDSA_JCS: str = "eddsa-jcs-2022"
+pub const ECDSA_JCS: str = "ecdsa-jcs-2019"
+
+/// The cryptosuite for a key, if there is one.
+pub fn cryptosuite_for(key: clot.Platelet) -> Option<str> { if recipe_of(key) is .Some(own) { .Some(own.suite) } else { .None } }
+
+priv fn is_known_suite(name: str) -> bool { name == EDDSA_JCS || name == ECDSA_JCS }
+
+/// The recipe for a key, which must fit the named suite.
+priv fn recipe_for(suite: str, key: clot.Platelet, code: IssueCode) -> Recipe fails { Error } {
+    if !is_known_suite(suite) { fail issue(code, "No cryptosuite class registered for cryptosuite '${excerpt(suite)}'") }
+    if recipe_of(key) is .Some(own) && own.suite == suite { return own }
+    let keys = if suite == EDDSA_JCS { "Ed25519" } else { "P-256 and P-384" }
+    fail issue(code, "The '$suite' cryptosuite only supports $keys keys")
+}
+
+/// The canonical text of a value (RFC 8785), or a failure if a reader could see other numbers than the signature
+/// covers. JavaScript reads `9007199254740993` as `9007199254740992`, so both have one canonical text.
+priv fn canonical(value: std.json.Value) -> str fails { Error } {
+    check_value(value) catch { e => fail issue(.ProofTransformation, e.why()) }
+    check_numbers(value)?
+    genome.canonical(value) catch { _ => fail issue(.ProofTransformation, "the document has no canonical form") }
+}
+
+priv fn check_numbers(value: std.json.Value) fails { Error } {
+    match value {
+        .Object { values, .. } => { for i in 0..values.len() { check_numbers(values.get(i))? } }
+        .List { items } => { for i in 0..items.len() { check_numbers(items.get(i))? } }
+        _ => {
+            if !value.is_number() { return }
+            let written: Option<str> = if value.as_i64() is .Some(n) { .Some("$n") } else if value.as_u64() is .Some(n) { .Some("$n") } else { .None }
+            let .Some(digits) = written else { return }
+            if digits.len() <= 15 { return }
+            let read: Option<str> = try plasma.js_number(value.as_f64() ?? 0.0)
+            if read != .Some(digits) { fail issue(.ProofTransformation, "the document has a whole number that JSON readers do not agree on") }
+        }
+    }
+}
+
+/// The hash data of both suites (section 3.3.4): the hash of the proof without its value, then the one of the document.
+fn hash_data(document: std.json.Value, config: std.json.Value, hash: plasma.HashName) -> Vec<u8> fails { Error } {
+    let out = hash.digest(canonical(config)?)
+    let second = hash.digest(canonical(document)?)
+    out.append_copy(second)
+    out
+}
+
+/// How to make a proof (`W3cDataIntegrityCreateProofOptions`).
+pub struct ProofDraft {
+    /// A key of a DID of ours, as a DID URL.
+    pub verification_method: str,
+    /// The relationship that the DID must give the key.
+    pub purpose: genome.Relationship = .AssertionMethod,
+    /// Without it, the key decides.
+    pub cryptosuite: Option<str> = .None,
+    pub id: Option<str> = .None,
+    pub created: Option<str> = .None,
+    pub expires: Option<str> = .None,
+    pub challenge: Option<str> = .None,
+    pub domain: Vec<str> = [],
+    pub nonce: Option<str> = .None,
+    /// Ids of earlier proofs that this one covers. For a chain, put those proofs into `proof` of the document.
+    pub previous_proof: Vec<str> = [],
+}
+
+/// Makes a proof for a document (`createProof`). The caller puts it into the document's `proof`.
+pub fn create_proof(tenant: plasma.Tenant, document: std.json.Value, draft: ProofDraft) -> std.json.Value
+    needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock } fails { Error }
+{
+    if !document.is_object() { fail issue(.ProofGeneration, "the document must be an object") }
+    if draft.cryptosuite is .Some(own) && !is_known_suite(own) { fail issue(.ProofGeneration, "No cryptosuite class registered for cryptosuite '${excerpt(own)}'") }
+    for date in [draft.created.clone(), draft.expires.clone()] { if date is .Some(own) && !is_date_time_stamp(own) { fail issue_with(.ProofGeneration, "Proof created and expires must be a valid dateTimeStamp", own) } }
+    let own = own_key(tenant, draft.verification_method, [draft.purpose])?
+    let recipe = recipe_for(draft.cryptosuite ?? cryptosuite_for(own.key) ?? "", own.key, .ProofGeneration)?
+    let by = signatory_of(own, .Some(recipe.seal))?
+
+    let members: Vec<(str, std.json.Value)> = [("type", text_value("DataIntegrityProof")), ("cryptosuite", text_value(recipe.suite))]
+    if draft.id is .Some(id) { members.push(("id", text_value(id))) }
+    members.push(("verificationMethod", text_value(draft.verification_method)))
+    members.push(("proofPurpose", text_value(draft.purpose.member())))
+    if draft.created is .Some(text) { members.push(("created", text_value(text))) }
+    if draft.expires is .Some(text) { members.push(("expires", text_value(text))) }
+    if draft.challenge is .Some(text) { members.push(("challenge", text_value(text))) }
+    if !draft.domain.is_empty() { members.push(("domain", one_or_list(draft.domain))) }
+    if draft.nonce is .Some(nonce) { members.push(("nonce", text_value(nonce))) }
+    if !draft.previous_proof.is_empty() { members.push(("previousProof", one_or_list(draft.previous_proof))) }
+    if document.get_view("@context") is .Some(context) { members.push(("@context", context.to_owned())) }
+    let proof = object_of(move members)
+
+    let signature = sign_checked(tenant, by, hash_data(document, proof, recipe.hash)?)?
+    if signature.len() != recipe.length { fail issue(.ProofGeneration, "${recipe.seal.name()} signature must be exactly ${recipe.length} bytes") }
+    genome.put_member(mut proof, "proofValue", text_value(plasma.multibase(signature)))
+    proof
+}
+
+/// Signs, and checks the signature with the key in the DID document, so that a wrong key can't go unnoticed.
+fn sign_checked(tenant: plasma.Tenant, by: serum.Signatory, message: [u8]) -> Vec<u8> needs { spleen.Keys } fails { Error } {
+    let signature = spleen.Keys.sign(tenant, by.key, by.seal, message) catch { e => fail Error.Key(e) }
+    if (try by.public.verify(by.seal, message, signature)).is_err() { fail refused("the key in the key service is not the one of the verification method") }
+    signature
+}
+
+fn is_date_time_stamp(text: str) -> bool { if read_date(text) is .Some(own) { own.is_strict } else { false } }
+
+/// What a verifier wants of each proof (`W3cDataIntegrityVerifyProofOptions`).
+pub struct ProofCheck {
+    pub moment: capsid.Moment,
+    /// Such as `assertionMethod`. Without it, any relationship of the DID will do, as long as the key has it.
+    pub purpose: Option<str> = .None,
+    /// The proof must have exactly these.
+    pub domain: Vec<str> = [],
+    pub challenge: Option<str> = .None,
+}
+
+/// The result, with Credo's meaning.
+pub struct ProofVerdict {
+    pub verified: bool,
+    /// The document without its proofs.
+    pub verified_document: Option<std.json.Value>,
+    pub media_type: Option<str>,
+    pub errors: Vec<Issue>,
+    /// Who made each proof, in their order.
+    pub signers: Vec<Signer>,
+}
+
+priv fn verdict(made: Result<(std.json.Value, Vec<Signer>), Error>) -> ProofVerdict fails { sql.Error } {
+    let errors: Vec<Issue> = match made {
+        .Ok(own) => return ProofVerdict { verified: true, verified_document: .Some(own.0.clone()), media_type: .None, errors: [], signers: own.1.clone() }
+        .Err(.Database(e)) => fail e
+        .Err(.Integrity { issues }) => issues.clone()
+        .Err(e) => [Issue { code: .ProofVerification, title: "Error verifying Data Integrity proof", detail: .Some(e.why()) }]
+    }
+    ProofVerdict { verified: false, verified_document: .None, media_type: .None, errors, signers: [] }
+}
+
+/// Verifies a document with one proof (`verifyProof`). It fails only if the database does.
+pub fn verify_proof(tenant: plasma.Tenant, document: std.json.Value, check: ProofCheck) -> ProofVerdict
+    needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { sql.Error }
+{ verdict(try check_single(tenant, document, check))? }
+
+/// Verifies a document whose `proof` is an array: a set, a chain, or both (`verifyProofSetAndChain`). All proofs must
+/// be right.
+pub fn verify_proof_set(tenant: plasma.Tenant, document: std.json.Value, check: ProofCheck) -> ProofVerdict
+    needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { sql.Error }
+{ verdict(try check_set(tenant, document, check))? }
+
+/// The proofs of a document, one or many.
+fn check_document(tenant: plasma.Tenant, document: std.json.Value, check: ProofCheck) -> (std.json.Value, Vec<Signer>)
+    needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { Error }
+{
+    let is_set = if document.get_view("proof") is .Some(own) { own.is_array() } else { false }
+    if is_set { check_set(tenant, document, check)? } else { check_single(tenant, document, check)? }
+}
+
+/// Reads and verifies a document (`verifyProofDocument`).
+pub fn verify_proof_document(tenant: plasma.Tenant, media_type: str, bytes: [u8], check: ProofCheck) -> ProofVerdict
+    needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { sql.Error }
+{
+    let kind = std.text.ascii_lower_str(media_type.split(";")[0].trim())
+    let read = try read_document(kind, bytes)
+    let document = match move read {
+        .Ok(own) => own
+        .Err(e) => return verdict(.Err(e))?
+    }
+    let made = verdict(try check_document(tenant, document, check))?
+    if made.verified { made.media_type = .Some(kind) }
+    made
+}
+
+priv fn read_document(kind: str, bytes: [u8]) -> std.json.Value fails { Error } {
+    let known: [str; 3] = ["application/json", "application/ld+json", "application/vc+ld+json"]
+    if !known.any({ own => own == kind }) { fail issue_with(.Parsing, "Unsupported media type for Data Integrity verification", kind) }
+    let document = genome.read_json(bytes, LIMITS) catch { e => fail issue_with(.Parsing, "Document bytes could not be parsed as JSON", e.why()) }
+    if !document.is_object() { fail issue(.Parsing, "Parsed Data Integrity document must be a JSON object") }
+    if document.get_view("proof").is_none() { fail issue(.Parsing, "Parsed Data Integrity document has no proof") }
+    document
+}
+
+/// The members that every proof needs. All other checks rely on this one.
+priv fn missing_member(proof: std.json.Value) -> Option<str> {
+    if !proof.is_object() { return .Some("Proof must be a non-null object") }
+    if genome.member_text(proof, "type") != .Some("DataIntegrityProof") { return .Some("Proof type must be 'DataIntegrityProof'") }
+    for name in ["cryptosuite", "proofPurpose", "verificationMethod", "proofValue"] { if genome.member_text(proof, name).is_none() { return .Some("Proof $name is required") } }
+    .None
+}
+
+/// Purpose, domain and challenge.
+priv fn check_policy(proof: std.json.Value, check: ProofCheck) fails { Error } {
+    if check.purpose is .Some(wanted) && !says(proof, "proofPurpose", wanted) {
+        fail issue_with(.ProofVerification, "Proof purpose does not match expected proof purpose", "Expected '$wanted', received '${genome.member_text(proof, "proofPurpose") ?? ""}'")
+    }
+    if !check.domain.is_empty() {
+        let given: Vec<str> = if proof.get_view("domain") is .Some(own) { as_texts(own) } else { [] }
+        if !check.domain.all({ one => given.contains(one) }) || !given.all({ one => check.domain.contains(one) }) { fail issue(.InvalidDomain, "Proof domain does not match expected domain") }
+    }
+    if check.challenge is .Some(wanted) && !says(proof, "challenge", wanted) { fail issue(.InvalidChallenge, "Proof challenge does not match expected challenge") }
+}
+
+/// A time of a proof in seconds, if it has one.
+priv fn time_of(proof: std.json.Value, name: str) -> Option<i64> fails { Error } {
+    let .Some(own) = proof.get_view(name) else { return .None }
+    let stamp = read_date(own.as_str() ?? "")
+    if stamp is .Some(at) && at.is_strict { return .Some(at.seconds) }
+    fail issue_with(.ProofVerification, "Proof $name must be a valid dateTimeStamp", own.encode())
+}
+
+/// The form of the values, and the times.
+priv fn check_fields(proof: std.json.Value, moment: capsid.Moment) fails { Error } {
+    let method = genome.member_text(proof, "verificationMethod") ?? ""
+    if !is_absolute(method) { fail issue_with(.ProofVerification, "Proof verificationMethod must be a valid URL", method) }
+    if genome.member_text(proof, "id") is .Some(id) && !is_absolute(id) { fail issue_with(.ProofVerification, "Proof id must be a valid URL", id) }
+    let now = seconds_of(moment)
+    let skew = skew_of(moment)
+    if time_of(proof, "created")? is .Some(at) && at - skew > now { fail issue(.ProofVerification, "Proof is created in the future") }
+    if time_of(proof, "expires")? is .Some(at) && at + skew < now { fail issue(.ProofVerification, "Proof has expired") }
+    if (try plasma.multibase_decode(genome.member_text(proof, "proofValue") ?? "")).is_err() { fail issue(.ProofVerification, "Proof proofValue must be a valid multibase-encoded value") }
+}
+
+priv fn relationship_of(purpose: str) -> Option<genome.Relationship> {
+    for one in [genome.Relationship.AssertionMethod, .Authentication, .KeyAgreement, .CapabilityInvocation, .CapabilityDelegation] { if one.member() == purpose { return .Some(one) } }
+    .None
+}
+
+/// Verifies one proof over `document`, which has no `proof`, or only those that this one covers (section 3.3.2).
+priv fn check_one(tenant: plasma.Tenant, document: std.json.Value, proof: std.json.Value) -> Signer needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { Error } {
+    let purpose = genome.member_text(proof, "proofPurpose") ?? ""
+    let suite = genome.member_text(proof, "cryptosuite") ?? ""
+    if !is_known_suite(suite) { fail issue(.ProofVerification, "No cryptosuite class registered for cryptosuite '${excerpt(suite)}'") }
+    let relationship = relationship_of(purpose) ?? fail issue_with(.ProofVerification, "Unsupported proof purpose for verification relationship validation", purpose)
+    let signer = resolve_signer(tenant, genome.member_text(proof, "verificationMethod") ?? "", [relationship]) catch {
+        Error.Database(e) => fail Error.Database(e)
+        e => fail issue_with(.ProofVerification, "Verification method is not authorized for proof purpose", e.why())
+    }
+    let recipe = recipe_for(suite, signer.key, .ProofVerification)?
+    let config = proof.clone()
+    genome.remove_member(mut config, "proofValue")
+    let covered = document.clone()
+    if proof.get_view("@context") is .Some(own) {
+        // The document may have more contexts behind those of the proof. Compared by value, so that objects can match.
+        let first = as_list(own)
+        let all: Vec<std.json.Value> = if document.get_view("@context") is .Some(given) { as_list(given) } else { [] }
+        let does_match = first.len() <= all.len()
+        if does_match { for i in 0..first.len() { if !is_same(first[i], all[i]) { does_match = false } } }
+        if !does_match { fail issue(.ProofVerification, "The @context of the proof is not the start of the one of the document") }
+        genome.put_member(mut covered, "@context", own.to_owned())
+    }
+    let signature: Option<Vec<u8>> = try plasma.multibase_decode(genome.member_text(proof, "proofValue") ?? "")
+    let is_right = if signature is .Some(bytes) { bytes.len() == recipe.length && (try signer.key.verify(recipe.seal, hash_data(covered, config, recipe.hash)?, bytes)).is_ok() } else { false }
+    if !is_right { fail issue(.ProofVerification, "Cryptosuite proof verification failed") }
+    signer
+}
+
+priv fn check_single(tenant: plasma.Tenant, document: std.json.Value, check: ProofCheck) -> (std.json.Value, Vec<Signer>) needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { Error } {
+    let .Some(proof) = document.get_view("proof") else { fail issue(.ProofVerification, "Proof must be a non-null object") }
+    if proof.is_array() { fail issue(.ProofVerification, "Proof sets are not accepted by verify_proof; call verify_proof_set instead") }
+    if missing_member(proof) is .Some(why) { fail issue(.ProofVerification, why) }
+    check_policy(proof, check)?
+    check_fields(proof, check.moment)?
+    let bare = document.clone()
+    genome.remove_member(mut bare, "proof")
+    let signer = check_one(tenant, bare, proof)?
+    (bare, [signer])
+}
+
+/// The issues of a check for each proof, so that a caller sees all of them.
+priv fn collect(mut out: Vec<Issue>, made: Result<(), Error>, at: u64, what: str) {
+    if made is .Err(.Integrity { issues }) && !issues.is_empty() {
+        out.push(Issue { code: issues[0].code, title: "Proof at index $at $what", detail: .Some(issues[0].detail.clone() ?? issues[0].title.clone()) })
+    }
+}
+
+priv fn check_set(tenant: plasma.Tenant, document: std.json.Value, check: ProofCheck) -> (std.json.Value, Vec<Signer>) needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { Error } {
+    let .Some(list) = document.get_view("proof") else { fail issue(.ProofVerification, "Proof set expected for verify_proof_set") }
+    if !list.is_array() || list.len() == 0 { fail issue(.ProofVerification, "Proof set expected for verify_proof_set") }
+    if list.len() > MAX_PROOFS { fail issue(.ProofVerification, "the document has more than $MAX_PROOFS proofs") }
+    let proofs = genome.elements(list)
+    let found: Vec<Issue> = []
+    for i in 0..proofs.len() { if missing_member(proofs[i]) is .Some(why) { found.push(Issue { code: .ProofVerification, title: "Proof at index $i has invalid required members", detail: .Some(why) }) } }
+    if !found.is_empty() { fail Error.Integrity { issues: found } }
+    found = chain_issues(proofs)
+    if !found.is_empty() { fail Error.Integrity { issues: found } }
+    for i in 0..proofs.len() { collect(mut found, try check_policy(proofs[i], check), i, "failed verification policy pre-check") }
+    if !found.is_empty() { fail Error.Integrity { issues: found } }
+    for i in 0..proofs.len() { collect(mut found, try check_fields(proofs[i], check.moment), i, "has invalid field formats or times") }
+    if !found.is_empty() { fail Error.Integrity { issues: found } }
+
+    let bare = document.clone()
+    genome.remove_member(mut bare, "proof")
+    let signers: Vec<Signer> = []
+    for proof in proofs {
+        // A link of a chain covers the proofs that it names, and nothing says so for the others.
+        let covered = bare.clone()
+        let before: Vec<std.json.Value> = []
+        for id in previous_of(proof) { for other in proofs { if genome.member_text(other, "id") == .Some(id.clone()) { before.push(other.clone()) } } }
+        if !before.is_empty() { genome.put_member(mut covered, "proof", if before.len() == 1 { before[0].clone() } else { genome.list_value(before) }) }
+        signers.push(check_one(tenant, covered, proof)?)
+    }
+    (bare, signers)
+}
+
+priv fn previous_of(proof: std.json.Value) -> Vec<str> { if proof.get_view("previousProof") is .Some(own) { as_texts(own) } else { [] } }
+
+priv fn broken_link(title: str, detail: str) -> Issue { Issue { code: .ProofVerification, title: title.clone(), detail: .Some(excerpt(detail)) } }
+
+/// The positions of an id.
+priv fn places(ids: [str], id: str) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for i in 0..ids.len { if ids[i] == id { found.push(i) } }
+    found
+}
+
+/// What is wrong with the references of a chain (`validateProofChainStructure`).
+priv fn chain_issues(proofs: [std.json.Value]) -> Vec<Issue> {
+    let out: Vec<Issue> = []
+    let ids: Vec<str> = [genome.member_text(one, "id") ?? "" for one in proofs]
+    for i in 0..ids.len() {
+        if ids[i].is_empty() { continue }
+        let all = places(ids, ids[i])
+        if all.len() > 1 && all[0] == i { out.push(broken_link("Duplicate proof id in proof set", "Duplicate proof id '${ids[i]}'")) }
+    }
+    for i in 0..proofs.len {
+        if proofs[i].get_view("previousProof") is .Some(own) && (own.is_object() || as_texts(own).len() != as_list(own).len()) {
+            out.push(broken_link("Proof previousProof must be a string or an array of strings", "Proof at index $i"))
+            continue
+        }
+        for id in previous_of(proofs[i]) {
+            let all: Vec<u64> = if id.is_empty() { [] } else { places(ids, id) }
+            if all.len() != 1 {
+                out.push(broken_link("Proof previousProof reference could not be resolved", if all.is_empty() { "Reference '$id' is not present in this proof set" } else { "Reference '$id' is ambiguous due to duplicate proof ids" }))
+            } else if all[0] >= i {
+                out.push(broken_link("Proof previousProof reference must target an earlier proof", "Reference targets proof index ${all[0]}, current proof index $i"))
+            }
+        }
+    }
+    out
+}

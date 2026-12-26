@@ -1,0 +1,304 @@
+/// Data Integrity proofs: Credo's cases for `W3cDataIntegrityProofService` and `EddsaJcs2022Cryptosuite`, for both
+/// cryptosuites.
+namespace tissue
+
+priv fn titles(made: ProofVerdict) -> str { std.text.join([if one.detail is .Some(own) { "${one.title}: $own" } else { one.title.clone() } for one in made.errors], " | ") }
+
+priv fn plain(purpose: str) -> ProofCheck { ProofCheck { moment: capsid.Moment { now_ms: NOW, skew_s: 0 }, purpose: .Some(purpose.clone()) } }
+
+/// The document with a proof by our own function.
+priv fn proved(c: Cast, by: Party, document: std.json.Value) -> std.json.Value needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock } fails { Error } {
+    with(document, "proof", create_proof(c.tenant, document, ProofDraft { verification_method: by.kid.clone() })?)
+}
+
+priv fn single_cases(c: Cast) needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.test.Asserts } fails { Error, sql.Error, std.json.Bad } {
+    let document = json("{\"id\":\"urn:example:1\",\"n\":1.50,\"list\":[1,null,{\"b\":true,\"a\":\"x\"}]}")?
+    for by in [c.issuer.clone(), c.second.clone()] {
+        let own = proved(c, by, document)?
+        let made = verify_proof(c.tenant, own, plain("assertionMethod"))?
+        std.test.assert_eq_str("right", titles(made), "")
+        assert is_same(made.verified_document ?? .Null, document) && made.signers[0].did_url == by.kid
+        // Neither the document nor the proof has a context, and none is made up.
+        assert inside(own, ["proof", "@context"]).is_null() && inside(own, ["proof", "created"]).is_null()
+        assert verify_proof(c.tenant, own, ProofCheck { moment: at(NOW) })?.verified
+
+        let proof = inside(own, ["proof"])
+        let broken: Vec<(str, std.json.Value, str)> = [
+            ("no proof", without(own, "proof"), "Proof must be a non-null object"),
+            ("a text", with(own, "proof", text_value("x")), "Proof must be a non-null object"),
+            ("a set", with(own, "proof", genome.list_value([proof.clone()])), "Proof sets are not accepted"),
+            ("type", with_in(own, ["proof", "type"], text_value("Ed25519Signature2020")), "Proof type must be"),
+            ("no suite", with(own, "proof", without(proof, "cryptosuite")), "Proof cryptosuite is required"),
+            ("no purpose", with(own, "proof", without(proof, "proofPurpose")), "Proof proofPurpose is required"),
+            ("no method", with(own, "proof", without(proof, "verificationMethod")), "Proof verificationMethod is required"),
+            ("no value", with(own, "proof", without(proof, "proofValue")), "Proof proofValue is required"),
+            ("method", with_in(own, ["proof", "verificationMethod"], text_value("key-1")), "verificationMethod must be a valid URL"),
+            ("id", with_in(own, ["proof", "id"], text_value("no url")), "Proof id must be a valid URL"),
+            ("value", with_in(own, ["proof", "proofValue"], text_value("not multibase")), "must be a valid multibase-encoded value"),
+            ("short", with_in(own, ["proof", "proofValue"], text_value("z1111")), "Cryptosuite proof verification failed"),
+            ("suite", with_in(own, ["proof", "cryptosuite"], text_value("bbs-2023")), "No cryptosuite class registered"),
+            ("other suite", with_in(own, ["proof", "cryptosuite"], text_value(if by.public.kind() is .Ed25519 { ECDSA_JCS } else { EDDSA_JCS })), "only supports"),
+            ("other purpose", with_in(own, ["proof", "proofPurpose"], text_value("authentication")), "does not match expected proof purpose"),
+            ("no array", with(own, "list", genome.list_value([])), "Cryptosuite proof verification failed"),
+        ]
+        for one in broken {
+            let bad = verify_proof(c.tenant, one.1, plain("assertionMethod"))?
+            assert !bad.verified && bad.verified_document.is_none() && bad.signers.is_empty()
+            assert_says(one.0, titles(bad), one.2)
+        }
+        // The same signature with another length: a byte more, and a byte less.
+        let bytes = plasma.multibase_decode(text_in(proof, ["proofValue"])) catch { _ => fail malformed("the proof value") }
+        let longer = bytes.clone()
+        longer.push(0)
+        for changed in [longer.view_of(), bytes.view_of()[..bytes.len() - 1]] {
+            assert !verify_proof(c.tenant, with_in(own, ["proof", "proofValue"], text_value(plasma.multibase(changed))), plain("assertionMethod"))?.verified
+        }
+    }
+    // A purpose that exists, but not for this key, and one that doesn't exist.
+    for (purpose, part) in [("keyAgreement", "Verification method is not authorized for proof purpose"), ("invitation", "Unsupported proof purpose")] {
+        let bad = verify_proof(c.tenant, raw_proof(c, c.issuer, document, [("proofPurpose", purpose.clone())])?, ProofCheck { moment: at(NOW) })?
+        assert_says(purpose, titles(bad), part)
+    }
+    // JSON readers disagree about this number, so a signature can't cover it.
+    let large = json("{\"n\":9007199254740993}")?
+    assert_says("large number", why_error(try create_proof(c.tenant, large, ProofDraft { verification_method: c.issuer.kid.clone() })), "whole number")
+}
+
+priv fn time_cases(c: Cast) needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.test.Asserts } fails { Error, sql.Error, std.json.Bad } {
+    // NOW is 2025-06-15T15:06:40Z. `w3c-di-proof-expires`: Credo 0.7.5 only reads `expires`.
+    let document = json("{\"id\":\"urn:example:1\"}")?
+    let cases: [(str, str, str); 14] = [
+        ("created", "2025-06-15T15:06:40Z", ""), ("created", "2025-06-15T15:06:41Z", "created in the future"),
+        ("created", "2025-06-15T17:06:40+02:00", ""), ("created", "2024-02-29T00:00:00Z", ""),
+        ("created", "2023-02-29T00:00:00Z", "valid dateTimeStamp"), ("created", "2023-11-31T00:00:00Z", "valid dateTimeStamp"),
+        ("created", "2023-11-30", "valid dateTimeStamp"), ("created", "2023-11-30T00:00:00", "valid dateTimeStamp"),
+        ("expires", "2025-06-15T15:06:40Z", ""), ("expires", "2025-06-15T15:06:39Z", "Proof has expired"),
+        ("expires", "2020-01-01T00:00:00Z", "Proof has expired"), ("expires", "9999-12-31T23:59:59Z", ""),
+        ("expires", "soon", "valid dateTimeStamp"), ("expires", "", "valid dateTimeStamp"),
+    ]
+    for one in cases {
+        let own = raw_proof(c, c.issuer, document, [(one.0.clone(), one.1.clone())])?
+        let made = titles(verify_proof(c.tenant, own, plain("assertionMethod"))?)
+        if one.2.is_empty() { std.test.assert_eq_str(one.1, made, "") } else { assert_says("${one.0} ${one.1}", made, one.2) }
+    }
+    let late = raw_proof(c, c.issuer, document, [("expires", "2025-06-15T15:06:30Z")])?
+    assert verify_proof(c.tenant, late, ProofCheck { moment: capsid.Moment { now_ms: NOW, skew_s: 30 } })?.verified
+    let wrong = ProofDraft { verification_method: c.issuer.kid.clone(), created: .Some("2023-11-31T00:00:00Z") }
+    assert_says("created", why_error(try create_proof(c.tenant, document, wrong)), "valid dateTimeStamp")
+}
+
+priv fn answer_cases(c: Cast) needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.test.Asserts } fails { Error, sql.Error, std.json.Bad } {
+    let document = json("{\"id\":\"urn:example:1\"}")?
+    let draft = ProofDraft {
+        verification_method: c.holder.kid.clone(), purpose: .Authentication, challenge: .Some("n-1"), domain: ["a.example", "b.example"], nonce: .Some("x"),
+        created: .Some("2025-06-15T15:06:40Z"), expires: .Some("2025-06-16T15:06:40Z"), id: .Some("urn:proof:1"),
+    }
+    let own = with(document, "proof", create_proof(c.tenant, document, draft)?)
+    let cases: Vec<(str, Vec<str>, bool, IssueCode)> = [
+        ("n-1", ["b.example", "a.example"], true, .Parsing), ("n-1", [], true, .Parsing), ("n-2", [], false, .InvalidChallenge),
+        ("n-1", ["a.example"], false, .InvalidDomain), ("n-1", ["a.example", "b.example", "c.example"], false, .InvalidDomain),
+    ]
+    for one in cases {
+        let made = verify_proof(c.tenant, own, ProofCheck { moment: at(NOW), purpose: .Some("authentication"), challenge: .Some(one.0.clone()), domain: one.1.clone() })?
+        assert made.verified == one.2
+        if !one.2 { assert made.errors.len() == 1 && made.errors[0].code == one.3 }
+    }
+    // Asked for, but missing.
+    assert !verify_proof(c.tenant, proved(c, c.holder, document)?, ProofCheck { moment: at(NOW), challenge: .Some("n-1") })?.verified
+}
+
+priv fn text_cases(c: Cast) needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.test.Asserts } fails { Error, sql.Error, std.json.Bad } {
+    let document = json("{\"id\":\"urn:example:1\",\"a\":1}")?
+    let text = proved(c, c.issuer, document)?.encode()
+    let cases: [(str, str, str); 7] = [
+        ("application/json", text.clone(), ""), ("Application/LD+JSON; charset=utf-8", text.clone(), ""),
+        ("text/plain", text.clone(), "Unsupported media type"), ("application/json", "{", "could not be parsed as JSON"),
+        ("application/json", "[]", "must be a JSON object"), ("application/json", document.encode(), "has no proof"),
+        // JavaScript takes the last of two members with one name, and other readers take the first.
+        ("application/json", "{\"a\":2,${text[1..]}", "could not be parsed as JSON"),
+    ]
+    for one in cases {
+        let made = verify_proof_document(c.tenant, one.0, one.1, plain("assertionMethod"))?
+        if one.2.is_empty() { std.test.assert_eq_str(one.0, titles(made), "") } else { assert_says(one.0, titles(made), one.2) }
+        assert made.media_type.is_some() == one.2.is_empty()
+    }
+}
+
+test "a Data Integrity proof must be right in every part" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(schema())?, trusted: true), vial.Keys.Memory(), cannula.Cannula.Canned([]) } {
+            provide { genome.Resolvers.Builtin(genome.Config {}) } {
+                let c = cast()?
+                single_cases(c)?
+                time_cases(c)?
+                answer_cases(c)?
+                text_cases(c)?
+            }
+        }
+    }
+}
+
+/// `ecdsa-jcs-2019`, and what the shared steps changed for `eddsa-jcs-2022`.
+priv fn suite_cases(c: Cast) needs { Contexts, Grafts, spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, sql.Error, std.json.Bad, std.Malformed } {
+    let large = person(c.tenant, .P384)?
+    // Credo 0.7.5 refuses an object in `@context`.
+    let document = json("{\"@context\":[\"$CONTEXT_V2\",{\"b\":\"https://b.example/\",\"a\":\"https://a.example/\"}],\"id\":\"urn:example:1\"}")?
+    for (by, suite, length) in [(c.issuer.clone(), EDDSA_JCS, 64u64), (c.second.clone(), ECDSA_JCS, 64), (large.clone(), ECDSA_JCS, 96)] {
+        let own = proved(c, by, document)?
+        assert text_in(own, ["proof", "cryptosuite"]) == suite && (cryptosuite_for(by.public) ?? "") == suite
+        assert plasma.multibase_decode(text_in(own, ["proof", "proofValue"]))?.len() == length
+        assert is_same(inside(own, ["proof", "@context"]), inside(document, ["@context"]))
+        std.test.assert_eq_str(suite, titles(verify_proof(c.tenant, own, plain("assertionMethod"))?), "")
+        // The order of members means nothing, and the order of contexts does.
+        let same = json("[\"$CONTEXT_V2\",{\"a\":\"https://a.example/\",\"b\":\"https://b.example/\"}]")?
+        assert verify_proof(c.tenant, with(own, "@context", same), plain("assertionMethod"))?.verified
+        let longer = json("[\"$CONTEXT_V2\",{\"a\":\"https://a.example/\",\"b\":\"https://b.example/\"},\"https://c.example/\"]")?
+        let extended = verify_proof(c.tenant, with(own, "@context", longer), plain("assertionMethod"))?
+        // The specification allows contexts behind those of the proof. A credential must not have any, see below.
+        assert extended.verified && is_same(inside(extended.verified_document ?? .Null, ["@context"]), longer)
+        for other in ["[{\"b\":\"https://b.example/\",\"a\":\"https://a.example/\"},\"$CONTEXT_V2\"]", "[\"$CONTEXT_V2\",{\"b\":\"https://evil.example/\",\"a\":\"https://a.example/\"}]", "[\"$CONTEXT_V2\"]", "\"$CONTEXT_V2\""] {
+            assert_says(other, titles(verify_proof(c.tenant, with(own, "@context", json(other)?), plain("assertionMethod"))?), "not the start of the one of the document")
+        }
+        assert !verify_proof(c.tenant, without(own, "@context"), plain("assertionMethod"))?.verified
+        // The proof without its context, as if nobody had signed one.
+        assert !verify_proof(c.tenant, with(own, "proof", without(inside(own, ["proof"]), "@context")), plain("assertionMethod"))?.verified
+        // Named suites must fit the key.
+        let wrong = ProofDraft { verification_method: by.kid.clone(), cryptosuite: .Some(if suite == EDDSA_JCS { ECDSA_JCS } else { EDDSA_JCS }) }
+        assert_says(suite, why_error(try create_proof(c.tenant, document, wrong)), "only supports")
+    }
+    // A signature of one curve under the name of a key of the other.
+    let own = proved(c, large, document)?
+    assert !verify_proof(c.tenant, with_in(own, ["proof", "verificationMethod"], text_value(c.second.kid)), plain("assertionMethod"))?.verified
+    let unknown = ProofDraft { verification_method: c.issuer.kid.clone(), cryptosuite: .Some("bbs-2023") }
+    assert_says("unknown", why_error(try create_proof(c.tenant, document, unknown)), "No cryptosuite class registered")
+    let elliptic = person(c.tenant, .P521)?
+    assert cryptosuite_for(elliptic.public).is_none()
+    assert_says("P-521", why_error(try create_proof(c.tenant, document, ProofDraft { verification_method: elliptic.kid.clone() })), "No cryptosuite class registered")
+}
+
+/// `data-integrity-uncovered-context`, and section 4.6 of the specification.
+priv fn context_cases(c: Cast) needs { Contexts, Grafts, spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, sql.Error, std.json.Bad } {
+    let own = issue_as(c, .DiVc, c.issuer, "")?.to_value()
+    // Whoever holds a credential could give its claims another meaning. Credo 0.7.5 accepts this.
+    let turned = with(own, "@context", json("[\"$CONTEXT_V2\",{\"custom\":\"https://evil.example/\"}]")?)
+    assert verify_proof(c.tenant, turned, plain("assertionMethod"))?.verified
+    assert_says("turned", why_credential(verify_credential_text(c.tenant, turned.encode(), VerifyOptions { moment: at(NOW) })?), "does not cover")
+    // An issuer may use an object of its own.
+    let base = claims_v2(c.issuer.did, "")?.to_value()
+    let extended = with(base, "@context", json("[\"$CONTEXT_V2\",{\"custom\":\"https://terms.example/custom\"}]")?)
+    std.test.assert_eq_str("object", why_credential(verify_credential_text(c.tenant, raw_proof(c, c.issuer, extended, [])?.encode(), VerifyOptions { moment: at(NOW) })?), "")
+    // A context deeper inside is sound only if JSON-LD can write the document without it.
+    let deep = with_in(base, ["credentialSubject", "@context"], text_value("https://unknown.example/v1"))
+    assert_says("deep", why_credential(verify_credential_text(c.tenant, raw_proof(c, c.issuer, deep, [])?.encode(), VerifyOptions { moment: at(NOW) })?), "recompaction failed")
+    let known = with_in(base, ["credentialSubject", "@context"], json("{\"name\":\"https://schema.org/name\"}")?)
+    std.test.assert_eq_str("known", why_credential(verify_credential_text(c.tenant, raw_proof(c, c.issuer, known, [])?.encode(), VerifyOptions { moment: at(NOW) })?), "")
+}
+
+test "both cryptosuites, and the contexts that they cover" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(schema())?, trusted: true), vial.Keys.Memory(), cannula.Cannula.Canned([]), Contexts.Bundled(), Grafts.Nothing() } {
+            provide { genome.Resolvers.Builtin(genome.Config {}) } {
+                let c = cast()?
+                suite_cases(c)?
+                context_cases(c)?
+            }
+        }
+    }
+}
+
+/// A proof with an id over the document and the proofs that it names.
+priv fn link(c: Cast, by: Party, document: std.json.Value, id: str, before: Vec<std.json.Value>) -> std.json.Value
+    needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock } fails { Error }
+{
+    let names = [text_in(one, ["id"]) for one in before]
+    let covered = if before.is_empty() { document.clone() } else { with(document, "proof", if before.len() == 1 { before[0].clone() } else { genome.list_value(before.clone()) }) }
+    create_proof(c.tenant, covered, ProofDraft { verification_method: by.kid.clone(), id: .Some(id.clone()), previous_proof: names })?
+}
+
+priv fn as_set(document: std.json.Value, proofs: Vec<std.json.Value>) -> std.json.Value { with(document, "proof", genome.list_value(proofs.clone())) }
+
+priv fn set_cases(c: Cast) needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.test.Asserts } fails { Error, sql.Error, std.json.Bad } {
+    let document = json("{\"id\":\"urn:example:1\",\"a\":1}")?
+    let want = plain("assertionMethod")
+    let first = link(c, c.issuer, document, "urn:proof:1", [])?
+    let second = link(c, c.second, document, "urn:proof:2", [])?
+    let third = link(c, c.other, document, "urn:proof:3", [first.clone()])?
+    let fourth = link(c, c.other, document, "urn:proof:4", [first.clone(), third.clone()])?
+
+    for proofs in [[first.clone(), second.clone()], [first.clone(), third.clone()]] {
+        let made = verify_proof_set(c.tenant, as_set(document, proofs.to_vec()), want)?
+        std.test.assert_eq_str("set", titles(made), "")
+        assert made.signers.len() == 2 && made.signers[0].did == c.issuer.did && is_same(made.verified_document ?? .Null, document)
+    }
+    let whole = verify_proof_set(c.tenant, as_set(document, [first.clone(), second.clone(), third.clone(), fourth.clone()]), want)?
+    std.test.assert_eq_str("chain", titles(whole), "")
+
+    // The third covers the first, so replacing the first by another right proof of the same key shows.
+    let replaced = with(create_proof(c.tenant, document, ProofDraft { verification_method: c.issuer.kid.clone(), id: .Some("urn:proof:1"), nonce: .Some("other") })?, "id", text_value("urn:proof:1"))
+    let looped = with(link(c, c.issuer, document, "urn:proof:5", [])?, "previousProof", text_value("urn:proof:5"))
+    let forward = with(first, "previousProof", text_value("urn:proof:3"))
+    let bad: Vec<(str, std.json.Value, str)> = [
+        ("one proof", with(document, "proof", first), "Proof set expected"), ("empty", as_set(document, []), "Proof set expected"),
+        ("one is wrong", as_set(document, [first.clone(), with(second, "proofValue", inside(first, ["proofValue"]))]), "Cryptosuite proof verification failed"),
+        ("replaced", as_set(document, [replaced, third.clone()]), "Cryptosuite proof verification failed"),
+        ("missing", as_set(document, [third.clone()]), "'urn:proof:1' is not present"),
+        ("itself", as_set(document, [looped]), "must target an earlier proof"),
+        ("forward", as_set(document, [third.clone(), first.clone()]), "must target an earlier proof"),
+        ("cycle", as_set(document, [forward, third.clone()]), "must target an earlier proof"),
+        ("twice", as_set(document, [first.clone(), first.clone()]), "Duplicate proof id"),
+        ("twice and named", as_set(document, [first.clone(), first.clone(), third.clone()]), "ambiguous"),
+        ("a number", as_set(document, [first.clone(), with(second, "previousProof", number_value(1))]), "previousProof must be a string"),
+        ("an object", as_set(document, [first.clone(), with(second, "previousProof", document)]), "previousProof must be a string"),
+    ]
+    for one in bad {
+        let made = verify_proof_set(c.tenant, one.1, want)?
+        assert !made.verified && made.verified_document.is_none()
+        assert_says(one.0, titles(made), one.2)
+    }
+    // All that is wrong is told at once.
+    let nameless = without(first, "verificationMethod")
+    assert verify_proof_set(c.tenant, as_set(document, [nameless.clone(), without(second, "proofPurpose"), nameless]), want)?.errors.len() == 3
+    let two = verify_proof_set(c.tenant, as_set(document, [first.clone(), second.clone()]), plain("authentication"))?
+    assert two.errors.len() == 2 && two.errors[1].title.contains("index 1")
+    let dated = verify_proof_set(c.tenant, as_set(document, [with(first, "created", text_value("x")), with(second, "expires", text_value("x"))]), want)?
+    assert dated.errors.len() == 2
+}
+
+test "every proof of a set or chain must be right" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(schema())?, trusted: true), vial.Keys.Memory(), cannula.Cannula.Canned([]) } {
+            provide { genome.Resolvers.Builtin(genome.Config {}) } { set_cases(cast()?)? }
+        }
+    }
+}
+
+priv fn signer_cases(c: Cast) needs { Contexts, Grafts, spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, sql.Error, std.json.Bad } {
+    // A credential that somebody else signed too is its issuer's, but only if the issuer signed it.
+    let credential = claims_v2(c.issuer.did, "")?.to_value()
+    let by_issuer = inside(raw_proof(c, c.issuer, credential, [])?, ["proof"])
+    let by_other = inside(raw_proof(c, c.other, credential, [])?, ["proof"])
+    let by_second = inside(raw_proof(c, c.second, credential, [])?, ["proof"])
+    for (proofs, part) in [([by_other.clone(), by_issuer.clone()], ""), ([by_issuer.clone(), by_other.clone()], ""), ([by_other.clone(), by_second.clone()], "none of which is signed by"), ([by_other.clone(), by_other.clone()], "while the issuer of the credential is")] {
+        let made = verify_credential_text(c.tenant, as_set(credential, proofs.to_vec()).encode(), VerifyOptions { moment: at(NOW) })?
+        if part.is_empty() {
+            std.test.assert_eq_str("signers", why_credential(made), "")
+            assert made.signer == .Some(c.issuer.kid.clone())
+        } else { assert_says("signers", why_credential(made), part) }
+    }
+    // Without a holder, nobody can say which of two signers shows the presentation.
+    let answer: [(str, str); 3] = [("proofPurpose", "authentication"), ("challenge", "n-1"), ("domain", "https://verifier.example")]
+    for (holder, part) in [(Option<str>.None, "Unable to determine the signer"), (.Some(c.holder.did.clone()), "")] {
+        let own = Presentation.new(.V2, [issue_as(c, .JwtW3cVc, c.issuer, c.holder.did)?], holder, .None)?.to_value()
+        let proofs: Vec<std.json.Value> = [inside(raw_proof(c, c.other, own, answer)?, ["proof"]), inside(raw_proof(c, c.holder, own, answer)?, ["proof"])]
+        let made = why_presentation(verify_presentation_text(c.tenant, as_set(own, proofs).encode(), wanted())?)
+        if part.is_empty() { std.test.assert_eq_str("holder", made, "") } else { assert_says("no holder", made, part) }
+    }
+}
+
+test "of several signers the one counts whom the document names" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(schema())?, trusted: true), vial.Keys.Memory(), cannula.Cannula.Canned([]), Contexts.Bundled(), Grafts.Nothing() } {
+            provide { genome.Resolvers.Builtin(genome.Config {}) } { signer_cases(cast()?)? }
+        }
+    }
+}
