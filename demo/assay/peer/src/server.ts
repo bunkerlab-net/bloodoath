@@ -10,11 +10,11 @@ const LOOK_MS = 200
 
 export type Server = Awaited<ReturnType<typeof start>>
 
-/** Starts a server with this database on these cores, and returns when it listens. */
-export async function start(command: string[], port: number, cores: number[], database: string) {
+/** Starts a server on these cores with these settings, and returns when it listens. */
+export async function start(command: string[], port: number, cores: number[], settings: Record<string, string>) {
   const begun = performance.now()
   const child = spawn('taskset', ['-c', cores.join(','), ...command], {
-    env: { ...process.env, NODE_ENV: 'production', PORT: `${port}`, PEER_URL: `http://localhost:${port}`, PEER_DB: database },
+    env: { ...process.env, NODE_ENV: 'production', PORT: `${port}`, PEER_URL: `http://localhost:${port}`, ...settings },
     stdio: ['ignore', 'pipe', 'pipe'],
   })
   const { pid } = child

@@ -44,6 +44,7 @@ import {
 import { WebVhAnonCredsRegistry, WebVhDidRegistrar, WebVhDidResolver, WebVhModule } from '@credo-ts/webvh'
 import { NativeAnoncreds } from '@hyperledger/anoncreds-nodejs'
 import type { Express } from 'express'
+import { BaoKeys } from './bao.ts'
 import { PeerKeys } from './keys.ts'
 import { PeerTails } from './school.ts'
 import { openDatabase } from './database.ts'
@@ -202,7 +203,7 @@ export async function startAgent(app: Express, url: string): Promise<Peer> {
     dependencies: agentDependencies,
     modules: {
       storage: process.env.PEER_DB ? await openDatabase(process.env.PEER_DB) : new MemoryStorageModule(),
-      kms: new Kms.KeyManagementModule({ backends: [new PeerKeys()] }),
+      kms: new Kms.KeyManagementModule({ backends: [keys()] }),
       dids: new DidsModule({ resolvers: [new WebVhDidResolver()], registrars: [new WebVhDidRegistrar()] }),
       webvh: new WebVhModule(),
       anoncreds: new AnonCredsModule({ registries: [new WebVhAnonCredsRegistry()], anoncreds: NativeAnoncreds, tailsFileService: new PeerTails(url, host) }),
@@ -247,6 +248,14 @@ type PeerModules = {
   x509: X509Module
   openid4vc: OpenId4VcModule<OpenId4VcIssuerModuleConfigOptions, OpenId4VcVerifierModuleConfigOptions>
   didcomm: ReturnType<typeof didcommFor>
+}
+
+/** The keys are in memory, unless the environment names an OpenBao. */
+function keys() {
+  const { PEER_BAO, PEER_BAO_ROLE, PEER_BAO_SECRET } = process.env
+  if (!PEER_BAO) return new PeerKeys()
+  if (!PEER_BAO_ROLE || !PEER_BAO_SECRET) throw new Error('PEER_BAO also needs PEER_BAO_ROLE and PEER_BAO_SECRET')
+  return new BaoKeys(PEER_BAO, PEER_BAO_ROLE, PEER_BAO_SECRET)
 }
 
 export interface Peer {

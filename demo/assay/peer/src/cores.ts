@@ -18,9 +18,11 @@ const about = (cpu: number, what: string) => {
   }
 }
 
-/** The cores that this process may use, one thread of each, and the fastest kind first. */
+/** The cores that this process may use. */
+const allowed = listed(/^Cpus_allowed_list:\s*(\S+)/m.exec(readFileSync('/proc/self/status', 'utf8'))?.[1] ?? '0')
+
+/** One thread of each, and the fastest kind first. */
 function kinds() {
-  const allowed = listed(/^Cpus_allowed_list:\s*(\S+)/m.exec(readFileSync('/proc/self/status', 'utf8'))?.[1] ?? '0')
   const kinds = new Map<number, number[]>()
   const taken = new Set<number>()
   for (const cpu of allowed) {
@@ -55,5 +57,8 @@ export const core = given('CORE')?.[0] ?? chosen.one
 export const serverCores = given('SERVER_CORES') ?? chosen.servers
 /** For whoever sends the requests. */
 export const loadCores = given('LOAD_CORES') ?? chosen.load
+const others = allowed.filter((cpu) => !serverCores.includes(cpu) && !loadCores.includes(cpu))
+/** For PostgreSQL and OpenBao: what is left, or a place beside the load. */
+export const serviceCores = given('SERVICE_CORES') ?? (others.length > 0 ? others : loadCores)
 
-if (import.meta.main) console.log(JSON.stringify({ core, serverCores, loadCores }))
+if (import.meta.main) console.log(JSON.stringify({ core, serverCores, loadCores, serviceCores }))

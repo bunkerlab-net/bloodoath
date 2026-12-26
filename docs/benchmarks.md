@@ -1,16 +1,17 @@
 # Benchmark against Credo
 
-This compares Bloodoath with Credo 0.7.5: single operations, whole flows over HTTP, and how much processor and memory both need
-for them. The numbers below are from a laptop. Compare the two sides with each other, and not with numbers of another machine or
-another run: between two runs on the same day, the same program differed by 6 percent here.
+This compares Bloodoath with Credo 0.7.5: single operations, whole flows over HTTP, the same flows with PostgreSQL and OpenBao, and
+how much processor and memory both need for them. The numbers below are from a laptop. Compare the two sides with each other, and
+not with numbers of another machine or another run: between two runs on the same day, the same program differed by 6 percent here.
 
 ## Run it yourself
 
-You need Linux and [mise](https://mise.jdx.dev). Close other programs, and connect a laptop to power.
+You need Linux, [mise](https://mise.jdx.dev), and Docker for PostgreSQL and OpenBao. Close other programs, and connect a laptop to
+power.
 
 ```sh
 mise trust && mise install            # Blood, Bun and Node in the right versions
-mise x -- scripts/bench.sh --all      # everything, about 45 minutes. The report is in target/benchmarks.md
+mise x -- scripts/bench.sh --all      # everything, about 70 minutes. The report is in target/benchmarks.md
 ```
 
 | Command | Measures |
@@ -18,17 +19,18 @@ mise x -- scripts/bench.sh --all      # everything, about 45 minutes. The report
 | `scripts/bench.sh` | Every operation. All numbers go to `target/bench.json` |
 | `scripts/bench.sh sd-jwt-verify dcql-100` | Only these operations |
 | `scripts/bench.sh --flows` | The flows, with processor and memory. All numbers go to `target/flows.json` |
+| `scripts/bench.sh --service` | The flows again, with the records in PostgreSQL and the keys in OpenBao. All numbers go to `target/service.json` |
 
 For a quick impression, put `ROUNDS=1 WARM_MS=1000 RUN_MS=1000` in front. The script builds both sides, says which tools are missing,
 and refuses to start on a busy machine. It chooses the cores itself: the servers get equal ones, and the wallets that send the
-requests get others. `CORE`, `SERVER_CORES` and `LOAD_CORES` change that.
+requests get others. PostgreSQL and OpenBao get what is left. `CORE`, `SERVER_CORES`, `LOAD_CORES` and `SERVICE_CORES` change that.
 
 ## How it measures
 
 - The sides take turns, round after round, so a warm machine affects both. The tables have the median of the rounds. "No
   difference" means that the rounds of the two sides overlap.
-- Both read the same inputs from `demo/titer/inputs.json` and keep their keys in memory. Each result is checked once outside of
-  the measured time.
+- Both read the same inputs from `demo/titer/inputs.json`. Each result is checked once outside of the measured time.
+- Both keep their keys in memory, except in the part with OpenBao.
 - Bloodoath is a release build, and Node runs with `NODE_ENV=production`.
 
 ## Operations
@@ -89,7 +91,7 @@ The servers are those of the interop test, and the same small wallet drives both
 - `present`: a request with DCQL, and the answer with two claims, with OpenID4VP 1.0 and `direct_post`.
 
 The times are from the first request of a flow to its last answer. Both sides keep their records in one SQLite file, Credo with
-its own `drizzle-storage` and `libsql`.
+its own `drizzle-storage` and `libsql`. The keys are in memory.
 
 Measured on 2026-12-26 with a 13th Gen Intel(R) Core(TM) i7-1355U, Linux 7.3.6-17-omarchy and Node 26.15.1: servers on core 4, 5, 6, 7, wallets on core 8, 9, 10, 11, 5 rounds with
 5 seconds of warm-up and 10 seconds of measuring, 16 flows open at a time.
@@ -103,7 +105,7 @@ Measured on 2026-12-26 with a 13th Gen Intel(R) Core(TM) i7-1355U, Linux 7.3.6-1
 
 - On four cores, Credo is four processes that share the file, because Node runs JavaScript on one thread.
 - Bloodoath is one process, and used 1.7 of the four cores, because its requests wait for the single SQLite connection. A server
-  with several replicas uses PostgreSQL, which these rows don't measure.
+  with several replicas uses PostgreSQL. [Below](#with-postgresql-and-openbao) are the numbers for that.
 - With its records in the memory of each process, which no server could do in production, Credo issued 306 and presented 415 per
   second on four cores.
 - Credo's SQLite storage has no column for the version of an offer. So it sends the credential in the form of an older draft, which
@@ -129,8 +131,48 @@ One process of Bloodoath against 4 of Credo, on 4 cores. The first process answe
   adds up all processes of a side. Of a page that several processes share, each counts its part (`Pss` in Linux).
 - A single Credo process needs about a quarter of the memory in the table, and can use one core.
 
+## With PostgreSQL and OpenBao
+
+This is how a server with several replicas is deployed. Both sides use the same two containers, one side after the other:
+PostgreSQL 19 with its defaults, which waits for the disk at each commit, and OpenBao, which makes the signatures.
+
+- Credo keeps its records with its own `drizzle-storage` and `pg`. Its four processes have ten connections each, and Bloodoath
+  has forty, with as many workers.
+- Credo has no key service for OpenBao. `demo/assay/peer/src/bao.ts` is one for this benchmark. It puts keys where `spleen` puts
+  them and makes the same calls. Each server logs in with an AppRole.
+- Each measurement gets an empty database. PostgreSQL collects its statistics after the warm-up (`ANALYZE`), which it would do
+  by itself a minute later. Without them it takes a wrong index for some searches.
+- 64 flows are open at a time, because waiting for the disk leaves the servers idle with fewer.
+
+Measured on 2026-12-26 with a 13th Gen Intel(R) Core(TM) i7-1355U, Linux 7.3.6-17-omarchy and Node 26.15.1: servers on core 4, 5, 6, 7, wallets on core 8, 9, 10, 11, 5 rounds with
+5 seconds of warm-up and 10 seconds of measuring, 64 flows open at a time. PostgreSQL 19.0 and OpenBao 2.7.4 ran on core 0, 1, 2, 3.
+
+| Flow | Cores | Bloodoath, per second | Credo, per second | Faster | p95, Bloodoath / Credo (ms) | CPU time per flow, Bloodoath / Credo (ms) | CPU time of PostgreSQL (ms) | CPU time of OpenBao (ms) |
+| --- | --: | --: | --: | --- | --: | --: | --: | --: |
+| `issue` | 1 | 193 | 51.8 | Bloodoath 3.7x | 378 / 1337 | 4.66 / 18.6 | 4.78 / 4.72 | 2.17 / 4.54 |
+| `issue` | 4 | 379 | 119 | Bloodoath 3.2x | 200 / 606 | 5.87 / 32.5 | 5.90 / 6.45 | 2.70 / 5.71 |
+| `present` | 1 | 310 | 97.2 | Bloodoath 3.2x | 247 / 758 | 2.94 / 9.99 | 2.84 / 2.88 | 0.637 / 1.09 |
+| `present` | 4 | 638 | 250 | Bloodoath 2.5x | 127 / 305 | 3.82 / 15.5 | 4.05 / 4.53 | 0.835 / 1.34 |
+
+One process of Bloodoath against 4 of Credo, on 4 cores. The first process answers after 63.6 / 2040 ms.
+
+| Load | Processor cores in use, Bloodoath / Credo | Memory, Bloodoath / Credo (MB) | Peak memory, Bloodoath / Credo (MB) | p95, Bloodoath / Credo (ms) |
+| --- | --: | --: | --: | --: |
+| Idle | 0.004 / 0.002 | 17.0 / 772 | 17.0 / 773 |  |
+| `issue`, 59 per second | 0.291 / 1.88 | 34.7 / 1058 | 36.0 / 1176 | 98.1 / 104 |
+| `issue`, as many as possible | 2.21 / 3.86 | 39.0 / 1215 | 39.4 / 1367 | 200 / 606 |
+| `present`, 125 per second | 0.375 / 2.02 | 35.4 / 975 | 36.1 / 1045 | 32.0 / 58.7 |
+| `present`, as many as possible | 2.44 / 3.87 | 39.6 / 1064 | 40.0 / 1190 | 127 / 305 |
+
+- Credo uses all of its cores. Bloodoath used 2.2 to 2.4 of the four, because it waited for the disk.
+- At the same rate of `issue`, the disk decides the time of the slowest flows on both sides. The median was 57 ms for Bloodoath
+  and 86 ms for Credo.
+- PostgreSQL works about as much for one side as for the other. OpenBao works more for Credo, because Credo asks for the public
+  key before each signature, to find the key service that has the key.
+- OpenBao runs in its development mode, which keeps everything in memory.
+- The demo has 12 workers and 10 connections, so it doesn't reach these numbers.
+
 ## What is not measured yet
 
-- An application as deployed, with PostgreSQL and OpenBao on both sides.
 - Issuing AnonCreds credentials, and making their keys.
 - DIDComm v2.
