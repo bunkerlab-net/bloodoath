@@ -1,0 +1,252 @@
+/// The two ceremonies with a passkey. Each starts with options for the browser and ends with its answer, and any
+/// replica can do either half.
+///
+/// The challenge is in the database for 5 minutes and works once, also when the answer is wrong.
+namespace antigen
+
+priv const CEREMONY_MS: i64 = 300_000
+priv const REGISTER: str = "antigen.register"
+priv const SIGN_IN: str = "antigen.sign-in"
+
+/// The most bytes of an answer. A real one has about 1,000.
+priv const MAX_ANSWER: u64 = 65_536
+
+/// The algorithms that every browser and authenticator has at least one of.
+priv fn algorithms() -> Vec<epitope.Algorithm> { [.ES256, .Ed25519, .RS256] }
+
+/// What the options were made for.
+@derive(std.Json)
+priv struct Pending {
+    account_id: str,
+    /// Empty if the account exists already.
+    username: str,
+    display_name: str,
+    /// The link that allows this.
+    code_hash: Option<str>,
+    /// Whether the person was signed in, and must still be at the end.
+    is_signed_in: bool,
+}
+
+// The options, which are the JSON forms of WebAuthn Level 3.
+
+@derive(std.Json)
+priv struct Party { id: str, name: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct User { id: str, name: str, display_name: str }
+
+@derive(std.Json)
+priv struct Parameter { type: str, alg: i64 }
+
+@derive(std.Json)
+priv struct Descriptor { type: str, id: str, transports: Vec<str> }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Selection { resident_key: str, require_resident_key: bool, user_verification: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Creation {
+    challenge: str,
+    rp: Party,
+    user: User,
+    pub_key_cred_params: Vec<Parameter>,
+    timeout: i64,
+    exclude_credentials: Vec<Descriptor>,
+    authenticator_selection: Selection,
+    attestation: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Assertion { challenge: str, rp_id: str, timeout: i64, user_verification: str }
+
+/// The user handle. An authenticator gives it back at each sign-in.
+priv fn handle_of(account_id: str) -> str { std.enc.base64_str(std.bytes.of_str(account_id), .UrlNoPad) }
+
+/// Stores what the ceremony is for, and returns the options for `navigator.credentials.create`.
+priv fn begin(config: Config, pending: Pending, name: str, known: [account.Passkey]) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let challenge = new_secret()?
+    let _ = marrow.once.put(plasma.Tenant.root(), REGISTER, challenge, std.json.encode(pending), CEREMONY_MS)?
+    std.json.encode(Creation {
+        challenge, rp: Party { id: config.rp_id.clone(), name: "Oath" },
+        user: User { id: handle_of(pending.account_id), name: name.clone(), display_name: pending.display_name.clone() },
+        pub_key_cred_params: [Parameter { type: "public-key", alg: a.id() } for a in algorithms()],
+        timeout: CEREMONY_MS,
+        exclude_credentials: [Descriptor { type: "public-key", id: key.id.clone(), transports: transports_of(key) } for key in known],
+        authenticator_selection: Selection { resident_key: "required", require_resident_key: true, user_verification: "required" },
+        attestation: "none",
+    })
+}
+
+priv fn transports_of(key: account.Passkey) -> Vec<str> { std.json.decode<Vec<str>>(key.transports) catch { _ => [] } }
+
+/// Starts a new account. `code` is that of a link, which can make the account an administrator.
+pub fn begin_sign_up(config: Config, username: str, display_name: str, code: Option<str>) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, Refused } {
+    check_username(username)?
+    let shown = if display_name.trim().is_empty() { username.clone() } else { check_name(display_name)? }
+    if code is .Some(text) && !(account.peek_enrollment(hash_of(text))? is .Some(link) && link.account_id.is_none()) { fail no(.BadLink) }
+    // The name can still be taken before the end, and then the database refuses it.
+    if account.find_by_username(username)?.is_some() { fail no(.UsernameTaken) }
+    let code_hash: Option<str> = if code is .Some(text) { .Some(hash_of(text)) } else { .None }
+    let pending = Pending { account_id: plasma.new_id()?, username: username.clone(), display_name: shown, code_hash, is_signed_in: false }
+    begin(config, pending, username, [])?
+}
+
+/// Starts a new passkey for whoever has a link to an account that exists.
+pub fn begin_return(config: Config, code: str) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, Refused } {
+    let link = account.peek_enrollment(hash_of(code))? ?? fail no(.BadLink)
+    let id = link.account_id ?? fail no(.BadLink)
+    let person = account.find(id)? ?? fail no(.BadLink)
+    let pending = Pending { account_id: person.id.clone(), username: "", display_name: person.display_name.clone(), code_hash: .Some(hash_of(code)), is_signed_in: false }
+    begin(config, pending, person.username, account.passkeys(person.id)?)?
+}
+
+/// Starts another passkey for somebody who is signed in.
+pub fn begin_passkey(config: Config, person: account.Account) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let pending = Pending { account_id: person.id.clone(), username: "", display_name: person.display_name.clone(), code_hash: .None, is_signed_in: true }
+    begin(config, pending, person.username, account.passkeys(person.id)?)?
+}
+
+/// Returns the options for `navigator.credentials.get`. They name nobody, because the passkey does.
+pub fn begin_sign_in(config: Config) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let challenge = new_secret()?
+    let _ = marrow.once.put(plasma.Tenant.root(), SIGN_IN, challenge, "", CEREMONY_MS)?
+    std.json.encode(Assertion { challenge, rp_id: config.rp_id.clone(), timeout: CEREMONY_MS, user_verification: "required" })
+}
+
+// The answers, as `PublicKeyCredential.toJSON()` writes them. Other members don't matter.
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct CreatedPart {
+    @std.Json(rename: "clientDataJSON") client_data: str,
+    attestation_object: str,
+    transports: Option<Vec<str>>,
+}
+
+@derive(std.Json)
+priv struct Created { response: CreatedPart }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct UsedPart {
+    @std.Json(rename: "clientDataJSON") client_data: str,
+    authenticator_data: str,
+    signature: str,
+    user_handle: Option<str>,
+}
+
+@derive(std.Json)
+priv struct Used { id: str, response: UsedPart }
+
+@derive(std.Json)
+priv struct Challenged { challenge: str }
+
+priv fn unreadable() -> Refused { no(.BadPasskey { why: "The answer of the browser can't be read." }) }
+
+priv fn rejected(e: epitope.Rejected) -> Refused { no(.BadPasskey { why: e.text() }) }
+
+priv fn unpack(text: str) -> Vec<u8> fails { Refused } { std.enc.base64_decode_vec(text, .UrlNoPad) catch { _ => fail unreadable() } }
+
+/// The challenge that the browser signed. Whether it is one of ours, the database says.
+priv fn challenge_in(client_data: [u8]) -> str fails { Refused } {
+    let own = std.json.decode_bytes<Challenged>(client_data) catch { _ => fail unreadable() }
+    own.challenge
+}
+
+priv fn Config.expected(c: Config, challenge: str) -> epitope.Expected {
+    epitope.Expected { challenge: challenge.clone(), origins: [c.origin.clone()], rp_id: c.rp_id.clone(), needs_verification: true }
+}
+
+/// Checks the answer to one of the options for a new passkey.
+priv fn finish(config: Config, answer: [u8], label: str) -> (Pending, account.Passkey) needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
+    let name = check_name(label)?
+    if answer.len > MAX_ANSWER { fail unreadable() }
+    let own = std.json.decode_bytes<Created>(answer) catch { _ => fail unreadable() }
+    let client_data = unpack(own.response.client_data)?
+    let object = unpack(own.response.attestation_object)?
+    let challenge = challenge_in(client_data)?
+    let stored = marrow.once.take(plasma.Tenant.root(), REGISTER, challenge)? ?? fail no(.TooLate)
+    let pending = std.json.decode<Pending>(stored) catch { _ => fail no(.TooLate) }
+    let made = epitope.register(config.expected(challenge), epitope.Acceptance { algorithms: algorithms() }, [], plasma.now_ms(), client_data, object) catch { e => fail rejected(e) }
+    let known = ["ble", "cable", "hybrid", "internal", "nfc", "smart-card", "usb"]
+    let key = account.Passkey {
+        id: std.enc.base64_str(made.id, .UrlNoPad), account_id: pending.account_id.clone(), label: name,
+        cose_key: std.enc.base64_str(made.key.write(), .UrlNoPad), sign_count: made.sign_count.to_i64(), can_have_backup: made.flags.can_have_backup(),
+        transports: std.json.encode<Vec<str>>([one.clone() for one in known if (own.response.transports ?? []).contains(one)]), created_at: 0, used_at: 0,
+    }
+    (pending, key)
+}
+
+/// Somebody who has just come in. The token belongs into the cookie.
+pub struct Entered { pub account_id: str, pub token: str }
+
+/// Ends [[begin_sign_up]] and [[begin_return]]. The person is signed in then.
+pub fn finish_sign_up(config: Config, answer: [u8], label: str) -> Entered needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, Refused } {
+    let (pending, key) = finish(config, answer, label)?
+    if pending.is_signed_in { fail no(.TooLate) }
+    let token = sql.tx_write(|mut tx: sql.Tx| -> str { provide { sql.InTx(tx.id()) } { admit(pending, key)? } })?
+    Entered { account_id: key.account_id, token }
+}
+
+/// The account, its wallet, the passkey, the end of the link and the session, all or nothing.
+priv fn admit(pending: Pending, key: account.Passkey) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, Refused } {
+    let role = account.Role.User
+    if pending.code_hash is .Some(hash) {
+        let link = account.redeem(hash)? ?? fail no(.BadLink)
+        let fits = if pending.username.is_empty() { link.account_id == .Some(pending.account_id.clone()) } else { link.account_id.is_none() }
+        if !fits { fail no(.BadLink) }
+        role = link.role
+    }
+    if !pending.username.is_empty() {
+        let wallet = marrow.tenant.create(pending.username)?
+        account.create(pending.account_id, pending.username, pending.display_name, wallet, role) catch {
+            sql.Error.UniqueViolation => fail no(.UsernameTaken)
+            _ => ?
+        }
+    } else if account.find(pending.account_id)? is .Some(person) { if person.is_disabled { fail no(.Disabled) } } else { fail no(.BadLink) }
+    add_key(key)?
+    open_session(pending.account_id)?
+}
+
+priv fn add_key(key: account.Passkey) needs { sql.Db } fails { sql.Error, Refused } {
+    account.add_passkey(key) catch {
+        sql.Error.UniqueViolation => fail no(.PasskeyTaken)
+        _ => ?
+    }
+}
+
+/// Ends [[begin_passkey]] of the same person.
+pub fn finish_passkey(config: Config, person: account.Account, answer: [u8], label: str) -> account.Passkey needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
+    let (pending, key) = finish(config, answer, label)?
+    if !pending.is_signed_in || pending.account_id != person.id { fail no(.TooLate) }
+    add_key(key)?
+    key
+}
+
+/// Ends [[begin_sign_in]].
+pub fn finish_sign_in(config: Config, answer: [u8]) -> Entered needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, Refused } {
+    if answer.len > MAX_ANSWER { fail unreadable() }
+    let own = std.json.decode_bytes<Used>(answer) catch { _ => fail unreadable() }
+    let client_data = unpack(own.response.client_data)?
+    let authenticator_data = unpack(own.response.authenticator_data)?
+    let signature = unpack(own.response.signature)?
+    let challenge = challenge_in(client_data)?
+    if marrow.once.take(plasma.Tenant.root(), SIGN_IN, challenge)?.is_none() { fail no(.TooLate) }
+
+    let key = account.find_passkey(own.id)? ?? fail no(.UnknownPasskey)
+    if own.response.user_handle != .Some(handle_of(key.account_id)) { fail no(.UnknownPasskey) }
+    let stored = unpack(key.cose_key)?
+    let public = epitope.CoseKey.from_bytes(stored) catch { e => fail rejected(e) }
+    let known = epitope.Known { key: public, sign_count: key.sign_count.to_u64(), can_have_backup: .Some(key.can_have_backup) }
+    let made = epitope.log_in(config.expected(challenge), known, client_data, authenticator_data, signature) catch { e => fail rejected(e) }
+
+    // Only somebody with the passkey learns that the account is disabled.
+    let person = account.find(key.account_id)? ?? fail no(.UnknownPasskey)
+    if person.is_disabled { fail no(.Disabled) }
+    if !account.use_passkey(key.id, key.sign_count, made.sign_count.to_i64())? { fail no(.BadPasskey { why: "It was used twice at the same moment." }) }
+    Entered { account_id: person.id.clone(), token: open_session(person.id)? }
+}
