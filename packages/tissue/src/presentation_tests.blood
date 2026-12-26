@@ -342,7 +342,10 @@ priv fn trusts(c: Cast) needs { Contexts, Grafts, spleen.Keys, genome.Resolvers,
         ]
         for one in cases {
             let made = verify_presentation_text(c.tenant, text, VerifyPresentationOptions { moment: at(NOW), challenge: "n-1", trust: one.1 })?
-            if made.credentials.len() != 2 || made.credentials[0].is_valid != one.2 || made.credentials[1].is_valid != one.3 || made.is_valid != (one.2 && one.3) {
+            // The first that is not valid is the last that was looked at.
+            let is_right = if one.2 { made.credentials.len() == 2 && made.credentials[0].is_valid && made.credentials[1].is_valid == one.3 }
+                else { made.credentials.len() == 1 && !made.credentials[0].is_valid }
+            if !is_right || made.is_valid != (one.2 && one.3) {
                 std.test.fail_msg("${outer.name()}, ${one.0}: ${why_presentation(made)}")
             }
         }
@@ -353,6 +356,50 @@ test "each credential has its own trusted issuers" {
     provide { std.sys.Host } {
         provide { sql.sqlite.Open(vial.sqlite(schema())?, trusted: true), vial.Keys.Memory(), cannula.Cannula.Canned([]), Contexts.Bundled(), Grafts.Nothing() } {
             provide { genome.Resolvers.Builtin(genome.Config {}), Contexts.Given(examples(data("credo.json")?)) } { trusts(cast()?)? }
+        }
+    }
+}
+
+/// Somebody whose DID only their own server knows.
+priv fn far(c: Cast, name: str) -> Party { Party { did: "did:web:$name.example", kid: "did:web:$name.example#k", key: c.other.key.clone(), public: c.other.public.clone() } }
+
+/// How often a server is asked for a DID. None of these servers answers.
+priv fn questions(c: Cast) needs { cannula.Recorded, Contexts, Grafts, spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.test.Asserts } fails { Error, sql.Error } {
+    let only_ours = VerifyPresentationOptions { moment: at(NOW), challenge: "n-1", domain: .Some("https://verifier.example"), trust: .Dids([c.issuer.did.clone()]) }
+    let (a, b, d) = (far(c, "a"), far(c, "b"), far(c, "d"))
+    let of_a = claims_v2(a.did, "")?.to_value()
+    let v1 = claims_from_credential(claims_v1(a.did, "")?)?
+    // Ours, with a second proof that anybody can add.
+    let own = claims_v2(c.issuer.did, "")?.to_value()
+    let twice = genome.list_value([inside(raw_proof(c, c.issuer, own, [])?, ["proof"]), inside(raw_proof(c, a, own, [])?, ["proof"])])
+    let cases: Vec<(str, receptor.ClaimFormat, str)> = [
+        ("vc+jwt", .JwtW3cVp, raw_jwt(c, a, a.kid, "vc+jwt", of_a)?),
+        ("vc+jwt with a relative kid", .JwtW3cVp, raw_jwt(c, a, "#k", "vc+jwt", with(of_a, "iss", text_value(a.did)))?),
+        ("vc+sd-jwt", .JwtW3cVp, "${raw_jwt(c, a, a.kid, "vc+sd-jwt", of_a)?}~"),
+        ("di_vc", .DiVp, raw_proof(c, a, of_a, [])?.encode()),
+        ("di_vc with another signer", .DiVp, with(own, "proof", twice).encode()),
+        ("jwt_vc", .JwtVp, raw_jwt(c, a, a.kid, "JWT", v1)?),
+    ]
+    for one in cases {
+        let text = raw_presentation(c, one.1, c.holder, c.holder.kid, [VerifiableCredential.parse(one.2)?], .None)?
+        let made = verify_presentation_text(c.tenant, text, only_ours)?
+        assert !made.is_valid
+        assert_says(one.0, why_presentation(made), "is not trusted")
+    }
+    std.test.assert_eq("for issuers that nobody trusts", cannula.Recorded.calls().len(), 0)
+
+    // Without a list, the first server that fails is the last that is asked.
+    let all: Vec<VerifiableCredential> = []
+    for by in [a, b, d] { all.push(VerifiableCredential.parse(raw_jwt(c, by, by.kid, "vc+jwt", claims_v2(by.did, "")?.to_value())?)?) }
+    let made = shown(c, raw_presentation(c, .JwtW3cVp, c.holder, c.holder.kid, all, .None)?)?
+    assert !made.is_valid && made.credentials.len() == 1
+    std.test.assert_eq("for three that fail", cannula.Recorded.calls().len(), 1)
+}
+
+test "a presentation can't make a verifier ask many servers" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(schema())?, trusted: true), vial.Keys.Memory(), cannula.Cannula.Canned([]), Contexts.Bundled(), Grafts.Nothing() } {
+            provide { genome.Resolvers.Builtin(genome.Config {}), Contexts.Given(examples(data("credo.json")?)) } { questions(cast()?)? }
         }
     }
 }

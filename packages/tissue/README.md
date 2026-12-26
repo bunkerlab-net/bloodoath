@@ -104,6 +104,11 @@ Also refused, for which the alpha has no fix with a name:
 - An `ldp_vc` in which a claim turns into `@index`, because the signature leaves such a claim out.
 - Whole numbers that JSON readers don't agree on, such as 9007199254740993, and objects with a name twice.
 - A credential whose date is a leap second. JavaScript can't read it, so Credo ignores the date.
+- With a list of trusted issuers, a `di_vc` with a proof by somebody who is not on it. Every proof has to be right, so each
+  signer is a server that must be asked.
+
+An issuer that is not trusted is refused before its DID is resolved, and verifying a presentation ends at the first credential
+that is not valid. So `PresentationResult.credentials` can be shorter than the presentation if that is not valid.
 
 Accepted although 0.7.5 refuses it: an object inside of `@context` with `eddsa-jcs-2022`.
 
@@ -122,6 +127,8 @@ Accepted although 0.7.5 refuses it: an object inside of `@context` with `eddsa-j
 - Whoever serves a context decides what a credential means. Prefer `Contexts.Given`.
 - As in Credo, one right proof is enough for an `ldp_vc` with several by the issuer. A `di_vc` needs all of its proofs to be
   right.
+- Without a list of trusted issuers, a presentation can name an issuer with a slow server for each of its credentials, up to
+  64, as long as each answers. Whoever needs one credential should refuse a presentation with more before verifying it.
 
 ## Tests
 

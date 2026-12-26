@@ -53,17 +53,22 @@ fn resolve_signer(tenant: plasma.Tenant, did_url: str, allowed: [genome.Relation
 }
 
 /// The signer of a JWT (`resolveJwtSigner`), from its `kid`, or from `iss` if that DID has just one key for the
-/// algorithm. An `iss` must be the signer.
-fn resolve_jwt_signer(tenant: plasma.Tenant, token: serum.Token, iss: Option<str>, allowed: genome.Relationship) -> Signer
+/// algorithm. An `iss` must be the signer. One that is not trusted is refused before anybody is asked for its DID.
+fn resolve_jwt_signer(tenant: plasma.Tenant, token: serum.Token, iss: Option<str>, allowed: genome.Relationship, trusted: Option<Vec<str>>) -> Signer
     needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { Error }
 {
     let kid = genome.member_text(token.header, "kid") ?? ""
     let signer = if kid.starts_with("#") {
         let own = iss ?? ""
         if !own.starts_with("did:") { fail refused("JWT 'iss' MUST be a did when 'kid' is a relative did url") }
+        check_trusted(own, trusted)?
         resolve_signer(tenant, "$own$kid", [allowed])?
-    } else if kid.starts_with("did:") { resolve_signer(tenant, kid, [allowed])? } else {
+    } else if kid.starts_with("did:") {
+        check_trusted(kid, trusted)?
+        resolve_signer(tenant, kid, [allowed])?
+    } else {
         let own = iss ?? fail refused("JWT 'iss' MUST be present in payload when no 'kid' is specified")
+        check_trusted(own, trusted)?
         let document = did_document(tenant, own)?
         let found: Vec<genome.VerificationMethod> = []
         for method in document.methods_by_purpose([allowed]) catch { e => fail of_did(e) } {
@@ -103,7 +108,7 @@ fn bare_did(text: str) -> str { if genome.parse_did(text) is .Some(own) { own.di
 
 fn check_trusted(did: str, trusted: Option<Vec<str>>) fails { Error } {
     let .Some(list) = trusted else { return }
-    if !list.any({ one => bare_did(one) == bare_did(did) }) { fail refused("Signer did '${excerpt(did)}' is not trusted. Unable to verify signature.") }
+    if !list.any({ one => genome.is_same_did(bare_did(one), bare_did(did)) }) { fail refused("Signer did '${excerpt(did)}' is not trusted. Unable to verify signature.") }
 }
 
 /// The key that a `cnf` names, and the DID that has it. The key of a DID must be one for authentication, because a

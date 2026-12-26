@@ -225,9 +225,8 @@ priv fn credential_conflicts(own: VerifiableCredential) -> Vec<str> {
 priv fn check_token(tenant: plasma.Tenant, token: serum.Token, claims: std.json.Value, trusted: Option<Vec<str>>, mut found: Option<str>)
     needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { Error }
 {
-    let signer = resolve_jwt_signer(tenant, token, genome.member_text(claims, "iss"), .AssertionMethod)?
+    let signer = resolve_jwt_signer(tenant, token, genome.member_text(claims, "iss"), .AssertionMethod, trusted)?
     found = .Some(signer.did_url.clone())
-    check_trusted(signer.did, trusted)?
     token.check_signature(signer.key) catch { e => fail of_token(e) }
 }
 
@@ -304,12 +303,16 @@ priv fn check_integrity(tenant: plasma.Tenant, own: VerifiableCredential, truste
 {
     let value = own.credential.to_value()
     let issuer = own.credential.issuer_id()
+    if trusted.is_some() {
+        // Before anything is fetched. The issuer has to be one of the signers, and each other one is a server to ask.
+        check_trusted(issuer, trusted)?
+        for proof in proofs_of(value) { if genome.member_text(proof, "verificationMethod") is .Some(method) { check_trusted(method, trusted)? } }
+    }
     let made = check_document(tenant, value, ProofCheck { moment, purpose: .Some("assertionMethod") })?
     check_covered(value)?
     check_integrity_context(value)?
     let signer = choose_signer(made.1, .Some(issuer))?
     found = .Some(signer.did_url.clone())
-    check_trusted(signer.did, trusted)?
 }
 
 /// How to verify a presentation.
@@ -333,7 +336,8 @@ pub struct PresentationResult {
     pub is_valid: bool,
     /// The checks of the presentation itself: `dataModel`, `presentationSignature` and `holderIsSigner`.
     pub validations: Checks,
-    /// One for each credential, in their order. Empty if the presentation itself is wrong.
+    /// One for each credential, in their order, up to the first that is not valid. Those behind it were not looked at.
+    /// Empty if the presentation itself is wrong.
     pub credentials: Vec<CredentialResult>,
     pub error: Option<Error>,
     /// The holder's key as a DID URL.
@@ -409,6 +413,8 @@ pub fn verify_presentation(tenant: plasma.Tenant, own: VerifiablePresentation, o
     let results: Vec<CredentialResult> = []
     for i in 0..presentation.credentials.len() {
         results.push(verify_entry(tenant, own, presentation.credentials[i], signers, options.trust.for_credential(i), options)?)
+        // Each of the others can cost a slow request to somebody's server, and changes nothing any more.
+        if !results[i].is_valid { break }
     }
     let is_valid = results.all({ one => one.is_valid })
     let error: Option<Error> = .None
@@ -469,7 +475,7 @@ priv fn check_presentation_proof(tenant: plasma.Tenant, own: VerifiablePresentat
 }
 
 priv fn check_presenter(tenant: plasma.Tenant, token: serum.Token, claims: std.json.Value, mut signers: Vec<Signer>) needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { Error } {
-    let signer = resolve_jwt_signer(tenant, token, genome.member_text(claims, "iss"), .Authentication)?
+    let signer = resolve_jwt_signer(tenant, token, genome.member_text(claims, "iss"), .Authentication, .None)?
     token.check_signature(signer.key) catch { e => fail of_token(e) }
     signers = [signer]
 }
@@ -529,6 +535,7 @@ priv fn verify_grafted(tenant: plasma.Tenant, own: VerifiablePresentation, optio
         // The proof is made with the holder's link secret.
         result.is_bound = result.is_valid
         results.push(result)
+        if !results[i].is_valid { break }
     }
     let is_valid = results.all({ one => one.is_valid })
     let error: Option<Error> = .None
