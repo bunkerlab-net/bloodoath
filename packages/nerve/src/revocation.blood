@@ -1,0 +1,120 @@
+/// Revocation Notification 1.0 (Aries RFC 0183) and 2.0 (Aries RFC 0721): an issuer tells a holder that a credential is
+/// revoked. Credo's `DidCommRevocationNotificationService`.
+///
+/// The message proves nothing about the credential, and only the registry says what is revoked. So it changes a note in
+/// the holder's exchange, and only if it comes from whoever issued the credential there.
+namespace nerve
+
+pub const REVOCATION_V1: str = "https://didcomm.org/revocation_notification/1.0/revoke"
+pub const REVOCATION_V2: str = "https://didcomm.org/revocation_notification/2.0/revoke"
+
+/// Credo's `DidCommCredentialEventTypes.DidCommRevocationNotificationReceived`.
+pub const REVOCATION_RECEIVED: str = "DidCommRevocationNotificationReceived"
+
+/// The formats of version 2.0, for old identifiers and for the others.
+const INDY_REVOCATION: str = "indy-anoncreds"
+const ANONCREDS_REVOCATION: str = "anoncreds"
+
+/// Whom to tell.
+pub enum Holder {
+    /// The other side of an exchange in which we issued the credential, with a connection or without one.
+    Exchange(str),
+    Connection(str),
+}
+
+pub struct RevocationNote {
+    /// `<revocation registry>::<index>`. An exchange knows it, so only a connection needs it.
+    pub revocation_id: Option<str> = .None,
+    pub comment: Option<str> = .None,
+    pub request_ack: bool = false,
+}
+
+/// The registry and the index in an identifier.
+priv fn parse_place(id: str) -> Option<(str, str)> {
+    let at = id.rfind("::") ?? return .None
+    let (registry, index) = (id[0..at].clone(), id[at + 2..].clone())
+    let digits: [u8] = index
+    if registry.is_empty() || digits.len == 0 || digits.len > 10 || !digits.all({ b => b >= '0' && b <= '9' }) { return .None }
+    if !antibody.is_unqualified(registry) && !registry.contains(":") { return .None }
+    .Some((registry, index))
+}
+
+/// Tells a holder that a credential is revoked, with version 2.0. Revoke it first, with `antibody.revoke`.
+pub fn send_revocation_notification(tenant: plasma.Tenant, config: Config, holder: Holder, note: RevocationNote = RevocationNote {}) needs { synapse.Tools } fails { synapse.Fault } {
+    let change = Change.new(tenant)
+    let wanted = note.revocation_id.clone()
+    let bond = match holder {
+        .Exchange(id) => {
+            let own = need_credential(tenant, id)?
+            if own.body.role != ISSUER || (own.body.state != CREDENTIAL_ISSUED && own.body.state != DONE) { fail refuse("we have not issued a credential in this exchange") }
+            if wanted.is_none() { if own.body.revocation() is .Some(place) { wanted = .Some("${place.0}::${place.1}") } }
+            own.body.bond()
+        }
+        .Connection(id) => Bond { connection_id: .Some(id.clone()) }
+    }
+    let id = wanted ?? fail refuse("the credential can't be revoked, or nobody said which one it is")
+    let (registry, _) = parse_place(id) ?? fail refuse("a revocation id has the form <revocation registry>::<index>")
+    let m = synapse.Message.new(REVOCATION_V2)?
+    m.set_text("revocation_format", if antibody.is_unqualified(registry) { INDY_REVOCATION } else { ANONCREDS_REVOCATION })
+    m.set_text("credential_id", id)
+    if note.comment is .Some(text) { m.set_text("comment", text) }
+    if note.request_ack { m.set_please_ack() }
+    // It starts a thread of its own, so no parent goes with it.
+    bond.parent_thread_id = .None
+    change.send(bond.address(tenant, config, mut m, mut change)?)
+    let _ = change.commit()?
+}
+
+/// The holder's exchange with the credential that a message names. Fails unless the message is from its issuer.
+priv fn revoked_exchange(i: synapse.Inbound, registry: str, index: str) -> marrow.record.Record<CredentialRecord> needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { synapse.Fault } {
+    let unknown = "no credential from this sender has this revocation id"
+    let place: marrow.record.Query = .Any([.tag("anonCredsRevocationRegistryId", registry), .tag("anonCredsUnqualifiedRevocationRegistryId", registry)])
+    // Credo 0.7.5 also finds the issuer's own exchange, if the holder sends the message.
+    let all = find_credential_exchanges(i.tenant, .All([place, .tag("anonCredsCredentialRevocationId", index), .tag("role", HOLDER)]), marrow.record.Page { limit: .Some(20) })?
+    let found: Option<marrow.record.Record<CredentialRecord>> = .None
+    for one in all {
+        if (try Bond.next(i, one.body.bond())).is_err() { continue }
+        if found.is_some() { fail refuse("several exchanges have a credential with this revocation id") }
+        found = .Some(one.clone())
+    }
+    found ?? fail refuse(unknown)
+}
+
+priv fn take_revocation(i: synapse.Inbound, is_v1: bool) -> Option<synapse.Outbound> needs { genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { synapse.Fault } {
+    let v = i.message.to_value()
+    let id = need_text(v, if is_v1 { "thread_id" } else { "credential_id" })?
+    if is_v1 {
+        if !id.starts_with("indy::") { fail refuse("thread_id must have the form indy::<revocation_registry_id>::<credential_revocation_id>") }
+        id = id["indy::".len()..].clone()
+    } else {
+        let format = need_text(v, "revocation_format")?
+        if format != INDY_REVOCATION && format != ANONCREDS_REVOCATION { fail refuse("Unknown revocation format: $format. Supported formats are indy-anoncreds and anoncreds") }
+    }
+    let (registry, index) = parse_place(id) ?? fail refuse("the credential must have the form <revocation_registry_id>::<credential_revocation_id>")
+    if is_v1 && !antibody.is_unqualified(registry) { fail refuse("version 1.0 has old identifiers only") }
+    let comment = text_of(v, "comment")?
+    if comment is .Some(text) { if text.len() > MAX_LABEL { fail synapse.Fault.TooLarge { what: "comment" } } }
+    let own = revoked_exchange(i, registry, index)?
+    let notice = RevocationNotice { revocationDate: plasma.iso_time(i.received_at), comment: comment.clone() }
+    own.body.revocationNotification = .Some(notice.clone())
+    let body = std.json.object()
+    body.push("credentialExchangeId", genome.text_value(own.id))
+    body.push("revocationDate", genome.text_value(notice.revocationDate))
+    push_text(mut body, "comment", comment)
+    let change = Change.after(i)
+    change.event(REVOCATION_RECEIVED, own.id, body.finish())
+    change.writes.push(.Credential(own))
+    change.commit()?
+}
+
+/// Revocation Notification 1.0 and 2.0, for the holder.
+pub layer Revocations(config: Config): synapse.Handlers needs { synapse.Handlers, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } {
+    fn handles(kind: synapse.MessageType) -> bool { (config.spoken.revocation_notification && (is_kind(kind, REVOCATION_V1) || is_kind(kind, REVOCATION_V2))) || synapse.Handlers.handles(kind) }
+    fn handle(inbound: synapse.Inbound) -> Option<synapse.Outbound> fails { synapse.Fault } {
+        if !config.spoken.revocation_notification { return synapse.Handlers.handle(inbound)? }
+        if inbound.message.is(REVOCATION_V1) { return take_revocation(inbound, true)? }
+        if inbound.message.is(REVOCATION_V2) { return take_revocation(inbound, false)? }
+        synapse.Handlers.handle(inbound)?
+    }
+    fn welcome(inbound: synapse.Inbound) -> Option<str> fails { synapse.Fault } { synapse.Handlers.welcome(inbound)? }
+}

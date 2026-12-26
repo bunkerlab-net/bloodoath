@@ -1,0 +1,199 @@
+/// AnonCreds from the definition to a refused proof: `v2-credential-revocation.test.ts`, `anoncreds-flow.test.ts`,
+/// `data-integrity-flow-anoncreds-pex.test.ts`, `v1-indy-proof*.test.ts` and `RevocationNotificationService.test.ts` of
+/// Credo.
+namespace nerve
+
+const PERSON: str = "did:indy:pool:localtest:A4CYPASJYRZRt98YWrac3H/anoncreds/v0/CLAIM_DEF/16908/person"
+const OLD_PERSON: str = "A4CYPASJYRZRt98YWrac3H:3:CL:16908:person"
+
+/// Asks for the name, and for an age over 18 without the age itself.
+fn grown_up(definition: str, now: Option<u64> = .None) -> AnonCredsProofDemand fails { synapse.Fault, std.json.Bad } {
+    let status = if now is .Some(at) { ",\"non_revoked\":{\"from\":$at,\"to\":$at}" } else { "" }
+    let text = fill("""
+        {"name":"Proof Request","version":"1.0","nonce":"1","requested_attributes":{"name":{"name":"First Name","restrictions":[{"cred_def_id":"@@"}]}},
+         "requested_predicates":{"age":{"name":"age","p_type":">=","p_value":18,"restrictions":[{"cred_def_id":"@@"}]}}$status}
+        """, definition)
+    let read = antibody.ProofRequest.parse(text) catch { e => fail of_antibody(e) }
+    AnonCredsProofDemand { name: read.name.clone(), version: read.version.clone(), requested_attributes: read.requested_attributes.clone(), requested_predicates: read.requested_predicates.clone(), non_revoked: read.non_revoked }
+}
+
+fn person_offer(registry: str, age: str = "25") -> AnonCredsOffer {
+    AnonCredsOffer { credential_definition_id: PERSON, attributes: preview_of([("First Name", "Alice"), ("age", age.clone()), ("sex", "F"), ("height", "170")]), revocation_registry_definition_id: .Some(registry.clone()) }
+}
+
+/// The message with the last presentation that somebody got.
+fn shown_in(tenant: plasma.Tenant, id: str, version: str) -> synapse.Message needs { sql.Db } fails { synapse.Fault } {
+    synapse.find_message(tenant, Turn.Presentation.kind(version), id)? ?? fail synapse.Fault.NotFound { what: "the presentation" }
+}
+
+/// Issue, prove with a predicate, revoke, tell the holder, and see the same proof refused.
+fn revoked_deal(world: World) needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (alice, bob, eve) = (world.people[0].clone(), world.people[1].clone(), world.people[2].clone())
+    let _ = seed_definition(alice, "person")?
+    let registry = seed_registry(alice, 5)?
+    let (at_alice, at_bob) = connected(world, .V2)?
+    let hers = offer_credential(alice.tenant, alice.config, at_alice, CredentialOffers { anoncreds: .Some(person_offer(registry)) })?
+    settle(world)?
+    let his = deal_of(bob.tenant, .Some(at_bob.clone()))?
+    let _ = accept_credential_offer(bob.tenant, bob.config, his.id)?
+    settle(world)?
+    let _ = accept_credential_request(alice.tenant, alice.config, hers.id)?
+    settle(world)?
+    let _ = accept_credential(bob.tenant, bob.config, his.id)?
+    settle(world)?
+    let (_, index) = need_credential(alice.tenant, hers.id)?.body.revocation() ?? fail synapse.Fault.NotFound { what: "the revocation index" }
+
+    let now = (plasma.now_ms() / 1000).to_u64()
+    proved(world, .V2, ProofDemands { anoncreds: .Some(grown_up(PERSON, .Some(now))?) })?
+
+    // The age stays with the holder.
+    let asked = find_proof_exchanges(eve.tenant)?
+    let shown = shown_in(eve.tenant, asked[0].id, "v2")?.attachments("presentations~attach")?[0].content_json()?.encode()
+    std.test.assert_eq("the name is there, and the age is not", shown.contains("\"raw\":\"Alice\"") && !shown.contains("\"raw\":\"25\""), true)
+
+    // Somebody who did not issue it can't say anything about it, and neither can the holder about the issuer's exchange.
+    let (from_eve, _) = join(world, 2, 1, .V1)?
+    let note = RevocationNote { revocation_id: .Some("$registry::$index"), comment: .Some("gone") }
+    send_revocation_notification(eve.tenant, eve.config, .Connection(from_eve), note)?
+    send_revocation_notification(bob.tenant, bob.config, .Connection(at_bob), note)?
+    let refusals = work(world)?
+    std.test.assert_eq("both are refused: $refusals", refusals.contains("ok"), false)
+    std.test.assert_eq("no note", need_credential(bob.tenant, his.id)?.body.revocationNotification.is_none() && need_credential(alice.tenant, hers.id)?.body.revocationNotification.is_none(), true)
+
+    let place = std.num.parse_u64(index) catch { _ => fail synapse.Fault.NotFound { what: "the index" } }
+    let gone: Option<antibody.Revoked> = try antibody.revoke(alice.tenant, registry, [place.to_u32()], [])
+    if gone.is_none() { fail synapse.Fault.NotFound { what: "the revoked credential" } }
+    send_revocation_notification(alice.tenant, alice.config, .Exchange(hers.id.clone()), RevocationNote { comment: .Some("moved away"), request_ack: true })?
+    settle(world)?
+    let told = need_credential(bob.tenant, his.id)?.body.revocationNotification ?? fail synapse.Fault.NotFound { what: "the notification" }
+    same(told.comment ?? "", "moved away")
+    std.test.assert_eq("one event", events(bob.tenant, REVOCATION_RECEIVED)?.len(), 1)
+
+    // An honest holder has nothing to show any more. A proof about another time does not help either.
+    let later = now + 5
+    let (at_eve, for_bob) = join(world, 2, 1, .V1)?
+    let last = request_proof(eve.tenant, eve.config, at_eve, ProofDemands { anoncreds: .Some(grown_up(PERSON, .Some(later))?) })?
+    settle(world)?
+    let waiting = proof_of(bob.tenant, .Some(for_bob.clone()))?
+    refused(try accept_proof_request(bob.tenant, bob.config, waiting.id), "Unable to automatically select requested")
+    let all = proof_candidates(bob.tenant, bob.config, waiting.id, false)?.anoncreds ?? fail synapse.Fault.NotFound { what: "the candidates" }
+    std.test.assert_eq("the revoked one is shown as revoked", all.attributes[0].1[0].revoked, .Some(true))
+
+    // A holder who answers with the proof from before gets caught.
+    let old = shown_in(eve.tenant, asked[0].id, "v2")?
+    let replay = synapse.Message.new(PRESENTATION_V2)?
+    for name in ["formats", "presentations~attach", "last_presentation"] { if member(old.to_value(), name) is .Some(value) { replay.set(name, value) } }
+    replay.set_thread(synapse.Thread { thread_id: .Some(last.body.threadId.clone()) })
+    let _ = give(eve, sealed(bob, for_bob, replay)?)?
+    let judged = need_proof(eve.tenant, last.id)?.body
+    same(judged.state, ABANDONED)
+    std.test.assert_eq("not verified", judged.isVerified, .Some(false))
+    settle(world)?
+    same(need_proof(bob.tenant, waiting.id)?.body.state, ABANDONED)
+}
+
+/// Version 1.0 with old identifiers: a proposal, a negotiation, and a proof with a predicate.
+fn old_proofs(world: World) needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (alice, bob, eve) = (world.people[0].clone(), world.people[1].clone(), world.people[2].clone())
+    let _ = seed_definition(alice, "job")?
+    let _ = trade(world, .V1, CredentialOffers { indy: .Some(AnonCredsOffer { credential_definition_id: OLD_JOB, attributes: job_preview() }) }, CredentialAnswer {}, CredentialAnswer {})?
+    let options = ProofOptions { protocol_version: "v1" }
+    let (at_eve, at_bob) = join(world, 2, 1)?
+    let over: Vec<antibody.ProposedPredicate> = [antibody.ProposedPredicate { name: "salary", cred_def_id: OLD_JOB, p_type: ">=", p_value: 20 }]
+    let proposal = AnonCredsProofProposal { attributes: [ProposedAttribute { name: "employer", credential_definition_id: .Some(OLD_JOB), mime_type: .Some("text/plain"), value: .Some("Lumon"), referent: .Some("0") }], predicates: over.clone() }
+    let his = propose_proof(bob.tenant, bob.config, at_bob, ProofProposals { indy: .Some(proposal) }, options)?
+    settle(world)?
+    let hers = proof_of(eve.tenant, .Some(at_eve))?
+    let sent = (synapse.find_message(eve.tenant, PROPOSE_PROOF_V1, hers.id)? ?? fail synapse.Fault.NotFound { what: "the proposal" }).to_value().encode()
+    for part in ["\"presentation_proposal\":{\"@type\":\"https://didcomm.org/present-proof/1.0/presentation-preview\"", "\"cred_def_id\":\"$OLD_JOB\"", "\"mime-type\":\"text/plain\"", "\"threshold\":20", "\"predicate\":\">=\""] {
+        std.test.assert_eq("$part is in $sent", sent.contains(part), true)
+    }
+    let _ = accept_proof_proposal(eve.tenant, eve.config, hers.id, ProofAnswer { names: AnonCredsProofNames { name: .Some("Job"), version: .Some("2.0") } })?
+    settle(world)?
+    let _ = negotiate_proof_request(bob.tenant, bob.config, his.id, ProofProposals { indy: .Some(AnonCredsProofProposal { predicates: over }) })?
+    settle(world)?
+    let _ = accept_proof_proposal(eve.tenant, eve.config, hers.id)?
+    settle(world)?
+    let _ = accept_proof_request(bob.tenant, bob.config, his.id)?
+    settle(world)?
+    std.test.assert_eq("verified: ${need_proof(eve.tenant, hers.id)?.body.errorMessage ?? ""}", need_proof(eve.tenant, hers.id)?.body.isVerified, .Some(true))
+    let _ = accept_presentation(eve.tenant, eve.config, hers.id)?
+    settle(world)?
+    same(proof_states(eve.tenant, hers.id)?, "proposal-received request-sent proposal-received request-sent presentation-received done")
+    same(proof_states(bob.tenant, his.id)?, "proposal-sent request-received proposal-sent request-received presentation-sent done")
+}
+
+/// A link secret in the format `dataIntegrity`, and `anoncreds-2023` in Presentation Exchange.
+fn linked_integrity(world: World) needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (alice, bob) = (world.people[0].clone(), world.people[1].clone())
+    let _ = seed_definition(alice, "person")?
+    let registry = seed_registry(alice, 5)?
+    let draft = parsed(fill("""
+        {"@context":["https://www.w3.org/2018/credentials/v1","https://w3id.org/security/data-integrity/v2",{"@vocab":"https://www.w3.org/ns/credentials/issuer-dependent#"}],
+         "type":["VerifiableCredential"],"issuer":"@@","issuanceDate":"2024-01-01T00:00:00Z","credentialSubject":{"First Name":"Alice","age":25,"sex":"F","height":170}}
+        """, PARTY))?
+    let offer = IntegrityOffer { credential: draft, binding_required: true, link_secret: .Some(LinkSecretBinding { credential_definition_id: PERSON, revocation_registry_definition_id: .Some(registry), revocation_registry_index: .Some(1) }) }
+    let got = trade(world, .V2, CredentialOffers { data_integrity: .Some(offer) }, CredentialAnswer {}, CredentialAnswer {})?
+    same(stored(got), "anoncreds")
+    std.test.assert_eq("Bob has one credential", got.credentials.len(), 1)
+    let definition = parsed("""
+        {"id":"5591656f-5b5d-40f8-ab5c-9041c8e3a6a0","name":"Age Verification","purpose":"We need to verify your age before entering a bar",
+         "format":{"di_vc":{"proof_type":["DataIntegrityProof"],"cryptosuite":["anoncreds-2023","eddsa-rdfc-2022"]}},
+         "input_descriptors":[{"id":"age-verification","constraints":{"statuses":{"active":{"directive":"disallowed"}},"limit_disclosure":"required",
+           "fields":[{"path":["$$.credentialSubject.height"],"filter":{"type":"number"}},{"path":["$$.credentialSubject.age"],"predicate":"preferred","filter":{"type":"number","minimum":18}}]}}]}
+        """)?
+    let plain = parsed(definition.encode().replace("\"statuses\":{\"active\":{\"directive\":\"disallowed\"}},", ""))?
+    proved(world, .V1, ProofDemands { presentation_exchange: .Some(ExchangeDemand { definition: plain }) })?
+    // With a status, the proof also says that the credential is not revoked.
+    let current = parsed(definition.encode().replace("disallowed", "required"))?
+    proved(world, .V2, ProofDemands { presentation_exchange: .Some(ExchangeDemand { definition: current }) })?
+    std.test.assert_eq("nothing else is stored", marrow.record.search<tissue.W3cCredentialRecord>(bob.tenant, .Every, marrow.record.Page {})?.len(), 0)
+}
+
+/// Offers and requests in invitations without a handshake, and in the old form with `~service`.
+fn unconnected(world: World) needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (alice, bob) = (world.people[0].clone(), world.people[1].clone())
+    let _ = seed_definition(alice, "job")?
+    for version in ["v1", "v2"] {
+        for is_old in [false, true] {
+            let (hers, offer) = create_credential_offer(alice.tenant, alice.config, job_offer(version), CredentialOptions { protocol_version: version.clone() })?
+            hand_over(world, offer, is_old)?
+            let his = need_credential(bob.tenant, by_thread(find_credential_exchanges(bob.tenant, .tag("threadId", hers.body.threadId))?)?)?
+            std.test.assert_eq("no connection", his.body.connectionId.is_none(), true)
+            let _ = accept_credential_offer(bob.tenant, bob.config, his.id)?
+            settle(world)?
+            let _ = accept_credential_request(alice.tenant, alice.config, hers.id)?
+            settle(world)?
+            let _ = accept_credential(bob.tenant, bob.config, his.id)?
+            settle(world)?
+            same(deal_states(alice.tenant, hers.id)?, "offer-sent request-received credential-issued done")
+            same(deal_states(bob.tenant, his.id)?, "offer-received request-sent credential-received done")
+
+            let demand = antibody.ProofRequest.parse(fill("{\"name\":\"n\",\"version\":\"1.0\",\"nonce\":\"1\",\"requested_attributes\":{\"0\":{\"name\":\"employer\",\"restrictions\":[{\"cred_def_id\":\"@@\"}]}},\"requested_predicates\":{}}", if version == "v1" { OLD_JOB } else { JOB })) catch { e => fail of_antibody(e) }
+            let want = AnonCredsProofDemand { name: "n", version: "1.0", requested_attributes: demand.requested_attributes.clone() }
+            let wanted = if version == "v1" { ProofDemands { indy: .Some(want) } } else { ProofDemands { anoncreds: .Some(want) } }
+            let (asked, request) = create_proof_request(alice.tenant, alice.config, wanted, ProofOptions { protocol_version: version.clone() })?
+            hand_over(world, request, is_old)?
+            let found = find_proof_exchanges(bob.tenant, .tag("threadId", asked.body.threadId))?
+            let _ = accept_proof_request(bob.tenant, bob.config, found[0].id)?
+            settle(world)?
+            let _ = accept_presentation(alice.tenant, alice.config, asked.id)?
+            settle(world)?
+            same(proof_states(alice.tenant, asked.id)?, "request-sent presentation-received done")
+            same(proof_states(bob.tenant, found[0].id)?, "request-received presentation-sent done")
+        }
+    }
+}
+
+priv fn by_thread(all: Vec<marrow.record.Record<CredentialRecord>>) -> str fails { synapse.Fault } {
+    if all.len() != 1 { fail synapse.Fault.NotFound { what: "one exchange with this thread, but ${all.len()}\n" } }
+    all[0].id.clone()
+}
+
+/// Brings a message of Alice to Bob in an invitation without a handshake, or in the old form.
+fn hand_over(world: World, m: synapse.Message, is_old: bool) needs { Stage } fails { synapse.Fault, sql.Error } {
+    let (alice, bob) = (world.people[0].clone(), world.people[1].clone())
+    let made = if is_old { create_legacy_connectionless_invitation(alice.tenant, alice.config, m)? } else { create_invitation(alice.tenant, alice.config, InvitationOptions { handshake: false, messages: [m.clone()] })? }
+    let _ = receive_invitation(bob.tenant, bob.config, made.body.invitation()?)?
+    settle(world)?
+}
