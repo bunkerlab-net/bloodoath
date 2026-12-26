@@ -49,8 +49,10 @@ credential: a credential that names neither a subject nor a key can be shown by 
 
 `Trust` is everybody, one list of DIDs, or a list for each credential. An empty list trusts nobody.
 
-A `credentialStatus` can't be checked here, as in Credo. By default a credential of 1.1 that has one is refused, and one of
-2.0 is accepted. `checks_status` changes that.
+**Status.** Nobody examines a `credentialStatus` here, as in Credo. By default a credential of 1.1 that has one is refused. One
+of 2.0 is accepted, and **may be revoked**. Then `has_unexamined_status` of its result is true, `validations` has no
+`credentialStatus`, and the credential and the presentation have a warning. Examine the status, or set `checks_status` to
+refuse such credentials.
 
 ## Data Integrity for other documents
 
@@ -109,6 +111,9 @@ Also refused, for which the alpha has no fix with a name:
 
 An issuer that is not trusted is refused before its DID is resolved, and verifying a presentation ends at the first credential
 that is not valid. So `PresentationResult.credentials` can be shorter than the presentation if that is not valid.
+
+Credo 0.7.5 reports `credentialStatus: { isValid: true }` for a credential of 2.0 whose status it did not look at. This reports
+no such check, and says that the status was not examined.
 
 Accepted although 0.7.5 refuses it: an object inside of `@context` with `eddsa-jcs-2022`.
 

@@ -88,11 +88,25 @@ pub struct CredentialResult {
     pub is_bound: bool,
     /// What its token SHOULD do by VC-JOSE-COSE and does not. Credo logs it.
     pub warnings: Vec<str>,
+    /// Whether it has a `credentialStatus` that nobody examined, so that it may be revoked, although it is valid here.
+    /// `validations` has no `credentialStatus` then. Examine it, or refuse the credential.
+    pub has_unexamined_status: bool = false,
 }
 
+priv const UNEXAMINED: str = "The credential has a credentialStatus that nobody examined. It may be revoked."
+
+/// The warnings of a presentation about its credentials.
+priv fn status_warnings(results: [CredentialResult]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..results.len { if results[i].has_unexamined_status { out.push("Credential at index $i: $UNEXAMINED") } }
+    out
+}
+
+/// Credo's result. `hasUnexaminedStatus` is only there when it is true, and Credo has no such member.
 pub fn CredentialResult.to_value(r: CredentialResult) -> std.json.Value {
     let out = object_of([("isValid", genome.bool_value(r.is_valid)), ("validations", r.validations.to_value())])
     if r.error is .Some(e) { genome.put_member(mut out, "error", text_value(e.why())) }
+    if r.has_unexamined_status { genome.put_member(mut out, "hasUnexaminedStatus", genome.bool_value(true)) }
     out
 }
 
@@ -151,9 +165,17 @@ priv fn examine(tenant: plasma.Tenant, own: VerifiableCredential, trusted: Optio
     let warnings = credential_conflicts(own)
     if credential.model is .V2 { checks.add("validityPeriod", check_of(try credential.check_period(options.moment))?) }
     let checks_status = options.checks_status ?? (credential.model is .V1)
-    checks.add("credentialStatus", if checks_status && credential.has_status() { Check.bad(unsupported("Verifying credential status for W3C credentials")) } else { Check.good() })
+    // A status that nobody examined is no check that was passed.
+    let is_unexamined = credential.has_status() && !checks_status
+    if is_unexamined { warnings.push(UNEXAMINED.clone()) } else {
+        checks.add("credentialStatus", if credential.has_status() { Check.bad(unsupported("Verifying credential status for W3C credentials")) } else { Check.good() })
+    }
     // Nothing is fetched for a credential that is refused anyway.
-    if !checks.all_valid() { return Examined { result: conclude(move checks, .None, warnings), subjects } }
+    if !checks.all_valid() {
+        let result = conclude(move checks, .None, warnings)
+        result.has_unexamined_status = is_unexamined
+        return Examined { result, subjects }
+    }
 
     let signer: Option<str> = .None
     let signed = match own.secured {
@@ -172,7 +194,9 @@ priv fn examine(tenant: plasma.Tenant, own: VerifiableCredential, trusted: Optio
             Check.bad(refused("Credential is signed using verification method ${excerpt(did_url)}, while the issuer of the credential is '${excerpt(issuer)}'"))
         })
     }
-    Examined { result: conclude(move checks, signer, warnings), subjects }
+    let result = conclude(move checks, signer, warnings)
+    result.has_unexamined_status = is_unexamined
+    Examined { result, subjects }
 }
 
 /// The checks that need no key: the claims of the token, and what must never be held back.
@@ -419,6 +443,7 @@ pub fn verify_presentation(tenant: plasma.Tenant, own: VerifiablePresentation, o
     let is_valid = results.all({ one => one.is_valid })
     let error: Option<Error> = .None
     for one in results { if error.is_none() { error = one.error.clone() } }
+    warnings.append_cloned(status_warnings(results))
     PresentationResult { model: presentation.model, is_valid, validations: checks, credentials: results, error, signer: signer_url, warnings }
 }
 
@@ -534,11 +559,12 @@ priv fn verify_grafted(tenant: plasma.Tenant, own: VerifiablePresentation, optio
         let result = conclude(move own_checks, .None, [])
         // The proof is made with the holder's link secret.
         result.is_bound = result.is_valid
+        result.has_unexamined_status = credentials[i].credential.has_status()
         results.push(result)
         if !results[i].is_valid { break }
     }
     let is_valid = results.all({ one => one.is_valid })
     let error: Option<Error> = .None
     for one in results { if error.is_none() { error = one.error.clone() } }
-    PresentationResult { model: .V1, is_valid, validations: checks, credentials: results, error, signer: .None, warnings: [] }
+    PresentationResult { model: .V1, is_valid, validations: checks, credentials: results, error, signer: .None, warnings: status_warnings(results) }
 }

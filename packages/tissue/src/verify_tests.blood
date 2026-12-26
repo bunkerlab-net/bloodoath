@@ -244,7 +244,19 @@ priv fn statuses(c: Cast) needs { Contexts, Grafts, spleen.Keys, genome.Resolver
         let own = sign_credential(c.tenant, SignCredentialOptions { credential, format, verification_method: c.issuer.kid.clone(), now_ms: NOW })?
         for (asked, is_fine) in [(Option<bool>.None, !is_v1), (.Some(true), false), (.Some(false), true)] {
             let made = verify_credential(c.tenant, own, VerifyOptions { moment: at(NOW), checks_status: asked })?
-            assert made.validations.of("credentialStatus") == .Some(is_fine) && made.is_valid == is_fine
+            assert made.is_valid == is_fine
+            // Accepted, but not examined: the result must not say that the status is good. Credo's does.
+            assert made.validations.of("credentialStatus") == (if is_fine { Option<bool>.None } else { .Some(false) })
+            assert made.has_unexamined_status == is_fine && made.warnings.any({ w => w.contains("may be revoked") }) == is_fine
+            assert (made.to_value().get_view("hasUnexaminedStatus") is .Some(_)) == is_fine
+        }
+        let plain = checked(c, sign_credential(c.tenant, SignCredentialOptions { credential: bare, format, verification_method: c.issuer.kid.clone(), now_ms: NOW })?)?
+        assert plain.validations.of("credentialStatus") == .Some(true) && !plain.has_unexamined_status
+        if !is_v1 {
+            // A presentation says it too.
+            let presented = present_as(c, .JwtW3cVp, c.holder, [own], .Some(c.holder.did.clone()))?
+            let result = verify_presentation(c.tenant, presented, wanted())?
+            assert result.is_valid && result.credentials[0].has_unexamined_status && result.warnings.any({ w => w.contains("index 0") && w.contains("may be revoked") })
         }
     }
 }
