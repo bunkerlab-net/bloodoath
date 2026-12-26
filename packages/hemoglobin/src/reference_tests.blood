@@ -20,3 +20,31 @@ test "Rust issuer key proof binds every base in xr_cap order" {
     j.kp.xz_cap = "1"
     assert (try check_key(j.pk, j.kp)).is_err()
 }
+
+/// Gives `key` other bases for `proved`, and proves those. Whoever makes a definition can do that for any modulus.
+priv fn prove_bases(mut key: PublicKey, proved: [str]) -> KeyProof fails { Error } {
+    let k = Primary.parse(key.p_key)?
+    let transcript = std.bytes.Bytes.new()
+    for i in 0..proved.len + 1 {
+        let base = k.ring.leave(k.ring.power(k.s, small(i * 2 + 5), 256))
+        base.append(mut transcript)
+        if i == 0 { key.p_key.z = base.text() } else { key.p_key.r.insert(proved[i - 1].clone(), base.text()) }
+    }
+    for i in 0..proved.len + 1 { k.ring.leave(k.ring.power(k.s, small(i * 2 + 101), 256)).append(mut transcript) }
+    let c = digest(transcript)
+    let answers: Vec<str> = [small(i * 2 + 101).plus(c.times(small(i * 2 + 5))).text() for i in 0..proved.len + 1]
+    KeyProof { c: c.text(), xz_cap: answers[0].clone(), xr_cap: [[proved[i].clone(), answers[i + 1].clone()] for i in 0..proved.len] }
+}
+
+test "a base without a proof is refused, also the one of the link secret" {
+    let j = provide { std.sys.Host } { fixture()? }
+    let whole = j.pk.clone()
+    let proof = prove_bases(mut whole, ["age", "level", "master_secret"])?
+    check_key(whole, proof)?
+    // The Rust library accepts the first one.
+    for proved in [["age", "level"], ["age", "master_secret"]] {
+        let partial = j.pk.clone()
+        let short = prove_bases(mut partial, proved)?
+        assert (try check_key(partial, short)).is_err()
+    }
+}

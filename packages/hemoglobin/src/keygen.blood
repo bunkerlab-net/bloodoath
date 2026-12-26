@@ -86,11 +86,9 @@ priv fn check_bases(k: Primary, proof: KeyProof) fails { Error } {
         if entry.len() != 2 || !used.insert(entry[0].clone()) { fail .Invalid }
         r.leave(lookup(k.bases, entry[0])?).append(mut b)
     }
-    // Version 1 stored the master secret base separately and did not
-    // include it in xr_cap. No other base may be absent.
-    for name in k.bases.keys_view() {
-        if !used.contains(name) && name != "master_secret" { fail .Rejected }
-    }
+    // The Rust library lets `master_secret` be absent, for old keys. An issuer can then choose a base outside of the group
+    // of S, with an order in small factors, and calculate the holder's link secret from the blinded one.
+    if used.len() != k.bases.len() { fail .Rejected }
     for i in 0..proof.xr_cap.len() + 1 {
         let base = if i == 0 { k.z } else { lookup(k.bases, proof.xr_cap[i - 1][0])? }
         let response = if i == 0 { natural(proof.xz_cap, 2305)? } else { natural(proof.xr_cap[i - 1][1], 2305)? }

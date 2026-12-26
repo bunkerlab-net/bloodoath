@@ -57,3 +57,9 @@ The caller tracks which indices are active. Do not issue or revoke an index twic
   and 100,000 registry entries. Tails files reside in memory. Set a request size limit before JSON decoding.
 - The verifier requires the modern revocation proof that binds `m2` to the primary proof. It does not accept the
   optional legacy mode with a separate `x_list.m2`. A supplied registry always requires a non-revocation proof.
+
+## Stricter than Credo 0.7.5
+
+`check_key` and `blind` want a proof for every base of a definition, also for the one of the link secret. The Rust library
+lets that one be absent, for definitions of its first versions. A malicious issuer could then calculate the link secret
+from a holder's request. All recordings of anoncreds-rs 0.2.3 and Credo 0.7.5 have the proof.
