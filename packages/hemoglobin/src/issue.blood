@@ -40,7 +40,7 @@ priv fn sign_primary(key: PublicKey, secret: PrivateKey, holder: str, index: i64
     let d = subgroup.power(subgroup.enter(e), phi.minus(small(1)), 2048)
     defer d.wipe()
     if !subgroup.product(subgroup.enter(e), d).eq(subgroup.one) { fail .Invalid }
-    let rx = k.rx(m2, v, values, u)?
+    let rx = k.rx(m2, r.power(k.s, v, 2725), values, u)?
     let inv = r.power(rx, order.times(small(4)).minus(small(1)), 2050)
     if !r.product(rx, inv).eq(r.one) { fail .Invalid }
     let q = r.product(k.z, inv)
@@ -68,20 +68,21 @@ priv fn signature_exponent(s: str) -> Int fails { Error } {
 
 // Check the unblinded signature equation against every value, including
 // those the issuer did not see. Return Q in Montgomery form and e.
-priv fn check_primary(k: Primary, sig: PrimarySignature, values: Values) -> (Int, Int)
+priv fn check_primary(k: Primary, sig: PrimarySignature, values: Values, sv: Int) -> (Int, Int)
     needs { std.sys.Random } fails { Error } {
     if values.known.len() + values.hidden.len() != k.bases.len() { fail .Invalid }
     let r = k.ring
     let e = signature_exponent(sig.e)?
     let q = r.power(r.residue(sig.a)?, e, 597)
-    let rx = k.rx(natural(sig.m_2, 256)?, natural(sig.v, 2725)?, values, r.one)?
+    let rx = k.rx(natural(sig.m_2, 256)?, sv, values, r.one)?
     if !r.product(q, rx).eq(k.z) || !probable(e, 64)? { fail .Rejected }
     (q, e)
 }
 
 pub fn check_signature(key: PublicKey, sig: Signature, values: Values) needs { std.sys.Random } fails { Error } {
     let k = Primary.parse(key.p_key)?
-    let _ = check_primary(k, sig.p_credential, values)?
+    let sv = k.ring.power(k.s, natural(sig.p_credential.v, 2725)?, 2725)
+    let _ = check_primary(k, sig.p_credential, values, sv)?
 }
 
 pub fn process(key: PublicKey, move issued: Issued, factors: Factors, issuance: str, values: Values,
@@ -91,7 +92,8 @@ pub fn process(key: PublicKey, move issued: Issued, factors: Factors, issuance: 
     let Issued { signature, proof, witness, .. } = move issued
     let Signature { p_credential, r_credential } = move signature
     p_credential.v = natural(p_credential.v, 2724)?.plus(factors.v).text()
-    let (q, e) = check_primary(k, p_credential, values)?
+    let sv = r.power(k.s, natural(p_credential.v, 2725)?, 2725)
+    let (q, e) = check_primary(k, p_credential, values, sv)?
     let a = r.residue(p_credential.a)?
     let c = natural(proof.c, 256)?
     let degree = c.plus(e.times(natural(proof.se, 2048)?))

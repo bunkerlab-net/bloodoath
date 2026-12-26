@@ -47,3 +47,19 @@ test "CL squares and products agree with interleaved reduction" {
         }
     }
 }
+
+test "comb powers agree with signed exponentiation through the largest response" {
+    let r = Ring.new(small(65537))?
+    let largest = bit_at(3061).minus(small(1))
+    for base in [r.one, r.enter(small(65536)), r.enter(small(7))] {
+        let table = Comb.new(r, base, 3061)
+        for e in [small(0), small(1), bit_at(256), largest] {
+            let expected = r.exp(base, e, 3061)?
+            assert table.power(r, e, 3061).eq(expected)
+            assert table.response(r, e, 3061)?.eq(expected)
+            let negative = small(0).minus(e)
+            assert table.response(r, negative, 3061)?.eq(r.exp(base, negative, 3061)?)
+        }
+        assert (try table.response(r, bit_at(3061), 3061)).is_err()
+    }
+}

@@ -1,0 +1,70 @@
+namespace hemoglobin
+
+// Each table combines four powers spaced 64 bits apart. Reading the
+// same bit of each word makes all tables share 64 squarings. Only the
+// public bases of this credential definition go into the tables.
+struct Comb { entries: Vec<Int> }
+
+fn Comb.new(r: Ring, base: Int, width: u64) -> Comb {
+    let words = (width + 63) / 64
+    let entries = Vec.filled<Int>(16 * ((words + 3) / 4), r.one)
+    let x = base
+    let t: [u64; 66] = [0; 66]
+    defer std.mem.volatile_zero_slice(mut t)
+    for i in 0..words {
+        if i != 0 { for _: u64 in 0..64 { x = r.square_into(x, mut t) } }
+        let offset = 16 * (i / 4)
+        let bit = 1u64 << (i % 4)
+        entries[offset + bit] = x
+        for j in 1..bit {
+            let y = r.times_into(entries[offset + j], x, mut t)
+            entries[offset + bit + j] = y
+        }
+    }
+    Comb { entries: move entries }
+}
+
+priv fn digit(e: Int, word: u64, row: u64) -> u64 {
+    ((e.w[word] >> row) & 1) | (((e.w[word + 1] >> row) & 1) << 1) |
+        (((e.w[word + 2] >> row) & 1) << 2) | (((e.w[word + 3] >> row) & 1) << 3)
+}
+
+// The bit width comes from the protocol. Neither the sign nor a digit
+// of the exponent controls an address or a branch.
+fn Comb.power(table: Comb, r: Ring, e: Int, width: u64) -> Int {
+    let t: [u64; 66] = [0; 66]
+    defer std.mem.volatile_zero_slice(mut t)
+    let pick = Int {}
+    defer pick.wipe()
+    let acc = r.one
+    for i: u64 in 0..64 {
+        acc = r.square_into(acc, mut t)
+        for j in 0..(width + 255) / 256 {
+            let d = digit(e, j * 4, 63 - i).black_box()
+            for h in 0..r.k { pick.w[h] = 0 }
+            for b: u64 in 0..16 {
+                let mask = std.crypto.ct_mask_u64(std.crypto.ct_is_zero_u64(d ^ b))
+                let entry = table.entries[16 * j + b]
+                for h in 0..r.k { pick.w[h] = pick.w[h] | (entry.w[h] & mask) }
+            }
+            acc = r.times_into(acc, pick, mut t)
+        }
+    }
+    acc
+}
+
+// Verification only: both the sign and the digits are public.
+fn Comb.response(table: Comb, r: Ring, e: Int, width: u64) -> Int fails { Error } {
+    if !e.fits(width) { fail .Invalid }
+    let t: [u64; 66] = [0; 66]
+    let acc = r.one
+    let groups = (e.bits() + 255) / 256
+    for i: u64 in 0..64 {
+        acc = r.square_into(acc, mut t)
+        for j in 0..groups {
+            let d = digit(e, j * 4, 63 - i)
+            if d != 0 { acc = r.times_into(acc, table.entries[16 * j + d], mut t) }
+        }
+    }
+    if e.neg { r.inverse(acc)? } else { acc }
+}

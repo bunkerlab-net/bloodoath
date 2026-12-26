@@ -40,13 +40,15 @@ pub fn Prover.add(mut prover: Prover, s: Statement, credential: Credential, valu
     let k = Primary.parse(s.key.p_key)?
     validate_statement(s, k)?
     let sig = credential.signature.p_credential
-    let (_, e) = check_primary(k, sig, values)?
     let r = k.ring
+    let powers = Comb.new(r, k.s, 3060)
+    let signature_v = natural(sig.v, 2725)?
+    let (_, e) = check_primary(k, sig, values, powers.power(r, signature_v, 2725))?
     let randomizer = random_bits(2128)?
     defer randomizer.wipe()
-    let a = r.product(r.residue(sig.a)?, r.power(k.s, randomizer, 2128))
+    let a = r.product(r.residue(sig.a)?, powers.power(r, randomizer, 2128))
     let p = Pending {
-        a: r.leave(a), e: e.minus(bit_at(596)), v: natural(sig.v, 2725)?.minus(e.times(randomizer)),
+        a: r.leave(a), e: e.minus(bit_at(596)), v: signature_v.minus(e.times(randomizer)),
         m2: natural(sig.m_2, 256)?, et: random_bits(456)?, vt: random_bits(3060)?, m2t: random_bits(2432)?,
         revealed: Map.new<str, str>(),
     }
@@ -54,7 +56,7 @@ pub fn Prover.add(mut prover: Prover, s: Statement, credential: Credential, valu
     let t = Transcript.new()
     if s.registry.is_some() { p.rev = .Some(prepare_rev(s, credential, p.m2t, mut t)?) }
     t.commit(p.a)
-    let tau = r.product(r.power(a, p.et, 456), r.power(k.s, p.vt, 3060))
+    let tau = r.product(r.power(a, p.et, 456), powers.power(r, p.vt, 3060))
     tau = r.product(tau, r.power(k.context, p.m2t, 2432))
     for name in prover.common.keys_view() {
         if !k.bases.contains(name) || s.request.revealed_attrs.contains(name) { fail .Invalid }
@@ -77,10 +79,14 @@ pub fn Prover.add(mut prover: Prover, s: Statement, credential: Credential, valu
         }
     }
     r.leave(tau).append(mut t.tau)
+    let z = Comb.new(r, k.z, if s.request.predicates.is_empty() { 0 } else { 592 })
+    // Checking the product rejects a non-unit in either base, just as
+    // the two signed exponentiations did for each commitment.
+    let inverse_s = if s.request.predicates.is_empty() { r.one } else { r.product(k.z, r.inverse(r.product(k.s, k.z))?) }
     for spec in s.request.predicates {
         for v in p.hidden {
             if v.name == spec.attr_name {
-                p.predicates.push(prepare_predicate(k, spec, v.value, v.mask, mut t)?)
+                p.predicates.push(prepare_predicate(r, powers, z, inverse_s, spec, v.value, v.mask, mut t)?)
                 break
             }
         }
