@@ -165,6 +165,93 @@ priv fn messages(a: Actor, own: std.json.Value) -> std.json.Value needs { Acting
     genome.list_value([object([("role", said(one.body.role)), ("content", said(one.body.content))]) for one in all])
 }
 
+// AnonCreds
+
+priv fn of_antibody(e: antibody.Fault) -> Failure { Failure { why: "$e" } }
+
+/// Publishes a school with its own DID. The keys are a slow errand, which nobody else here does.
+priv fn open_school(a: Actor) -> std.json.Value needs { Acting } fails { Failure } {
+    let options = genome.empty_object()
+    let host = (std.url.parse(a.config.public_url) catch { _ => fail Failure { why: "the URL can't be read" } }).host
+    try {
+        let made = genome.create(a.tenant, genome.CreateOptions { method: .Some("webvh"), domain: .Some(host), path: .Some("/schools/${plasma.new_id()?[..8]}") })
+        let did = made.did_state.did.clone() ?? fail Failure { why: made.did_state.reason ?? "no DID" }
+        let schema = antibody.register_schema(a.tenant, antibody.new_schema(did, "student", "1.0", ["name", "age"])?, options)?
+        let record = antibody.create_credential_definition(a.tenant, antibody.NewDefinition {
+            issuer_id: did.clone(), schema_id: schema.id ?? fail Failure { why: schema.reason ?? "no schema" }, tag: "oath", support_revocation: true, options: options.clone(),
+        })?.id
+        while true {
+            if antibody.find_credential_definition(a.tenant, record)? is .Some(found) {
+                if found.body.is(.Ready) && found.body.credential_definition_id is .Some(definition) {
+                    let registry = antibody.register_revocation_registry(a.tenant, antibody.NewRevocationRegistry {
+                        issuer_id: did.clone(), cred_def_id: definition.clone(), tag: "seats", max_cred_num: 10, tails_url: a.config.tails_url(), options,
+                    })?
+                    return object([("issuerId", said(did)), ("credentialDefinitionId", said(definition)), ("registryId", said(registry.id ?? fail Failure { why: registry.reason ?? "no registry" }))])
+                }
+            }
+            if !oath.work(a.config, .Long)? { fail Failure { why: "the keys of the school were not made" } }
+        }
+        .Null
+    } catch {
+        Failure { why } => fail Failure { why }
+        _ => fail Failure { why: "the school can't be published" }
+    }
+}
+
+priv fn enroll(a: Actor, own: std.json.Value) -> std.json.Value needs { Acting } fails { Failure } {
+    let offer = nerve.AnonCredsOffer {
+        credential_definition_id: need(own, "credentialDefinitionId")?, revocation_registry_definition_id: text_in(own, "registryId"),
+        attributes: nerve.preview_of([("name", need(own, "name")?), ("age", need(own, "age")?)]),
+    }
+    let connection = need(own, "connectionId")?
+    let made = nerve.offer_credential(a.tenant, a.config.didcomm, connection, nerve.CredentialOffers { anoncreds: .Some(offer) }) catch { e => fail of_synapse(e) }
+    object([("exchangeId", said(made.id))])
+}
+
+priv fn enrolled(a: Actor, own: std.json.Value) -> std.json.Value needs { Acting } fails { Failure } {
+    let id = need(own, "exchangeId")?
+    let found = (nerve.find_credential_exchange(a.tenant, id) catch { e => fail of_synapse(e) }) ?? fail Failure { why: "no such exchange" }
+    object([("state", said(found.body.state)), ("errorMessage", said_if(found.body.errorMessage))])
+}
+
+priv fn expel(a: Actor, own: std.json.Value) -> std.json.Value needs { Acting } fails { Failure } {
+    let id = need(own, "exchangeId")?
+    let found = (nerve.find_credential_exchange(a.tenant, id) catch { e => fail of_synapse(e) }) ?? fail Failure { why: "no such exchange" }
+    let place = object_in(found.body.metadata, "_anoncreds/credential") ?? fail Failure { why: "the card has no place in a registry" }
+    let index = std.num.parse_u32(need(place, "credentialRevocationId")?) ?? fail Failure { why: "the place is no number" }
+    let _ = antibody.revoke(a.tenant, need(place, "revocationRegistryId")?, [index], []) catch { _ => fail Failure { why: "the card can't be revoked" } }
+    object([])
+}
+
+priv fn inspect(a: Actor, own: std.json.Value) -> std.json.Value needs { Acting } fails { Failure } {
+    let now = plasma.now_s().to_u64()
+    let only = "\"restrictions\":[{\"cred_def_id\":${said(need(own, "credentialDefinitionId")?).encode()}}]"
+    let demand = nerve.AnonCredsProofDemand { name: "student", version: "1.0", non_revoked: .Some(antibody.Interval { from: .Some(now), to: .Some(now) }) }
+    demand.requested_attributes.insert("name", std.json.decode<antibody.RequestedAttribute>("{\"name\":\"name\",$only}") catch { _ => fail Failure { why: "the request can't be made" } })
+    demand.requested_predicates.insert("adult", std.json.decode<antibody.RequestedPredicate>("{\"name\":\"age\",\"p_type\":\">=\",\"p_value\":18,$only}") catch { _ => fail Failure { why: "the request can't be made" } })
+    let connection = need(own, "connectionId")?
+    let made = nerve.request_proof(a.tenant, a.config.didcomm, connection, nerve.ProofDemands { anoncreds: .Some(demand) }, nerve.ProofOptions { auto_accept: .Some(.Always) }) catch { e => fail of_synapse(e) }
+    object([("exchangeId", said(made.id))])
+}
+
+priv fn inspected(a: Actor, own: std.json.Value) -> std.json.Value needs { Acting } fails { Failure } {
+    let id = need(own, "exchangeId")?
+    let found = (nerve.find_proof_exchange(a.tenant, id) catch { e => fail of_synapse(e) }) ?? fail Failure { why: "no such exchange" }
+    object([("state", said(found.body.state)), ("isVerified", if found.body.isVerified is .Some(own) { genome.bool_value(own) } else { .Null }), ("errorMessage", said_if(found.body.errorMessage))])
+}
+
+priv fn inspections(a: Actor, own: std.json.Value) -> std.json.Value needs { Acting } fails { Failure } {
+    let connection = need(own, "connectionId")?
+    let all = nerve.find_proof_exchanges(a.tenant, .tag("connectionId", connection)) catch { e => fail of_synapse(e) }
+    genome.texts_value([one.id.clone() for one in all if one.body.state == "request-received"])
+}
+
+priv fn prove(a: Actor, own: std.json.Value) -> std.json.Value needs { Acting } fails { Failure } {
+    let id = need(own, "exchangeId")?
+    let _ = nerve.accept_proof_request(a.tenant, a.config.didcomm, id) catch { e => fail of_synapse(e) }
+    object([])
+}
+
 priv fn act(a: Actor, name: str, own: std.json.Value) -> std.json.Value needs { Acting } fails { Failure } {
     match name {
         "about" => object([("did", said(a.did)), ("didUrl", said(a.kid)), ("certificate", said(a.chain[0].to_pem())), ("showsJsonLd", genome.bool_value(true))])
@@ -183,6 +270,14 @@ priv fn act(a: Actor, name: str, own: std.json.Value) -> std.json.Value needs { 
         "pickUp" => pick_up(a, own)?
         "write" => write(a, own)?
         "messages" => messages(a, own)?
+        "openSchool" => open_school(a)?
+        "enroll" => enroll(a, own)?
+        "enrolled" => enrolled(a, own)?
+        "expel" => expel(a, own)?
+        "inspect" => inspect(a, own)?
+        "inspected" => inspected(a, own)?
+        "inspections" => inspections(a, own)?
+        "prove" => prove(a, own)?
         _ => fail Failure { why: "no action $name" }
     }
 }

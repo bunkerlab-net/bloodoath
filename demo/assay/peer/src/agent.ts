@@ -2,6 +2,7 @@
 // the tests check the other side's trust.
 import { randomUUID } from 'node:crypto'
 import { AnonCredsModule } from '@credo-ts/anoncreds'
+import { AnonCredsDidCommCredentialFormatService, AnonCredsDidCommProofFormatService } from '@credo-ts/anoncreds/didcomm'
 import {
   Agent,
   ClaimFormat,
@@ -23,7 +24,14 @@ import {
   X509Module,
   X509Service,
 } from '@credo-ts/core'
-import { DidCommHttpOutboundTransport, DidCommModule, DidCommWsOutboundTransport } from '@credo-ts/didcomm'
+import {
+  DidCommAutoAcceptCredential,
+  DidCommCredentialV2Protocol,
+  DidCommHttpOutboundTransport,
+  DidCommModule,
+  DidCommProofV2Protocol,
+  DidCommWsOutboundTransport,
+} from '@credo-ts/didcomm'
 import { agentDependencies, DidCommHttpInboundTransport } from '@credo-ts/node'
 import {
   type OpenId4VcIssuerModuleConfigOptions,
@@ -37,6 +45,7 @@ import { WebVhAnonCredsRegistry, WebVhDidRegistrar, WebVhDidResolver, WebVhModul
 import { NativeAnoncreds } from '@hyperledger/anoncreds-nodejs'
 import type { Express } from 'express'
 import { PeerKeys } from './keys.ts'
+import { PeerTails } from './school.ts'
 import { MemoryStorageModule } from './storage.ts'
 
 export const VCT = 'https://peer.example/degree'
@@ -154,6 +163,22 @@ const mapper =
     throw new Error(`nothing to issue as ${credentialConfiguration.format}`)
   }
 
+const didcommFor = (app: Express, url: string) =>
+  new DidCommModule({
+    endpoints: [`${url}/didcomm`],
+    transports: {
+      inbound: [new DidCommHttpInboundTransport({ app, path: '/didcomm', port: 0 })],
+      outbound: [new DidCommHttpOutboundTransport(), new DidCommWsOutboundTransport()],
+    },
+    connections: { autoAcceptConnections: true },
+    mediator: { autoAcceptMediationRequests: true },
+    credentials: {
+      autoAcceptCredentials: DidCommAutoAcceptCredential.Always,
+      credentialProtocols: [new DidCommCredentialV2Protocol({ credentialFormats: [new AnonCredsDidCommCredentialFormatService()] })],
+    },
+    proofs: { proofProtocols: [new DidCommProofV2Protocol({ proofFormats: [new AnonCredsDidCommProofFormatService()] })] },
+  })
+
 /** Starts an agent whose OpenID routes are on `app`, and whose DIDComm messages come to `/didcomm` there. */
 export async function startAgent(app: Express, url: string): Promise<Peer> {
   let identity: Identity | undefined
@@ -161,6 +186,13 @@ export async function startAgent(app: Express, url: string): Promise<Peer> {
     if (!identity) throw new Error('the agent is not ready')
     return identity
   }
+  const files = new Map<string, string | Buffer>()
+  const host = (at: string, body: string | Buffer) => void files.set(new URL(at).pathname, body)
+  app.use((request, response, next) => {
+    const body = request.method === 'GET' ? files.get(request.path) : undefined
+    if (body === undefined) return next()
+    response.type(typeof body === 'string' ? 'application/json' : 'application/octet-stream').send(body)
+  })
   const agent = new Agent({
     config: {
       allowInsecureHttpUrls: true,
@@ -172,7 +204,7 @@ export async function startAgent(app: Express, url: string): Promise<Peer> {
       kms: new Kms.KeyManagementModule({ backends: [new PeerKeys()] }),
       dids: new DidsModule({ resolvers: [new WebVhDidResolver()], registrars: [new WebVhDidRegistrar()] }),
       webvh: new WebVhModule(),
-      anoncreds: new AnonCredsModule({ registries: [new WebVhAnonCredsRegistry()], anoncreds: NativeAnoncreds }),
+      anoncreds: new AnonCredsModule({ registries: [new WebVhAnonCredsRegistry()], anoncreds: NativeAnoncreds, tailsFileService: new PeerTails(url, host) }),
       x509: new X509Module({
         getTrustedCertificatesForVerification: (_context, { certificateChain }) => certificateChain.map((one) => one.toString('pem')),
       }),
@@ -181,15 +213,7 @@ export async function startAgent(app: Express, url: string): Promise<Peer> {
         issuer: { baseUrl: `${url}/oid4vci`, credentialRequestToCredentialMapper: mapper(issuer) },
         verifier: { baseUrl: `${url}/oid4vp` },
       }),
-      didcomm: new DidCommModule({
-        endpoints: [`${url}/didcomm`],
-        transports: {
-          inbound: [new DidCommHttpInboundTransport({ app, path: '/didcomm', port: 0 })],
-          outbound: [new DidCommHttpOutboundTransport(), new DidCommWsOutboundTransport()],
-        },
-        connections: { autoAcceptConnections: true },
-        mediator: { autoAcceptMediationRequests: true },
-      }),
+      didcomm: didcommFor(app, url),
     },
   })
   await agent.initialize()
@@ -210,7 +234,7 @@ export async function startAgent(app: Express, url: string): Promise<Peer> {
 
   const { issuerId } = await agent.openid4vc.issuer.createIssuer({ credentialConfigurationsSupported: CONFIGURATIONS })
   const { verifierId } = await agent.openid4vc.verifier.createVerifier()
-  return { agent, identity, issuerId, verifierId }
+  return { agent, identity, issuerId, verifierId, url, host }
 }
 
 type PeerModules = {
@@ -221,7 +245,7 @@ type PeerModules = {
   anoncreds: AnonCredsModule
   x509: X509Module
   openid4vc: OpenId4VcModule<OpenId4VcIssuerModuleConfigOptions, OpenId4VcVerifierModuleConfigOptions>
-  didcomm: DidCommModule
+  didcomm: ReturnType<typeof didcommFor>
 }
 
 export interface Peer {
@@ -229,6 +253,9 @@ export interface Peer {
   identity: Identity
   issuerId: string
   verifierId: string
+  url: string
+  /** Serves a file at this URL, which is one of ours. */
+  host: (url: string, body: string | Buffer) => void
 }
 
 /** Makes a key for a new credential, and binds it by DID if the issuer allows that and the format needs it. */

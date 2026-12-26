@@ -5,9 +5,10 @@
 // `POST /do/<name>` with JSON calls one of the functions in `actions`, and answers with JSON. A failure is status 500 with
 // its message. Everybody who reaches it can use the agent, so it belongs on a test network only.
 import { once } from 'node:events'
-import { DidCommHandshakeProtocol } from '@credo-ts/didcomm'
+import { DidCommAutoAcceptProof, DidCommHandshakeProtocol } from '@credo-ts/didcomm'
 import express from 'express'
 import { CONFIGURATIONS, type Peer, present, receive, startAgent } from './agent.ts'
+import { openSchool, revoke, type School } from './school.ts'
 
 type VciVersion = 'v1' | 'v1.draft15' | 'v1.draft11-14'
 type VpVersion = 'v1' | 'v1.draft24' | 'v1.draft21'
@@ -106,6 +107,71 @@ const actions = {
   messages: async (peer: Peer, own: { connectionId: string }) => {
     const found = await peer.agent.didcomm.basicMessages.findAllByQuery({ connectionId: own.connectionId })
     return found.map(({ role, content }) => ({ role, content }))
+  },
+
+  /** Publishes a school that issues student cards with AnonCreds. Making its keys can take minutes. */
+  openSchool,
+  /** Offers a student card over a connection. The wallet takes it without asking. */
+  enroll: async (peer: Peer, own: School & { connectionId: string; index: number; name: string; age: string }) => {
+    const { id } = await peer.agent.didcomm.credentials.offerCredential({
+      connectionId: own.connectionId,
+      protocolVersion: 'v2',
+      credentialFormats: {
+        anoncreds: {
+          credentialDefinitionId: own.credentialDefinitionId,
+          revocationRegistryDefinitionId: own.registryId,
+          revocationRegistryIndex: own.index,
+          attributes: [
+            { name: 'name', value: own.name },
+            { name: 'age', value: own.age },
+          ],
+        },
+      },
+    })
+    return { exchangeId: id }
+  },
+  enrolled: async (peer: Peer, own: { exchangeId: string }) => {
+    const { state, errorMessage } = await peer.agent.didcomm.credentials.getById(own.exchangeId)
+    return { state, errorMessage }
+  },
+  /** Revokes a card. `index` is its place, which only Credo leaves to the application. */
+  expel: async (peer: Peer, own: { registryId: string; index: number; exchangeId: string }) => {
+    await revoke(peer, own.registryId, own.index)
+    return {}
+  },
+  /** Asks over a connection for the name on a student card, and for a proof that its holder is an adult. */
+  inspect: async (peer: Peer, own: { connectionId: string; credentialDefinitionId: string }) => {
+    const now = Math.floor(Date.now() / 1000)
+    const restrictions = [{ cred_def_id: own.credentialDefinitionId }]
+    const { id } = await peer.agent.didcomm.proofs.requestProof({
+      connectionId: own.connectionId,
+      protocolVersion: 'v2',
+      autoAcceptProof: DidCommAutoAcceptProof.Always,
+      proofFormats: {
+        anoncreds: {
+          name: 'student',
+          version: '1.0',
+          non_revoked: { from: now, to: now },
+          requested_attributes: { name: { name: 'name', restrictions } },
+          requested_predicates: { adult: { name: 'age', p_type: '>=', p_value: 18, restrictions } },
+        },
+      },
+    })
+    return { exchangeId: id }
+  },
+  inspected: async (peer: Peer, own: { exchangeId: string }) => {
+    const { state, isVerified, errorMessage } = await peer.agent.didcomm.proofs.getById(own.exchangeId)
+    return { state, isVerified, errorMessage }
+  },
+  /** The requests for a proof on a connection that wait for an answer. */
+  inspections: async (peer: Peer, own: { connectionId: string }) => {
+    const found = await peer.agent.didcomm.proofs.findAllByQuery({ connectionId: own.connectionId })
+    return found.filter((one) => one.state === 'request-received').map((one) => one.id)
+  },
+  /** Answers one with the first cards that fit, and fails without. */
+  prove: async (peer: Peer, own: { exchangeId: string }) => {
+    await peer.agent.didcomm.proofs.acceptRequest({ proofExchangeRecordId: own.exchangeId })
+    return {}
   },
 } satisfies Record<string, (peer: Peer, own: never) => Promise<unknown>>
 

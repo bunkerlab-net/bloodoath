@@ -6,12 +6,12 @@ import type { Actions } from './main.ts'
 /** What an action answers, after its way through JSON. */
 type Answer<N extends keyof Actions> = Awaited<ReturnType<Actions[N]>>
 
-const ask = async <N extends keyof Actions>(url: string, name: N, own: object = {}): Promise<Answer<N>> => {
+const ask = async <N extends keyof Actions>(url: string, name: N, own: object = {}, seconds = 30): Promise<Answer<N>> => {
   const response = await fetch(`${url}/do/${name}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(own),
-    signal: AbortSignal.timeout(30_000),
+    signal: AbortSignal.timeout(seconds * 1_000),
   })
   const body = await response.json()
   if (!response.ok) throw new Error(`${name}: ${body.error}`)
@@ -25,6 +25,16 @@ const until = async <T>(what: string, look: () => Promise<T | undefined | false>
     if (found) return found
   }
   throw new Error(`${what} did not happen in 10 seconds`)
+}
+
+/** Connects two agents, and returns the id that the connection has on each side. */
+async function connect(host: string, guest: string, own: object = {}): Promise<[string, string]> {
+  const { url, oobId } = await ask(host, 'invite', own)
+  const { connectionId: mine } = await ask(guest, 'join', { url })
+  if (!mine) throw new Error('the invitation gave no connection')
+  const { id: theirs } = await until('the connection', async () => (await ask(host, 'connections', { oobId })).find((one) => one.isReady))
+  await until('the other end', async () => (await ask(guest, 'connections')).find((one) => one.id === mine && one.isReady))
+  return [theirs, mine]
 }
 
 const vct = 'https://peer.example/degree'
@@ -109,10 +119,7 @@ export async function play(wallet: string, issuer: string): Promise<number> {
 
   for (const protocol of ['did-exchange', 'connections'])
     await test(`connects with ${protocol}, and talks both ways`, async () => {
-      const { url, oobId } = await ask(issuer, 'invite', { protocol })
-      const { connectionId: mine } = await ask(wallet, 'join', { url })
-      const { id: theirs } = await until('the connection', async () => (await ask(issuer, 'connections', { oobId })).find((one) => one.isReady))
-      await until('the other end', async () => (await ask(wallet, 'connections')).find((one) => one.id === mine && one.isReady))
+      const [theirs, mine] = await connect(issuer, wallet, { protocol })
       for (const [from, own, to, seen, text] of [
         [issuer, theirs, wallet, mine, 'hello'],
         [wallet, mine, issuer, theirs, 'good day'],
@@ -126,10 +133,7 @@ export async function play(wallet: string, issuer: string): Promise<number> {
 
   for (const version of ['v1', 'v2'] as const)
     await test(`reaches the wallet through a mediator, with pickup ${version}`, async () => {
-      const { url, oobId } = await ask(issuer, 'invite')
-      const { connectionId: toMediator } = await ask(wallet, 'join', { url })
-      await until('the connection to the mediator', async () => (await ask(issuer, 'connections', { oobId })).find((one) => one.isReady))
-      await until('our end of it', async () => (await ask(wallet, 'connections')).find((one) => one.id === toMediator && one.isReady))
+      const [, toMediator] = await connect(issuer, wallet)
       const { mediationId } = await ask(wallet, 'mediate', { connectionId: toMediator })
       await until('the mediation', async () => (await ask(wallet, 'mediation', { mediationId })).state === 'granted')
       // The other side now writes to the wallet at the mediator, which keeps each message until the wallet asks for it.
@@ -147,6 +151,36 @@ export async function play(wallet: string, issuer: string): Promise<number> {
         await pickUp()
         return (await ask(wallet, 'messages', { connectionId: mine.id })).some((one) => one.content === text)
       })
+    })
+
+  // Others find the files of a `did:webvh` only over TLS.
+  if (issuer.startsWith('https:'))
+    await test('issues a student card with AnonCreds, proves an age with it, and revokes it', async () => {
+      const school = await ask(issuer, 'openSchool', {}, 900)
+      const [theirs, mine] = await connect(issuer, wallet)
+      const { exchangeId } = await ask(issuer, 'enroll', { ...school, connectionId: theirs, index: 1, name: 'Alice', age: '21' })
+      await until('the student card', async () => {
+        const { state, errorMessage } = await ask(issuer, 'enrolled', { exchangeId })
+        if (errorMessage) throw new Error(errorMessage)
+        return state === 'done'
+      })
+      const inspect = async () => {
+        const { exchangeId: asked } = await ask(issuer, 'inspect', { connectionId: theirs, credentialDefinitionId: school.credentialDefinitionId })
+        const got = await until('the request', async () => (await ask(wallet, 'inspections', { connectionId: mine }))[0])
+        return { asked, got }
+      }
+      const first = await inspect()
+      await ask(wallet, 'prove', { exchangeId: first.got })
+      const seen = await until('the verdict', async () => {
+        const now = await ask(issuer, 'inspected', { exchangeId: first.asked })
+        return now.isVerified === undefined || now.isVerified === null ? undefined : now
+      })
+      assert.equal(seen.isVerified, true, seen.errorMessage)
+
+      await ask(issuer, 'expel', { registryId: school.registryId, index: 1, exchangeId })
+      const second = await inspect()
+      await assert.rejects(ask(wallet, 'prove', { exchangeId: second.got }))
+      assert.notEqual((await ask(issuer, 'inspected', { exchangeId: second.asked })).isVerified, true)
     })
 
   return failed

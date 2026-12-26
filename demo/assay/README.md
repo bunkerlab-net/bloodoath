@@ -6,6 +6,20 @@ Tests Bloodoath against real Credo, each as the issuer, the verifier, the wallet
 scripts/interop.sh
 ```
 
+It needs Docker. Both agents run in one container without a network, as `https://credo.test` and `https://oath.test`,
+because others find a `did:webvh` and the AnonCreds files below it only over TLS. The keys of the certificates exist in memory
+only. `ONLY="mediator" scripts/interop.sh` runs the cases with that text in their name, and `PEER_LOG=1` shows Credo's log.
+
+| Area | Cases, in both directions |
+| --- | --- |
+| OpenID4VCI | SD-JWT VC, mdoc, JWT VC and JSON-LD, in 1.0 and in the oldest draft of the format |
+| OpenID4VP | The same formats, with DCQL and Presentation Exchange. Credo 0.7.5 can't show JSON-LD itself: it leaves an empty `id` in the presentation, which its own library refuses |
+| DIDComm v1 | DID Exchange and Connections 1.0, messages, and a wallet behind a mediator with pickup 1.0 and 2.0 |
+| AnonCreds | Published with a `did:webvh`, issued and proved over DIDComm with a predicate, revoked, and refused after that |
+
+Not tested against real Credo: DIDComm v2 and what else comes from the 0.8 alpha, Issue Credential 1.0 and Present Proof 1.0,
+which need a ledger, and pickup over a WebSocket.
+
 Both sides are an agent behind an HTTP server, and a test tells it what to do: `POST /do/offer`, `/do/receive`,
 `/do/request` and so on. `src/` is the agent of Bloodoath, and `peer/` the one of Credo 0.7.5. `peer/src/main.ts` lists the
 actions, and `peer/src/cases.ts` has the cases, which work with any two servers that have these actions.
