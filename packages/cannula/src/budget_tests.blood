@@ -1,0 +1,61 @@
+/// The budget that several calls share.
+namespace cannula
+
+/// Stands for a server that takes 8 seconds, or less if the caller does not wait so long.
+priv layer Slow(): Cannula needs { Cannula, std.sys.Clock.TestControl } {
+    fn send(request: Request) -> Response fails { Fault } {
+        std.sys.Clock.Test.advance(std.time.millis(std.num.min(request.limit_ms, 8_000).to_i64()))
+        if request.limit_ms < 8_000 { fail Fault.TimedOut { phase: .Read } }
+        Cannula.send(request)?
+    }
+    ..
+}
+
+/// A layer that keeps the `Cannula` that it was provided with, as the resolvers of DIDs do.
+priv service Fetcher { fn fetch() -> str }
+
+priv layer Fetcher.Https(): Fetcher needs { Cannula } { fn fetch() -> str { outcome(Request.get("https://slow.example/did.json")) } }
+
+priv fn gather(limit_ms: u64) -> Vec<str> needs { Budget, Fetcher } {
+    Budget.begin(limit_ms)
+    defer Budget.end()
+    [Fetcher.fetch(), Fetcher.fetch(), Fetcher.fetch(), Fetcher.fetch()]
+}
+
+test "all calls of one piece of work share its time" {
+    let good: Reply = .Answer(Response { status: 200, headers: http.ClientHeaders.new(), body: [] })
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test, Cannula.Canned([good.clone(), good.clone(), good.clone(), good]), Slow(), Cannula.Budgeted(), Fetcher.Https() } {
+            let start = std.sys.Clock.now()
+            assert gather(20_000) == ["200 ", "200 ", "timeout", "unreachable"]
+            // The third call got what was left, and the fourth took no time.
+            assert std.sys.Clock.now() - start == 20_000_000_000
+            assert Recorded.calls().len() == 2
+            // The next piece of work has its own time, and work without a budget has none.
+            assert gather(8_000) == ["200 ", "unreachable", "unreachable", "unreachable"]
+            assert Fetcher.fetch() == "200 "
+        }
+    }
+}
+
+test "a WebSocket has no more time than the work that opened it" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test, Cannula.Canned([.Accept([.Message(.Text("late"))]), .Accept([])]), Cannula.Budgeted() } {
+            Budget.begin(5_000)
+            let socket = Cannula.open(Request.get("wss://peer.example/"))?
+            assert Recorded.calls()[0].limit_ms == 5_000
+            assert (try Cannula.transmit(mut socket, .Text("sent"))) is .Ok(_)
+            std.sys.Clock.Test.advance(std.time.millis(5_000))
+            assert (try Cannula.transmit(mut socket, .Text("late"))) is .Err(.Unreachable { .. })
+            assert (try Cannula.receive(mut socket, 1_000)) is .Err(.Unreachable { .. })
+            assert (try Cannula.send(Request.get("https://peer.example/"))) is .Err(.Unreachable { .. })
+            // A socket can be closed at any time.
+            Cannula.close(move socket)
+            Budget.end()
+            let next = Cannula.open(Request.get("wss://peer.example/"))?
+            assert (try Cannula.receive(mut next, 1_000)) is .Ok(.None)
+            Cannula.close(move next)
+            assert Recorded.sent() == [Message.Text("sent")]
+        }
+    }
+}

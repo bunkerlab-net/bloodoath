@@ -30,11 +30,13 @@ priv fn split_url(url: str) -> (str, str) {
 }
 
 /// Answers a request, or gives `.None` if the path is not one of ours. It waits for the database, OpenBao and other
-/// servers, so call it on a worker thread.
+/// servers, so call it on a worker thread. Other servers get `config.request_limit_ms` together.
 ///
 /// It has the endpoints of issuers and verifiers, DIDComm over HTTP, tails files, and the files of `did:webvh` DIDs,
 /// which can be anywhere on the host.
 pub fn answer(config: Config, call: vein.Call) -> Option<Reply> needs { Body } {
+    cannula.Budget.begin(config.request_limit_ms)
+    defer cannula.Budget.end()
     let made: Option<vein.Reply> = if vein.vci.answer(config.issuer, call) is .Some(own) { .Some(own.clone()) } else { vein.vp.answer(config.verifier, call) }
     if made is .Some(own) { return .Some(Reply { status: own.status, headers: own.headers.clone(), body: std.bytes.of_str(own.body) }) }
     let (origin, folder) = split_url(config.public_url)

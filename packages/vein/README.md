@@ -227,6 +227,7 @@ Of Oath alone, for OpenID4VP:
 - A redirect can't have a scheme that a browser runs, such as `javascript:`.
 - The wallet refuses an expired request, and an `x509_san_dns` request whose `response_uri` has another host.
 - The key of a session is deleted when the session ends, or a minute after it expires.
+- The submission is compared with the definition, and the number of credentials with the query, before any presentation is verified. The first presentation that is wrong ends the rest. Credo verifies all of them first.
 - A wallet answers a request of draft 24 by `did` or `redirect_uri` as draft 24. Credo's wallet answers as 1.0, and Credo's verifier then refuses mdocs and everything over the Digital Credentials API.
 - `x509_hash` is newer than draft 24. A verifier can't use both for mdocs or over the Digital Credentials API, because wallets would take the request for 1.0.
 

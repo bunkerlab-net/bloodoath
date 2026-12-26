@@ -2,6 +2,7 @@
 namespace oath
 
 priv const NUDGE: str = "https://agent.example/nudge/1.0/nudge"
+priv const GOSSIP: str = "https://agent.example/gossip/1.0/gossip"
 
 /// A protocol of the application's own, which takes messages from anybody and answers nothing.
 priv layer Nudges(): synapse.Handlers needs { synapse.Handlers } {
@@ -14,6 +15,26 @@ priv layer Door(is_ready: bool, is_reachable: bool): spleen.Access {
     fn is_ready() -> bool { is_ready }
     fn is_reachable() -> bool { is_reachable }
 }
+
+/// Resolves DIDs of strangers, with the resolvers that the application provided around `answer`.
+priv layer Gossip(): synapse.Handlers needs { synapse.Handlers, genome.Resolvers, sql.Db, std.sys.Clock } {
+    fn handles(kind: synapse.MessageType) -> bool { kind.protocol.name == "gossip" || synapse.Handlers.handles(kind) }
+    fn handle(inbound: synapse.Inbound) -> Option<synapse.Outbound> fails { synapse.Fault } {
+        for n in 0..5u64 { let _: Option<genome.DidDocument> = try genome.resolve_did_document(inbound.tenant, "did:web:slow$n.example") }
+        .None
+    }
+    fn welcome(inbound: synapse.Inbound) -> Option<str> fails { synapse.Fault } { synapse.Handlers.welcome(inbound)? }
+}
+
+/// Every server takes 15 seconds, or as long as the caller waits, and then says nothing.
+priv layer Swamp(): cannula.Cannula needs { cannula.Cannula, std.sys.Clock } {
+    fn send(request: cannula.Request) -> cannula.Response fails { cannula.Fault } {
+        std.sys.Clock.sleep(std.time.millis(std.num.min(request.limit_ms, 15_000).to_i64()))
+        cannula.Cannula.send(request)?
+    }
+    ..
+}
+
 
 priv fn get(config: Config, path: str) -> Option<Reply> needs { Body } { answer(config, vein.Call { method: "GET", path: path.clone() }) }
 
@@ -57,13 +78,18 @@ priv fn send(config: Config, media: str, body: [u8]) -> u16 needs { Body } {
     reply.map({ move r => r.status }) ?? 0
 }
 
-priv fn check_messages(config: Config) needs { Body } fails { std.os.Errno, spleen.Fault, synapse.Fault } {
+/// A message for a new key of ours, from nobody.
+priv fn seal_for_us(kind: str) -> Vec<u8> needs { spleen.Keys, sql.Db, std.sys.Random } fails { std.os.Errno, spleen.Fault, synapse.Fault } {
     let tenant = plasma.Tenant.random()?
     let (key, public) = spleen.Keys.create(tenant, .None, .Ed25519, .SignAndAgree)?
     let own = public ?? fail spleen.Fault.NotFound
     synapse.expect_key(tenant, key, own)?
-    let ping = std.bytes.of_str(synapse.Message.new(NUDGE)?.to_value().encode())
-    let sealed = std.bytes.of_str(synapse.pack_v1(plasma.Tenant.random()?, ping, [own], .None)?)
+    let plain = std.bytes.of_str(synapse.Message.new(kind)?.to_value().encode())
+    std.bytes.of_str(synapse.pack_v1(plasma.Tenant.random()?, plain, [own], .None)?)
+}
+
+priv fn check_messages(config: Config) needs { Body } fails { std.os.Errno, spleen.Fault, synapse.Fault } {
+    let sealed = seal_for_us(NUDGE)?
     assert send(config, synapse.V1_MEDIA, sealed) == 200
     // The second copy is no error, or its sender would try again.
     assert send(config, synapse.V1_MEDIA, sealed) == 200
@@ -97,19 +123,27 @@ priv fn check_work(config: Config) needs { Body } fails { sql.Error, std.os.Errn
     let _ = sweep()?
 }
 
-priv fn check_all() needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.test.Asserts }
+/// A request that needs five slow servers waits for all of them together, and not for each.
+priv fn check_limits(config: Config) needs { Body, cannula.Recorded } fails { std.os.Errno, spleen.Fault, synapse.Fault } {
+    let start = std.sys.Clock.now()
+    assert send(config, synapse.V1_MEDIA, seal_for_us(GOSSIP)?) == 200
+    assert std.sys.Clock.now() - start == 20_000_000_000 && cannula.Recorded.calls().len() == 2
+}
+
+priv fn check_all(is_slow: bool) needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.test.Asserts }
     fails { sql.Error, std.os.Errno, antibody.Fault, spleen.Fault, synapse.Fault, capsid.Error }
 {
     let config = Config.at("https://agent.example/")
     let _ = migrate()?
-    provide { std.Log.Null, vial.Keys.Memory(), cannula.Cannula.Canned([]) } {
+    provide { std.Log.Null, vial.Keys.Memory(), cannula.Cannula.Canned([]), Swamp(), cannula.Cannula.Budgeted() } {
         provide { genome.Resolvers.Builtin(genome.Config { public_url: .Some(config.public_url.clone()) }), genome.Registrars.Builtin() } {
             provide {
                 antibody.Registries.WebVh(), serum.TypeMetadata.Https(), tissue.Contexts.Bundled(), tissue.Grafts.Nothing(),
                 vein.Trusts.Unset(), vein.vp.Vetting.Nothing(), synapse.Handlers.Nothing(), nerve.Choices.Settings(),
                 vein.vci.Issuing.Nothing(), vein.vci.Authorizing.Nothing(), vein.vci.Approving.Everything(),
             } {
-                provide { Nudges() } {
+                provide { Nudges(), Gossip() } {
+                    if is_slow { return check_limits(config)? }
                     check_files(config)?
                     check_messages(config)?
                     check_work(config)?
@@ -119,13 +153,19 @@ priv fn check_all() needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, st
     }
 }
 
+test "strangers with slow servers don't hold a request" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test, sql.sqlite.Memory } { check_all(true)? }
+    }
+}
+
 test "requests, messages and work reach their packages" {
     provide { std.sys.Host } {
-        provide { sql.sqlite.Memory } { check_all()? }
+        provide { sql.sqlite.Memory } { check_all(false)? }
         if vial.postgres_url() is .Some(url) {
             let pool = vial.postgres(url)?
             defer pool.close()
-            provide { sql.pg.Pooled(pool) } { check_all()? }
+            provide { sql.pg.Pooled(pool) } { check_all(false)? }
         }
     }
 }

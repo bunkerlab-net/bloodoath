@@ -1,0 +1,57 @@
+/// One time limit for all the calls that a request or an errand causes. Each call has a limit of its own, but a stranger
+/// can make us call one slow server after the other.
+namespace cannula
+
+/// The time that the calls of one piece of work share. Without `begin`, only the limit of each call counts.
+pub service Budget {
+    /// From now on, all calls together have `limit_ms`. After that, each fails at once, like one to a server that nobody
+    /// can reach.
+    fn begin(limit_ms: u64)
+    fn end()
+}
+
+/// The time of a budget that nobody began.
+priv const UNLIMITED: u64 = std.u64.MAX
+
+/// The milliseconds that are left.
+priv fn left_ms(until: std.sync.Atomic<u64>) -> u64 needs { std.sys.Clock } fails { Fault } {
+    let end = until.load(.Relaxed)
+    if end == UNLIMITED { return UNLIMITED }
+    let left = end.saturating_sub(std.sys.Clock.now()) / 1_000_000
+    if left == 0 { fail Fault.Unreachable { host: "", why: "the time for this work is over" } }
+    left
+}
+
+/// Puts [[Budget]] over the `Cannula` outside of it. A layer keeps the `Cannula` that it was provided with, so provide this
+/// one outside of every layer that calls strangers, such as the resolvers of DIDs, and inside of the client of OpenBao.
+///
+/// It holds the budget of one piece of work. So each thread that answers requests or does errands provides its own.
+pub layer Cannula.Budgeted(): Cannula, Budget needs { Cannula, std.sys.Clock } {
+    let until: std.sync.Atomic<u64> = std.sync.Atomic.new(UNLIMITED)
+
+    fn begin(limit_ms: u64) { until.store(std.sys.Clock.now().saturating_add(limit_ms.saturating_mul(1_000_000)), .Relaxed) }
+    fn end() { until.store(UNLIMITED, .Relaxed) }
+
+    fn send(request: Request) -> Response fails { Fault } {
+        let left = left_ms(until)?
+        if left >= request.limit_ms { return Cannula.send(request)? }
+        Cannula.send(request.clone().within(left))?
+    }
+    fn open(request: Request) -> Socket fails { Fault } {
+        let left = left_ms(until)?
+        if left >= request.limit_ms { return Cannula.open(request)? }
+        Cannula.open(request.clone().within(left))?
+    }
+    fn transmit(mut socket: Socket, message: Message) fails { Fault } {
+        socket.limit_ms = std.num.min(socket.limit_ms, left_ms(until)?)
+        Cannula.transmit(mut socket, message)?
+    }
+    fn receive(mut socket: Socket, limit_ms: u64) -> Option<Incoming> fails { Fault } {
+        Cannula.receive(mut socket, std.num.min(limit_ms, left_ms(until)?))?
+    }
+    fn close(move socket: Socket) {
+        // Without time for a goodbye, the connection still ends.
+        socket.limit_ms = std.num.min(socket.limit_ms, left_ms(until) ?? 0)
+        Cannula.close(move socket)
+    }
+}

@@ -14,6 +14,7 @@ provide { cannula.Cannula.Live(cannula.Config {}) } {
 - `Cannula.send(request)`: one request and its whole answer.
 - `Cannula.open(request)`, `transmit`, `receive`, `close`: a WebSocket. One task owns a `Socket`, and must close it.
 - `Request.get`, `post`, `with_header`, `from_administrator`, `within`, `at_most`, `without_redirects`.
+- `Cannula.Budgeted()`: a layer over another `Cannula`, which also gives `Budget`. After `Budget.begin(ms)`, all calls together have this time, until `Budget.end()`. Then each fails at once with `Unreachable`.
 - `Response.is_ok`, `header`, `text`.
 - `Fault.name`: a short name for logs and metrics.
 
@@ -33,9 +34,12 @@ A `Fault` can name the host, but never a path, a query, a header or a body.
 | --- | --- | --- |
 | Look up, connect and TLS handshake | 5 s | |
 | Whole call with its redirects, or one message of a WebSocket that is sent | 15 s | `within` lowers it |
+| All calls of one request or errand | None | `Budget.begin` sets it |
 | Body of an answer, or one message of a WebSocket | 2 MiB | `at_most` lowers or raises it |
 
 The head of an answer may be 64 KiB.
+
+A layer keeps the `Cannula` that it was provided with. So `Cannula.Budgeted()` has to be outside of the layers whose calls it should count, such as the resolvers of DIDs. It holds the time of one piece of work, so threads can't share it.
 
 ## Tests of other packages
 

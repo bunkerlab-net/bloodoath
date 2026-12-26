@@ -260,6 +260,21 @@ priv fn check_dcql(tenant: plasma.Tenant, config: Config, asked: std.json.Value,
         let at = query.credentials.find_index({ own => own.id == one.0 }) ?? fail vein.invalid_request("vp_token contains presentation for credential query id '${vein.excerpt(one.0)}', but this credential is not present in the dcql query.")
         if one.1.len() > 1 && !query.credentials[at].multiple { fail vein.invalid_request("vp_token contains several presentations for credential query id '${one.0}', which allows one.") }
     }
+    for own in query.credentials {
+        if query.credential_sets.is_none() && !answers.any({ one => one.0 == own.id }) { fail unsatisfied(.Unsatisfied { why: "there is no presentation for the credential query '${own.id}'" }) }
+    }
+    for set in query.credential_sets ?? [] {
+        if set.required && !set.options.any({ option => option.all({ id => answers.any({ one => one.0 == id }) }) }) { fail unsatisfied(.Unsatisfied { why: "the presentations have no option of a credential set that is required" }) }
+    }
+    for one in answers {
+        let at = query.credentials.find_index({ own => own.id == one.0 }) ?? fail vein.malformed("the query")
+        for i in 0..one.1.len() {
+            let read = try claimed(answer_format(query.credentials[at]), one.1[i])
+            // A query describes one credential, so a presentation of more has something that nobody asked for.
+            let why: Option<vein.Error> = match read { .Ok(own) => if own.credentials.len() == 1 { .None } else { .Some(vein.refused("a presentation for a credential query must have exactly one credential")) }, .Err(e) => .Some(e.clone()) }
+            if why is .Some(e) { fail failed_presentation("${one.0}[$i]", e) }
+        }
+    }
     let presentations: Vec<(str, Vec<Presented>)> = []
     let described: Vec<receptor.dcql.PresentedCredentials> = []
     for one in answers {
@@ -272,7 +287,6 @@ priv fn check_dcql(tenant: plasma.Tenant, config: Config, asked: std.json.Value,
             let link: Option<vein.Asked> = .Some(vein.Asked { query: query.clone(), query_id: one.0.clone() })
             let made = try check_presentation(tenant, config, answer_format(own), one.1[i], link, wanted, mut expected)
             let good = match move made { .Ok(it) => it, .Err(e) => fail failed_presentation("${one.0}[$i]", e) }
-            // A query describes one credential, so a presentation of more has something that nobody asked for.
             if good.credentials.len() != 1 { fail failed_presentation("${one.0}[$i]", vein.refused("a presentation for a credential query must have exactly one credential")) }
             credentials.push(good.credentials[0].clone())
             list.push(good)
@@ -290,6 +304,20 @@ priv fn guess_format(value: std.json.Value) -> receptor.ClaimFormat {
     if text.contains("~") { .SdJwtDc } else if text.split(".").len() == 3 { .JwtVp } else { .MsoMdoc }
 }
 
+/// Compares the presentations with the submission and the definition, and refuses a credential that has no place in them.
+priv fn compare(definition: receptor.pex.Definition, submission: receptor.pex.Submission, is_array: bool, own: Vec<receptor.pex.Presentation>, limits: receptor.Limits) -> Vec<receptor.pex.CheckedDescriptor> fails { receptor.Fault } {
+    // A list with one entry can be meant as the entry itself. The paths tell.
+    let is_list = own.len() > 1 || (is_array && submission.descriptor_map.all({ one => one.path.starts_with("$$[") }))
+    let presented: receptor.pex.Presented = if is_list { .Many(own.clone()) } else { .One(own[0].clone()) }
+    let descriptors = receptor.pex.check_submission(definition, submission, presented, .External, limits)?
+    for i in 0..own.len() {
+        for c in 0..own[i].credentials.len() {
+            if !descriptors.any({ one => one.presentation == i && one.credential == c }) { fail .Unsatisfied { why: "presentation $i has a credential that the submission does not name" } }
+        }
+    }
+    descriptors
+}
+
 priv fn check_exchange(tenant: plasma.Tenant, config: Config, asked: std.json.Value, given: std.json.Value, token: std.json.Value, mut expected: Expected) -> ExchangeAnswer
     needs { Verifying } fails { vein.Error }
 {
@@ -297,6 +325,20 @@ priv fn check_exchange(tenant: plasma.Tenant, config: Config, asked: std.json.Va
     let submission = receptor.pex.parse_submission(given, config.limits) catch { e => fail vein.Error.OAuth(vein.OAuthFault { error: "invalid_request", description: .Some("Invalid presentation submission."), detail: .Some("Invalid presentation submission. ${vein.of_query(e).why()}") }) }
     let all: Vec<std.json.Value> = if token.is_array() { genome.elements(token) } else { [token.clone()] }
     if all.is_empty() || all.len() > MAX_PRESENTATIONS { fail vein.invalid_request("Could not parse presentation exchange vp_token. Expected a string or an array of strings") }
+    // Each check can cost a call to a server that the wallet chose, so an answer that can't be right gets none. The first
+    // presentation that is not genuine ends the rest too.
+    let given_own: Vec<receptor.pex.Presentation> = []
+    for i in 0..all.len() {
+        let read = try claimed(guess_format(all[i]), all[i])
+        match read {
+            .Ok(own) => {
+                if own.credentials.is_empty() { fail failed_presentation("[$i]", vein.refused("the presentation has no credential")) }
+                given_own.push(own.clone())
+            }
+            .Err(e) => fail failed_presentation("[$i]", e)
+        }
+    }
+    let _ = compare(definition, submission, token.is_array(), given_own, config.limits) catch { e => fail unsatisfied(e) }
     let presentations: Vec<Presented> = []
     for i in 0..all.len() {
         let made = try check_presentation(tenant, config, guess_format(all[i]), all[i], .None, [], mut expected)
@@ -304,15 +346,7 @@ priv fn check_exchange(tenant: plasma.Tenant, config: Config, asked: std.json.Va
         presentations.push(good)
     }
     let own = [receptor.pex.Presentation { format: one.format, credentials: one.credentials.clone() } for one in presentations]
-    // A list with one entry can be meant as the entry itself. The paths tell.
-    let is_list = own.len() > 1 || (token.is_array() && submission.descriptor_map.all({ one => one.path.starts_with("$$[") }))
-    let presented: receptor.pex.Presented = if is_list { .Many(own.clone()) } else { .One(own[0].clone()) }
-    let descriptors = receptor.pex.check_submission(definition, submission, presented, .External, config.limits) catch { e => fail unsatisfied(e) }
-    for i in 0..presentations.len() {
-        for c in 0..presentations[i].credentials.len() {
-            if !descriptors.any({ one => one.presentation == i && one.credential == c }) { fail unsatisfied(.Unsatisfied { why: "presentation $i has a credential that the submission does not name" }) }
-        }
-    }
+    let descriptors = compare(definition, submission, token.is_array(), own, config.limits) catch { e => fail unsatisfied(e) }
     ExchangeAnswer { unenforced_format: definition.format.clone(), definition, submission, presentations, descriptors }
 }
 
@@ -518,9 +552,7 @@ pub fn verified_response(tenant: plasma.Tenant, config: Config, session_id: str)
         let all: Vec<std.json.Value> = if token.is_array() { genome.elements(token) } else { [token.clone()] }
         for one in all { presentations.push(read_again(guess_format(one), one, [], mut bound)?) }
         let own = [receptor.pex.Presentation { format: one.format, credentials: one.credentials.clone() } for one in presentations]
-        let is_list = own.len() > 1 || (token.is_array() && submission.descriptor_map.all({ one => one.path.starts_with("$$[") }))
-        let presented: receptor.pex.Presented = if is_list { .Many(own.clone()) } else { .One(own[0].clone()) }
-        let descriptors = receptor.pex.check_submission(definition, submission, presented, .External, config.limits) catch { e => fail vein.of_query(e) }
+        let descriptors = compare(definition, submission, token.is_array(), own, config.limits) catch { e => fail vein.of_query(e) }
         exchange = .Some(ExchangeAnswer { unenforced_format: definition.format.clone(), definition, submission, presentations, descriptors })
     } else {
         let .Some(asked) = request.get_view("dcql_query") else { fail vein.malformed("the request has no query") }
@@ -545,6 +577,40 @@ pub fn verified_response(tenant: plasma.Tenant, config: Config, session_id: str)
     Verified { session, dcql, presentation_exchange: exchange, transaction_data }
 }
 
+/// What a presentation says that it is. Nobody has verified anything, and reading it calls no other server.
+priv fn claimed(format: receptor.ClaimFormat, value: std.json.Value) -> receptor.pex.Presentation fails { vein.Error } {
+    match format {
+        .SdJwtDc => {
+            let text = text_of(value, format)?
+            let credential = serum.SdJwtVc.parse(text) catch { e => fail vein.of_token(e) }
+            receptor.pex.Presentation { format, credentials: [credential.describe("0", [], true) catch { e => fail vein.of_token(e) }] }
+        }
+        .MsoMdoc => {
+            let text = text_of(value, format)?
+            let response = capsid.DeviceResponse.from_base64url(text) catch { e => fail vein.of_mdoc(e) }
+            receptor.pex.Presentation { format, credentials: describe_all(response)? }
+        }
+        _ => {
+            let own = tissue.VerifiablePresentation.from_value(value) catch { e => fail vein.of_w3c(e) }
+            let result = taken_as_valid(own, [true for _ in own.presentation.credentials])
+            receptor.pex.Presentation { format: own.format(), credentials: own.describe(result, []) catch { e => fail vein.of_w3c(e) } }
+        }
+    }
+}
+
+priv fn describe_all(response: capsid.DeviceResponse) -> Vec<receptor.Credential> fails { vein.Error } {
+    let out: Vec<receptor.Credential> = []
+    for one in response.documents { out.push(describe_mdoc(one.mdoc, "${out.len()}")?) }
+    out
+}
+
+/// The result of a check that was made before, or that is still to come. `bound` says which credentials belong to the
+/// holder.
+priv fn taken_as_valid(own: tissue.VerifiablePresentation, bound: [bool]) -> tissue.PresentationResult {
+    let results = [tissue.CredentialResult { is_valid: true, validations: tissue.Checks { made: [] }, error: .None, signer: .None, is_bound: note, warnings: [] } for note in bound]
+    tissue.PresentationResult { model: own.presentation.model, is_valid: true, validations: tissue.Checks { made: [] }, credentials: results, error: .None, signer: .None, warnings: [] }
+}
+
 /// Reads a presentation that was verified before. `bound` has what is left of the session's notes, the next one last.
 priv fn read_again(format: receptor.ClaimFormat, value: std.json.Value, vcts: [str], mut bound: Vec<Vec<bool>>) -> Presented needs { serum.TypeMetadata, tissue.Contexts } fails { vein.Error } {
     if format is .SdJwtDc {
@@ -567,9 +633,7 @@ priv fn read_again(format: receptor.ClaimFormat, value: std.json.Value, vcts: [s
     let own = tissue.VerifiablePresentation.from_value(value) catch { e => fail vein.of_w3c(e) }
     let notes = (try bound.pop()).ok() ?? []
     if notes.len() != own.presentation.credentials.len() { fail vein.malformed("the session does not say which credentials were bound") }
-    let results = [tissue.CredentialResult { is_valid: true, validations: tissue.Checks { made: [] }, error: .None, signer: .None, is_bound: note, warnings: [] } for note in notes]
-    let result = tissue.PresentationResult { model: own.presentation.model, is_valid: true, validations: tissue.Checks { made: [] }, credentials: results, error: .None, signer: .None, warnings: [] }
     let types = types_of(own)?
-    let credentials = own.describe(result, types) catch { e => fail vein.of_w3c(e) }
+    let credentials = own.describe(taken_as_valid(own, notes), types) catch { e => fail vein.of_w3c(e) }
     Presented { format: own.format(), encoded: value.clone(), shown: .W3c { presentation: own }, credentials, bound: notes }
 }

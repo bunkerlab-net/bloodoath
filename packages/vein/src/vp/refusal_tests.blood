@@ -113,6 +113,42 @@ fn response_refusals(c: Cast) needs { Stage } fails { vein.Error, std.json.Bad, 
 
 test "a verifier refuses responses" { provide { std.sys.Host } { on_sqlite("responses")? } }
 
+/// Answers that can't be right get no check of their presentations, which can each cost a call to a slow server. All
+/// presentations here are for another session, and a check would say so.
+fn early_refusals(c: Cast) needs { Stage } fails { vein.Error, std.json.Bad, std.os.Errno, sql.Error } {
+    let _ = keep_degree(c, VCT, by_did(c), "")?
+    let ask = exchanging(c, "did", degree_definition(VCT), .Draft24)?
+    let (_, first) = asked_by(c, ask)?
+    let old = unsent(c, first.payload, first.matches.select()?)?
+    let shown = old.get("vp_token") ?? fail vein.refused("no vp_token")
+    let submission = old.get("presentation_submission") ?? fail vein.refused("no submission")
+    let named = json(submission.encode().replace("\"path\":\"$$\"", "\"path\":\"$$[0]\""))?
+    assert named.encode().contains("$$[0]")
+    for (case, count, given, reason) in [
+        ("as it was", 1u64, submission.clone(), "nonce"), ("more than it names", 3, named.clone(), "does not name"),
+        ("another definition", 1, with(submission, "definition_id", vein.text_value("d-2")), "another presentation definition"),
+    ] {
+        let (made, other) = asked_by(c, ask)?
+        let all: Vec<std.json.Value> = [shown.clone() for _ in 0..count]
+        let answer_text = vein.object_of([
+            ("vp_token", if count == 1 { shown.clone() } else { genome.list_value(all) }), ("presentation_submission", given.clone()),
+            ("state", vein.text_value(genome.member_text(other.payload, "state") ?? "")),
+        ])
+        assert_refused(case, c, made, post(target(other), answer_text), reason)?
+    }
+
+    let sets = "${both_query()[..both_query().len() - 1]},\"credential_sets\":[{\"options\":[[\"mdl\"]]},{\"options\":[[\"degree\"]],\"required\":false}]}"
+    let (_, first) = asked_by(c, asking(c, "did", degree_query(VCT))?)?
+    let token = unsent(c, first.payload, first.matches.select()?)?.get("vp_token") ?? fail vein.refused("no vp_token")
+    for (query, reason) in [(degree_query(VCT), "nonce"), (both_query(), "credential query 'mdl'"), (sets, "credential set")] {
+        let (made, other) = asked_by(c, asking(c, "did", query)?)?
+        let answer_text = vein.object_of([("vp_token", token.clone()), ("state", vein.text_value(genome.member_text(other.payload, "state") ?? ""))])
+        assert_refused(query, c, made, post(target(other), answer_text), reason)?
+    }
+}
+
+test "an answer that can't be right costs no verification" { provide { std.sys.Host } { on_sqlite("early")? } }
+
 fn encryption_refusals(c: Cast) needs { Stage } fails { vein.Error, std.json.Bad, std.os.Errno, sql.Error } {
     let _ = keep_degree(c, VCT, by_did(c), "")?
     let ask = asking(c, "did", degree_query(VCT))?
