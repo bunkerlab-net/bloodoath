@@ -169,6 +169,16 @@ priv fn configuration_title(own: std.json.Value) -> str {
     named ?? display_name(own) ?? genome.member_text(own, "vct") ?? genome.member_text(own, "doctype") ?? "Credential"
 }
 
+/// The format as the cards name it.
+priv fn configuration_format(own: std.json.Value) -> str {
+    let format = genome.member_text(own, "format") ?? ""
+    match format {
+        "dc+sd-jwt" => format_text(.SdJwtDc), "mso_mdoc" => format_text(.MsoMdoc), "jwt_vc_json" => format_text(.JwtVc), "ldp_vc" => format_text(.LdpVc)
+        "vc+sd-jwt" => if own.get_view("vct").is_some() { format_text(.SdJwtDc) } else { format_text(.SdJwtW3cVc) }
+        _ => format
+    }
+}
+
 priv fn issuer_title(m: vein.vci.IssuerMetadata) -> str { display_name(m.issuer) ?? m.url() }
 
 priv fn offer_seen(own: vein.vci.ResolvedOffer) -> OfferSeen {
@@ -178,7 +188,7 @@ priv fn offer_seen(own: vein.vci.ResolvedOffer) -> OfferSeen {
     let grants = if own.offer.get_view("grants") is .Some(it) { it.to_owned() } else { genome.empty_object() }
     OfferSeen {
         issuer: issuer_title(own.metadata), code, asks_first: grants.get_view(PRE_AUTHORIZED).is_none(),
-        credentials: [OfferedView { title: configuration_title(one.1), format: genome.member_text(one.1, "format") ?? "" } for one in own.configurations()],
+        credentials: [OfferedView { title: configuration_title(one.1), format: configuration_format(one.1) } for one in own.configurations()],
     }
 }
 

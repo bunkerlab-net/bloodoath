@@ -2,17 +2,18 @@
 /// at Faber's desk.
 namespace heart
 
-/// Something that Acme can ask for: one course of Faber.
-struct Question { id: str, title: str, about: str, course: str }
+/// Something that Acme can ask for: one course of Faber. `claim` is the one that answers the question, so nobody has to ask
+/// for more.
+struct Question { id: str, title: str, about: str, course: str, claim: str }
 
 fn questions() -> Vec<Question> {
     [
-        Question { id: "degree", title: "Do you have a degree?", about: "Choose which claims of the degree you want to see. The wallet holds back the others.", course: "degree" },
-        Question { id: "adult", title: "Are you over 18?", about: "Asks a driving licence for the answer, without the date of birth.", course: "licence" },
-        Question { id: "transcript", title: "What was your grade?", about: "Asks for the transcript of records.", course: "transcript" },
-        Question { id: "library", title: "Show your library card", about: "This format has one signature for everything, so you see the whole card.", course: "library" },
-        Question { id: "badge", title: "Show your course badge", about: "A JSON-LD credential, which is also shown as a whole.", course: "badge" },
-        Question { id: "member", title: "Are you an alumni member?", about: "A W3C credential of version 2.0, claim by claim.", course: "membership" },
+        Question { id: "degree", title: "Do you have a degree?", about: "Choose which claims of the degree you want to see. The wallet holds back the others.", course: "degree", claim: "degree" },
+        Question { id: "adult", title: "Are you over 18?", about: "Asks a driving licence for the answer, without the date of birth.", course: "licence", claim: "age_over_18" },
+        Question { id: "transcript", title: "What was your grade?", about: "Asks for the transcript of records.", course: "transcript", claim: "grade" },
+        Question { id: "library", title: "Show your library card", about: "This format has one signature for everything, so you see the whole card.", course: "library", claim: "member" },
+        Question { id: "badge", title: "Show your course badge", about: "A JSON-LD credential, which is also shown as a whole.", course: "badge", claim: "course" },
+        Question { id: "member", title: "Are you an alumni member?", about: "A W3C credential of version 2.0, claim by claim.", course: "membership", claim: "since" },
     ]
 }
 
@@ -26,16 +27,16 @@ impl marrow.record.Kept for AskRecord {
 }
 
 @derive(std.Json)
-priv struct NamedClaim { name: str, label: str }
+priv struct NamedClaim { name: str, label: str, is_suggested: bool }
 @derive(std.Json)
 priv struct QuestionView { id: str, title: str, about: str, languages: Vec<str>, ways: Vec<str>, claims: Vec<NamedClaim>, proves: Vec<str> }
 @derive(std.Json)
 priv struct QuestionViews { questions: Vec<QuestionView> }
 
 /// The claims that Acme can choose.
-priv fn claims_for(course: Course) -> Vec<NamedClaim> {
-    let out: Vec<NamedClaim> = if course.id == "licence" { [NamedClaim { name: "age_over_18", label: "Over 18" }] } else { [] }
-    for one in course.fields { out.push(NamedClaim { name: one.name.clone(), label: one.label.clone() }) }
+priv fn claims_for(course: Course, suggested: str) -> Vec<NamedClaim> {
+    let out: Vec<NamedClaim> = if course.id == "licence" { [NamedClaim { name: "age_over_18", label: "Over 18", is_suggested: suggested == "age_over_18" }] } else { [] }
+    for one in course.fields { out.push(NamedClaim { name: one.name.clone(), label: one.label.clone(), is_suggested: one.name == suggested }) }
     out
 }
 
@@ -46,7 +47,7 @@ fn acme_catalog() -> http.Response {
     let out: Vec<QuestionView> = []
     for one in questions() {
         if find_course(one.course) is .Some(course) {
-            out.push(QuestionView { id: one.id.clone(), title: one.title.clone(), about: one.about.clone(), languages: languages_for(course), ways: ["openid"], claims: claims_for(course), proves: [] })
+            out.push(QuestionView { id: one.id.clone(), title: one.title.clone(), about: one.about.clone(), languages: languages_for(course), ways: ["openid"], claims: claims_for(course, one.claim), proves: [] })
         }
     }
     say(QuestionViews { questions: out })
@@ -115,7 +116,7 @@ fn acme_ask(agent: oath.Config, owner: str, wish: Wish) -> http.Response needs {
     let course = find_course(all[at].course) ?? fail BadCall {}
     let language = wish.language.clone() ?? "dcql"
     if !languages_for(course).contains(language) { fail BadCall {} }
-    let known = claims_for(course)
+    let known = claims_for(course, "")
     let claims: Vec<str> = []
     if wish.claims is .Some(all) { for one in genome.elements(all) { claims.push(one.as_str() ?? fail BadCall {}) } }
     if claims.len() > known.len() || claims.any({ name => !known.any({ one => one.name == name }) }) { fail BadCall {} }
@@ -150,6 +151,12 @@ priv const CHECKS: [str; 6] = [
     "It has everything that was asked for",
 ]
 
+/// What it means if a check of [[CHECKS]] fails.
+priv const REASONS: [str; 6] = [
+    "This answer was not made for this request.", "The issuer's signature is not right, or Acme does not trust the issuer.", "Nobody proved that this credential is theirs.",
+    "The credential is not valid at this time.", "The issuer has revoked the credential.", "Something that Acme asked for is missing.",
+]
+
 /// Which of the checks a refusal is about. The first ones are the more general reason.
 priv fn failed_check(why: str) -> u64 {
     let text = std.text.ascii_lower_str(why)
@@ -181,7 +188,7 @@ fn acme_requests(agent: oath.Config, owner: str) -> http.Response needs { sql.Db
                     if why.starts_with("access_denied") { view.state = "declined"; view.message = .Some("The holder said no.") } else {
                         let at = failed_check(why)
                         view.checks = [Check { name: CHECKS[at].clone(), is_passed: false, detail: .Some(why.clone()) }]
-                        view.message = .Some(why)
+                        view.message = .Some(REASONS[at].clone())
                     }
                 }
                 _ => if session.body.expiresAt < plasma.iso_time(now_ms) { view.message = .Some("Nobody answered in time.") } else {
