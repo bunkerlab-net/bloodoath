@@ -38,6 +38,7 @@ wrapped SecretID works once, so replicas can't share one.
 ## Read
 
 - [Architecture](docs/architecture.md): the rules, and what each package owns
+- [Credo's functions in Oath](docs/parity.md): which function takes the place of which
 - [Storage](packages/marrow/README.md)
 - [Cryptography](packages/clot/README.md)
 
