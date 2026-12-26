@@ -32,12 +32,11 @@ priv fn split_url(url: str) -> (str, str) {
 /// Answers a request, or gives `.None` if the path is not one of ours. It waits for the database, OpenBao and other
 /// servers, so call it on a worker thread.
 ///
-/// It has the endpoints of verifiers, DIDComm over HTTP, tails files, and the files of `did:webvh` DIDs, which can be
-/// anywhere on the host.
+/// It has the endpoints of issuers and verifiers, DIDComm over HTTP, tails files, and the files of `did:webvh` DIDs,
+/// which can be anywhere on the host.
 pub fn answer(config: Config, call: vein.Call) -> Option<Reply> needs { Body } {
-    if vein.vp.answer(config.verifier, call) is .Some(own) {
-        return .Some(Reply { status: own.status, headers: own.headers.clone(), body: std.bytes.of_str(own.body) })
-    }
+    let made: Option<vein.Reply> = if vein.vci.answer(config.issuer, call) is .Some(own) { .Some(own.clone()) } else { vein.vp.answer(config.verifier, call) }
+    if made is .Some(own) { return .Some(Reply { status: own.status, headers: own.headers.clone(), body: std.bytes.of_str(own.body) }) }
     let (origin, folder) = split_url(config.public_url)
     if call.method == "POST" && call.path == "$folder${config.didcomm_path}" { return .Some(take_message(config, call)) }
     if call.method != "GET" { return .None }
@@ -46,7 +45,7 @@ pub fn answer(config: Config, call: vein.Call) -> Option<Reply> needs { Body } {
 }
 
 priv fn take_message(config: Config, call: vein.Call) -> Reply needs { synapse.Wire } {
-    let taken = try synapse.receive_http(config.didcomm, call.header("Content-Type") ?? "", call.body)
+    let taken = provide { nerve.Protocols(config.didcomm) } { try synapse.receive_http(config.didcomm.wire, call.header("Content-Type") ?? "", call.body) }
     match taken {
         .Ok(.Some(own)) => Reply { status: 200, headers: [("Content-Type", own.media.clone()), ("Cache-Control", "no-store")], body: std.bytes.of_str(own.body) }
         .Ok(.None) => Reply { status: 200 }

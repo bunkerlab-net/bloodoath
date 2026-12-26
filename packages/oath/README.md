@@ -31,8 +31,10 @@ oath.examine()                               // every few seconds, for the probe
 
 | Path below `public_url` | What |
 | --- | --- |
+| `/oid4vci/...` | Issuers. Change it with `config.issuer.base_url` |
+| `/.well-known/openid-credential-issuer/...`, `/.well-known/oauth-authorization-server/...` | The metadata of issuers. These are at the root of the host, also if `public_url` has a path |
 | `/oid4vp/...` | Verifiers. Change it with `config.verifier.base_url` |
-| `/didcomm` | `POST` for DIDComm messages. For WebSockets, open a `synapse.Session` for each |
+| `/didcomm` | `POST` for DIDComm messages. For WebSockets, open a `nerve.Socket` for each |
 | `/tails/<hash>` | Tails files. Give `config.tails_url()` to `antibody.register_revocation_registry` |
 
 The files of `did:webvh` DIDs, and the AnonCreds objects beside them, are wherever their DID says. So pass every `GET`
@@ -55,11 +57,14 @@ These functions need `oath.Body`. From the outside to the inside:
 | `tissue.Grafts` | `Grafts.Nothing()` |
 | `vein.Trusts` | `Trusts.Unset()`, `Trusts.Certificates(roots)`, or the application's own |
 | `vein.vp.Vetting` | `Vetting.Nothing()`, or the application's own |
-| `synapse.Handlers` | `Handlers.Nothing()`, and one layer for each DIDComm protocol inside of it |
+| `vein.vci.Issuing` | The application's own, which makes the credentials. `Issuing.Nothing()` for an application that issues none |
+| `vein.vci.Authorizing` | `Authorizing.Nothing()`, or the application's own |
+| `vein.vci.Approving` | `Approving.Everything()`, or the application's own |
+| `synapse.Handlers` | `Handlers.Nothing()`, and one layer inside of it for each DIDComm protocol of the application's own. `config.didcomm.spoken` turns on those of `nerve` |
 
 An application adds a DID method, a registry or a protocol with a layer that asks the one around it for everything else.
 `src/oath_tests.blood` has the whole list in the order that compiles.
 
 ## Not here yet
 
-The routes of OpenID4VCI and the layers of the DIDComm protocols.
+The protocols of DIDComm for credentials and proofs.

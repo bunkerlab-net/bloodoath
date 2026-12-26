@@ -1,0 +1,175 @@
+/// What a test can tell the agent: the actions of `peer/src/main.ts`, with the same names, inputs and answers.
+namespace assay
+
+/// What an action needs. `oath.Body` has the services, and the other two are the wallet's.
+bundle Acting = { oath.Body, genome.Registrars, vein.vci.Binding }
+
+/// Everything that can go wrong in an action. The answer has the reason.
+priv struct Failure { why: str }
+
+priv fn text_in(own: std.json.Value, name: str) -> Option<str> { if own.get_view(name) is .Some(found) { found.as_str() } else { .None } }
+
+priv fn need(own: std.json.Value, name: str) -> str fails { Failure } { text_in(own, name) ?? fail Failure { why: "$name is missing" } }
+
+priv fn is_set(own: std.json.Value, name: str) -> bool { if own.get_view(name) is .Some(found) { found.as_bool() ?? false } else { false } }
+
+priv fn object_in(own: std.json.Value, name: str) -> Option<std.json.Value> { if own.get_view(name) is .Some(found) { if found.is_object() { .Some(found.to_owned()) } else { .None } } else { .None } }
+
+priv fn said(text: str) -> std.json.Value { genome.text_value(text) }
+
+priv fn said_if(text: Option<str>) -> std.json.Value { if text is .Some(own) { genome.text_value(own) } else { .Null } }
+
+priv fn object(members: [(str, std.json.Value)]) -> std.json.Value {
+    let out = std.json.object()
+    for one in members { out.push(one.0, one.1.clone()) }
+    out.finish()
+}
+
+priv fn of_vein(e: vein.Error) -> Failure { Failure { why: e.why() } }
+
+priv fn of_synapse(e: synapse.Fault) -> Failure {
+    Failure { why: match e { .Malformed { why } | .Forged { why } | .Refused { why } | .Problem { why, .. } => "${e.name()}: $why", _ => e.name() } }
+}
+
+// OpenID4VCI
+
+priv fn offer(a: Actor, own: std.json.Value) -> std.json.Value needs { Acting } fails { Failure } {
+    let version: vein.vci.Version = match text_in(own, "version") ?? "v1.draft15" { "v1" => .V1, "v1.draft11-14" => .Draft11, _ => .Draft15 }
+    let draft = vein.vci.OfferDraft {
+        configuration_ids: [need(own, "configuration")?], version,
+        pre_authorized: .Some(vein.vci.PreAuthorizedFlow { tx_code: if is_set(own, "hasCode") { .Some(vein.vci.TxCode {}) } else { .None } }),
+    }
+    let made = vein.vci.create_credential_offer(a.tenant, a.config.issuer, NAME, draft) catch { e => fail of_vein(e) }
+    object([("offer", said(made.credential_offer)), ("sessionId", said(made.session.id)), ("txCode", said_if(made.tx_code))])
+}
+
+priv fn issuance(a: Actor, own: std.json.Value) -> std.json.Value needs { Acting } fails { Failure } {
+    let id = need(own, "sessionId")?
+    let found = vein.vci.find_session(a.tenant, id) catch { e => fail of_vein(e) }
+    let session = found ?? fail Failure { why: "no such session" }
+    object([("state", said(session.body.state.name())), ("errorMessage", said_if(session.body.errorMessage))])
+}
+
+priv fn receive(a: Actor, own: std.json.Value) -> std.json.Value needs { Acting } fails { Failure } {
+    let wallet = vein.vci.Wallet { allows_http: true }
+    try {
+        let resolved = vein.vci.resolve_offer(a.tenant, wallet, need(own, "offer")?)?
+        let tokens = vein.vci.request_token(a.tenant, wallet, resolved, .PreAuthorized { tx_code: text_in(own, "txCode") }, .None, .None)?
+        let got = vein.vci.request_credentials(a.tenant, wallet, resolved, tokens, vein.vci.CredentialWish {})?
+        let kinds: Vec<str> = []
+        for one in got.credentials {
+            let _ = one.store(a.tenant)?
+            kinds.push(match one.record { .SdJwtVc(_) => "SdJwtVcRecord", .Mdoc(_) => "MdocRecord", .W3c(_) => "W3cCredentialRecord", .W3cV2(_) => "W3cV2CredentialRecord" })
+        }
+        genome.texts_value(kinds)
+    } catch {
+        Failure { why } => fail Failure { why }
+        e => fail of_vein(e)
+    }
+}
+
+// OpenID4VP
+
+priv fn request(a: Actor, own: std.json.Value) -> std.json.Value needs { Acting } fails { Failure } {
+    let draft = vein.vp.RequestDraft {
+        signer: if text_in(own, "signer") == .Some("x5c") { .X509 { chain: a.chain.clone(), key: a.key.clone(), name: .SanDns } } else { .Did { did_url: a.kid.clone() } },
+        dcql: object_in(own, "dcql"), presentation_exchange: object_in(own, "definition"),
+        response_mode: if text_in(own, "mode") == .Some("direct_post") { .DirectPost } else { .DirectPostJwt },
+        version: match text_in(own, "version") ?? "v1" { "v1.draft21" => .Draft21, "v1.draft24" => .Draft24, _ => .V1 },
+    }
+    let made = vein.vp.create_request(a.tenant, a.config.verifier, NAME, draft) catch { e => fail of_vein(e) }
+    object([("request", said(made.authorization_request)), ("sessionId", said(made.session.id))])
+}
+
+priv fn verification(a: Actor, own: std.json.Value) -> std.json.Value needs { Acting } fails { Failure } {
+    let id = need(own, "sessionId")?
+    let found = vein.vp.find_session(a.tenant, id) catch { e => fail of_vein(e) }
+    let session = found ?? fail Failure { why: "no such session" }
+    object([("state", said(session.body.state.name())), ("errorMessage", said_if(session.body.errorMessage))])
+}
+
+priv fn present(a: Actor, own: std.json.Value) -> std.json.Value needs { Acting } fails { Failure } {
+    let wallet = vein.vp.Wallet { allows_http: true }
+    try {
+        let resolved = vein.vp.resolve(a.tenant, wallet, .Text(need(own, "request")?), vein.vp.ResolveOptions {})?
+        if !resolved.matches.can_be_satisfied() { fail Failure { why: "the wallet has nothing that fits" } }
+        let made = vein.vp.accept(a.tenant, wallet, resolved.payload, .None, resolved.matches.select()?)?
+        let answer = made.server ?? fail Failure { why: "the verifier did not answer" }
+        object([("status", std.json.Value.from_u64(answer.status.to_u64())), ("body", answer.body.clone())])
+    } catch {
+        Failure { why } => fail Failure { why }
+        vein.vp.RequestFault { error, .. } => fail of_vein(error)
+        e => fail of_vein(e)
+    }
+}
+
+// DIDs and DIDComm
+
+priv fn resolve(a: Actor, own: std.json.Value) -> std.json.Value needs { Acting } fails { Failure } {
+    let made = genome.resolve(a.tenant, need(own, "did")?, genome.ResolveOptions { use_cache: false }) catch { _ => fail Failure { why: "the database failed" } }
+    let whole = made.to_value()
+    let notes = object_in(whole, "didResolutionMetadata") ?? .Null
+    object([("document", object_in(whole, "didDocument") ?? .Null), ("error", said_if(text_in(notes, "error"))), ("message", said_if(text_in(notes, "message")))])
+}
+
+priv fn invite(a: Actor, own: std.json.Value) -> std.json.Value needs { Acting } fails { Failure } {
+    let protocol = if text_in(own, "protocol") == .Some("connections") { nerve.CONNECTIONS } else { nerve.DID_EXCHANGE }
+    try {
+        let made = nerve.create_invitation(a.tenant, a.config.didcomm, nerve.InvitationOptions { label: .Some("oath"), handshake_protocols: [protocol.clone()], version: .Some(.V1) })?
+        object([("url", said(made.body.invitation()?.to_url("https://oath.example", a.config.didcomm)?)), ("oobId", said(made.id))])
+    } catch { e => fail of_synapse(e) }
+}
+
+priv fn join(a: Actor, own: std.json.Value) -> std.json.Value needs { Acting } fails { Failure } {
+    let url = need(own, "url")?
+    let made = nerve.receive_invitation_from_url(a.tenant, a.config.didcomm, url, nerve.AcceptOptions { label: "oath" }) catch { e => fail of_synapse(e) }
+    object([("connectionId", if made.connection is .Some(one) { said(one.id) } else { .Null })])
+}
+
+priv fn connections(a: Actor, own: std.json.Value) -> std.json.Value needs { Acting } fails { Failure } {
+    let query: marrow.record.Query = if text_in(own, "oobId") is .Some(id) { .tag("outOfBandId", id) } else { .Every }
+    let all = nerve.find_connections(a.tenant, query) catch { e => fail of_synapse(e) }
+    genome.list_value([object([("id", said(one.id)), ("state", said(one.body.state)), ("theirLabel", said_if(one.body.theirLabel)), ("isReady", genome.bool_value(one.body.is_ready()))]) for one in all])
+}
+
+priv fn write(a: Actor, own: std.json.Value) -> std.json.Value needs { Acting } fails { Failure } {
+    let (connection, text) = (need(own, "connectionId")?, need(own, "text")?)
+    let _ = nerve.send_basic_message(a.tenant, connection, text) catch { e => fail of_synapse(e) }
+    object([])
+}
+
+priv fn messages(a: Actor, own: std.json.Value) -> std.json.Value needs { Acting } fails { Failure } {
+    let connection = need(own, "connectionId")?
+    let all = nerve.find_basic_messages(a.tenant, .tag("connectionId", connection)) catch { e => fail of_synapse(e) }
+    genome.list_value([object([("role", said(one.body.role)), ("content", said(one.body.content))]) for one in all])
+}
+
+priv fn act(a: Actor, name: str, own: std.json.Value) -> std.json.Value needs { Acting } fails { Failure } {
+    match name {
+        "about" => object([("did", said(a.did)), ("didUrl", said(a.kid)), ("certificate", said(a.chain[0].to_pem()))])
+        "offer" => offer(a, own)?
+        "issuance" => issuance(a, own)?
+        "receive" => receive(a, own)?
+        "request" => request(a, own)?
+        "verification" => verification(a, own)?
+        "present" => present(a, own)?
+        "resolve" => resolve(a, own)?
+        "invite" => invite(a, own)?
+        "join" => join(a, own)?
+        "connections" => connections(a, own)?
+        "write" => write(a, own)?
+        "messages" => messages(a, own)?
+        _ => fail Failure { why: "no action $name" }
+    }
+}
+
+/// Runs an action, and gives the status and the JSON for it.
+fn obey(a: Actor, name: str, body: [u8]) -> (u16, str) needs { Acting } {
+    let text = if body.len == 0 { "{}" } else { std.text.from_utf8_slice(body) ?? "" }
+    let own = std.json.Value.parse(text) catch { _ => return (400, "{\"error\":\"the body is no JSON\"}") }
+    let made = provide { nerve.Protocols(a.config.didcomm) } { try act(a, name, own) }
+    match made {
+        .Ok(answer) => (200, answer.encode())
+        .Err(failure) => (500, object([("error", said(failure.why))]).encode())
+    }
+}

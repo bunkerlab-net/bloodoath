@@ -5,6 +5,7 @@ namespace oath
 pub bundle Body = {
     antibody.Registries, cannula.Cannula, genome.Resolvers, serum.TypeMetadata, spleen.Keys, sql.Db, std.Log,
     std.sys.Clock, std.sys.Random, synapse.Handlers, tissue.Contexts, tissue.Grafts, vein.Trusts, vein.vp.Vetting,
+    vein.vci.Approving, vein.vci.Authorizing, vein.vci.Issuing,
 }
 
 pub struct Config {
@@ -14,22 +15,26 @@ pub struct Config {
     pub didcomm_path: str = "/didcomm",
     /// Below `public_url`. Tails files of revocation registries are there.
     pub tails_path: str = "/tails",
-    pub didcomm: synapse.Config,
+    /// The protocols, and in `wire` the endpoints and the versions of DIDComm.
+    pub didcomm: nerve.Config,
+    pub issuer: vein.vci.Config,
     pub verifier: vein.vp.Config,
 }
 
 priv fn without_slash(text: str) -> str { if text.ends_with("/") { without_slash(text[..text.len() - 1].clone()) } else { text.clone() } }
 
-/// The usual settings: verifiers are at `/oid4vp`, and messages come over HTTP and WebSocket. All other settings have
-/// the defaults of Credo.
+/// The usual settings: issuers are at `/oid4vci`, verifiers at `/oid4vp`, and messages come over HTTP and WebSocket. All
+/// other settings have the defaults of Credo.
 pub fn Config.at(public_url: str) -> Config {
     let base = without_slash(public_url)
     let http = "$base/didcomm"
     let socket = if http.starts_with("https://") { "wss://${http[8..]}" } else if http.starts_with("http://") { "ws://${http[7..]}" } else { "" }
+    let verifier = vein.vp.Config { base_url: "$base/oid4vp" }
     Config {
         public_url: base.clone(),
-        didcomm: synapse.Config { endpoints: if socket.is_empty() { [http] } else { [http, socket] } },
-        verifier: vein.vp.Config { base_url: "$base/oid4vp" },
+        didcomm: nerve.Config { wire: synapse.Config { endpoints: if socket.is_empty() { [http] } else { [http, socket] } } },
+        issuer: vein.vci.Config { base_url: "$base/oid4vci", verifier: .Some(verifier.clone()) },
+        verifier,
     }
 }
 

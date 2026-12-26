@@ -1,0 +1,124 @@
+/// Who the agent is, and the credentials that it issues: the same ones as `CONFIGURATIONS` in `peer/src/agent.ts`.
+namespace assay
+
+const VCT: str = "https://peer.example/degree"
+const DOCTYPE: str = "org.iso.18013.5.1.mDL"
+priv const SPACE: str = "org.iso.18013.5.1"
+priv const DAY_S: i64 = 86_400
+
+/// The agent: one tenant with a DID and a certificate, which issues, holds and verifies.
+struct Actor {
+    config: oath.Config,
+    tenant: plasma.Tenant,
+    did: str,
+    /// The key of the DID, as a DID URL.
+    kid: str,
+    chain: Vec<clot.Certificate>,
+    /// The key of the certificate.
+    key: plasma.KeyRef,
+}
+
+/// The id of the issuer and of the verifier.
+const NAME: str = "oath"
+
+priv const CONFIGURATIONS: str = """
+    {"sd-jwt":{"format":"dc+sd-jwt","vct":"$VCT","scope":"degree-sd-jwt",
+      "cryptographic_binding_methods_supported":["jwk","did:key","did:jwk"],"credential_signing_alg_values_supported":["EdDSA","ES256"],
+      "proof_types_supported":{"jwt":{"proof_signing_alg_values_supported":["ES256","EdDSA"]}}},
+     "sd-jwt-draft":{"format":"vc+sd-jwt","vct":"$VCT","scope":"degree-sd-jwt-draft",
+      "cryptographic_binding_methods_supported":["jwk","did:key","did:jwk"],"credential_signing_alg_values_supported":["EdDSA","ES256"],
+      "proof_types_supported":{"jwt":{"proof_signing_alg_values_supported":["ES256","EdDSA"]}}},
+     "mdoc":{"format":"mso_mdoc","doctype":"$DOCTYPE","scope":"licence","cryptographic_binding_methods_supported":["cose_key","jwk"],
+      "proof_types_supported":{"jwt":{"proof_signing_alg_values_supported":["ES256"]}}},
+     "jwt":{"format":"jwt_vc_json","scope":"degree-jwt","cryptographic_binding_methods_supported":["did:key","did:jwk"],
+      "credential_signing_alg_values_supported":["EdDSA","ES256"],"credential_definition":{"type":["VerifiableCredential","UniversityDegreeCredential"]},
+      "proof_types_supported":{"jwt":{"proof_signing_alg_values_supported":["ES256","EdDSA"]}}}}
+    """
+
+/// A new `did:key`, and its key as a DID URL.
+fn new_did(tenant: plasma.Tenant, shape: spleen.KeyShape) -> (str, str) needs { genome.Registrars } fails { vein.Error } {
+    let made = genome.create(tenant, genome.CreateOptions { method: .Some("key"), create_key: .Some(genome.NewKey { shape }) })
+    let did = made.did_state.did.clone() ?? fail vein.Error.Refused { why: made.did_state.reason ?? "no DID" }
+    let name = did["did:key:".len()..].clone();
+    (did, "$did#$name")
+}
+
+/// A certificate that signs itself, for a verifier and an issuer at this host.
+priv fn certify(tenant: plasma.Tenant, key: plasma.KeyRef, public: clot.Platelet, host: str) -> clot.Certificate needs { spleen.Keys, std.sys.Clock, std.sys.Random } fails { clot.Error, spleen.Fault } {
+    let now_s = plasma.now_s()
+    let name = clot.name_from_text("C=DE,CN=Oath")?
+    let draft = clot.CertificateDraft {
+        subject: name.clone(), issuer: name, key: public.clone(), serial: clot.random_serial()?, not_before: now_s - DAY_S, not_after: now_s + 365 * DAY_S,
+        extensions: [clot.Extension.subject_alt_names([clot.GeneralName.Dns(host.clone())], false)?, clot.Extension.authority_key_id(public)],
+    }
+    clot.Certificate.build(draft, public, .ES256) { message => spleen.Keys.sign(tenant, key, .ES256, message)? }?
+}
+
+/// Makes the agent, its issuer and its verifier.
+fn begin(url: str) -> Actor needs { Marrow, genome.Resolvers, genome.Registrars } fails { vein.Error, clot.Error, spleen.Fault, std.os.Errno, std.json.Bad, std.Malformed } {
+    let config = oath.Config.at(url)
+    config.issuer.allows_http = true
+    config.verifier.allows_http = true
+    config.didcomm.auto_accept_connections = true
+    let tenant = plasma.Tenant.random()?
+    let (did, kid) = new_did(tenant, .Ed25519)?
+    let (key, public) = spleen.Keys.create(tenant, .None, .P256, .Sign)?
+    let certificate = certify(tenant, key, public ?? fail spleen.Fault.NotFound, std.url.parse(url)?.host)?
+    let _ = vein.vp.create_verifier(tenant, .Some(NAME), .None)?
+    let _ = vein.vci.create_issuer(tenant, config.issuer, .Some(NAME), .New(.Ed25519), vein.vci.IssuerDraft { credential_configurations_supported: std.json.Value.parse(CONFIGURATIONS)? })?
+    Actor { config, tenant, did, kid, chain: [certificate], key }
+}
+
+priv fn draft_for(a: Actor, configuration: std.json.Value, key: vein.vci.BoundKey, now_ms: i64) -> vein.vci.Draft fails { vein.Error } {
+    if vein.says(configuration, "format", "mso_mdoc") {
+        let items: Vec<(str, cbor.Value)> = [("family_name", cbor.Value.Text { v: "Doe" }), ("given_name", cbor.Value.Text { v: "Alice" }), ("age_over_18", cbor.Value.Bool { v: true })]
+        let draft = capsid.Draft {
+            doc_type: DOCTYPE, spaces: [capsid.Elements { space: SPACE, items }], device_key: key.key(), valid_until: now_ms + 30 * DAY_S * 1_000,
+            signed: .Some(now_ms - 1_000), valid_from: .Some(now_ms - 1_000),
+        }
+        return .Mdoc { draft, key: a.key.clone(), chain: a.chain.clone() }
+    }
+    if configuration.get_view("vct").is_some() {
+        let payload = std.json.Value.parse("{\"vct\":\"$VCT\",\"university\":\"innsbruck\",\"degree\":\"bachelor\",\"name\":\"Alice\"}") catch { _ => fail vein.Error.Malformed { what: "the degree" } }
+        let frame = std.json.Value.parse("{\"_sd\":[\"university\",\"name\"]}") catch { _ => fail vein.Error.Malformed { what: "the frame" } }
+        return .SdJwtVc { payload, issuer: .Did { did_url: a.kid.clone() }, holder: .Some(key.holder()?), frame: .Some(frame) }
+    }
+    let .Did { did_url, .. } = key else { fail vein.Error.Refused { why: "a W3C credential is bound to a DID" } }
+    let subject = (genome.parse_did(did_url) ?? fail vein.Error.Malformed { what: "the DID of the holder" }).did.clone()
+    let credential = tissue.Credential.parse("""
+        {"@context":["https://www.w3.org/2018/credentials/v1"],"type":["VerifiableCredential","UniversityDegreeCredential"],"issuer":"${a.did}",
+         "issuanceDate":"${plasma.iso_time(now_ms - 1_000)}","credentialSubject":{"id":"$subject","degree":"bachelor"}}
+        """) catch { e => fail vein.Error.Refused { why: "the credential can't be read: $e" } };
+    .W3c { credential, verification_method: a.kid.clone(), holder: .None, frame: .None }
+}
+
+/// Issues at once to everybody.
+layer Issuing.School(a: Actor): vein.vci.Issuing needs { std.sys.Clock } {
+    fn issue(_tenant: plasma.Tenant, ask: vein.vci.CredentialAsk) -> vein.vci.Decision fails { vein.Error } {
+        let drafts: Vec<vein.vci.Draft> = []
+        for key in ask.binding.keys { drafts.push(draft_for(a, ask.configuration, key, plasma.now_ms())?) }
+        .Credentials(drafts)
+    }
+    fn issue_deferred(_tenant: plasma.Tenant, _ask: vein.vci.DeferredAsk) -> vein.vci.Decision fails { vein.Error } { fail vein.Error.Refused { why: "nothing here is deferred" } }
+}
+
+/// Trusts every certificate, like the peer. The tests of `vein` are about whom to trust.
+layer Trusts.Everybody(): vein.Trusts {
+    fn trusted(_tenant: plasma.Tenant, signer: vein.Signer, _cause: vein.Cause) -> Option<Vec<serum.TrustedIssuer>> fails { vein.Error } {
+        if signer is .X509 { chain } { .Some([serum.TrustedIssuer.X509(capsid.Trust { issuance: [chain[chain.len() - 1].clone()] })]) } else { .None }
+    }
+}
+
+/// Makes a new key for each credential, as `receive` of the peer does.
+layer Binding.Fresh(): vein.vci.Binding needs { spleen.Keys, genome.Registrars } {
+    fn choose(tenant: plasma.Tenant, ask: vein.vci.BindingAsk) -> vein.vci.BindingChoice fails { vein.Error } {
+        let rules = ask.jwt ?? fail vein.Error.Refused { why: "the issuer wants no proof with a key" }
+        let shape: spleen.KeyShape = if rules.algorithms.contains("ES256") { .P256 } else { .Ed25519 }
+        if ask.supports_jwk {
+            let (key, _) = spleen.Keys.create(tenant, .None, shape, .Sign) catch { e => fail vein.Error.Key(e) }
+            return .Keys([key])
+        }
+        let (_, kid) = new_did(tenant, shape)?;
+        .Dids([kid])
+    }
+}

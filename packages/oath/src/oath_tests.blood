@@ -1,11 +1,11 @@
 /// The parts together, as an application joins them. What each part does is tested in its own package.
 namespace oath
 
-priv const PING: str = "https://didcomm.org/trust_ping/1.0/ping"
+priv const NUDGE: str = "https://agent.example/nudge/1.0/nudge"
 
-/// Takes pings and answers nothing.
-priv layer Pings(): synapse.Handlers needs { synapse.Handlers } {
-    fn handles(kind: synapse.MessageType) -> bool { kind.protocol.name == "trust_ping" || synapse.Handlers.handles(kind) }
+/// A protocol of the application's own, which takes messages from anybody and answers nothing.
+priv layer Nudges(): synapse.Handlers needs { synapse.Handlers } {
+    fn handles(kind: synapse.MessageType) -> bool { kind.protocol.name == "nudge" || synapse.Handlers.handles(kind) }
     fn handle(_inbound: synapse.Inbound) -> Option<synapse.Outbound> fails { synapse.Fault } { .None }
     fn welcome(inbound: synapse.Inbound) -> Option<str> fails { synapse.Fault } { synapse.Handlers.welcome(inbound)? }
 }
@@ -44,8 +44,12 @@ priv fn check_files(config: Config) needs { Body, genome.Registrars, std.test.As
     let hash = marrow.tails.put(file)?
     assert text_of(get(config, "/tails/$hash")) == "a tails file" && config.tails_url() == "https://agent.example/tails"
 
-    // Unknown requests of a verifier still belong to the verifier's paths.
-    assert (get(config, "/oid4vp/nobody/authorization-requests/none").map({ move r => r.status }) ?? 0) == 404
+    // Unknown issuers and verifiers still belong to their paths.
+    for path in ["/oid4vp/nobody/authorization-requests/none", "/oid4vci/nobody/offers/none", "/.well-known/openid-credential-issuer/oid4vci/nobody"] {
+        std.test.assert_eq(path, get(config, path).map({ move r => r.status }) ?? 0, 404)
+    }
+    let issuer = vein.vci.create_issuer(tenant, config.issuer, .Some("faber"), .New(.Ed25519), vein.vci.IssuerDraft { credential_configurations_supported: std.json.object().finish() }) catch { _ => fail sql.Error.NotFound }
+    assert text_of(get(config, "/.well-known/openid-credential-issuer/oid4vci/${issuer.body.issuerId}")).contains("\"credential_issuer\":\"https://agent.example/oid4vci/faber\"")
 }
 
 priv fn send(config: Config, media: str, body: [u8]) -> u16 needs { Body } {
@@ -58,7 +62,7 @@ priv fn check_messages(config: Config) needs { Body } fails { std.os.Errno, sple
     let (key, public) = spleen.Keys.create(tenant, .None, .Ed25519, .SignAndAgree)?
     let own = public ?? fail spleen.Fault.NotFound
     synapse.expect_key(tenant, key, own)?
-    let ping = std.bytes.of_str(synapse.Message.new(PING)?.to_value().encode())
+    let ping = std.bytes.of_str(synapse.Message.new(NUDGE)?.to_value().encode())
     let sealed = std.bytes.of_str(synapse.pack_v1(plasma.Tenant.random()?, ping, [own], .None)?)
     assert send(config, synapse.V1_MEDIA, sealed) == 200
     // The second copy is no error, or its sender would try again.
@@ -82,7 +86,7 @@ priv fn check_work(config: Config) needs { Body } fails { sql.Error, std.os.Errn
     assert !work(config, .Long)? && work(config, .Quick)? && (try spleen.Keys.public(tenant, key)) is .Err(.NotFound)
 
     // A message that can't be sent does not stop the loop. It is not tried again, because nobody is there.
-    let _ = synapse.post(tenant, synapse.Outbound { message: synapse.Message.new(PING)?, connection_id: .Some("nobody") })?
+    let _ = synapse.post(tenant, synapse.Outbound { message: synapse.Message.new(NUDGE)?, connection_id: .Some("nobody") })?
     assert work(config, .Quick)? && !work(config, .Quick)?
     // Nor does a long job that nobody can read. That one is tried again, so it is not lost yet.
     let _ = marrow.outbox.put(tenant, antibody.errands()[0].clone(), "{", 0)?
@@ -103,8 +107,9 @@ priv fn check_all() needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, st
             provide {
                 antibody.Registries.WebVh(), serum.TypeMetadata.Https(), tissue.Contexts.Bundled(), tissue.Grafts.Nothing(),
                 vein.Trusts.Unset(), vein.vp.Vetting.Nothing(), synapse.Handlers.Nothing(),
+                vein.vci.Issuing.Nothing(), vein.vci.Authorizing.Nothing(), vein.vci.Approving.Everything(),
             } {
-                provide { Pings() } {
+                provide { Nudges() } {
                     check_files(config)?
                     check_messages(config)?
                     check_work(config)?
@@ -127,7 +132,8 @@ test "requests, messages and work reach their packages" {
 
 test "an application below a path keeps it in every address" {
     let config = Config.at("http://localhost:8080/agent")
-    assert config.didcomm.endpoints == ["http://localhost:8080/agent/didcomm", "ws://localhost:8080/agent/didcomm"]
-    assert config.verifier.base_url == "http://localhost:8080/agent/oid4vp" && config.tails_url() == "http://localhost:8080/agent/tails"
+    assert config.didcomm.wire.endpoints == ["http://localhost:8080/agent/didcomm", "ws://localhost:8080/agent/didcomm"]
+    assert config.issuer.base_url == "http://localhost:8080/agent/oid4vci" && config.verifier.base_url == "http://localhost:8080/agent/oid4vp"
+    assert config.tails_url() == "http://localhost:8080/agent/tails"
     assert split_url(config.public_url) == ("http://localhost:8080", "/agent") && split_url("https://a.example") == ("https://a.example", "")
 }

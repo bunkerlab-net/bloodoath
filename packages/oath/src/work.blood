@@ -20,8 +20,9 @@ pub enum Lane {
 pub fn work(config: Config, lane: Lane) -> bool needs { Body } fails { sql.Error } {
     if lane is .Long { return work_long()? }
     let has_sent = send_message(config)?
+    let has_opened = run_protocol(config)?
     let has_cleaned = clean_sessions()?
-    has_sent || has_cleaned
+    has_sent || has_opened || has_cleaned
 }
 
 priv fn work_long() -> bool needs { antibody.Registries, spleen.Keys, sql.Db, std.sys.Random } fails { sql.Error } {
@@ -32,10 +33,21 @@ priv fn work_long() -> bool needs { antibody.Registries, spleen.Keys, sql.Db, st
 
 priv fn send_message(config: Config) -> bool needs { synapse.Wire } fails { sql.Error } {
     let .Some(errand) = marrow.outbox.take(synapse.ERRANDS, MESSAGE_TTL_MS)? else { return false }
-    let sent = try synapse.run_errand(config.didcomm, errand)
+    let sent = provide { nerve.Protocols(config.didcomm) } { try synapse.run_errand(config.didcomm.wire, errand) }
     if sent is .Err(why) {
         if why is .Database(e) { fail e }
         std.Log.warn("could not send a message", [.Str("error.type", why.name()), .Str("oath.errand", errand.id.clone()), .Int("oath.attempts", errand.attempts)])
+    }
+    true
+}
+
+/// What a protocol left for later, such as a message that a mediator had for us.
+priv fn run_protocol(config: Config) -> bool needs { synapse.Wire } fails { sql.Error } {
+    let .Some(errand) = marrow.outbox.take(nerve.ERRANDS, nerve.ERRAND_TTL_MS)? else { return false }
+    let done = provide { nerve.Protocols(config.didcomm) } { try nerve.run_errand(config.didcomm, errand) }
+    if done is .Err(why) {
+        if why is .Database(e) { fail e }
+        std.Log.warn("could not finish a step of a protocol", [.Str("error.type", why.name()), .Str("oath.errand", errand.id.clone()), .Int("oath.attempts", errand.attempts)])
     }
     true
 }

@@ -1,18 +1,25 @@
 # assay
 
-Tests Oath against real Credo.
+Tests Oath against real Credo, each as the issuer, the verifier, the wallet and one end of a connection:
 
-`peer/` runs one agent of Credo 0.7.5 behind an HTTP server, and a test tells it what to do: `POST /do/offer`,
-`/do/receive`, `/do/request` and so on. `src/main.ts` lists the actions. `src/cases.ts` has the cases, which work with any
-two servers that have these actions.
+```sh
+scripts/interop.sh
+```
+
+Both sides are an agent behind an HTTP server, and a test tells it what to do: `POST /do/offer`, `/do/receive`,
+`/do/request` and so on. `src/` is the agent of Oath, and `peer/` the one of Credo 0.7.5. `peer/src/main.ts` lists the
+actions, and `peer/src/cases.ts` has the cases, which work with any two servers that have these actions.
+
+If a case fails, see first whether Credo passes it with itself:
 
 ```sh
 cd demo/assay/peer
 pnpm install --frozen-lockfile
-pnpm run self-test     # Credo with itself
+pnpm run self-test
 ```
 
-It runs without Askar: records are in memory, and `src/keys.ts` adds the one cipher that Credo has in Askar only and
-DIDComm v1 needs. The agent trusts every certificate, and whoever reaches the port can use it, so it is for tests only.
+The peer runs without Askar: records are in memory, and `peer/src/keys.ts` adds the one cipher that Credo has in Askar
+only and DIDComm v1 needs. Both agents trust every certificate and keep their keys in memory, and whoever reaches the
+port can use them, so they are for tests only.
 
 `@hyperledger/anoncreds-nodejs` downloads its library when it is installed. No other package may run a script then.

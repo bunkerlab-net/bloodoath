@@ -70,10 +70,10 @@ jobs:
         env:
           POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
 
-  peer:
-    name: Credo peer
+  interop:
+    name: Interop with Credo
     runs-on: ubuntu-26.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     permissions:
       contents: read
     defaults:
@@ -86,10 +86,19 @@ jobs:
           persist-credentials: false
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
-          install_args: node pnpm
+          install_args: github:anomalyco/blood node pnpm
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/blood
+          key: blood-interop-${{ hashFiles('package.lock', 'mise.lock') }}-${{ github.sha }}
+          restore-keys: blood-interop-${{ hashFiles('package.lock', 'mise.lock') }}-
       - name: Install Credo
         run: pnpm install --frozen-lockfile
       - name: Check types
         run: pnpm run check
       - name: Test Credo with itself
         run: pnpm run self-test
+      - name: Fetch Blood packages
+        run: blood pkg fetch
+      - name: Test Oath with Credo
+        run: ../../../scripts/interop.sh

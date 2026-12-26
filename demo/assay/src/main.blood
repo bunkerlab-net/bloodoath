@@ -1,0 +1,135 @@
+/// The agent behind an HTTP server.
+///
+///     PORT=4100 PEER_URL=http://localhost:4100 assay
+///
+/// `POST /do/<name>` runs an action, and everything else is Oath. Whoever reaches the port can use the agent, and its keys
+/// are in memory, so it is for tests only.
+namespace assay
+
+/// What the layers of Oath are made of.
+bundle Marrow = { cannula.Cannula, spleen.Keys, sql.Db, std.Log, std.sys.Clock, std.sys.Random }
+
+/// What the server needs from its host.
+bundle Host = { std.tasks.Tasks, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+
+priv const WORKERS: u64 = 8
+/// How long the background loop rests if nothing waits.
+priv const REST_MS: i64 = 50
+
+priv fn failed(status: u16) -> http.Response { http.Response.empty(status) }
+
+priv fn call_of(req: http.Request) -> Option<vein.Call> {
+    let (.Ok(path), .Ok(query)) = (try req.path().to_str(), try req.query().to_str()) else { return .None }
+    let headers: Vec<(str, str)> = []
+    for name in oath.HEADERS { if req.header(name) is .Some(value) { headers.push((name.clone(), value)) } }
+    .Some(vein.Call { method: req.method().name(), path, query, headers, body: std.slice.to_vec(req.body_bytes()) })
+}
+
+priv fn respond(a: Actor, call: vein.Call) -> http.Response needs { Acting } {
+    if call.path == "/ready" { return http.Response.text(200, "ready") }
+    if call.method == "POST" && call.path.starts_with("/do/") {
+        let (status, body) = obey(a, call.path["/do/".len()..].clone(), call.body)
+        return http.Response.bytes(status, std.bytes.of_str(body)).with_content_type("application/json")
+    }
+    let .Some(own) = oath.answer(a.config, call) else { return failed(404) }
+    let out = http.Response.bytes(own.status, own.body.clone())
+    for one in own.headers { out = out.with_header(one.0, one.1) }
+    out
+}
+
+/// Answers a request with the layers of the agent, on a connection of its own to the database.
+priv fn serve(a: Actor, file: str, call: vein.Call) -> http.Response needs { cannula.Cannula, spleen.Keys, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    provide { sql.sqlite.Open(file, trusted: true) } {
+        provide { genome.Resolvers.Builtin(genome.Config { public_url: .Some(a.config.public_url.clone()) }), genome.Registrars.Builtin() } {
+            provide {
+                antibody.Registries.WebVh(), serum.TypeMetadata.Https(), tissue.Contexts.Bundled(), tissue.Grafts.Nothing(), Trusts.Everybody(), vein.vp.Vetting.Nothing(),
+                synapse.Handlers.Nothing(), Issuing.School(a.clone()), vein.vci.Authorizing.Nothing(), vein.vci.Approving.Everything(), Binding.Fresh(),
+            } { respond(a, call) }
+        }
+    }
+}
+
+/// Does one errand, and returns whether there was one.
+priv fn work(a: Actor, file: str) -> bool needs { cannula.Cannula, spleen.Keys, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    provide { sql.sqlite.Open(file, trusted: true) } {
+        provide { genome.Resolvers.Builtin(genome.Config { public_url: .Some(a.config.public_url.clone()) }) } {
+            provide {
+                antibody.Registries.WebVh(), serum.TypeMetadata.Https(), tissue.Contexts.Bundled(), tissue.Grafts.Nothing(), Trusts.Everybody(), vein.vp.Vetting.Nothing(),
+                synapse.Handlers.Nothing(), Issuing.School(a.clone()), vein.vci.Authorizing.Nothing(), vein.vci.Approving.Everything(),
+            } { oath.work(a.config, .Quick)? }
+        }
+    }
+}
+
+priv fn work_forever(a: Actor, file: str) needs { cannula.Cannula, spleen.Keys, std.Log, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    while true {
+        let did_one: Option<bool> = try work(a, file)
+        if !(did_one ?? false) { std.tasks.sleep(std.time.millis(REST_MS)) ?? () }
+    }
+}
+
+priv const WITH_BODY: http.RoutePolicy = http.RoutePolicy { body_plan: http.BodyPlan.Worker { max_bytes: .Some(oath.MAX_BODY) } }
+
+/// Hands every request to a worker, because each can wait for the database or the other agent.
+priv layer Front(): http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/*rest", 0, WITH_BODY)?
+        b.add(.Post, "/*rest", 1, WITH_BODY)?
+    }
+    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome { http.Outcome.Reply(failed(meta.match_status)) }
+}
+
+priv layer Hands(a: Actor, file: str): http.WorkerHandler needs { cannula.Cannula, spleen.Keys, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let .Some(call) = call_of(req) else { return http.Outcome.Reply(failed(400)) }
+        http.Outcome.Reply(serve(a, file, call) catch { _ => failed(503) })
+    }
+}
+
+priv fn run(port: u16, url: str, hosts: Vec<str>) needs { Host, std.Log } fails { sql.Error, Broken, cannula.BadConfig } {
+    let file = "/tmp/assay-$port-${std.sys.Clock.now()}.db"
+    provide { cannula.Cannula.Live(cannula.Config { private_hosts: hosts.clone() }), vial.Keys.Memory() } {
+        let a = provide { sql.sqlite.Open(file, trusted: true) } {
+            let _ = oath.migrate()?
+            provide { genome.Resolvers.Builtin(genome.Config {}), genome.Registrars.Builtin() } {
+                begin(url) catch {
+                    vein.Error.Refused { why } => fail Broken { why }
+                    _ => fail Broken { why: "the agent can't be made" }
+                }
+            }
+        }
+        let pool = http.WorkerPool.new(http.WorkerConfig { workers: std.num.min(WORKERS, http.WorkerPool.max_workers()) }) catch { _ => fail Broken { why: "no worker threads" } }
+        defer pool.release()
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr: 0, port }) catch { std.sys.IoError { kind, .. } => fail Broken { why: kind.message() } }
+        defer handle.release()
+        std.sys.Stdio.eprintln("Oath listens on port $port")
+        provide { http.SseHub.None, http.WorkerLane.FromPool(pool) } {
+            scope {
+                let working = fork { work_forever(a, file) }
+                let handling = fork { provide { Hands(a, file) } { pool.run() } }
+                provide { http.Ticker.None, http.PipeLane.None, Front() } { server.run() catch { _ => {} } }
+                pool.close()
+                handling.join_ok()
+                working.join_ok()
+            }
+        }
+    }
+}
+
+priv struct Broken { why: str }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.Log.Null, log.Stderr(log.Stderr.Config { format: .Auto, min_level: .Info }) } {
+            let port = std.num.parse_u64(std.sys.Env.var("PORT") ?? "4100") ?? 4_100
+            let url = std.sys.Env.var("PEER_URL") ?? "http://localhost:$port"
+            // The other agent is on this machine or in this network, which Oath does not call unless it is told to.
+            let hosts = (std.sys.Env.var("PEER_HOSTS") ?? "localhost").split(",")
+            run(port.to_u16(), url, hosts) catch {
+                Broken { why } => { std.sys.Stdio.eprintln("assay: $why"); return 1 }
+                _ => { std.sys.Stdio.eprintln("assay: the database can't be used"); return 1 }
+            }
+            0
+        }
+    }
+}
