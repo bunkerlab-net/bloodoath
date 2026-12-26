@@ -208,3 +208,31 @@ priv fn huge_witness_file() needs { spleen.Keys } fails { spleen.Fault, Rejected
 test "a huge or deeply nested witness file is refused" {
     provide { std.sys.Host } { provide { vial.Keys.Memory() } { huge_witness_file()? } }
 }
+
+test "thousands of members and witnesses don't keep a resolver busy" {
+    provide { std.sys.Host } {
+        let start = std.sys.Clock.now()
+        let members = std.json.object()
+        for i in 0..20_000 { members.push("m$i", std.json.Value.Null) }
+        let large = members.finish()
+        for _ in 0..10 {
+            genome.put_member(mut large, "versionTime", genome.text_value("now"))
+            genome.remove_member(mut large, "versionTime")
+        }
+
+        // 140 entries that each name 100 new witnesses, and 2,000 that repeat the last ones.
+        let requirements: Vec<(u64, Witness)> = []
+        for entry in 0..2_140 {
+            let first = std.num.min(entry, 139) * 100
+            requirements.push((entry + 1, Witness { threshold: 1, witnesses: ["did:key:witness-${first + i}" for i in 0..100] }))
+        }
+        let meta = Meta {
+            version_id: "", version_time: "", created: "", updated: "", method: "", scid: "", portable: false, deactivated: false, update_keys: [], next_key_hashes: [],
+            witness: Witness.none(), watchers: [], ttl: 0,
+        }
+        let reading = Reading { selected: .None, latest: meta, failure: .None, requirements, version_ids: ["$i-hash" for i in 0..2_140], has_selector: false }
+        assert (try reading.conclude(.None)).is_err()
+        // A fraction of a second, where looking through whole lists took 30.
+        assert std.sys.Clock.now() - start < 5_000_000_000
+    }
+}

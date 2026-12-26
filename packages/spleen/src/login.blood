@@ -264,7 +264,11 @@ priv fn Pulp.unwrap(p: Pulp, file: str) needs { Hilum } fails { Fault } {
     // After such an answer the wrapping token may still be good.
     if is_down(answer.status) { fail down(answer.status) }
     p.held.with { mut h => h.spent = .Some(print) }
-    if !answer.is_ok() { fail Fault.Unavailable { why: "OpenBao refused the wrapped SecretID. It is too old, or somebody else has unwrapped it" } }
+    if !answer.is_ok() {
+        // Said here, because the old SecretID may still work, and then nothing else would show that this one was stolen.
+        std.Log.error("spleen: OpenBao refused a new wrapped SecretID. It is too old, or somebody else has unwrapped it")
+        fail Fault.Unavailable { why: "OpenBao refused the wrapped SecretID. It is too old, or somebody else has unwrapped it" }
+    }
     let secret_id = credential_in(answer.body, "data", "secret_id")?
     defer wipe_bytes(mut secret_id)
     p.held.with { mut h => h.set_secret_id(.Some(std.crypto.Secret.from_mut(mut secret_id))) }

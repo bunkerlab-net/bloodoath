@@ -16,7 +16,10 @@ test "revocation lists of OpenSSL read as `openssl crl -text` prints them" {
         // Zeros in front of a serial number do not matter, and no other number is found.
         assert c.find(hex("0000ff01")) is .Some(own) && own.revoked_at == 1_772_539_200
         assert c.find(hex("7003")).is_none() && c.find("").is_none()
-        assert c.examine(leaf, issuer, TODAY)? is .Some(own) && own.reason == .Some(.KeyCompromise)
+        c.check(issuer, TODAY)?
+        assert c.find(leaf.serial) is .Some(own) && own.reason == .Some(.KeyCompromise)
+        // This certificate names no list, so one that names its own address is not about it.
+        assert (try c.examine(leaf, issuer, TODAY)).is_ok() == c.scope()?.is_none()
         assert Crl.from_pem(c.to_pem())?.to_der() == c.to_der()
     }
     let scoped = Crl.from_pem(SCOPED_CRL)?
@@ -97,7 +100,7 @@ test "a list that is about something else says nothing, as in Credo" {
     let harmless = Extension.new([0x55, 0x1d, 0x63], false, known.value.clone())
     for (extension, for_subject, for_authority) in [
         (known.clone(), true, true), (harmless, true, true), (strange, false, false), (Extension.delta_crl(3), false, false),
-        (Extension.crl_scope(CrlScope {})?, true, true), (Extension.crl_scope(CrlScope { urls: ["https://a.example/"] })?, true, true),
+        (Extension.crl_scope(CrlScope {})?, true, true), (Extension.crl_scope(CrlScope { urls: ["https://a.example/"] })?, false, false),
         (Extension.crl_scope(CrlScope { only_subjects: true })?, true, false), (Extension.crl_scope(CrlScope { only_authorities: true })?, false, true),
         (Extension.crl_scope(CrlScope { only_attributes: true })?, false, false), (Extension.crl_scope(CrlScope { is_indirect: true })?, false, false),
         // Credo does not look at the reasons either.
@@ -110,6 +113,12 @@ test "a list that is about something else says nothing, as in Credo" {
     let whole = CrlScope { urls: ["https://a.example/", "https://b.example/"], only_subjects: true, reasons: .Some([RevocationReason.KeyCompromise, .AaCompromise]), is_indirect: true }
     assert office.list([Extension.crl_scope(whole)?])?.scope()? == .Some(whole)
     assert office.list([Extension.delta_crl(300)])?.delta_base()? == .Some(hex("012c"))
+
+    // A list that names its address counts for certificates that name it too. Credo takes any list of the issuer.
+    let named = issue("CN=subject", office.subject.key, "CN=office", office.key, [Extension.crl_points([CrlPoint { urls: ["https://b.example/", "https://a.example/"] }], false)?])?
+    for (url, is_right) in [("https://a.example/", true), ("https://c.example/", false)] {
+        assert (try office.list([Extension.crl_scope(CrlScope { urls: [url.clone()] })?])?.examine(named, office.own, TODAY)).is_ok() == is_right
+    }
 }
 
 test "an entry with a critical extension that nobody knows makes the list useless" {

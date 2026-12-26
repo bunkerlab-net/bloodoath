@@ -208,9 +208,12 @@ pub fn Crl.check(c: Crl, issuer: Certificate, now_s: i64) fails { Error } {
 }
 
 /// Fails if the list cannot say whether this certificate is revoked: because it only has changes, is about
-/// other kinds of certificates or other issuers, or has a critical extension that is unknown here.
+/// other kinds of certificates or other issuers, is not one of those that the certificate names, or has a critical
+/// extension that is unknown here.
 ///
-/// As in Credo, this does not compare the reasons in [[Crl.scope]] with those of the distribution point.
+/// An authority can split its revocations over several lists. Credo does not compare their addresses (RFC 5280, section
+/// 6.3.3), and so takes a list for the wrong ones as the answer. As in Credo, this does not compare the reasons in
+/// [[Crl.scope]] with those of the distribution point.
 pub fn Crl.covers(c: Crl, certificate: Certificate) fails { Error } {
     for own in c.extensions {
         if own.is_critical && !std.bytes.eq(own.oid, OID_CRL_SCOPE) && !std.bytes.eq(own.oid, OID_DELTA_CRL) { fail unusable("the revocation list has an unknown critical extension") }
@@ -220,10 +223,14 @@ pub fn Crl.covers(c: Crl, certificate: Certificate) fails { Error } {
     let .Some(scope) = c.scope()? else { return }
     if scope.is_indirect { fail unusable("the revocation list is about several issuers") }
     if scope.only_attributes { fail unusable("the revocation list is about attribute certificates") }
-    let is_authority = certificate.pedigree()?.is_authority
-    if scope.only_subjects && is_authority { fail unusable("the revocation list is not about authorities") }
-    if scope.only_authorities && !is_authority { fail unusable("the revocation list is only about authorities") }
+    let pedigree = certificate.pedigree()?
+    if scope.only_subjects && pedigree.is_authority { fail unusable("the revocation list is not about authorities") }
+    if scope.only_authorities && !pedigree.is_authority { fail unusable("the revocation list is only about authorities") }
+    if !scope.urls.is_empty() && !pedigree.crl_points()?.any({ point => scope.is_at(point.urls) }) { fail unusable("the revocation list is not one that the certificate names") }
 }
+
+/// Whether a list with this scope can be the one of these addresses. Without addresses of its own, it can be any.
+pub fn CrlScope.is_at(s: CrlScope, urls: [str]) -> bool { s.urls.is_empty() || s.urls.any({ url => urls.any({ own => own == url }) }) }
 
 /// Whether the list revokes the certificate, which `issuer` signed. It fails if the list cannot be trusted or
 /// cannot say, and never answers `.None` then.

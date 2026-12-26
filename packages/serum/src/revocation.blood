@@ -131,7 +131,7 @@ priv fn consult(urls: [str], certificate: clot.Certificate, issuer: clot.Certifi
     let why = "it has no address"
     let is_unreachable = true
     for i in 0..std.num.min(urls.len, MAX_URLS) {
-        match current_list(urls[i], issuer, now_s, check)? {
+        match current_list(urls[i], urls, issuer, now_s, check)? {
             .List(list) => {
                 let found = try list.examine(certificate, issuer, now_s)
                 match found {
@@ -149,23 +149,30 @@ priv fn consult(urls: [str], certificate: clot.Certificate, issuer: clot.Certifi
 
 priv enum Fetched {
     List(clot.Crl),
-    /// There was an answer, but no list that this issuer signed and that is current.
+    /// There was an answer, but no list that this issuer signed, that is current, and that belongs to the address.
     Wrong { why: str },
     Away { why: str },
 }
 
 priv const CRL_SCOPE: str = "serum.crl"
 
-/// The list from the cache or from its address. Only a list that was verified goes into the cache, which all
-/// tenants share because lists are public. It is verified again when it is read, because another issuer could
-/// name the same address.
-priv fn current_list(url: str, issuer: clot.Certificate, now_s: i64, check: RevocationCheck) -> Fetched needs { cannula.Cannula, sql.Db } fails { Error } {
+/// Fails unless the issuer signed the list, it is current, and it is the one of these addresses. An authority can have
+/// several lists, and whoever answers in its place could send another one of them.
+priv fn check_list(list: clot.Crl, urls: [str], issuer: clot.Certificate, now_s: i64) fails { clot.Error } {
+    list.check(issuer, now_s)?
+    if list.scope()? is .Some(scope) && !scope.is_at(urls) { fail clot.Error.BadKey { why: "the revocation list belongs to another address" } }
+}
+
+/// The list from the cache or from its address, which is one of `urls`. Only a list that was verified goes into the
+/// cache, which all tenants share because lists are public. It is verified again when it is read, because another issuer
+/// could name the same address.
+priv fn current_list(url: str, urls: [str], issuer: clot.Certificate, now_s: i64, check: RevocationCheck) -> Fetched needs { cannula.Cannula, sql.Db } fails { Error } {
     let root = plasma.Tenant.root()
     let kept = marrow.cache.get(root, CRL_SCOPE, url) catch { e => fail Error.Database(e) }
     if kept is .Some(text) {
         let made = try {
             let list = clot.Crl.from_pem(text)?
-            list.check(issuer, now_s)?
+            check_list(list, urls, issuer, now_s)?
             list
         }
         if move made is .Ok(list) { return .List(list) }
@@ -175,7 +182,7 @@ priv fn current_list(url: str, issuer: clot.Certificate, now_s: i64, check: Revo
     if !response.is_ok() { return .Away { why: "the revocation list could not be fetched (status ${response.status})" } }
     let made = try {
         let list = clot.Crl.from_der(response.body)?
-        list.check(issuer, now_s)?
+        check_list(list, urls, issuer, now_s)?
         list
     }
     match move made {

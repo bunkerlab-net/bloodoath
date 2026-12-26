@@ -16,13 +16,15 @@ priv fn family(tenant: plasma.Tenant) -> Family needs { spleen.Keys, std.sys.Ran
     }
 }
 
-priv fn list_of(tenant: plasma.Tenant, issuer: clot.Certificate, by: Signatory, revoked: Vec<clot.Certificate>, hours: i64) -> cannula.Reply
+priv fn list_of(tenant: plasma.Tenant, issuer: clot.Certificate, by: Signatory, revoked: Vec<clot.Certificate>, hours: i64, address: Option<str> = .None) -> cannula.Reply
     needs { spleen.Keys } fails { clot.Error, spleen.Fault, http.InvalidHeader }
 {
     let now = CREDO_NOW / 1_000
+    let extensions: Vec<clot.Extension> = [clot.Extension.crl_number(1)]
+    if address is .Some(url) { extensions.push(clot.Extension.crl_scope(clot.CrlScope { urls: [url.clone()] })?) }
     let draft = clot.CrlDraft {
         issuer: issuer.subject_der().to_vec(), this_update: now - 86_400, next_update: .Some(now + hours * 3_600),
-        entries: [clot.CrlEntry { serial: one.serial.clone(), revoked_at: now - 3_600, reason: .Some(.KeyCompromise) } for one in revoked], extensions: [clot.Extension.crl_number(1)],
+        entries: [clot.CrlEntry { serial: one.serial.clone(), revoked_at: now - 3_600, reason: .Some(.KeyCompromise) } for one in revoked], extensions,
     }
     let list = clot.Crl.build(draft, by.public, by.seal) { message => spleen.Keys.sign(tenant, by.key, by.seal, message)? }?
     reply(200, "application/pkix-crl", list.to_der())?
@@ -98,6 +100,10 @@ priv fn reason_cases() needs { spleen.Keys, sql.Db, std.sys.Net, std.sys.Poll, s
     assert standing_with(leaf, root, ask, [.Fail(.Dropped), .Fail(.Dropped), bad])? is .Revoked { .. }
     assert standing_with(leaf, root, ask, [.Fail(.Dropped), .Fail(.Dropped), clean.clone()])? is .Unknown { is_unreachable: true, .. }
     assert standing_with(leaf, root, ask, [reply(200, "text/html", "x")?, .Fail(.Dropped), clean.clone()])? is .Unknown { is_unreachable: false, .. }
+    // The authority has two lists. Somebody on the way answers with the other one, which is genuine.
+    let (first, second) = (list_of(tenant, root, root_key, [], 24, .Some("http://mirror.example/key"))?, list_of(tenant, root, root_key, [], 24, .Some("http://crl.example/rest"))?)
+    assert standing_with(leaf, root, ask, [first, second.clone()])? is .Good
+    assert standing_with(leaf, root, ask, [second.clone(), .Fail(.Dropped), second])? is .Unknown { is_unreachable: false, .. }
     // Reasons that the application needs, and those that no list is about.
     assert standing_with(leaf, root, RevocationCheck { cache_s: 0, required_reasons: .Some([.Superseded]) }, [clean.clone()])? is .Good
     assert standing_with(leaf, root, RevocationCheck { cache_s: 0, required_reasons: .Some([.CaCompromise]) }, [])? is .Unknown { is_unreachable: false, .. }

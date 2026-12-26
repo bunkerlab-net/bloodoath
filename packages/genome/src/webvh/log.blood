@@ -533,15 +533,16 @@ pub fn read_log(log: str, did: Option<str>, selector: Selector, now_ms: i64) -> 
 pub fn Reading.needs_witnesses(r: Reading) -> bool { !r.requirements.is_empty() }
 
 /// The highest version that each witness approved with a valid proof.
-priv fn approvals(file: str, version_ids: [str], wanted: [str]) -> Vec<(str, u64)> fails { Rejected } {
+priv fn approvals(file: str, version_ids: [str], wanted: Set<str>) -> Map<str, u64> fails { Rejected } {
     let json = genome.read_json(file, WITNESS_LIMITS) catch { e => fail invalid("did-witness.json: ${e.why()}") }
     if !json.is_array() { fail invalid("did-witness.json must be an array") }
-    let best: Vec<(str, u64)> = []
+    let numbers: Map<str, u64> = Map.new()
+    for i in 0..version_ids.len { numbers.insert(version_ids[i].clone(), i + 1) }
+    let best: Map<str, u64> = Map.new()
     for set in genome.elements(json) {
         let .Some(version_id) = genome.member_text(set, "versionId") else { continue }
         // Proofs for entries that the log does not have are ignored.
-        let number: u64 = 0
-        for i in 0..version_ids.len { if version_ids[i] == version_id { number = i + 1 } }
+        let number = number_of(numbers, version_id)
         if number == 0 { continue }
         let .Some(list) = set.get_view("proof") else { continue }
         let signed = std.json.object()
@@ -552,29 +553,40 @@ priv fn approvals(file: str, version_ids: [str], wanted: [str]) -> Vec<(str, u64
             try {
                 let signer = proof_signer(proof)?
                 let witness = "did:key:$signer"
-                if !wanted.any({ w => w == witness }) { continue }
-                let at: Option<u64> = .None
-                for i in 0..best.len() { if best[i].0 == witness { at = .Some(i) } }
-                if at is .Some(i) { if best[i].1 >= number { continue } }
+                if !wanted.contains(witness) || number_of(best, witness) >= number { continue }
                 if genome.member_text(proof, "verificationMethod") != .Some("$witness#$signer") { continue }
                 check_signature(proof, document, signer)?
-                if at is .Some(i) { best[i].1 = number } else { best.push((witness, number)) }
+                best.insert(witness, number)
             } catch { Rejected { .. } => continue }
         }
     }
     best
 }
 
-/// Whether every entry up to `limit` that needs witnesses has enough of them.
+/// The number of a version or a witness, and 0 if there is none.
+priv fn number_of(all: Map<str, u64>, name: str) -> u64 { all.get(name) ?? 0 }
+
+/// The names of all witnesses. Most entries have the same ones as the entry before.
+priv fn witnesses_of(requirements: [(u64, Witness)]) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let last: Vec<str> = []
+    for one in requirements {
+        if one.1.witnesses == last { continue }
+        last = one.1.witnesses.clone()
+        for id in last { let _ = out.insert(id.clone()) }
+    }
+    out
+}
+
+/// Whether every entry up to `limit` that needs witnesses has enough of them. A stranger can write a log with thousands
+/// of entries and witnesses, so nothing here looks through a list of all of them.
 priv fn check_witnesses(r: Reading, file: str, limit: u64) fails { Rejected } {
-    let wanted: Vec<str> = []
-    for requirement in r.requirements { for id in requirement.1.witnesses { if !wanted.contains(id) { wanted.push(id.clone()) } } }
-    let approved = approvals(file, r.version_ids, wanted)?
+    let approved = approvals(file, r.version_ids, witnesses_of(r.requirements))?
     for requirement in r.requirements {
         if requirement.0 > limit { continue }
         let count: u64 = 0
-        // A proof for a later entry approves the earlier ones too.
-        for one in approved { if one.1 >= requirement.0 && requirement.1.witnesses.contains(one.0) { count += 1 } }
+        // A proof for a later entry approves the earlier ones too. No list has a witness twice.
+        for id in requirement.1.witnesses { if number_of(approved, id) >= requirement.0 { count += 1 } }
         if count < requirement.1.threshold {
             fail invalid("Witness threshold not met for version ${requirement.0}: got $count, need ${requirement.1.threshold}")
         }

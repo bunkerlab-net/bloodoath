@@ -173,6 +173,35 @@ test "a wrapped SecretID is unwrapped once and used for each login" {
     }
 }
 
+/// Counts the errors that were logged.
+shareable service Alarm { fn count() -> u64 }
+
+layer Siren(): std.Log, Alarm {
+    let heard: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, _msg: str, _fields: [std.log.Field]) { if level is .Error { let _ = heard.fetch_add(1, .AcqRel) } }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+    fn count() -> u64 { heard.load(.Acquire) }
+}
+
+test "a stolen SecretID is reported also while the old one works" {
+    let replies: Vec<cannula.Reply> = [unwrapped("s-1"), granted("b.one"), answer(400, "{\"errors\":[\"wrapping token is not valid\"]}"), granted("b.two"), granted("b.three")]
+    provide { std.sys.Host, Siren() } {
+        provide { std.sys.Clock.Test, std.sys.MemFs, cannula.Cannula.Canned(replies), Keys.Bao(by_role()) } {
+            std.sys.write_text(WRAP_FILE, "s.wrap1")?
+            assert Access.is_ready() && Alarm.count() == 0
+            std.sys.write_text(WRAP_FILE, "s.wrap2")?
+            std.sys.Clock.Test.advance(std.time.seconds(600))
+            assert Access.is_ready() && Alarm.count() == 1
+            // Once is enough for one file.
+            std.sys.Clock.Test.advance(std.time.seconds(600))
+            assert Access.is_ready() && Alarm.count() == 1
+        }
+    }
+}
+
 test "after a refused SecretID the next file counts" {
     let no = answer(400, "{\"errors\":[\"invalid role or secret ID\"]}")
     let replies: Vec<cannula.Reply> = [unwrapped("s-1"), granted("b.one"), no.clone(), answer(400, "{\"errors\":[\"wrapping token is not valid\"]}"), unwrapped("s-3"), granted("b.two")]

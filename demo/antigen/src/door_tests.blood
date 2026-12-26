@@ -145,6 +145,22 @@ priv fn check_admins(ann: account.Account, bob: account.Account, move phone: Gad
     sign_out_person(ann, bob.id)?
     assert enter(entered.token)?.is_none()
 
+    // The links of an administrator end with their rights.
+    set_role(ann, bob.id, .Admin)?
+    let chief = account.find(bob.id)? ?? fail no(.NotFound)
+    let (new_link, for_ann) = (code_of(invite(site(), chief, .Admin)?), code_of(invite_back(site(), chief, ann.id)?))
+    assert read_link(new_link)? == Link { username: .None, role: .Admin }
+    set_role(ann, bob.id, .User)?
+    for code in [new_link.clone(), for_ann] {
+        let left = try { let _ = read_link(code)?; "" } catch { Refused { why } => name_of(why), _ => ? }
+        assert left == "BadLink" && account.redeem(hash_of(code))?.is_none()
+    }
+    set_role(ann, bob.id, .Admin)?
+    set_disabled(ann, bob.id, true)?
+    assert account.redeem(hash_of(new_link))?.is_none()
+    set_disabled(ann, bob.id, false)?
+    set_role(ann, bob.id, .User)?
+
     // One administrator must stay.
     for turn in 0..3 {
         let made = try {

@@ -202,27 +202,34 @@ pub fn close_sessions(account_id: str, keep: Option<str>) needs { sql.Db } fails
 
 /// What a link gives: a new account with this role, or a new passkey for an account that exists.
 @derive(Eq, Show)
-pub struct Enrollment { pub account_id: Option<str>, pub role: Role }
+pub struct Enrollment {
+    pub account_id: Option<str>,
+    pub role: Role,
+    /// The administrator who made it. The link works for as long as they are one. `.None` is whoever runs the server.
+    pub created_by: Option<str> = .None,
+}
 
 @derive(sql.Row)
-priv struct EnrollmentRow { account_id: Option<str>, role: str }
+priv struct EnrollmentRow { account_id: Option<str>, role: str, created_by: Option<str> }
 
 pub fn invite(code_hash: str, enrollment: Enrollment, ttl: i64) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"INSERT INTO enrollment (code_hash, account_id, role, expires_at) VALUES ($code_hash, ${enrollment.account_id}, ${enrollment.role.text()}, ${marrow.clock()} + $ttl)".exec()?
+    let _ = sql"INSERT INTO enrollment (code_hash, account_id, role, expires_at, created_by) VALUES ($code_hash, ${enrollment.account_id}, ${enrollment.role.text()}, ${marrow.clock()} + $ttl, ${enrollment.created_by})".exec()?
 }
 
 priv fn thaw_enrollment(row: Option<EnrollmentRow>) -> Option<Enrollment> {
-    if row is .Some(found) { .Some(Enrollment { account_id: found.account_id.clone(), role: Role.parse(found.role) }) } else { .None }
+    if row is .Some(found) { .Some(Enrollment { account_id: found.account_id.clone(), role: Role.parse(found.role), created_by: found.created_by.clone() }) } else { .None }
 }
 
 /// Looks at a link and leaves it.
 pub fn peek_enrollment(code_hash: str) -> Option<Enrollment> needs { sql.Db } fails { sql.Error } {
-    thaw_enrollment(sql"SELECT account_id, role FROM enrollment WHERE code_hash = $code_hash AND expires_at > ${marrow.clock()}".query_opt<EnrollmentRow>()?)
+    let admin = Role.Admin.text()
+    thaw_enrollment(sql"SELECT account_id, role, created_by FROM enrollment WHERE code_hash = $code_hash AND expires_at > ${marrow.clock()} AND (created_by IS NULL OR created_by IN (SELECT id FROM account WHERE account.role = $admin AND NOT is_disabled))".query_opt<EnrollmentRow>()?)
 }
 
 /// Uses up a link. Of several callers, exactly one gets it. Call it in the transaction that adds the passkey.
 pub fn redeem(code_hash: str) -> Option<Enrollment> needs { sql.Db } fails { sql.Error } {
-    thaw_enrollment(sql"DELETE FROM enrollment WHERE code_hash = $code_hash AND expires_at > ${marrow.clock()} RETURNING account_id, role".returning_opt<EnrollmentRow>()?)
+    let admin = Role.Admin.text()
+    thaw_enrollment(sql"DELETE FROM enrollment WHERE code_hash = $code_hash AND expires_at > ${marrow.clock()} AND (created_by IS NULL OR created_by IN (SELECT id FROM account WHERE account.role = $admin AND NOT is_disabled)) RETURNING account_id, role, created_by".returning_opt<EnrollmentRow>()?)
 }
 
 /// Removes at most `batch` sessions and links each that have expired, and returns how many went.
