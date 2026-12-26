@@ -45,6 +45,10 @@ goes to one of them, and an errand for a receiver that another loop is busy with
 keeps one loop busy for up to `errand_limit_ms` at a time, delays its own messages, and nobody else's. Four slow
 receivers at the same moment keep four loops busy. Run more loops if `Quick` errands wait although the receivers are well.
 
+If strangers can have a tenant, set `config.errands_per_tenant` to less than the number of all loops. Then one of them can't
+occupy every loop with slow receivers of their own. Somebody with many tenants still can, so limit those too. Set
+`config.didcomm.max_connections` as well: anybody can start a connection with a public DID or an invitation for many.
+
 Messages for one connection go out in their order. If one fails, the next ones for this connection wait until it was
 sent, or given up after six attempts in 13 minutes.
 

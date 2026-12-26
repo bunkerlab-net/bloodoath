@@ -135,6 +135,24 @@ priv fn check_fairness() needs { sql.Db, std.sys.Random } fails { sql.Error, std
     let _ = sql"UPDATE oath_outbox SET lost_at = 1 WHERE body = 'a4'".exec()?
     assert marrow.sweep.run(10)? == 1
 
+    // A tenant with two slow receivers gets no third worker, and somebody else does.
+    let _ = sql"DELETE FROM oath_outbox".exec()?
+    for (tenant, body, receiver) in [(one(), "s1", "a"), (one(), "s2", "b"), (one(), "s3", "c"), (two(), "t1", "a")] {
+        let _ = marrow.outbox.put(tenant, "send", body, 0, .Some(receiver.clone()))?
+    }
+    age("oath_outbox", "run_at")?
+    let busy: Vec<marrow.outbox.Errand> = []
+    while marrow.outbox.take(["send"], 60_000, .Some(2))? is .Some(errand) { busy.push(errand) }
+    let bodies = [own.body.clone() for own in busy]
+    bodies.sort()
+    assert bodies.len() == 3 && bodies.contains("t1")
+    // One that failed waits for its next attempt and keeps no worker busy. Without a limit, the third has its turn at once.
+    let slow = [own.clone() for own in busy if own.tenant_id == one().id()]
+    assert slow.len() == 2
+    marrow.outbox.fail_errand(slow[0])?
+    assert marrow.outbox.take(["send"], 60_000, .Some(2))?.is_some()
+    assert marrow.outbox.take(["send"], 60_000, .Some(2))?.is_none()
+
     // Errands of one millisecond keep their order.
     let _ = sql"DELETE FROM oath_outbox".exec()?
     for n in 10..30u64 { let _ = marrow.outbox.put(one(), "send", "$n", 0, .Some("d"))? }

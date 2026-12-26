@@ -217,6 +217,8 @@ a connection's keys at the mediator after a hangup.
 - Two replicas can both ask a mediator for the same queue. Each message still goes to one of them.
 - If a step fails after a new key was made, the key stays in OpenBao without use, unless the mediator refused it.
 - A connection of v2 by a first message needs `auto_create_connection_on_first_message`, which is off as in the alpha.
+- `max_connections` refuses requests and first messages when a tenant has so many connections. Credo has no such limit, and
+  here it is off without a setting. Several messages at the same moment can go over it by their number.
 - A status of Pickup 4.0 says `live_delivery` only as the answer to a change of the mode, because no replica knows which
   sockets the others hold.
 

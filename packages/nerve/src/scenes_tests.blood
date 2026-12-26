@@ -37,6 +37,7 @@ priv fn world_of(name: str) -> World {
     }
     if name == "deal signed, stale" { config.max_presentation_age_seconds = -1_000 }
     let world = World { people: [person("a", "alice.example", config), person("b", "bob.example", config), person("e", "eve.example", config)], pages: if name == "urls" { shorteners() } else { [] } }
+    if name.ends_with("no room") { world.people[0].config.max_connections = .Some(1) }
     if name == "deal signed, decided" {
         world.people[0].says = [(PROPOSAL_RECEIVED, .Decline { why: "we make no such thing" })]
         world.people[1].says = [(OFFER_RECEIVED, .Accept(CredentialAnswer {}))]
@@ -61,6 +62,7 @@ priv fn play(name: str, world: World) needs { Stage, cannula.Recorded, std.tasks
         "many uses" => many_uses(world)?
         "with self" => with_self(world)?
         "public did" => from_public_did(world)?
+        "no room" | "v2 no room" => no_room(world)?
         "types and deletion" => types_and_deletion(world)?
         "forged requests" => forged_requests(world)?
         "forged responses" => forged_responses(world)?
@@ -171,6 +173,7 @@ test "each step of a handshake can wait for a person" { provide { std.sys.Host, 
 test "one invitation makes many connections" { provide { std.sys.Host, std.tasks.PoolTasks } { run("many uses")? } }
 test "somebody can connect with themselves" { provide { std.sys.Host, std.tasks.PoolTasks } { run("with self")? } }
 test "a public DID is an invitation" { provide { std.sys.Host, std.tasks.PoolTasks } { run("public did")? } }
+test "nobody else starts a connection that a tenant has no room for" { provide { std.sys.Host, std.tasks.PoolTasks } { for name in ["no room", "v2 no room"] { run(name)? } } }
 test "connections have types, and can be deleted by their owner" { provide { std.sys.Host, std.tasks.PoolTasks } { run("types and deletion")? } }
 test "a forged request changes nothing" { provide { std.sys.Host, std.tasks.PoolTasks } { run("forged requests")? } }
 test "a forged response changes nothing" { provide { std.sys.Host, std.tasks.PoolTasks } { run("forged responses")? } }

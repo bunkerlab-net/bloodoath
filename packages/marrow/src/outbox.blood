@@ -65,10 +65,13 @@ priv const TRIES: u64 = 5
 ///
 /// It passes over an errand for a receiver that another errand was started for and is not done, also if that one waits
 /// for its next attempt.
-pub fn take(kinds: [str], ttl: i64) -> Option<Errand> needs { sql.Db } fails { sql.Error } {
+///
+/// With `most`, it also passes over a tenant that has so many errands at work, of any kind. Otherwise one tenant with many
+/// slow receivers can keep every worker busy. Workers that look at the same moment can each take one more.
+pub fn take(kinds: [str], ttl: i64, most: Option<u64> = .None) -> Option<Errand> needs { sql.Db } fails { sql.Error } {
     for _ in 0..TRIES {
         // Two workers can choose two errands for one receiver at the same moment. The index on `holds` refuses the second.
-        let taken = try { take_one(kinds, ttl)? } catch {
+        let taken = try { take_one(kinds, ttl, most)? } catch {
             sql.Error.UniqueViolation => continue
             e => fail e
         }
@@ -77,12 +80,14 @@ pub fn take(kinds: [str], ttl: i64) -> Option<Errand> needs { sql.Db } fails { s
     .None
 }
 
-priv fn take_one(kinds: [str], ttl: i64) -> Option<Errand> needs { sql.Db } fails { sql.Error } {
+priv fn take_one(kinds: [str], ttl: i64, most: Option<u64>) -> Option<Errand> needs { sql.Db } fails { sql.Error } {
     let now = marrow.clock()
+    let limit = if most is .Some(n) { n.to_i64() } else { NEVER }
     sql"""
-        UPDATE oath_outbox SET attempts = attempts + 1, holds = queue, run_at = $now + $ttl
+        UPDATE oath_outbox SET attempts = attempts + 1, holds = queue, run_at = $now + $ttl, busy_until = $now + $ttl
         WHERE id = (SELECT id FROM oath_outbox WHERE ${marrow.among(sql.frag("kind"), kinds)} AND run_at <= $now AND attempts <= ${DELAYS.len.to_i64()}
             AND (queue IS NULL OR holds IS NOT NULL OR queue NOT IN (SELECT holds FROM oath_outbox WHERE holds IS NOT NULL))
+            AND tenant_id NOT IN (SELECT tenant_id FROM oath_outbox WHERE busy_until > $now GROUP BY tenant_id HAVING count(*) >= $limit)
             ORDER BY run_at, place, id LIMIT 1 ${marrow.locking("FOR UPDATE SKIP LOCKED")})
         RETURNING id, tenant_id, kind, body, attempts
         """.returning_opt<Errand>()?
@@ -99,12 +104,12 @@ pub fn fail_errand(errand: Errand) needs { sql.Db } fails { sql.Error } {
     let n = errand.attempts - 1
     if n < 0 { return }
     if errand.is_last_attempt() { return abandon(errand)? }
-    let _ = sql"UPDATE oath_outbox SET run_at = ${marrow.clock()} + ${DELAYS[n.to_u64()]} WHERE id = ${errand.id} AND attempts = ${errand.attempts}".exec()?
+    let _ = sql"UPDATE oath_outbox SET run_at = ${marrow.clock()} + ${DELAYS[n.to_u64()]}, busy_until = NULL WHERE id = ${errand.id} AND attempts = ${errand.attempts}".exec()?
 }
 
 /// The errand can never succeed, for example because the receiver refused it. Nobody tries it again.
 pub fn abandon(errand: Errand) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"UPDATE oath_outbox SET run_at = $NEVER, holds = NULL, lost_at = ${marrow.clock()} WHERE id = ${errand.id} AND attempts = ${errand.attempts}".exec()?
+    let _ = sql"UPDATE oath_outbox SET run_at = $NEVER, holds = NULL, busy_until = NULL, lost_at = ${marrow.clock()} WHERE id = ${errand.id} AND attempts = ${errand.attempts}".exec()?
 }
 
 /// How many errands failed for good and are still there for somebody to look at. [[marrow.sweep]] deletes each of them

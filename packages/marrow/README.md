@@ -79,6 +79,9 @@ which they became due. The next one waits until it is done or lost, also between
 can take errands, and a slow receiver delays only itself. A unique index on `holds` makes sure of it. `outbox.load` says how much
 waits for a receiver.
 
+A tenant with many slow receivers could still keep every worker busy. `take` with `most` passes over a tenant that has so many
+errands at work. One that waits for its next attempt does not count.
+
 ## Migrations
 
 `marrow.migrate_postgres(url)` applies them on PostgreSQL, and `marrow.migrate()` on the database that is provided. One

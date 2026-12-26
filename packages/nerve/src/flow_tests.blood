@@ -98,6 +98,23 @@ fn new_shortcuts(world: World) needs { Stage } fails { synapse.Fault, sql.Error 
     assert events(bob.tenant, "noted")?.len() == 1 && find_out_of_band(bob.tenant, got.out_of_band.id)?.is_some()
 }
 
+/// Alice has room for one connection. Whoever comes second gets none, with a handshake or with a first message.
+fn no_room(world: World) needs { Stage } fails { synapse.Fault, sql.Error } {
+    let (alice, bob, eve) = (world.people[0].clone(), world.people[1].clone(), world.people[2].clone())
+    let version: synapse.Version = if alice.config.wire.has(.V2) { .V2 } else { .V1 }
+    let made = create_invitation(alice.tenant, alice.config, InvitationOptions { version: .Some(version), multi_use: true })?
+    for who in [bob, eve.clone()] {
+        let got = receive_invitation(who.tenant, who.config, made.body.invitation()?, AcceptOptions {})?
+        if version is .V2 { let _ = send_basic_message(who.tenant, id_of_connection(got)?, "Hello")? }
+        let _ = work(world)?
+        assert find_connections(alice.tenant)?.len() == 1
+    }
+    // Alice herself can still start one.
+    let theirs = create_invitation(eve.tenant, eve.config, InvitationOptions { version: .Some(version) })?
+    let _ = receive_invitation(alice.tenant, alice.config, theirs.body.invitation()?, AcceptOptions {})?
+    assert find_connections(alice.tenant)?.len() == 2
+}
+
 /// Eve copies the public DID of Alice into an invitation of her own, with a message in it that Bob would take from
 /// Alice. This is `didcomm-authenticated-connection-changes`: Credo 0.7.5 lets her move or end the connection.
 fn poisoned_invitations(world: World) needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {

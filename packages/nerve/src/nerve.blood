@@ -47,6 +47,9 @@ pub struct Config {
     pub peer_num_algo_for_v2_oob: u8 = 4,
     /// Whether the first message of version 2 that answers an invitation makes a connection.
     pub auto_create_connection_on_first_message: bool = false,
+    /// How many connections a tenant can have before others can't start one: a request or a first message is refused then.
+    /// What the tenant starts is not counted here.
+    pub max_connections: Option<u64> = .None,
     pub auto_accept_queries: bool = true,
     /// What Discover Features tells besides our protocols, such as goal codes.
     pub features: Vec<Feature> = [],
@@ -88,6 +91,13 @@ const MAX_KEYS: u64 = 10
 const MAX_LABEL: u64 = 10_000
 
 fn bad(why: str) -> synapse.Fault { synapse.Fault.Malformed { why: why.clone() } }
+
+/// Refuses a connection that somebody else starts if the tenant has as many as the settings allow.
+fn check_room(tenant: plasma.Tenant, config: Config) needs { sql.Db } fails { synapse.Fault } {
+    let most = config.max_connections ?? return
+    let has = marrow.record.count<synapse.ConnectionRecord>(tenant, .Every) catch { e => fail synapse.Fault.Database(e) }
+    if has >= most { fail refuse("there is no room for another connection") }
+}
 
 fn refuse(why: str) -> synapse.Fault { synapse.Fault.Refused { why: why.clone() } }
 

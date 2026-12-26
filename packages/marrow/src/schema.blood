@@ -115,11 +115,19 @@ CREATE INDEX oath_outbox_queue ON oath_outbox (queue, place);
 CREATE INDEX oath_outbox_due ON oath_outbox (run_at);
 """
 
+/// Until when an errand is at work, so that a tenant can have a limit. It is empty while the errand waits, also for its next
+/// attempt.
+priv const BUSY_OUTBOX: str = """
+ALTER TABLE oath_outbox ADD COLUMN busy_until BIGINT;
+CREATE INDEX oath_outbox_busy ON oath_outbox (busy_until, tenant_id);
+"""
+
 /// Every migration, oldest first.
 pub fn migrations() -> Vec<sql.Migration> {
     [
         sql.Migration { version: 1, name: "records", up: RECORDS },
         sql.Migration { version: 2, name: "runtime", up: RUNTIME },
         sql.Migration { version: 3, name: "fair outbox", up: FAIR_OUTBOX },
+        sql.Migration { version: 4, name: "busy outbox", up: BUSY_OUTBOX },
     ]
 }
