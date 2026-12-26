@@ -3,18 +3,27 @@ namespace hemoglobin
 priv const BN_X: u64 = 0x4080000000000001
 
 // D-type twist. Evaluate the line at an affine base-curve point.
-priv fn tangent(t: G2, p: G1) -> GT {
+struct Line { a: F4, b: F2 }
+
+fn GT.line(x: GT, y: Line) -> GT {
+    let aa = x.a.mul(y.a)
+    let bb = x.b.scale(y.b)
+    let ab = x.a.add(x.b).mul(y.a.add(F4 { a: y.b })).sub(aa).sub(bb)
+    GT { a: aa.add(x.c.scale(y.b).v()), b: ab, c: x.c.mul(y.a).add(bb) }
+}
+
+priv fn tangent(t: G2, p: G1) -> Line {
     let yz = t.y.mul(t.z).scale(p.y).double().neg()
     let xx = t.x.sq().scale(p.x)
     let bz = t.z.sq().mul(F2 { a: ONE, b: ONE.neg() })
     let zz = bz.double().add(bz).sub(t.y.sq())
-    GT { a: F4 { a: yz, b: zz }, b: F4 { a: xx.double().add(xx) } }
+    Line { a: F4 { a: yz, b: zz }, b: xx.double().add(xx) }
 }
 
-priv fn chord(t: G2, q: G2, p: G1) -> GT {
+priv fn chord(t: G2, q: G2, p: G1) -> Line {
     let dx = t.x.sub(t.z.mul(q.x))
     let dy = t.y.sub(t.z.mul(q.y))
-    GT { a: F4 { a: dx.scale(p.y), b: dy.mul(q.x).sub(dx.mul(q.y)) }, b: F4 { a: dy.scale(p.x).neg() } }
+    Line { a: F4 { a: dx.scale(p.y), b: dy.mul(q.x).sub(dx.mul(q.y)) }, b: dy.scale(p.x).neg() }
 }
 
 priv fn miller(base: G1, twist: G2) -> GT {
@@ -25,24 +34,24 @@ priv fn miller(base: G1, twist: G2) -> GT {
     let f = ID
     // |6x+2| has leading bit 64. The negative x requires conjugation.
     for j: u64 in 0..64 {
-        f = f.sq().mul(tangent(t, p))
+        f = f.sq().line(tangent(t, p))
         t = t.add(t)
         if (0x8300000000000004u64 >> (63 - j)) & 1 == 1 {
-            f = f.mul(chord(t, q, p))
+            f = f.line(chord(t, q, p))
             t = t.add(q)
         }
     }
     t = t.neg()
     let k = q.frob()
-    f = f.conj().mul(chord(t, k, p))
+    f = f.conj().line(chord(t, k, p))
     t = t.add(k)
-    f.mul(chord(t, k.frob().neg(), p))
+    f.line(chord(t, k.frob().neg(), p))
 }
 
 fn GT.by_x(g: GT) -> GT {
     let r = g
     for j: u64 in 0..62 {
-        r = r.sq()
+        r = r.cyclotomic_square()
         if (BN_X >> (61 - j)) & 1 == 1 { r = r.mul(g) }
     }
     r
@@ -64,10 +73,14 @@ priv fn finish(f: GT) -> GT {
     x2 = x2.frob()
     x4 = x4.mul(x2.conj())
     x2 = x2.frob()
-    v = v.mul(v.frob()).sq().mul(x4).mul(x5)
-    r = x3.mul(x5).mul(v).sq().mul(v.mul(x2)).sq()
-    r.mul(x0).mul(r.mul(x1).sq())
+    v = v.mul(v.frob()).cyclotomic_square().mul(x4).mul(x5)
+    r = x3.mul(x5).mul(v).cyclotomic_square().mul(v.mul(x2)).cyclotomic_square()
+    r.mul(x0).mul(r.mul(x1).cyclotomic_square())
 }
 
 priv fn pair(a: G1, b: G2) -> GT { finish(miller(a, b)) }
 priv fn pair2(a: G1, b: G2, c: G1, d: G2) -> GT { finish(miller(a, b).mul(miller(c, d))) }
+priv fn pair_corrected(a: G1, b: G2, c: G1, d: G2, extra: Option<G1>, point: G2) -> GT {
+    if extra is .Some(e) { return finish(miller(a, b).mul(miller(c, d)).mul(miller(e, point))) }
+    pair2(a, b, c, d)
+}

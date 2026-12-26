@@ -127,19 +127,33 @@ fn Tau.append(a: Tau, mut t: Transcript) {
     a.t1.bytes(mut t.tau); a.t2.bytes(mut t.tau); a.t3.bytes(mut t.tau); a.t4.bytes(mut t.tau)
     a.t5.bytes(mut t.tau); a.t6.bytes(mut t.tau); a.t7.bytes(mut t.tau); a.t8.bytes(mut t.tau)
 }
-priv fn rev_tau(k: Rev, acc: G2, x: Masks, p: Points, m2: Scalar) -> Tau {
+priv fn rev_tau(k: Rev, acc: G2, x: Masks, p: Points, m2: Scalar, correction: Option<Scalar>) -> Tau {
     let hr = k.htilde.mul(x.r)
     let l = p.a.mul(x.c).add(k.htilde.mul(x.r.sub(x.m))).sub(k.h1.mul(m2)).sub(k.h2.mul(x.s))
     let j = k.pk.add(p.g).mul(x.r_prime_prime).sub(k.htilde.mul(x.m_prime))
+    let y = k.htilde.mul(x.rho).neg()
+    let accumulator = hr
+    let witness = hr
+    let extra: Option<G1> = .None
+    // Move the verifier's public challenge onto the G1 arguments.
+    // Equal G2 arguments then share a Miller loop, and each transcript
+    // element needs just one final exponentiation.
+    if correction is .Some(c) {
+        l = l.add(k.h0.add(p.g).mul(c))
+        y = y.sub(p.a.mul(c))
+        accumulator = hr.add(p.g.mul(c))
+        witness = hr.add(k.pk.add(p.g).mul(c))
+        extra = .Some(k.g.mul(c).neg())
+    }
     Tau {
         t1: k.h.mul(x.rho).add(k.htilde.mul(x.o)),
         t2: p.e.mul(x.c).sub(k.h.mul(x.m)).sub(k.htilde.mul(x.t)),
-        t3: pair2(l, k.h_cap, k.htilde.mul(x.rho).neg(), k.y),
-        t4: pair2(hr, acc, k.g.mul(x.r_prime).neg(), k.h_cap),
+        t3: pair2(l, k.h_cap, y, k.y),
+        t4: pair_corrected(accumulator, acc, k.g.mul(x.r_prime).neg(), k.h_cap, extra, p.w),
         t5: k.g.mul(x.r).add(k.htilde.mul(x.o_prime)),
         t6: p.d.mul(x.r_prime_prime).sub(k.g.mul(x.m_prime)).sub(k.htilde.mul(x.t_prime)),
-        t7: pair2(j, k.h_cap, hr, p.s),
-        t8: pair2(hr, k.u, k.g.mul(x.r_prime_prime_prime).neg(), k.h_cap),
+        t7: pair_corrected(j, k.h_cap, witness, p.s, extra, k.g_dash),
+        t8: pair_corrected(accumulator, k.u, k.g.mul(x.r_prime_prime_prime).neg(), k.h_cap, extra, p.u),
     }
 }
 priv fn verify_non_revocation(s: Statement, proof: NonRevocation, m2: Scalar, challenge: Scalar, mut t: Transcript) fails { Error } {
@@ -150,14 +164,11 @@ priv fn verify_non_revocation(s: Statement, proof: NonRevocation, m2: Scalar, ch
     let p = Points.parse(proof.c_list)?
     p.commit(mut t)
     let acc = point2(reg.accum)?
-    let a = rev_tau(k, acc, Masks.parse(proof.x_list)?, p, m2)
     let c = challenge.neg()
+    let a = rev_tau(k, acc, Masks.parse(proof.x_list)?, p, m2, .Some(c))
     a.t1 = a.t1.add(p.e.mul(c))
-    a.t3 = a.t3.mul(pair2(k.h0.add(p.g), k.h_cap, p.a.neg(), k.y).pow(c))
-    a.t4 = a.t4.mul(pair2(p.g, acc, k.g.neg(), p.w).mul(gt(z.z)?.conj()).pow(c))
+    a.t4 = a.t4.mul(gt(z.z)?.conj().public_power(c, true))
     a.t5 = a.t5.add(p.d.mul(c))
-    a.t7 = a.t7.mul(pair2(k.pk.add(p.g), p.s, k.g.neg(), k.g_dash).pow(c))
-    a.t8 = a.t8.mul(pair2(p.g, k.u, k.g.neg(), p.u).pow(c))
     a.append(mut t)
 }
 
@@ -192,6 +203,6 @@ priv fn prepare_rev(s: Statement, credential: Credential, m2: Int, mut t: Transc
     let masks = Masks.random()?
     errdefer masks.wipe()
     p.commit(mut t)
-    rev_tau(k, point2(reg.accum)?, masks, p, reduce_scalar(m2)).append(mut t)
+    rev_tau(k, point2(reg.accum)?, masks, p, reduce_scalar(m2), .None).append(mut t)
     PendingRev { c: p.encode(), x: move x, masks: move masks }
 }

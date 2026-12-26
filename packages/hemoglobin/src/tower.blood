@@ -42,12 +42,15 @@ fn F4.sub(x: F4, y: F4) -> F4 { F4 { a: x.a.sub(y.a), b: x.b.sub(y.b) } }
 fn F4.v(x: F4) -> F4 { F4 { a: x.b.xi(), b: x.a } }
 fn F4.conj(x: F4) -> F4 { F4 { a: x.a, b: x.b.neg() } }
 fn F4.eq(x: F4, y: F4) -> bool { x.a.eq(y.a) && x.b.eq(y.b) }
-fn F4.pick(x: F4, y: F4, bit: u64) -> F4 { F4 { a: x.a.pick(y.a, bit), b: x.b.pick(y.b, bit) } }
 fn F4.scale(x: F4, y: F2) -> F4 { F4 { a: x.a.mul(y), b: x.b.mul(y) } }
 fn F4.mul(x: F4, y: F4) -> F4 {
     let ac = x.a.mul(y.a)
     let bd = x.b.mul(y.b)
     F4 { a: ac.add(bd.xi()), b: x.a.add(x.b).mul(y.a.add(y.b)).sub(ac).sub(bd) }
+}
+fn F4.sq(x: F4) -> F4 {
+    let ab = x.a.mul(x.b)
+    F4 { a: x.a.add(x.b).mul(x.a.add(x.b.xi())).sub(ab).sub(ab.xi()), b: ab.double() }
 }
 fn F4.inv(x: F4) -> F4 { x.conj().scale(x.a.sq().sub(x.b.sq().xi()).inv()) }
 fn F4.frob(x: F4) -> F4 { F4 { a: x.a.conj(), b: x.b.conj().mul(FROB.sq().mul(FROB)) } }
@@ -67,22 +70,43 @@ fn GT.mul(x: GT, y: GT) -> GT {
     let ac = x.a.add(x.c).mul(y.a.add(y.c)).sub(aa).sub(cc)
     GT { a: aa.add(bc.v()), b: ab.add(cc.v()), c: ac.add(bb) }
 }
-fn GT.sq(x: GT) -> GT { x.mul(x) }
+fn GT.sq(x: GT) -> GT {
+    let aa = x.a.sq()
+    let cc = x.c.sq()
+    let ab = x.a.add(x.a).mul(x.b)
+    let bc = x.b.add(x.b).mul(x.c)
+    let middle = x.a.add(x.b).add(x.c).sq().sub(aa).sub(cc).sub(ab).sub(bc)
+    GT { a: aa.add(bc.v()), b: ab.add(cc.v()), c: middle }
+}
+
+// Granger-Scott squaring: only after the easy final exponent, when
+// conjugation is inversion. Never use it to check subgroup membership.
+fn GT.cyclotomic_square(x: GT) -> GT {
+    let a = x.a.sq()
+    let b = x.c.sq().v()
+    let c = x.b.sq()
+    let da = a.sub(x.a.conj())
+    let db = b.add(x.b.conj())
+    let dc = c.sub(x.c.conj())
+    GT { a: a.add(da).add(da), b: b.add(db).add(db), c: c.add(dc).add(dc) }
+}
 fn GT.inv(x: GT) -> GT {
-    let a = x.a.mul(x.a).sub(x.b.mul(x.c).v())
-    let b = x.c.mul(x.c).v().sub(x.a.mul(x.b))
-    let c = x.b.mul(x.b).sub(x.a.mul(x.c))
+    let a = x.a.sq().sub(x.b.mul(x.c).v())
+    let b = x.c.sq().v().sub(x.a.mul(x.b))
+    let c = x.b.sq().sub(x.a.mul(x.c))
     let d = x.a.mul(a).add(x.b.mul(c).add(x.c.mul(b)).v()).inv()
     GT { a: a.mul(d), b: b.mul(d), c: c.mul(d) }
 }
-fn GT.pow(x: GT, e: Scalar) -> GT {
+fn GT.public_power(x: GT, e: Scalar, in_group: bool) -> GT {
+    let table: [GT; 16] = [ID; 16]
+    table[1] = x
+    for i: u64 in 2..16 { table[i] = table[i - 1].mul(x) }
     let r = ID
-    for j: u64 in 0..256 {
-        let i = 255 - j
-        let bit = (e.w[i / 64] >> (i % 64)) & 1
-        r = r.sq()
-        let s = r.mul(x)
-        r = GT { a: r.a.pick(s.a, bit), b: r.b.pick(s.b, bit), c: r.c.pick(s.c, bit) }
+    for j: u64 in 0..64 {
+        let i = 63 - j
+        let d = (e.w[i / 16] >> (4 * (i % 16))) & 15
+        for _: u64 in 0..4 { r = if in_group { r.cyclotomic_square() } else { r.sq() } }
+        if d != 0 { r = r.mul(table[d]) }
     }
     r
 }
