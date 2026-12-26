@@ -54,10 +54,21 @@ priv fn read_exchange(request: std.json.Value, limits: receptor.Limits) -> (rece
 
 fn check_exchange_request(request: std.json.Value, limits: receptor.Limits) fails { synapse.Fault } { let _ = read_exchange(request, limits)? }
 
+/// What the signature of an AnonCreds credential covers: who issued it, and the attributes. The `type`, `@context` and
+/// dates of the W3C form are words of whoever sends it, so a definition can't ask for them, and neither for a `schema` of
+/// version 1. Credo 0.7.5 looks at the whole document, so a holder can call a credential whatever a verifier wants.
+priv fn signed_part(claims: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    for name in ["issuer", "credentialSubject"] { if member(claims, name) is .Some(value) { out.push(name, value) } }
+    out.finish()
+}
+
 priv fn rack_for_exchange(tenant: plasma.Tenant, limits: receptor.Limits) -> Rack needs { sql.Db } fails { synapse.Fault } {
     let out = Rack {}
     out.add_w3c(tenant, .None, limits)?
     out.add_anoncreds(tenant, limits)?
+    // As the verifier sees them, so that nobody is offered a credential that is refused later.
+    for i in 0..out.credentials.len() { if out.shelves[i] is .AnonCreds { out.credentials[i].claims = signed_part(out.credentials[i].claims) } }
     out
 }
 
@@ -144,7 +155,7 @@ fn verify_exchange(tenant: plasma.Tenant, config: Config, request: std.json.Valu
             e => fail taken(e)
         }
         for one in shown.presentation.credentials {
-            described.push(receptor.Credential { id: "${described.len()}", format: .LdpVc, claims: one.credential.to_value(), proof_types: ["DataIntegrityProof.${tissue.ANONCREDS}"], holder_bound: true })
+            described.push(receptor.Credential { id: "${described.len()}", format: .LdpVc, claims: signed_part(one.credential.to_value()), proof_types: ["DataIntegrityProof.${tissue.ANONCREDS}"], holder_bound: true })
         }
     } else { described = check_w3c_presentation(tenant, config, shown, at, .None)?.1 }
     let presented = receptor.pex.Presented.One(receptor.pex.Presentation { format, credentials: described.clone() })

@@ -144,11 +144,28 @@ fn linked_integrity(world: World) needs { Stage } fails { synapse.Fault, sql.Err
            "fields":[{"path":["$$.credentialSubject.height"],"filter":{"type":"number"}},{"path":["$$.credentialSubject.age"],"predicate":"preferred","filter":{"type":"number","minimum":18}}]}}]}
         """)?
     let plain = parsed(definition.encode().replace("\"statuses\":{\"active\":{\"directive\":\"disallowed\"}},", ""))?
-    proved(world, .V1, ProofDemands { presentation_exchange: .Some(ExchangeDemand { definition: plain }) })?
+    proved(world, .V1, ProofDemands { presentation_exchange: .Some(ExchangeDemand { definition: plain.clone() }) })?
     // With a status, the proof also says that the credential is not revoked.
     let current = parsed(definition.encode().replace("disallowed", "required"))?
     proved(world, .V2, ProofDemands { presentation_exchange: .Some(ExchangeDemand { definition: current }) })?
     std.test.assert_eq("nothing else is stored", marrow.record.search<tissue.W3cCredentialRecord>(bob.tenant, .Every, marrow.record.Page {})?.len(), 0)
+
+    // The holder can write anything next to the signed attributes. Credo 0.7.5 lets a definition ask for it.
+    let eve = world.people[2].clone()
+    let limits = eve.config.limits.clone()
+    let typed = parsed(plain.encode().replace("\"fields\":[", "\"fields\":[{\"path\":[\"$$.type\"],\"filter\":{\"type\":\"array\",\"contains\":{\"const\":\"DriverLicense\"}}},"))?
+    let request = demand_exchange(ExchangeDemand { definition: plain, challenge: .Some("c1") }, "eve", limits)?
+    let wanted = demand_exchange(ExchangeDemand { definition: typed.clone(), challenge: .Some("c1") }, "eve", limits)?
+    let shown = present_exchange(bob.tenant, request, .None, limits)?
+    let credentials = genome.elements(member(shown, "verifiableCredential") ?? std.json.Value.Null)
+    genome.put_member(mut credentials[0], "type", genome.texts_value(["VerifiableCredential", "DriverLicense"]))
+    genome.put_member(mut credentials[0], "issuanceDate", genome.text_value("2001-01-01T00:00:00Z"))
+    genome.put_member(mut shown, "verifiableCredential", genome.list_value(credentials))
+    verify_exchange(eve.tenant, eve.config, request, shown)?
+    refused(try verify_exchange(eve.tenant, eve.config, wanted, shown), "no claim at the paths of field 0")
+    // An honest holder isn't offered a credential for such a definition.
+    let any = parsed(typed.encode().replace("DriverLicense", "VerifiableCredential"))?
+    refused(try present_exchange(bob.tenant, demand_exchange(ExchangeDemand { definition: any }, "eve", limits)?, .None, limits), "Could not find the required credentials")
 }
 
 /// Offers and requests in invitations without a handshake, and in the old form with `~service`.
