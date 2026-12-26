@@ -1,4 +1,5 @@
-/// The frontend's API for accounts: JSON in, JSON out, below `/demo/api/`. `antigen` decides everything here.
+/// The frontend's API: JSON in, JSON out, below `/demo/api/`. `antigen` decides about accounts, and [[about_dids]] has the
+/// functions of the wallet.
 ///
 /// [[answer]] knows no server, so tests call it directly. Workers run it, because it waits for the database.
 namespace heart
@@ -8,6 +9,7 @@ pub enum Action {
     Me, SignUpStart, ReturnStart, SignUpFinish, SignInStart, SignInFinish, SignOut, SignOutElsewhere, Leave, Link,
     PasskeyStart, PasskeyFinish, PasskeyRename, PasskeyRemove,
     People, PersonDisable, PersonEnable, PersonRole, PersonSignOut, PersonRemove, Invite, InviteBack,
+    Dids, DidCreate, DidResolve, DidChange, DidEnd,
 }
 
 pub struct Route { pub method: http.Method, pub path: str, pub action: Action }
@@ -24,6 +26,7 @@ pub fn routes() -> Vec<Route> {
         post("passkeys/start", .PasskeyStart), post("passkeys/finish", .PasskeyFinish), post("passkeys/rename", .PasskeyRename), post("passkeys/remove", .PasskeyRemove),
         post("people", .People), post("people/disable", .PersonDisable), post("people/enable", .PersonEnable), post("people/role", .PersonRole),
         post("people/sign-out", .PersonSignOut), post("people/remove", .PersonRemove), post("people/invite", .Invite), post("people/invite-back", .InviteBack),
+        post("dids", .Dids), post("dids/create", .DidCreate), post("dids/resolve", .DidResolve), post("dids/change", .DidChange), post("dids/end", .DidEnd),
     ]
 }
 
@@ -41,7 +44,7 @@ pub const MAX_CALL: u64 = 131_072
 
 /// Every member that some action reads. Each one checks that it has its own.
 @derive(std.Json)
-priv struct Wish {
+struct Wish {
     username: Option<str>,
     name: Option<str>,
     code: Option<str>,
@@ -52,12 +55,17 @@ priv struct Wish {
     is_admin: Option<bool>,
     /// What the browser's passkey functions returned.
     answer: Option<std.json.Value>,
+    /// A DID method, the type of its key, and the variant of a `did:peer`.
+    method: Option<str>,
+    key_type: Option<str>,
+    variant: Option<i64>,
+    url: Option<str>,
 }
 
 /// Something in the request is missing or has another type.
-priv struct BadCall {}
+struct BadCall {}
 
-priv fn need(own: Option<str>) -> str fails { BadCall } { if own is .Some(text) { text.clone() } else { fail BadCall {} } }
+fn need(own: Option<str>) -> str fails { BadCall } { if own is .Some(text) { text.clone() } else { fail BadCall {} } }
 
 priv fn Wish.answer_bytes(w: Wish) -> Vec<u8> fails { BadCall } {
     let .Some(answer) = w.answer else { fail BadCall {} }
@@ -95,14 +103,14 @@ priv struct Problem { error: str, message: str }
 /// Nobody may keep an answer, because it is about one person.
 priv fn sealed(move r: http.Response) -> http.Response { r.with_header("Cache-Control", "no-store").with_header("X-Content-Type-Options", "nosniff") }
 
-priv fn say<T: std.Json>(value: T) -> http.Response { sealed(http.Response.json(200, value)) }
+fn say<T: std.Json>(value: T) -> http.Response { sealed(http.Response.json(200, value)) }
 
 /// JSON that `antigen` has written already.
 priv fn pass_on(json: str) -> http.Response { sealed(http.Response.text(200, json.clone()).with_content_type("application/json")) }
 
 priv fn done() -> http.Response { sealed(http.Response.empty(204)) }
 
-priv fn problem(status: u16, error: str, message: str) -> http.Response { sealed(http.Response.json(status, Problem { error: error.clone(), message: message.clone() })) }
+fn problem(status: u16, error: str, message: str) -> http.Response { sealed(http.Response.json(status, Problem { error: error.clone(), message: message.clone() })) }
 
 fn unavailable() -> http.Response { problem(503, "unavailable", "The server can't do this now. Try again.") }
 
@@ -118,9 +126,9 @@ priv fn refused(why: antigen.Refusal) -> http.Response {
 }
 
 /// Answers a call. The caller learns of a failure of the database only that there was one, and the log gets its kind.
-pub fn answer(site: antigen.Config, call: Call) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.Log } {
+pub fn answer(site: antigen.Config, agent: oath.Config, call: Call) -> http.Response needs { Marrow } {
     if !(call.action is .Me) && !site.is_own_request(call.origin, call.content_type) { return problem(403, "foreign_request", "This request does not come from the page of this server.") }
-    try { act(site, call)? } catch {
+    try { act(site, agent, call)? } catch {
         antigen.Refused { why } => refused(why)
         BadCall {} => problem(400, "bad_request", "The request is incomplete.")
         std.os.Errno { .. } => problem(500, "internal", "The server could not do this. Try again.")
@@ -133,7 +141,7 @@ pub fn answer(site: antigen.Config, call: Call) -> http.Response needs { sql.Db,
 }
 
 /// What nobody needs to be signed in for, and then the rest.
-priv fn act(site: antigen.Config, call: Call) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, antigen.Refused, BadCall } {
+priv fn act(site: antigen.Config, agent: oath.Config, call: Call) -> http.Response needs { Marrow } fails { sql.Error, std.os.Errno, antigen.Refused, BadCall } {
     if call.body.len() > MAX_CALL { fail BadCall {} }
     let text: Vec<u8> = if call.body.is_empty() { std.bytes.of_str("{}") } else { call.body.clone() }
     let wish = std.json.decode_bytes<Wish>(text) catch { _ => fail BadCall {} }
@@ -152,6 +160,10 @@ priv fn act(site: antigen.Config, call: Call) -> http.Response needs { sql.Db, s
     }
     let .Some(person) = antigen.enter(token)? else {
         return problem(401, "signed_out", "Sign in first.").with_header("Set-Cookie", site.no_cookie())
+    }
+    if call.action is .Dids | .DidCreate | .DidResolve | .DidChange | .DidEnd {
+        let .Some(wallet) = plasma.Tenant.parse(person.tenant_id) else { return unavailable() }
+        return about_dids(agent, wallet, call.action, wish)?
     }
     act_as(site, call.action, wish, token, person)?
 }
@@ -192,7 +204,7 @@ priv fn act_as(site: antigen.Config, action: Action, wish: Wish, token: str, per
         }
         .PersonSignOut => antigen.sign_out_person(person, need(wish.id)?)?
         .PersonRemove => antigen.remove_person(person, need(wish.id)?)?
-        .SignUpStart | .ReturnStart | .SignUpFinish | .SignInStart | .SignInFinish | .Link => fail BadCall {}
+        .SignUpStart | .ReturnStart | .SignUpFinish | .SignInStart | .SignInFinish | .Link | .Dids | .DidCreate | .DidResolve | .DidChange | .DidEnd => fail BadCall {}
     }
     done()
 }

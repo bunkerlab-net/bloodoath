@@ -111,10 +111,10 @@ priv fn sweep_regularly(halt: Halt) needs { Store, pulse.Vitals, std.Log } {
     }
 }
 
-/// Does the errands that wait, one after the other, and then looks again after a while.
-priv fn work_regularly(halt: Halt) needs { Store, pulse.Vitals } {
+/// Does the errands that wait in a lane, one after the other, and then looks again after a while.
+priv fn work_regularly(halt: Halt, agent: oath.Config, lane: oath.Lane) needs { Store, pulse.Vitals } {
     while !halt.is_requested() {
-        let did_one = pulse.Vitals.is_started() && (Store.work() ?? false)
+        let did_one = pulse.Vitals.is_started() && (Store.work(agent, lane) ?? false)
         if !did_one { halt.rest(CHECK_INTERVAL_NS) }
     }
 }
@@ -169,13 +169,13 @@ priv fn Listener.close(move l: Listener) needs { std.sys.Net } {
 }
 
 /// Serves the public port together with its workers, which end after the last request. Returns why it stopped, or `""`.
-priv fn serve_public(listener: Listener, pool: http.WorkerPool, site: antigen.Config, assets: Vec<Asset>) -> str
+priv fn serve_public(listener: Listener, pool: http.WorkerPool, site: antigen.Config, agent: oath.Config, assets: Vec<Asset>) -> str
     needs { Store, pulse.Vitals, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
     let api = routes()
     provide { http.SseHub.None, http.WorkerLane.FromPool(pool) } {
         scope {
-            let working = fork { provide { Capillaries(site, api) } { pool.run() } }
+            let working = fork { provide { Capillaries(site, agent, api) } { pool.run() } }
             let fault = provide { PublicValves(assets, api) } { listener.run() }
             pool.close()
             working.join_ok()
@@ -226,8 +226,9 @@ pub fn circulate(config: Config, assets: Vec<Asset>)
         let database = fork { watch_database(halt, doomed) }
         let openbao = fork { watch_openbao(halt) }
         let sweeping = fork { sweep_regularly(halt) }
-        let working = fork { work_regularly(halt) }
-        let serving = fork { serve_public(public, pool, config.site, assets) }
+        let working = fork { work_regularly(halt, config.agent, .Quick) }
+        let labouring = fork { work_regularly(halt, config.agent, .Long) }
+        let serving = fork { serve_public(public, pool, config.site, config.agent, assets) }
         std.Log.info("serving", [.Uint("server.port", public.handle.port().to_u64()), .Uint("oath.management.port", management.handle.port().to_u64())])
 
         while !management.handle.is_done() && !public.handle.is_done() && !doomed.is_requested() {
@@ -244,6 +245,7 @@ pub fn circulate(config: Config, assets: Vec<Asset>)
         halt.request()
         sweeping.join_ok()
         working.join_ok()
+        labouring.join_ok()
         openbao.join_ok()
         let database_fault = database.join_ok()
         management.handle.shutdown()

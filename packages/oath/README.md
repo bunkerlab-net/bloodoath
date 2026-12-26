@@ -20,7 +20,7 @@ oath.examine()                               // every few seconds, for the probe
 
 | Function | What the application does with it |
 | --- | --- |
-| `answer(config, call)` | Sends the `Reply`. `.None` means that the path is not one of ours. Stop reading a body at `oath.MAX_BODY` |
+| `answer(config, call)` | Sends the `Reply`. `.None` means that the path is not one of ours. Stop reading a body at `oath.MAX_BODY`, and pass on the headers in `oath.HEADERS` |
 | `work(config, lane)` | Calls it again at once after `true`, and after a second or two after `false`. Long jobs have a lane of their own, so that messages don't wait for them |
 | `sweep()` | Calls it again at once until it returns 0 |
 | `examine()` | Tells the probes. A replica that is not ready gets no requests. It also renews the token of OpenBao |

@@ -6,6 +6,8 @@ priv const SITE: str = "https://demo.example"
 
 priv fn site() -> antigen.Config { antigen.Config.new(SITE) ?? antigen.Config { origin: "", rp_id: "" } }
 
+priv fn reply(call: Call) -> http.Response needs { Marrow } { answer(site(), agent_at(SITE), call) }
+
 /// Adds a person whose session token is their name.
 priv fn person(name: str, role: antigen.account.Role) needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
     antigen.account.create(name, name, name, marrow.tenant.create(name)?, role)?
@@ -13,8 +15,8 @@ priv fn person(name: str, role: antigen.account.Role) needs { sql.Db, std.sys.Ra
 }
 
 /// Asks as `who`, from our own page.
-priv fn ask(who: str, action: Action, body: str) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.Log } {
-    answer(site(), Call { action, cookie: "a=b; oath_session=$who", origin: .Some(SITE), content_type: .Some("application/json"), body: std.bytes.of_str(body) })
+priv fn ask(who: str, action: Action, body: str) -> http.Response needs { Marrow } {
+    reply(Call { action, cookie: "a=b; oath_session=$who", origin: .Some(SITE), content_type: .Some("application/json"), body: std.bytes.of_str(body) })
 }
 
 priv fn text_of(r: http.Response) -> str { std.text.from_utf8_lossy(r.body.as_bytes()) }
@@ -33,7 +35,7 @@ test "each action has one route, and only one of them is a GET" {
 }
 
 test "the API lets each person do what they may, and nothing for a page of somebody else" {
-    provide { std.sys.Host, std.Log.Null, sql.sqlite.Memory } {
+    provide { std.sys.Host, std.Log.Null, sql.sqlite.Memory, vial.Keys.Memory(), cannula.Cannula.Canned([]) } {
         let _ = marrow.migrate()?
         let _ = antigen.migrate()?
         person("ann", .Admin)?
@@ -50,7 +52,7 @@ test "the API lets each person do what they may, and nothing for a page of someb
             Call { action: .Leave, cookie: "oath_session=bob" },
             Call { action: .Leave, cookie: "oath_session=bob", origin: .Some("https://evil.example"), content_type: .Some("application/json") },
             Call { action: .Leave, cookie: "oath_session=bob", origin: .Some(SITE), content_type: .Some("text/plain"), body: std.bytes.of_str("{}") },
-        ] { assert verdict(answer(site(), call)) == "403 foreign_request" }
+        ] { assert verdict(reply(call)) == "403 foreign_request" }
 
         // Whoever is not signed in gets no further than the door.
         for route in routes() {
@@ -82,5 +84,53 @@ test "the API lets each person do what they may, and nothing for a page of someb
         // A database that fails is no reason to tell more.
         let _ = sql"DROP TABLE session".exec()?
         assert verdict(ask("bob", .Me, "")) == "503 unavailable" && !text_of(ask("bob", .Me, "")).contains("session")
+    }
+}
+
+/// The value of a member, such as `didState.did`.
+priv fn member(r: http.Response, path: str) -> str fails { std.json.Bad } {
+    let at = std.json.Value.parse(text_of(r))?
+    for name in path.split(".") { at = if at.get_view(name) is .Some(next) { next.to_owned() } else { std.json.Value.Null } }
+    at.as_str() ?? at.encode()
+}
+
+test "a wallet makes DIDs of every method, changes one, and nobody else can" {
+    provide { std.sys.Host, std.Log.Null, sql.sqlite.Memory, vial.Keys.Memory(), cannula.Cannula.Canned([]) } {
+        let _ = marrow.migrate()?
+        let _ = antigen.migrate()?
+        person("ann", .User)?
+        person("bob", .User)?
+        assert text_of(ask("ann", .Dids, "{}")) == "{\"dids\":[]}"
+
+        for one in [
+            ("{\"method\":\"key\"}", "did:key:z6Mk"), ("{\"method\":\"key\",\"key_type\":\"P-256\"}", "did:key:zDn"), ("{\"method\":\"key\",\"key_type\":\"secp256k1\"}", "did:key:zQ3s"),
+            ("{\"method\":\"jwk\",\"key_type\":\"P-384\"}", "did:jwk:"), ("{\"method\":\"peer\",\"variant\":0}", "did:peer:0z6Mk"), ("{\"method\":\"peer\",\"variant\":2}", "did:peer:2."),
+            ("{\"method\":\"peer\"}", "did:peer:4zQm"), ("{\"method\":\"webvh\",\"name\":\"ann-1\"}", "did:webvh:"),
+        ] {
+            let made = ask("ann", .DidCreate, one.0)
+            let did = member(made, "didState.did")?
+            std.test.assert_eq(one.0, "${made.status} ${did.starts_with(one.1)}", "200 true")
+            // Whoever has the DID can resolve it.
+            assert member(ask("bob", .DidResolve, "{\"id\":\"$did\"}"), "didDocument.id")? == did
+        }
+        let all = text_of(ask("ann", .Dids, "{}"))
+        assert all.split("\"did\":").len() == 9 && all.contains("\"is_sealed\":true") && all.contains("\"is_sealed\":false")
+        assert text_of(ask("bob", .Dids, "{}")) == "{\"dids\":[]}"
+
+        for bad in [
+            ("{\"method\":\"web\"}", "400 bad_request"), ("{}", "400 bad_request"), ("{\"method\":\"key\",\"key_type\":\"RSA\"}", "400 bad_request"), ("{\"method\":\"peer\",\"variant\":3}", "400 bad_request"),
+            ("{\"method\":\"webvh\"}", "400 bad_request"), ("{\"method\":\"webvh\",\"name\":\"../ann\"}", "400 bad_name"), ("{\"method\":\"webvh\",\"name\":\"ann-1\"}", "422 did_refused"),
+        ] { std.test.assert_eq(bad.0, verdict(ask("bob", .DidCreate, bad.0)), bad.1) }
+        assert member(ask("bob", .DidResolve, "{\"id\":\"did:web:nobody.example\"}"), "didDocument")? == "null"
+
+        let made = ask("ann", .DidCreate, "{\"method\":\"webvh\",\"name\":\"ann-2\"}")
+        let did = member(made, "didState.did")?
+        let change = "{\"id\":\"$did\",\"url\":\"https://ann.example/\"}"
+        for action in [Action.DidChange, .DidEnd] { assert verdict(ask("bob", action, change)) == "404 not_found" }
+        assert ask("ann", .DidChange, change).status == 200 && text_of(ask("bob", .DidResolve, "{\"id\":\"$did\"}")).contains("https://ann.example/")
+        assert verdict(ask("ann", .DidChange, "{\"id\":\"$did\",\"url\":\"javascript:alert(1)\"}")) == "400 bad_url"
+        assert ask("ann", .DidChange, "{\"id\":\"$did\"}").status == 200 && !text_of(ask("bob", .DidResolve, "{\"id\":\"$did\"}")).contains("https://ann.example/")
+        assert ask("ann", .DidEnd, "{\"id\":\"$did\"}").status == 200 && verdict(ask("ann", .DidChange, change)) == "409 did_ended"
+        assert text_of(ask("ann", .Dids, "{}")).contains("\"is_deactivated\":true")
     }
 }

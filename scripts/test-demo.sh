@@ -36,7 +36,13 @@ docker compose up --wait --wait-timeout 180 --quiet-pull > /dev/null 2>&1 || fai
 echo 'started'
 
 for path in / /surface.wasm; do [ "$(status "$path")" = 200 ] || fail "$path does not answer"; done
-for path in /metrics /health/ready; do [ "$(status "$path")" = 404 ] || fail "$path is public"; done
+for path in /metrics /health/ready /did.jsonl /tails/none /elsewhere; do [ "$(status "$path")" = 404 ] || fail "$path is not a 404"; done
+# What Oath says to a message that is none, and to a content type that it doesn't have.
+for own in 'application/didcomm-envelope-enc 400' 'application/didcomm-encrypted+json 400' 'text/plain 415'; do
+    got="$(curl -s -o /dev/null -m 10 -w '%{http_code}' -H "Content-Type: ${own% *}" -d '{}' "$url/didcomm")"
+    [ "$got" = "${own#* }" ] || fail "a message of type ${own% *} got $got"
+done
+echo 'Oath answers at its own paths'
 seen="$(for _ in 1 2 3 4; do curl -sI "$url/" | tr -d '\r' | sed -n 's/^X-Replica: //Ip'; done | sort -u | grep -c .)"
 [ "$seen" -eq 2 ] || fail "$seen of 2 replicas answer"
 echo 'both replicas answer, and health and metrics are private'

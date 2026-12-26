@@ -1,0 +1,46 @@
+/// Where the demo joins Oath: the layers that Oath needs, and requests to it.
+namespace heart
+
+/// What the layers below are made of.
+bundle Marrow = { cannula.Cannula, spleen.Keys, sql.Db, std.Log, std.sys.Clock, std.sys.Random }
+
+/// Oath's settings for a server at this URL. The demo speaks both versions of DIDComm.
+fn agent_at(public_url: str) -> oath.Config {
+    let config = oath.Config.at(public_url)
+    config.didcomm.didcomm_versions = [.V1, .V2]
+    config
+}
+
+/// Answers a request for Oath.
+fn ask_oath(agent: oath.Config, call: vein.Call) -> http.Response needs { Marrow } {
+    let reply = provide { genome.Resolvers.Builtin(genome.Config { public_url: .Some(agent.public_url.clone()) }) } {
+        provide {
+            antibody.Registries.WebVh(), serum.TypeMetadata.Https(), tissue.Contexts.Bundled(), tissue.Grafts.Nothing(),
+            vein.Trusts.Unset(), vein.vp.Vetting.Nothing(), synapse.Handlers.Nothing(),
+        } { oath.answer(agent, call) }
+    }
+    let .Some(own) = reply else { return refuse(404) }
+    let out = http.Response.bytes(own.status, own.body.clone())
+    // Without this, a browser could take a file for a page of ours.
+    out = out.with_header("X-Content-Type-Options", "nosniff")
+    for one in own.headers { out = out.with_header(one.0, one.1) }
+    out
+}
+
+/// Does one of Oath's errands, and returns whether there was one.
+fn work_for_oath(agent: oath.Config, lane: oath.Lane) -> bool needs { Marrow } fails { sql.Error } {
+    provide { genome.Resolvers.Builtin(genome.Config { public_url: .Some(agent.public_url.clone()) }) } {
+        provide {
+            antibody.Registries.WebVh(), serum.TypeMetadata.Https(), tissue.Contexts.Bundled(), tissue.Grafts.Nothing(),
+            vein.Trusts.Unset(), vein.vp.Vetting.Nothing(), synapse.Handlers.Nothing(),
+        } { oath.work(agent, lane)? }
+    }
+}
+
+/// A request as Oath reads it.
+fn call_for_oath(req: http.Request) -> Option<vein.Call> {
+    let (.Ok(path), .Ok(query)) = (try req.path().to_str(), try req.query().to_str()) else { return .None }
+    let headers: Vec<(str, str)> = []
+    for name in oath.HEADERS { if req.header(name) is .Some(value) { headers.push((name.clone(), value)) } }
+    .Some(vein.Call { method: req.method().name(), path, query, headers, body: std.slice.to_vec(req.body_bytes()) })
+}

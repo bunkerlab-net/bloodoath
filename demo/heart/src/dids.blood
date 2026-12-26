@@ -1,0 +1,129 @@
+/// The DIDs of a person's wallet: making them, showing them with their keys, changing them, and resolving any DID.
+namespace heart
+
+/// Each costs keys in OpenBao, and one of `did:webvh` also a name on this host.
+priv const MAX_DIDS: u64 = 50
+
+@derive(std.Json)
+priv struct DidKey {
+    /// Such as `#key-1`.
+    id: str,
+    /// Whether the key never leaves OpenBao.
+    is_sealed: bool,
+}
+
+@derive(std.Json)
+priv struct OwnDid { did: str, created_at: i64, is_deactivated: bool, keys: Vec<DidKey> }
+
+@derive(std.Json)
+priv struct OwnDids { dids: Vec<OwnDid> }
+
+priv fn OwnDid.of(own: marrow.record.Record<genome.DidRecord>) -> OwnDid {
+    let keys: Vec<DidKey> = []
+    for key in own.body.keys {
+        let is_sealed = if plasma.KeyRef.parse(key.kms_key_id) is .Some(found) { found.vault is .Transit } else { false }
+        keys.push(DidKey { id: key.relative_id.clone(), is_sealed })
+    }
+    // Only this method has an end, and then there is no document.
+    OwnDid { did: own.body.did.clone(), created_at: own.created_at, is_deactivated: own.body.did.starts_with("did:webvh:") && own.body.document.is_none(), keys }
+}
+
+priv fn shape_named(name: str) -> spleen.KeyShape fails { BadCall } {
+    match name { "Ed25519" => .Ed25519, "P-256" => .P256, "P-384" => .P384, "secp256k1" => .Secp256k1, _ => fail BadCall {} }
+}
+
+/// Letters, digits and hyphens, so that the address needs no escapes.
+priv fn is_name(text: str) -> bool {
+    let bytes: [u8] = text
+    bytes.len > 0 && bytes.len <= 40 && bytes.all({ b => (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' }) && !text.starts_with("-")
+}
+
+priv fn did_refused(reason: Option<str>) -> http.Response { problem(422, "did_refused", reason ?? "The DID could not be made.") }
+
+/// A `did:peer` with a key to sign, a key for encryption, and the address for messages.
+priv fn peer_options(agent: oath.Config, tenant: plasma.Tenant, variant: u8) -> genome.CreateOptions needs { spleen.Keys } fails { spleen.Fault, genome.Fault } {
+    let (signer, signing) = spleen.Keys.create(tenant, .None, .Ed25519, .Sign)?
+    let (agreer, agreement) = spleen.Keys.create(tenant, .None, .X25519, .Agree)?
+    let first = (signing ?? fail spleen.Fault.NotFound).to_multikey()
+    let second = (agreement ?? fail spleen.Fault.NotFound).to_multikey()
+    let document = genome.DidDocument.parse("""
+        {"@context":["https://www.w3.org/ns/did/v1","https://w3id.org/security/multikey/v1"],"id":"",
+         "verificationMethod":[{"id":"#key-1","type":"Multikey","controller":"#id","publicKeyMultibase":"$first"},{"id":"#key-2","type":"Multikey","controller":"#id","publicKeyMultibase":"$second"}],
+         "authentication":["#key-1"],"assertionMethod":["#key-1"],"keyAgreement":["#key-2"]}
+        """)?
+    if agent.didcomm.endpoints.get_view(0) is .Some(uri) {
+        document.add_service(genome.Service.didcomm_v2("#didcomm", [genome.DidCommV2Endpoint { uri: uri.to_owned(), routing_keys: .None, accept: .Some(["didcomm/v2"]) }]))
+    }
+    genome.CreateOptions {
+        method: .Some("peer"), num_algo: .Some(variant), did_document: .Some(document),
+        keys: [genome.DidDocumentKey { kms_key_id: signer.text(), relative_id: "#key-1" }, genome.DidDocumentKey { kms_key_id: agreer.text(), relative_id: "#key-2" }],
+    }
+}
+
+priv fn create_did(agent: oath.Config, tenant: plasma.Tenant, wish: Wish) -> http.Response needs { genome.Registrars, spleen.Keys, sql.Db, std.Log } fails { sql.Error, BadCall } {
+    if genome.get_created_dids(tenant, .None, .None)?.len() >= MAX_DIDS { return problem(409, "too_many", "A wallet can have $MAX_DIDS DIDs.") }
+    let method = need(wish.method)?
+    let options = match method {
+        "key" | "jwk" => genome.CreateOptions { method: .Some(method.clone()), create_key: .Some(genome.NewKey { shape: shape_named(wish.key_type ?? "Ed25519")? }) }
+        "peer" => match wish.variant ?? 4 {
+            0 => genome.CreateOptions { method: .Some("peer"), num_algo: .Some(0), create_key: .Some(genome.NewKey { shape: .Ed25519 }) }
+            2 | 4 => peer_options(agent, tenant, (wish.variant ?? 4).to_u8()) catch {
+                spleen.Fault.Unavailable { why } => {
+                    std.Log.warn("OpenBao did not make the keys of a DID", [.Str("why", why)])
+                    return unavailable()
+                }
+                _ => return unavailable()
+            }
+            _ => fail BadCall {}
+        }
+        "webvh" => {
+            let name = need(wish.name)?
+            if !is_name(name) { return problem(400, "bad_name", "Use up to 40 small letters, digits and hyphens.") }
+            let parsed = std.url.parse(agent.public_url) catch { std.Malformed { .. } => return unavailable() }
+            let host = if parsed.port is .Some(port) { "${parsed.host}:$port" } else { parsed.host.clone() }
+            genome.CreateOptions { method: .Some("webvh"), domain: .Some(host), path: .Some("/dids/$name") }
+        }
+        _ => fail BadCall {}
+    }
+    let made = genome.create(tenant, options)
+    if made.did_state.state is .Finished { say(made.to_value()) } else { did_refused(made.did_state.reason) }
+}
+
+/// Gives a `did:webvh` one website, or takes it away. Each change is a new entry in its public log.
+priv fn change_did(tenant: plasma.Tenant, did: str, website: Option<str>) -> http.Response needs { genome.Registrars, genome.Resolvers, sql.Db } fails { sql.Error } {
+    let .Some(own) = genome.find_created_did(tenant, did)? else { return problem(404, "not_found", "This DID is not in your wallet.") }
+    let .Some(document) = own.body.document else { return problem(409, "did_ended", "Only a did:webvh that is active can change.") }
+    let next = document.clone()
+    let services = [s.clone() for s in document.services() if s.kind != "LinkedDomains"]
+    if website is .Some(url) {
+        let parsed = std.url.parse(url) catch { std.Malformed { .. } => return problem(400, "bad_url", "This is not the address of a website.") }
+        if url.len() > 500 || !(parsed.scheme == "https" || parsed.scheme == "http") { return problem(400, "bad_url", "This is not the address of a website.") }
+        services.push(genome.Service.new("$did#website", "LinkedDomains", url))
+    }
+    next.set_services(services)
+    let made = genome.update(tenant, genome.UpdateOptions { did: did.clone(), did_document: next })?
+    if made.did_state.state is .Finished { say(made.to_value()) } else { did_refused(made.did_state.reason) }
+}
+
+/// What a signed-in person does with DIDs. `tenant` is their wallet, so nobody reaches the DIDs of somebody else.
+fn about_dids(agent: oath.Config, tenant: plasma.Tenant, action: Action, wish: Wish) -> http.Response needs { Marrow } fails { sql.Error, BadCall } {
+    provide { genome.Resolvers.Builtin(genome.Config { public_url: .Some(agent.public_url.clone()) }), genome.Registrars.Builtin() } {
+        match action {
+            .Dids => say(OwnDids { dids: [OwnDid.of(own) for own in genome.get_created_dids(tenant, .None, .None)?] })
+            .DidCreate => create_did(agent, tenant, wish)?
+            .DidResolve => {
+                let did = need(wish.id)?
+                if did.len() > 4_096 { fail BadCall {} }
+                say(genome.resolve(tenant, did, genome.ResolveOptions {})?.to_value())
+            }
+            .DidChange => change_did(tenant, need(wish.id)?, wish.url)?
+            .DidEnd => {
+                let did = need(wish.id)?
+                if genome.find_created_did(tenant, did)?.is_none() { return problem(404, "not_found", "This DID is not in your wallet.") }
+                let made = genome.deactivate(tenant, genome.DeactivateOptions { did })?
+                if made.did_state.state is .Finished { say(made.to_value()) } else { did_refused(made.did_state.reason) }
+            }
+            _ => fail BadCall {}
+        }
+    }
+}
