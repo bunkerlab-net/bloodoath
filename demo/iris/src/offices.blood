@@ -1,0 +1,83 @@
+namespace iris
+
+fn Model.catalog(s: Model) -> [std.json.Value] {
+    if s.page == .Faber { s.list("faber/catalog", "credentials") } else { s.list("acme/catalog", "questions") }
+}
+
+fn Model.office(s: Model) -> str { if s.page == .Faber { "faber" } else { "acme" } }
+
+fn Model.select_form(mut s: Model, id: str) {
+    let fields = Map.new<str, str>()
+    for item in s.catalog() {
+        if text(item, "id") != id { continue }
+        for claim in s.rows(item, "claims") {
+            let key = "claim-${text(claim, "name")}"
+            fields.insert(move key, if s.page == .Faber { text(claim, "sample").to_owned() } else { "yes" })
+        }
+        for key in ["ways", "languages"] {
+            let options = s.rows(item, key)
+            if options.len > 0 && options[0].as_str() is .Some(first) { fields.insert(key.clone(), first) }
+        }
+        break
+    }
+    fields.insert("selected", id.clone())
+    s.clear_form()
+    s.fields = move fields
+}
+
+fn Model.offer_body(s: Model, item: std.json.Value) -> str {
+    let id = q(text(item, "id"))
+    let way = s.field("ways")
+    let values: Vec<str> = []
+    for claim in s.rows(item, "claims") {
+        let name = text(claim, "name")
+        let value = s.field("claim-$name")
+        values.push("${q(name)}:${q(value)}")
+    }
+    let options = ""
+    if way == "openid" {
+        let show = !text(item, "needs").is_empty() && s.field("show") == "yes"
+        let flow = if show { "show-first" } else { "code-in-link" }
+        let code = !show && s.field("code") == "yes"
+        let wait = s.field("wait") == "yes"
+        options = ",\"flow\":${q(flow)},\"has_code\":$code,\"is_deferred\":$wait"
+    }
+    "{\"credential\":$id,\"claims\":{${std.text.join(values, ",")}},\"way\":${q(way)}$options}"
+}
+
+fn Model.ask_body(s: Model, item: std.json.Value) -> str {
+    let id = q(text(item, "id"))
+    let names: Vec<str> = []
+    for claim in s.rows(item, "claims") {
+        let name = text(claim, "name")
+        if s.field("claim-$name") == "yes" { names.push(name.to_owned()) }
+    }
+    "{\"question\":$id,\"claims\":${std.json.encode(names)},\"way\":${q(s.field("ways"))},\"language\":${q(s.field("languages"))}}"
+}
+
+fn Model.submit_form(mut s: Model) {
+    let request = ""
+    let issuing = s.page == .Faber
+    for item in s.catalog() {
+        if text(item, "id") != s.field("selected") { continue }
+        request = if issuing { s.offer_body(item) } else { s.ask_body(item) }
+        break
+    }
+    if !request.is_empty() { s.send(if issuing { "faber/offer" } else { "acme/ask" }, request) }
+}
+
+fn Model.office_reply(mut s: Model, value: std.json.Value) {
+    s.clear_form()
+    s.link = text(value, "link").to_owned()
+    s.fields.insert("code", text(value, "code").to_owned())
+    s.fields.insert("sent", text(value, "id").to_owned())
+    s.news(false)
+}
+
+fn Model.office_ready(s: Model) -> bool {
+    let office = s.office()
+    for item in s.list("offices", "offices") {
+        if text(item, "id") == office && item.get_view("connection") is .Some(c) { return yes(c, "is_ready") }
+    }
+    false
+}

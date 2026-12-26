@@ -1,0 +1,112 @@
+namespace iris
+
+@derive(std.Json)
+struct Pick { ask: str, shelf: str, id: str }
+
+// Bind the decision to the exact option shown, not just a credential ID.
+// A request may offer two different disclosures of the same credential.
+fn Model.picks(s: Model, request: std.json.Value) -> Option<Vec<Pick>> {
+    let result: Vec<Pick> = []
+    for ask in s.rows(request, "asks") {
+        let name = text(ask, "id")
+        let index = s.field("pick-$name")
+        if index.is_empty() && !yes(ask, "is_needed") { continue }
+        let found = false
+        let options = s.rows(ask, "options")
+        for i in 0..options.len {
+            if index != "$i" { continue }
+            let id = text(options[i], "id")
+            let shelf = text(options[i], "shelf")
+            if id.is_empty() || shelf.is_empty() || name.is_empty() { return .None }
+            result.push(Pick { ask: name.to_owned(), shelf: shelf.to_owned(), id: id.to_owned() })
+            found = true
+            break
+        }
+        if !found { return .None }
+    }
+    .Some(move result)
+}
+
+fn Model.read_link(mut s: Model, link: str) {
+    s.go(.Wallet)
+    s.link = link.clone()
+    s.send("wallet/read", "{\"text\":${q(link)}}")
+}
+
+fn Model.open_item(mut s: Model, id: str) {
+    for item in s.list("wallet/inbox", "items") {
+        if text(item, "id") == id {
+            let snapshot = item.clone()
+            s.clear_form()
+            s.data.insert("item", move snapshot)
+            return
+        }
+    }
+}
+
+fn Model.answer_request(mut s: Model) {
+    let inbox = s.data.get_view_str("item").is_some()
+    let .Some(req) = s.data.get_view_str(if inbox { "item" } else { "request" }) else { return }
+    if !yes(req, "can_answer") { return }
+    let .Some(picks) = s.picks(req) else { s.problem = "Choose a credential for each required answer."; return }
+    let choices = std.json.encode(picks)
+    if inbox {
+        let id = q(text(req, "id"))
+        s.send("wallet/inbox/accept", "{\"id\":$id,\"picks\":$choices}")
+    } else {
+        let link = q(s.link)
+        if !s.field("step").is_empty() {
+            let step = q(s.field("step"))
+            s.send("wallet/accept-offer", "{\"text\":$link,\"step\":$step,\"picks\":$choices}")
+        } else { s.send("wallet/answer-request", "{\"text\":$link,\"picks\":$choices}") }
+    }
+}
+
+fn Model.take_offer(mut s: Model) {
+    let link = q(s.link)
+    let code = s.field("code")
+    let extra = if code.is_empty() { "" } else { ",\"code\":${q(code)}" }
+    s.send("wallet/accept-offer", "{\"text\":$link$extra}")
+}
+
+fn Model.wallet_reply(mut s: Model, path: str, value: std.json.Value) {
+    match path {
+        "wallet/read" => {
+            let kind = text(value, "kind")
+            if kind == "invitation" { s.data.insert("invitation", value.clone()) }
+            else if (kind == "offer" || kind == "request") && value.get_view(kind) is .Some(result) && result.is_object() {
+                s.data.insert(kind.to_owned(), result.to_owned())
+            } else { s.problem = "This link doesn’t contain an offer, request or invitation. Check the link." }
+        }
+        "wallet/accept-offer" | "wallet/fetch" => {
+            if value.get_view("request") is .Some(req) && req.is_object() {
+                if text(value, "step").is_empty() { s.problem = "The issuer didn’t send the next step. Open the offer again."; return }
+                s.clear_form()
+                let _ = s.data.remove("offer")
+                s.fields.insert("step", text(value, "step").to_owned())
+                s.data.insert("request", req.to_owned())
+                return
+            }
+            let count = s.rows(value, "cards").len
+            let waiting = if value.get_view("waiting") is .Some(w) { w.as_u64() ?? 0 } else { 0u64 }
+            s.go(.Wallet)
+            if waiting > 0 { s.note = "Saved: $count. Waiting for the issuer: $waiting." }
+            else if count > 0 { s.note = "Saved to your wallet. Open a credential to see the details." }
+            else { s.problem = "No credentials were returned. Check the offer with the issuer." }
+        }
+        "wallet/answer-request" => {
+            s.go(.Wallet)
+            let message = text(value, "message")
+            if yes(value, "is_accepted") { s.note = "Verified. $message" }
+            else { s.problem = "Proof refused. $message" }
+        }
+        "wallet/refresh" => {
+            s.data.insert("card", value.clone())
+            s.note = "Status checked."
+        }
+        "wallet/remove" => { s.go(.Wallet); s.note = "Credential removed." }
+        "wallet/inbox/accept" => { s.go(.Wallet); s.note = "Answer sent. Check your inbox for updates." }
+        "wallet/decline-request" | "wallet/inbox/decline" => { s.go(.Wallet); s.note = "Declined." }
+        _ => s.problem = "Open your wallet again."
+    }
+}

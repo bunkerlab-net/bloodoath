@@ -1,0 +1,143 @@
+namespace iris
+
+fn switch_option(s: Model, mut v: ui.View<Msg>, key: str, label: str) {
+    let on = s.field(key) == "yes"
+    button(mut v, key, label, on, .Choose(key.clone(), if on { "" } else { "yes" }))
+    v.describe_switch(on)
+}
+
+priv fn delivery(s: Model, mut v: ui.View<Msg>, item: std.json.Value) {
+    heading(mut v, "Delivery")
+    for way in s.rows(item, "ways") {
+        if way.as_str_view() is .Some(name) {
+            let label = if name == "openid" { "Share a link" } else { "Send to inbox" }
+            choice(mut v, "ways", name, label, s.field("ways") == name)
+        }
+    }
+    if s.field("ways") == "didcomm" {
+        if !s.office_ready() {
+            body(mut v, "Connect your wallet to this office first.")
+            v.row("connect", ui.Box { gap: 8.0 }) { mut v =>
+                for version in ["v1", "v2"] {
+                    secondary(mut v, "DIDComm $version", .Send("offices/connect", "{\"office\":${q(s.office())},\"version\":${q(version)}}"))
+                }
+            }
+        } else { note(mut v, "Connected over DIDComm.") }
+    } else if s.page == .Faber {
+        note(mut v, "OpenID4VCI. The link includes a pre-authorised code unless you ask for proof first.")
+        if !text(item, "needs").is_empty() {
+            switch_option(s, mut v, "show", "Ask for proof first")
+            note(mut v, "Authorisation code: ${text(item, "needs")}")
+        }
+        if s.field("show") != "yes" { switch_option(s, mut v, "code", "Require a transaction code") }
+        switch_option(s, mut v, "wait", "Wait for my approval")
+    } else { note(mut v, "OpenID4VP. The wallet shows the request before it shares anything.") }
+}
+
+priv fn office_form(s: Model, mut v: ui.View<Msg>, item: std.json.Value) {
+    let issuing = s.page == .Faber
+    body(mut v, text(item, "title"))
+    note(mut v, text(item, "about"))
+    if issuing {
+        note(mut v, text(item, "format"))
+        for claim in s.rows(item, "claims") {
+            let key = "claim-${text(claim, "name")}"
+            field(s, mut v, key, text(claim, "label"))
+            if text(claim, "kind") == "date" { note(mut v, "Year-month-day, for example 2000-02-18.") }
+        }
+    } else {
+        heading(mut v, "What to ask for")
+        for claim in s.rows(item, "claims") { switch_option(s, mut v, "claim-${text(claim, "name")}", text(claim, "label")) }
+        proofs(s, mut v, item)
+        note(mut v, "Query language")
+        for lang in s.rows(item, "languages") {
+            if lang.as_str_view() is .Some(name) {
+                choice(mut v, "languages", name, if name == "dcql" { "DCQL" } else { "Presentation Exchange" }, s.field("languages") == name)
+            }
+        }
+    }
+    delivery(s, mut v, item)
+    if s.field("ways") == "openid" || (s.field("ways") == "didcomm" && s.office_ready()) {
+        action(mut v, if issuing { "Create offer" } else { "Create request" }, .SubmitForm)
+    }
+    secondary(mut v, "Cancel", .Go(s.page))
+}
+
+fn share_link(mut v: ui.View<Msg>, link: str, code: str) {
+    if !code.is_empty() { body(mut v, "Transaction code: $code"); note(mut v, "Give the code separately from the link.") }
+    action(mut v, "Open in my wallet", .ReadLink(link.clone()))
+    secondary(mut v, "Copy link", .Copy(link.clone()))
+    note(mut v, link)
+}
+
+priv fn checks(s: Model, mut v: ui.View<Msg>, item: std.json.Value) {
+    if text(item, "state") == "verified" { heading(mut v, "Verified") }
+    for check in s.rows(item, "checks") {
+        let result = if yes(check, "is_passed") { "Passed" } else { "!  Failed" }
+        body(mut v, "$result: ${text(check, "name")}")
+        note(mut v, text(check, "detail"))
+    }
+    claims(s, mut v, item, "claims")
+}
+
+priv fn history(s: Model, mut v: ui.View<Msg>) {
+    let issuing = s.page == .Faber
+    heading(mut v, if issuing { "Your offers" } else { "Your requests" })
+    let items = if issuing { s.list("faber/offers", "offers") } else { s.list("acme/requests", "requests") }
+    if items.len == 0 { note(mut v, "Choose from the catalogue to start.") }
+    for item in items {
+        let id = text(item, "id")
+        let link = text(item, "link")
+        let state = text(item, "state")
+        v.col("past-$id", ui.Box { gap: 10.0 }) { mut v =>
+            body(mut v, text(item, "title"))
+            note(mut v, "${date(item, "created_at")} / ${text(item, "way")}")
+            paragraph(mut v, "Status: $state", 16.0, PLASMA)
+            body(mut v, text(item, "message"))
+            if !issuing { checks(s, mut v, item) }
+            if yes(item, "can_approve") { action(mut v, "Approve offer", .Send("faber/approve", by_id(id))) }
+            if yes(item, "can_revoke") { danger(s, mut v, "revoke-$id", "Revoke credential", "The credential will no longer pass a status check.", .Send("faber/revoke", by_id(id))) }
+            if !link.is_empty() && (state == "offered" || state == "asked" || state == "opened") {
+                share_link(mut v, link, text(item, "code"))
+            }
+            danger(s, mut v, "delete-$id", if issuing { "Remove offer" } else { "Remove request" }, "Remove this entry from your history?", .Send("${s.office()}/remove", by_id(id)))
+        }
+    }
+}
+
+fn office(s: Model, mut v: ui.View<Msg>) {
+    let issuing = s.page == .Faber
+    if !s.field("sent").is_empty() {
+        if !s.link.is_empty() {
+            heading(mut v, if issuing { "Offer ready" } else { "Request ready" })
+            share_link(mut v, s.link, s.field("code"))
+        } else {
+            body(mut v, "Sent to the wallet over your connection.")
+            action(mut v, "Open my wallet", .Go(.Wallet))
+        }
+        secondary(mut v, "Back to catalogue", .Go(s.page))
+        return
+    }
+    if !s.field("selected").is_empty() {
+        for item in s.catalog() { if text(item, "id") == s.field("selected") { office_form(s, mut v, item); return } }
+    }
+    body(mut v, if issuing { "Choose a credential to offer. You can use the sample details or enter your own." } else { "Choose a question, then decide which details to request from a wallet." })
+    v.row("section", ui.Box { gap: 8.0 }) { mut v =>
+        choice(mut v, "section", "", "Catalogue", s.field("section").is_empty())
+        choice(mut v, "section", "past", if issuing { "Offers" } else { "Requests" }, !s.field("section").is_empty())
+    }
+    if !s.field("section").is_empty() { history(s, mut v); return }
+    if s.catalog().len == 0 { note(mut v, "Nothing available yet. Reload this page to check again."); secondary(mut v, "Refresh catalogue", .Go(s.page)) }
+    for item in s.catalog() {
+        let id = text(item, "id")
+        v.col("type-$id", ui.Box { gap: 8.0 }) { mut v =>
+            gap(mut v, 6.0)
+            body(mut v, text(item, "title"))
+            note(mut v, text(item, "about"))
+            if issuing { note(mut v, if yes(item, "can_be_revoked") { "Revocable" } else { "Cannot be revoked" }) }
+            let label = if issuing { "Offer ${text(item, "format")}" } else { "Choose question" }
+            secondary(mut v, label, .SelectForm(id.to_owned()))
+            v.describe(0, text(item, "title"))
+        }
+    }
+}

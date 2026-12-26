@@ -1,12 +1,14 @@
 namespace iris
 
 @derive(Copy, Eq, Show)
-enum Page { Welcome, Account, People, DIDs }
+enum Page { Welcome, Account, People, DIDs, Wallet, Faber, Acme }
 
 pub enum Msg {
     Start, Tick, Reply(Reply), Go(Page), Menu, Edit(str, str), Choose(str, str),
     Send(str, str), Copy(str), Confirm(str), Register, SignIn, AddKey,
     Search(u64), CreateDid,
+    Poll, ReadLink(str), TakeOffer, OpenItem(str), AnswerRequest, ViewCard(str, str),
+    SelectForm(str), SubmitForm,
 }
 
 struct Pending { id: u32, path: str, background: bool }
@@ -17,6 +19,7 @@ pub struct Model {
     ticking: bool = false
     page: Page = .Welcome
     menu: bool = false
+    polling: bool = false
     data: Map<str, std.json.Value> = Map.new()
     offset: u64 = 0
     link: str = ""
@@ -100,6 +103,11 @@ fn Model.go(mut s: Model, page: Page) {
     s.menu = false
     s.page = page
     match page {
+        .Wallet => s.news(false)
+        .Faber | .Acme => {
+            s.send("${s.office()}/catalog", "{}")
+            s.news(false)
+        }
         .People => if admin(s) { s.people_search(0) }
         .DIDs => s.send("dids", "{}")
         .Welcome => { s.me = .Null; s.returning = ""; s.enrollment = ""; s.admin_link = false }
@@ -123,7 +131,7 @@ priv fn Model.received(mut s: Model, path: str, body: str) {
         "me" => {
             if value.get_view("person") is .Some(p) && !text(p, "username").is_empty() {
                 s.me = move value
-                if s.page == .Welcome { s.clear_form(); s.page = .Account }
+                if s.page == .Welcome { s.go(.Wallet) }
             } else { s.problem = "Missing account details. Sign in again." }
         }
         "link" => { s.returning = text(value, "username").to_owned(); s.admin_link = yes(value, "is_admin") }
@@ -143,6 +151,15 @@ priv fn Model.received(mut s: Model, path: str, body: str) {
             s.note = if path == "sign-out-elsewhere" { "Other sessions ended." } else { "Passkeys updated." }
         }
         "copy" => s.note = "Copied."
+        "wallet/cards" | "wallet/inbox" | "wallet/waiting" | "offices" | "faber/catalog" | "faber/offers" | "acme/catalog" | "acme/requests" => s.data.insert(path.clone(), move value)
+        "wallet/read" | "wallet/accept-offer" | "wallet/fetch" | "wallet/answer-request" | "wallet/inbox/accept" | "wallet/inbox/decline" | "wallet/refresh" | "wallet/remove" | "wallet/decline-request" => s.wallet_reply(path, value)
+        "faber/offer" | "acme/ask" => s.office_reply(value)
+        "offices/connect" => { s.news(false); s.note = "Connection requested." }
+        "faber/approve" | "faber/revoke" | "faber/remove" | "acme/remove" => {
+            s.confirm = ""
+            s.news(false)
+            s.note = match path { "faber/approve" => "Offer approved.", "faber/revoke" => "Credential revoked.", _ => "Entry removed." }
+        }
         "dids" => s.data.insert(path.clone(), move value)
         "dids/create" | "dids/change" | "dids/resolve" | "dids/end" => s.did_reply(path, value)
         "people" => {
@@ -184,6 +201,24 @@ fn Model.act(mut s: Model, move msg: Msg) {
     match move msg {
         .Start => s.ask("enrollment", "enrollment", "{}", false)
         .Tick => s.ticking = false
+        .Poll => {
+            s.polling = false
+            if s.pending.is_empty() { s.news(true) }
+        }
+        .ReadLink(link) => s.read_link(link)
+        .OpenItem(id) => s.open_item(id)
+        .AnswerRequest => s.answer_request()
+        .TakeOffer => s.take_offer()
+        .ViewCard(shelf, id) => {
+            let card = s.list("wallet/cards", "cards")
+            let found = std.json.Value.Null
+            for c in card {
+                if text(c, "shelf") == shelf && text(c, "id") == id { found = c.clone(); break }
+            }
+            if found.is_object() { s.data.insert("card", move found) }
+        }
+        .SelectForm(id) => s.select_form(id)
+        .SubmitForm => s.submit_form()
         .Reply(r) => s.reply(r)
         .Edit(key, value) | .Choose(key, value) => s.fields.insert(move key, move value)
         .Menu => s.menu = !s.menu
@@ -206,7 +241,7 @@ fn Model.act(mut s: Model, move msg: Msg) {
 }
 
 pub fn on(mut s: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
-    if !(msg is .Tick | .Reply(_) | .Edit(_, _)) {
+    if !(msg is .Tick | .Poll | .Reply(_) | .Edit(_, _)) {
         if s.busy() { return move cmds }
         s.problem = ""
         s.note = ""
@@ -216,5 +251,24 @@ pub fn on(mut s: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         cmds.after(std.time.millis(50), Msg.Tick)
         s.ticking = true
     }
+    if !s.polling && s.page is .Wallet | .Faber | .Acme {
+        cmds.after(std.time.millis(2000), Msg.Poll)
+        s.polling = true
+    }
     move cmds
+}
+
+fn Model.news(mut s: Model, background: bool) {
+    match s.page {
+        .Wallet => {
+            s.fetch("wallet/cards", "{}", background)
+            s.fetch("wallet/inbox", "{}", background)
+            s.fetch("wallet/waiting", "{}", background)
+        }
+        .Faber | .Acme => {
+            s.fetch(if s.page == .Faber { "faber/offers" } else { "acme/requests" }, "{}", background)
+            s.fetch("offices", "{}", background)
+        }
+        _ => {}
+    }
 }

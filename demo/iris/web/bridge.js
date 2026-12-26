@@ -4,6 +4,8 @@
 // The host calls step_surface inside of the browser's event. Taking the requests right after it keeps them inside
 // of a click, without which the browser refuses to ask for a passkey.
 
+import { RUN, STRIDE } from './abi.js'
+
 const text = new TextDecoder()
 const bytes = new TextEncoder()
 
@@ -83,7 +85,31 @@ WebAssembly.instantiate = async (source, imports) => {
     return done
   }
 
-  return { module, instance: { exports: { ...wasm, step_surface } } }
+  // ui.web mirrors controls, but its static labels live only on canvas.
+  // Mirror the non-button lines from the same two planes the host reads.
+  let runs = 0, count = 0
+  function read_surface_runs(handle, at, size) {
+    runs = at
+    count = wasm.read_surface_runs(handle, at, size)
+    return count
+  }
+  function read_surface_text(handle, at, size) {
+    const n = wasm.read_surface_text(handle, at, size)
+    const view = new DataView(wasm.memory.buffer)
+    const lines = []
+    for (let i = 0; i < count; ++i) {
+      const p = runs + i * STRIDE.run
+      if (view.getUint8(p + RUN.align) & 3) continue
+      const start = view.getUint32(p + RUN.byteOff, true)
+      const length = view.getUint32(p + RUN.byteLen, true)
+      if (start + length <= n) lines.push(text.decode(new Uint8Array(view.buffer, at + start, length)))
+    }
+    const reading = document.getElementById('reading')
+    const copy = lines.join('\n')
+    if (reading.textContent !== copy) reading.textContent = copy
+    return n
+  }
+  return { module, instance: { exports: { ...wasm, step_surface, read_surface_runs, read_surface_text } } }
 }
 
 // ui.web scrolls on wheel and page keys. Translate a finger swipe to the

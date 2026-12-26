@@ -1,0 +1,40 @@
+namespace iris
+
+test "Sharing requires a choice and never includes an unselected optional answer" {
+    let request = std.json.Value.parse(r#"{"can_answer":true,"asks":[{"id":"college","is_needed":true,"options":[{"shelf":"a","id":"one"},{"shelf":"b","id":"two"}]},{"id":"age","is_needed":false,"options":[{"shelf":"c","id":"three"}]}]}"#)?
+    let s = Model {}
+    assert s.picks(request).is_none()
+    s.act(.Choose("pick-college", "1"))
+    let .Some(answer) = s.picks(request) else { assert false; return }
+    assert std.json.encode(answer) == r#"[{"ask":"college","shelf":"b","id":"two"}]"#
+    s.act(.Choose("pick-college", "2"))
+    assert s.picks(request).is_none()
+}
+
+test "An offer which asks for proof doesn't turn into a normal presentation" {
+    let s = Model { page: .Wallet, link: "openid-credential-offer:test" }
+    s.wallet_reply("wallet/accept-offer", std.json.Value.parse(r#"{"request":{"can_answer":true,"asks":[]},"step":"confirm"}"#)?)
+    s.act(.AnswerRequest)
+    assert s.field("step") == "confirm" && s.pending[0].path == "wallet/accept-offer"
+    s.wallet_reply("wallet/accept-offer", std.json.Value.parse(r#"{"cards":[],"waiting":1}"#)?)
+    assert s.field("step") == "" && s.note.contains("Waiting for the issuer: 1")
+}
+
+test "The offer form escapes claim names and never sends OpenID options to the inbox" {
+    let s = Model { page: .Faber }
+    let item = std.json.Value.parse(r#"{"id":"diploma","ways":["didcomm"],"claims":[{"name":"a\"b","sample":"Smith"}]}"#)?
+    s.data.insert("faber/catalog", std.json.Value.parse("{\"credentials\":[${item.encode()}]}")?)
+    s.select_form("diploma")
+    s.act(.Choose("code", "yes"))
+    let body = std.json.Value.parse(s.offer_body(item))?
+    assert body.get_view("has_code").is_none() && text(body, "way") == "didcomm"
+    assert text(body.get("claims")?, "a\"b") == "Smith"
+}
+
+test "Acme asks for the chosen claims, not the full catalogue" {
+    let s = Model { page: .Acme }
+    let item = std.json.Value.parse(r#"{"id":"graduate","claims":[{"name":"degree"},{"name":"age"}]}"#)?
+    s.act(.Choose("claim-degree", "yes"))
+    let body = std.json.Value.parse(s.ask_body(item))?
+    assert body.get("claims")?.encode() == r#"["degree"]"#
+}

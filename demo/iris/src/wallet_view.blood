@@ -1,0 +1,159 @@
+namespace iris
+
+fn claims(s: Model, mut v: ui.View<Msg>, item: std.json.Value, key: str) {
+    for claim in s.rows(item, key) {
+        note(mut v, text(claim, "label"))
+        body(mut v, text(claim, "value"))
+    }
+}
+
+fn proofs(s: Model, mut v: ui.View<Msg>, item: std.json.Value) {
+    for p in s.rows(item, "proves") {
+        if p.as_str_view() is .Some(t) { body(mut v, "Proof: $t") }
+    }
+}
+
+priv fn review(s: Model, mut v: ui.View<Msg>, req: std.json.Value, inbox: bool) {
+    let from = if inbox { text(req, "from") } else { text(req, "verifier") }
+    heading(mut v, "Request for proof")
+    body(mut v, "From $from")
+    if !inbox && !yes(req, "is_verified") { body(mut v, "!  The wallet couldn’t verify who sent this request.") }
+    note(mut v, text(req, "purpose"))
+    note(mut v, text(req, "message"))
+    if yes(req, "can_answer") {
+        body(mut v, "Choose what to send. The recipient will see the details under each selected credential.")
+        for ask in s.rows(req, "asks") {
+            let key = "pick-${text(ask, "id")}"
+            v.col(key, ui.Box { gap: 8.0 }) { mut v =>
+                body(mut v, text(ask, "title"))
+                note(mut v, if yes(ask, "is_needed") { "Required" } else { "Optional" })
+                let options = s.rows(ask, "options")
+                for i in 0..options.len {
+                    let option = options[i]
+                    v.col_ix(i, ui.Box { gap: 6.0 }) { mut v =>
+                        body(mut v, text(option, "title"))
+                        note(mut v, text(option, "issuer"))
+                        claims(s, mut v, option, "shows")
+                        proofs(s, mut v, option)
+                        let selected = s.field(key) == "$i"
+                        button(mut v, "pick", "Use this credential", selected, .Choose(key.clone(), if selected { "" } else { "$i" }))
+                        v.describe(if selected { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE }, text(option, "title"))
+                        if selected { paragraph(mut v, "Selected for sharing", 14.0, PLASMA) }
+                    }
+                }
+            }
+        }
+        action(mut v, "Share selected details", .AnswerRequest)
+    } else {
+        body(mut v, "Your wallet can’t answer this request. Check whether you have a matching, valid credential.")
+    }
+    if inbox {
+        if yes(req, "can_decline") { secondary(mut v, "Decline request", .Send("wallet/inbox/decline", by_id(text(req, "id")))) }
+    } else if s.field("step").is_empty() {
+        secondary(mut v, "Decline request", .Send("wallet/decline-request", "{\"text\":${q(s.link)}}"))
+    }
+}
+
+priv fn offer(s: Model, mut v: ui.View<Msg>, item: std.json.Value) {
+    heading(mut v, "Credential offer")
+    body(mut v, "From ${text(item, "issuer")}")
+    for c in s.rows(item, "credentials") {
+        body(mut v, text(c, "title"))
+        note(mut v, text(c, "format"))
+    }
+    if item.get_view("code") is .Some(code) && code.is_object() {
+        note(mut v, text(code, "description"))
+        field(s, mut v, "code", "Transaction code")
+    }
+    if yes(item, "asks_first") {
+        body(mut v, "The issuer needs proof first. Review the request before sharing anything.")
+        action(mut v, "Review request", .TakeOffer)
+    } else { action(mut v, "Accept offer", .TakeOffer) }
+}
+
+priv fn inbox_item(s: Model, mut v: ui.View<Msg>, item: std.json.Value) {
+    if text(item, "kind") == "request" { review(s, mut v, item, true); return }
+    heading(mut v, "Credential offer")
+    body(mut v, text(item, "title"))
+    note(mut v, "From ${text(item, "from")}")
+    claims(s, mut v, item, "claims")
+    if yes(item, "can_answer") { action(mut v, "Accept offer", .Send("wallet/inbox/accept", by_id(text(item, "id")))) }
+    if yes(item, "can_decline") { secondary(mut v, "Decline offer", .Send("wallet/inbox/decline", by_id(text(item, "id")))) }
+}
+
+priv fn card(s: Model, mut v: ui.View<Msg>, item: std.json.Value, details: bool) {
+    let id = text(item, "id")
+    let shelf = text(item, "shelf")
+    let style = v.style(ui.Style { bg: .Some(ink(VEIN)), radius: 18.0, clip_children: true })
+    v.col("$shelf-$id", ui.Box { style, gap: 6.0 }) { mut v =>
+        v.col("strip", ui.Box { h: .Fixed(52.0), style: paper(mut v, ARTERY) }) { mut v =>
+            cell(mut v, 22.0, -14.0, 96.0)
+            cell(mut v, 110.0, -38.0, 66.0)
+            cell(mut v, 145.0, 20.0, 46.0)
+        }
+        v.col("face", ui.Box { gap: 8.0, pad: ui.Insets.all(18.0) }) { mut v =>
+            body(mut v, text(item, "title"))
+            note(mut v, "${text(item, "issuer")} / ${text(item, "format")}")
+            paragraph(mut v, "Status: ${text(item, "status")}", 16.0, PLASMA)
+            if !details { action(mut v, "View credential", .ViewCard(shelf.to_owned(), id.to_owned())); v.describe(0, text(item, "title")) }
+        }
+    }
+    if details {
+        let at = date(item, "issued_at")
+        let expiry = date(item, "expires_at")
+        if !at.is_empty() { note(mut v, "Issued $at") }
+        if !expiry.is_empty() { note(mut v, "Expires $expiry") }
+        claims(s, mut v, item, "claims")
+        let ref = "{\"id\":${q(id)},\"shelf\":${q(shelf)}}"
+        secondary(mut v, "Check status", .Send("wallet/refresh", ref.clone()))
+        danger(s, mut v, id, "Remove credential", "Remove this credential and notify its issuer?", .Send("wallet/remove", move ref))
+    }
+}
+
+priv fn inbox(s: Model, mut v: ui.View<Msg>) {
+    let items = s.list("wallet/inbox", "items")
+    heading(mut v, "Inbox")
+    if items.len == 0 && !s.busy() { note(mut v, "Offers and requests from your connections appear here.") }
+    for item in items {
+        let id = text(item, "id")
+        v.col("item-$id", ui.Box { gap: 8.0 }) { mut v =>
+            body(mut v, text(item, "title"))
+            note(mut v, "${text(item, "from")} / ${text(item, "state")}")
+            note(mut v, text(item, "message"))
+            if yes(item, "can_answer") || yes(item, "can_decline") { secondary(mut v, "Review message", .OpenItem(id.to_owned())) }
+        }
+    }
+}
+
+fn wallet(s: Model, mut v: ui.View<Msg>) {
+    if s.data.get_view_str("offer") is .Some(item) { offer(s, mut v, item) }
+    else if s.data.get_view_str("request") is .Some(req) { review(s, mut v, req, false) }
+    else if s.data.get_view_str("item") is .Some(item) { inbox_item(s, mut v, item) }
+    else if s.data.get_view_str("invitation") is .Some(invite) {
+        body(mut v, "Invitation from ${text(invite, "label")} over DIDComm ${text(invite, "version")}")
+        action(mut v, "Accept invitation", .Send("connections/accept", "{\"text\":${q(s.link)}}"))
+    } else if s.data.get_view_str("card") is .Some(item) { card(s, mut v, item, true) }
+    else {
+        let cards = s.list("wallet/cards", "cards")
+        if cards.len == 0 && !s.busy() {
+            heading(mut v, "Your first credential")
+            body(mut v, "Start at Faber College. Make an offer, open it here and choose whether to accept it.")
+            action(mut v, "Get a credential", .Go(.Faber))
+        }
+        for item in cards { card(s, mut v, item, false) }
+        if cards.len > 0 { secondary(mut v, "Show proof to Acme", .Go(.Acme)) }
+        for item in s.list("wallet/waiting", "waiting") {
+            v.col(text(item, "id"), ui.Box { gap: 8.0 }) { mut v =>
+                body(mut v, "Waiting for ${text(item, "issuer")}: ${text(item, "title")}")
+                secondary(mut v, "Check for approval", .Send("wallet/fetch", by_id(text(item, "id"))))
+            }
+        }
+        gap(mut v, 6.0)
+        field(s, mut v, "link", "Offer, request or invitation link")
+        secondary(mut v, "Review link", .ReadLink(s.field("link").to_owned()))
+        gap(mut v, 6.0)
+        inbox(s, mut v)
+        return
+    }
+    secondary(mut v, "Back to wallet", .Go(.Wallet))
+}
