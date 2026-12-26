@@ -270,13 +270,35 @@ test "resources are signed with the right key of the DID" {
     }
 }
 
+/// A tenant stores the DID of somebody else as its own, with a key of its own, and publishes in the name of that issuer.
+test "nobody can publish for an issuer on another host" {
+    provide { std.sys.Host } {
+        let path = vial.sqlite([m.up.clone() for m in marrow.migrations()])?
+        provide { vial.Keys.Memory(), cannula.Cannula.Canned([]), sql.sqlite.Open(path, trusted: true) } {
+            let tenant = stage_tenant()
+            let other = plasma.Tenant.parse("00000000000000000000000000000002") ?? tenant
+            seed_did(tenant)?
+            provide { genome.Resolvers.Builtin(genome.Config { public_url: .Some("https://agent.example") }) } {
+                provide { Registries.WebVh() } {
+                    let id = register_schema(tenant, new_schema(RECORDED_ISSUER, "s", "1.0", ["a"])?, no_options())?.id ?? ""
+                    let found = get_schema(tenant, id, ResolutionOptions { use_local_record: false })?
+                    // The issuer's host was asked, and it doesn't know the schema.
+                    assert found.object.is_none() && cannula.Recorded.calls().len() == 1 && cannula.Recorded.calls()[0].url.starts_with("https://issuer.example/")
+                    let theirs = get_schema(other, id, ResolutionOptions {})?
+                    assert theirs.object.is_none() && !theirs.served_from_cache && cannula.Recorded.calls().len() == 2
+                }
+            }
+        }
+    }
+}
+
 test "what we publish is hosted" {
     provide { std.sys.Host } {
         let path = vial.sqlite([m.up.clone() for m in marrow.migrations()])?
         provide { vial.Keys.Memory(), cannula.Cannula.Canned([]), sql.sqlite.Open(path, trusted: true) } {
             let tenant = stage_tenant()
             seed_did(tenant)?
-            provide { genome.Resolvers.Builtin(genome.Config {}) } {
+            provide { genome.Resolvers.Builtin(stage_config()) } {
                 provide { Registries.WebVh() } {
                     let options = std.json.Value.parse("{\"extraMetadata\":{\"color\":\"red\"}}")?
                     let schema = new_schema(RECORDED_ISSUER, "s", "1.0", ["a", "b"])?
@@ -296,7 +318,10 @@ test "what we publish is hosted" {
                     let fresh = get_schema(tenant, id, ResolutionOptions { use_cache: false, use_local_record: false })?
                     assert fresh.object == .Some(schema.clone()) && !fresh.served_from_cache && !fresh.served_from_record
                     assert genome.member_text(fresh.metadata, "color") == .Some("red")
-                    assert get_schema(tenant, id, ResolutionOptions {})?.served_from_cache
+                    // The key came from a DID record that this tenant can write, so the shared cache doesn't get the schema.
+                    let other = plasma.Tenant.parse("00000000000000000000000000000002") ?? tenant
+                    let theirs = get_schema(other, id, ResolutionOptions {})?
+                    assert !theirs.served_from_cache && theirs.object.is_none()
 
                     // Nobody has a registry for these.
                     let foreign = new_schema("did:web:issuer.example", "s", "1", ["a"])?

@@ -30,9 +30,18 @@ pub struct Found<T> {
     pub metadata: std.json.Value,
     pub served_from_cache: bool = false,
     pub served_from_record: bool = false,
+    /// Whether it was checked with something that this tenant wrote itself, such as its record of the issuer's DID. Then
+    /// it may be wrong for everybody else, and does not get into the cache that all tenants share.
+    pub is_own_word: bool = false,
 }
 
 pub fn Found.of<T>(move object: T, metadata: std.json.Value) -> Found<T> { Found { object: .Some(object), metadata: metadata.clone() } }
+
+fn Found.kept_by<T>(move found: Found<T>, is_own_word: bool) -> Found<T> {
+    let out = found
+    out.is_own_word = is_own_word
+    out
+}
 
 pub fn Found.nothing<T>(error: str, message: str) -> Found<T> {
     Found { error: .Some(error.clone()), message: .Some(message.clone()), metadata: genome.empty_object() }
@@ -99,7 +108,8 @@ priv const CACHE: str = "anoncreds:resolver"
 /// The longest identifier. A key of the cache has to fit an index of the database.
 const MAX_ID: u64 = 2_048
 
-/// The place in the cache. All tenants share it, because what a registry publishes is the same for everybody.
+/// The place in the cache. All tenants share it, because what a registry publishes is the same for everybody. So nothing
+/// may get in that one tenant decided, see [[Found.is_own_word]].
 priv fn cache_key(kind: str, id: str) -> str { "$kind:${std.enc.hex_str(std.crypto.sha256(id))}" }
 
 priv fn cached<T: std.Json>(kind: str, id: str) -> Option<Found<T>> needs { sql.Db } fails { sql.Error } {
@@ -136,7 +146,7 @@ pub fn get_schema(tenant: plasma.Tenant, id: str, options: ResolutionOptions) ->
     }
     let found = Registries.get_schema(tenant, id)?
     if found.object is .Some(object) {
-        if info.allows_caching && options.persist_in_cache { remember("schema", id, object, found.metadata, options.cache_duration_seconds)? }
+        if info.allows_caching && options.persist_in_cache && !found.is_own_word { remember("schema", id, object, found.metadata, options.cache_duration_seconds)? }
     }
     found
 }
@@ -155,7 +165,7 @@ pub fn get_credential_definition(tenant: plasma.Tenant, id: str, options: Resolu
     }
     let found = Registries.get_credential_definition(tenant, id)?
     if found.object is .Some(object) {
-        if info.allows_caching && options.persist_in_cache { remember("credentialDefinition", id, object, found.metadata, options.cache_duration_seconds)? }
+        if info.allows_caching && options.persist_in_cache && !found.is_own_word { remember("credentialDefinition", id, object, found.metadata, options.cache_duration_seconds)? }
     }
     found
 }
@@ -174,7 +184,7 @@ pub fn get_revocation_registry_definition(tenant: plasma.Tenant, id: str, option
     }
     let found = Registries.get_revocation_registry_definition(tenant, id)?
     if found.object is .Some(object) {
-        if info.allows_caching && options.persist_in_cache { remember("revocationRegistryDefinition", id, object, found.metadata, options.cache_duration_seconds)? }
+        if info.allows_caching && options.persist_in_cache && !found.is_own_word { remember("revocationRegistryDefinition", id, object, found.metadata, options.cache_duration_seconds)? }
     }
     found
 }
@@ -190,7 +200,7 @@ pub fn get_revocation_status_list(tenant: plasma.Tenant, id: str, timestamp: u64
     if info.allows_caching && options.use_cache { if cached<RevocationStatusList>("revocationStatusList", key)? is .Some(hit) { return hit } }
     let found = Registries.get_revocation_status_list(tenant, id, timestamp)?
     if found.object is .Some(object) {
-        if info.allows_caching && options.persist_in_cache { remember("revocationStatusList", key, object, found.metadata, options.cache_duration_seconds)? }
+        if info.allows_caching && options.persist_in_cache && !found.is_own_word { remember("revocationStatusList", key, object, found.metadata, options.cache_duration_seconds)? }
     }
     found
 }

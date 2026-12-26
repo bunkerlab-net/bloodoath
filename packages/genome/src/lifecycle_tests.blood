@@ -186,3 +186,45 @@ test "a did:webvh of somebody else is fetched over HTTPS and cached" {
         }
     }
 }
+
+/// The first and the second log of a DID, which has a service `#inbox` only in the second. Its records are gone again.
+priv fn two_logs() -> (str, str, str) needs { Registrars, Resolvers, sql.Db } fails { sql.Error, Fault } {
+    let tenant = plasma.Tenant.root()
+    let made = create(tenant, CreateOptions { method: .Some("webvh"), domain: .Some("example.com") })
+    let did: str = (made.did_state.did ?? "").clone()
+    let old = hosted_log(tenant, did)? ?? fail Fault.NotFound { why: reason_of(made) }
+    let .Some(document) = made.did_state.did_document else { fail Fault.NotFound { why: "no document" } }
+    let changed = DidDocument.from_value(document.to_value())?
+    changed.set_services([Service.new("$did#inbox", "Inbox", "$ORIGIN/inbox")])
+    let _ = update(tenant, UpdateOptions { did: did.clone(), did_document: changed })?
+    let new = hosted_log(tenant, did)? ?? fail Fault.NotFound { why: "no log" }
+    for record in get_created_dids(tenant, .None, .None)? { let _ = delete_did_record(tenant, record.id)? }
+    (did, old, new)
+}
+
+/// A tenant can import the DID of anybody, also with a log from before the last change of its keys.
+priv fn own_word(did: str, old: str) needs { Resolvers, cannula.Recorded, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, marrow.Conflict, Fault } {
+    let tenant = plasma.Tenant.parse("00000000000000000000000000000001") ?? plasma.Tenant.root()
+    let _ = import_webvh(tenant, old, .None, [], [])?
+    let .Some(stored) = find_created_did(tenant, did)? else { fail Fault.NotFound { why: "no record" } }
+    // Without a document in the record, the log answers.
+    stored.body.document = .None
+    update_did_record(tenant, mut stored)?
+    let own = resolve(tenant, did, ResolveOptions {})?
+    assert own.did_document.is_some() && own.metadata.served_from_did_record == .Some(true) && !services_of(own).contains("$did#inbox")
+    assert cannula.Recorded.calls().is_empty()
+    // Others get what the host of the DID says.
+    let theirs = resolve(plasma.Tenant.parse("00000000000000000000000000000002") ?? tenant, did, ResolveOptions {})?
+    assert theirs.metadata.served_from_cache == .Some(false) && services_of(theirs).contains("$did#inbox")
+    assert cannula.Recorded.calls().len() == 1
+}
+
+test "the DID record of a tenant decides nothing for the others" {
+    provide { std.sys.Host } {
+        let path = vial.sqlite([m.up.clone() for m in marrow.migrations()])?
+        provide { sql.sqlite.Open(path, trusted: true), vial.Keys.Memory() } {
+            let (did, old, new) = provide { cannula.Cannula.Canned([]) } { provide { Resolvers.Builtin(Config {}), Registrars.Builtin() } { two_logs()? } }
+            provide { cannula.Cannula.Canned([answered(200, new)]) } { provide { Resolvers.Builtin(Config {}) } { own_word(did, old)? } }
+        }
+    }
+}

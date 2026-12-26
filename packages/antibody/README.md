@@ -34,7 +34,8 @@ The record becomes `ready`, `failed` with a reason, or `waiting` if the registry
 `retry_credential_definition` starts again.
 
 **What to serve.** `find_attested_resource(url)` gives the JSON for a URL below a `did:webvh` of ours, and
-`marrow.tails.find(hash)` the tails file for the last part of a `tails_url`.
+`marrow.tails.find(hash)` the tails file for the last part of a `tails_url`. An application that hosts its issuers must set
+`public_url` in `genome.Config`. Without it, their resources are fetched over HTTPS like those of anybody else.
 
 ## Issuer
 
@@ -123,6 +124,8 @@ These are stricter, because Credo or anoncreds-rs accepts what is wrong:
 - A condition on a value that stays hidden fails, also in `$neq` and `$not`. So does the opposite of a condition that
   nobody can check, such as `$gt` or an unknown tag.
 - One credential must have all names of a group, also in the W3C form. anoncreds-rs takes them from several there.
+- `did:webvh`: only the host of an issuer says what the issuer published. The database answers for DIDs at the `public_url` of
+  `genome.Config`. What was checked with a DID record of the tenant (`Found.is_own_word`) is not cached for the others.
 
 From Credo 0.8, because 0.7.5 is wrong here:
 

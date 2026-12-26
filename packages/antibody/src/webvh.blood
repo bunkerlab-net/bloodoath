@@ -33,8 +33,8 @@ pub fn resource_name(content: std.json.Value) -> str fails { Fault } {
     plasma.multibase(plasma.multihash(text, .Sha256))
 }
 
-/// A resource that was checked, or one of ours.
-priv struct Attested { content: std.json.Value, metadata: std.json.Value, links: Vec<std.json.Value> }
+/// A resource that was checked, or one of ours. See [[Found.is_own_word]].
+priv struct Attested { content: std.json.Value, metadata: std.json.Value, links: Vec<std.json.Value>, is_own_word: bool }
 
 priv fn member(v: std.json.Value, name: str) -> std.json.Value { if v.get_view(name) is .Some(found) { found.to_owned() } else { .Null } }
 
@@ -55,8 +55,9 @@ priv fn proved_document(resource: std.json.Value, proof: std.json.Value) -> std.
     document
 }
 
-/// Checks the proof: made with this suite, for this purpose, by a key that the DID allows for it.
-priv fn check_resource_proof(tenant: plasma.Tenant, resource: std.json.Value, proof: std.json.Value) needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+/// Checks the proof: made with this suite, for this purpose, by a key that the DID allows for it. Returns whether that key
+/// came from a DID record of the tenant. Then the result counts for this tenant only.
+priv fn check_resource_proof(tenant: plasma.Tenant, resource: std.json.Value, proof: std.json.Value) -> bool needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
     let bad = rejected("Resolved resource proof is invalid.")
     // An agent of Credo 0.7.5 also takes other suites that are registered with it. The specification allows this one.
     if !says(proof, "type", "DataIntegrityProof") || !says(proof, "cryptosuite", SUITE) || !says(proof, "proofPurpose", "assertionMethod") { fail bad }
@@ -73,16 +74,15 @@ priv fn check_resource_proof(tenant: plasma.Tenant, resource: std.json.Value, pr
     if signature.len() != 64 { fail bad }
     let unsigned = proved_document(resource, proof)?
     let input = genome.webvh.signing_input(proof, unsigned) catch { genome.webvh.Rejected { .. } => fail bad }
-    let document = genome.resolve_did_document(tenant, did_part(method_id)) catch {
-        genome.Fault.Invalid { why } => fail rejected("the DID of the issuer does not resolve: $why")
-        genome.Fault.NotFound { why } => fail rejected("the DID of the issuer does not resolve: $why")
-        genome.Fault.Unsupported { why } => fail rejected("the DID of the issuer does not resolve: $why")
-        e => fail e
+    let resolved = genome.resolve(tenant, did_part(method_id), genome.ResolveOptions {})?
+    let .Some(document) = resolved.did_document else {
+        fail rejected("the DID of the issuer does not resolve: ${resolved.metadata.error ?? ""} ${resolved.metadata.message ?? ""}")
     }
     let method = document.dereference_key(method_id, [genome.Relationship.AssertionMethod]) catch { _ => fail bad }
     let key = genome.public_key_of(method) catch { _ => fail bad }
     if !(key.kind() is .Ed25519) { fail bad }
     key.verify(.EdDSA, input, signature) catch { _ => fail bad }
+    resolved.metadata.served_from_did_record == .Some(true)
 }
 
 priv fn is_attested(v: std.json.Value) -> bool {
@@ -109,18 +109,21 @@ priv fn check_resource(tenant: plasma.Tenant, id: str, text: str) -> Attested ne
     if own_id != id { fail rejected("ID mismatch $own_id != $id") }
     let name = resource_name(content)?
     if name != parts.name { fail rejected("Content hash mismatch for $id. Expected: ${parts.name}, Actual: $name") }
-    check_resource_proof(tenant, resource, proof)?
+    let is_own_word = check_resource_proof(tenant, resource, proof)?
     let metadata = member(resource, "metadata")
-    Attested { content, metadata: if metadata.is_object() { metadata } else { genome.empty_object() }, links: genome.elements(member(resource, "links")) }
+    Attested { content, metadata: if metadata.is_object() { metadata } else { genome.empty_object() }, links: genome.elements(member(resource, "links")), is_own_word }
 }
 
 priv fn stored_resource(tenant: plasma.Tenant, id: str) -> Option<marrow.record.Record<WebVhAttestedResourceRecord>> needs { sql.Db } fails { sql.Error } {
     marrow.record.find_unique<WebVhAttestedResourceRecord>(tenant, RESOURCE_ID, tag_text(id))?
 }
 
-/// The resource with this id, if a tenant of this database hosts it.
-priv fn hosted_text(parts: ResourceId, id: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+/// The resource with this id, if a tenant of this database hosts it at our own address. A tenant can store the DID of
+/// anybody else too, and publish in its name, so for other hosts only the host is asked.
+priv fn hosted_text(parts: ResourceId, id: str) -> Option<str> needs { genome.Resolvers, sql.Db } fails { sql.Error } {
     let location = genome.webvh.location_of(parts.did) catch { genome.webvh.Rejected { .. } => return .None }
+    let .Some(resolver) = genome.Resolvers.describe("webvh") else { return .None }
+    if resolver.authority != .Some(location.authority()) { return .None }
     let hosted = genome.hosted_at(location.key())?
     let .Some(owner) = hosted else { return .None }
     if owner.did != parts.did { return .None }
@@ -143,27 +146,27 @@ priv fn read_content<T: std.Json>(content: std.json.Value, what: str) -> T fails
     read_value<T>(content) catch { _ => fail invalid("Resolved resource content is not a valid $what.") }
 }
 
-priv fn read_schema(tenant: plasma.Tenant, id: str) -> (Schema, std.json.Value) needs { genome.Resolvers, cannula.Cannula, sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+priv fn read_schema(tenant: plasma.Tenant, id: str) -> (Schema, Attested) needs { genome.Resolvers, cannula.Cannula, sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
     let found = resolve_attested(tenant, id, "schema")?
     let schema = read_content<Schema>(found.content, "schema")?
-    (schema, found.metadata.clone())
+    (schema, found)
 }
 
-priv fn read_definition(tenant: plasma.Tenant, id: str) -> (CredentialDefinition, std.json.Value) needs { genome.Resolvers, cannula.Cannula, sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+priv fn read_definition(tenant: plasma.Tenant, id: str) -> (CredentialDefinition, Attested) needs { genome.Resolvers, cannula.Cannula, sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
     let found = resolve_attested(tenant, id, "credential definition")?
     let definition = read_content<CredentialDefinition>(found.content, "credential definition")?
     // Credo writes `CL` whatever is there.
     if definition.kind != "CL" { fail invalid("Resolved resource content is not a valid credential definition.") }
-    (definition, found.metadata.clone())
+    (definition, found)
 }
 
-priv fn read_registry(tenant: plasma.Tenant, id: str) -> (RevocationRegistryDefinition, std.json.Value, Vec<std.json.Value>)
+priv fn read_registry(tenant: plasma.Tenant, id: str) -> (RevocationRegistryDefinition, Attested)
     needs { genome.Resolvers, cannula.Cannula, sql.Db, std.sys.Clock } fails { sql.Error, Fault }
 {
     let found = resolve_attested(tenant, id, "revocation registry definition")?
     let registry = read_content<RevocationRegistryDefinition>(found.content, "revocation registry definition")?
     if registry.revoc_def_type != "CL_ACCUM" { fail invalid("Resolved resource content is not a valid revocation registry definition.") }
-    (registry, found.metadata.clone(), found.links.clone())
+    (registry, found)
 }
 
 /// The link to the list that was current at a time: the last one in the order of time that is not younger.
@@ -179,18 +182,20 @@ priv fn current_link(links: [std.json.Value], timestamp: u64) -> Option<(str, u6
     best
 }
 
-priv fn read_list(tenant: plasma.Tenant, rev_reg_id: str, timestamp: u64) -> (RevocationStatusList, std.json.Value)
+priv fn read_list(tenant: plasma.Tenant, rev_reg_id: str, timestamp: u64) -> (RevocationStatusList, Attested)
     needs { genome.Resolvers, cannula.Cannula, sql.Db, std.sys.Clock } fails { sql.Error, Fault }
 {
-    let (_, _, links) = read_registry(tenant, rev_reg_id)?
+    let (_, about) = read_registry(tenant, rev_reg_id)?
     // 0.7.5 answers with the newest list when all of them are younger than the time asked for.
-    let .Some(link) = current_link(links, timestamp) else { fail missing("No revocation entries found.") }
+    let .Some(link) = current_link(about.links, timestamp) else { fail missing("No revocation entries found.") }
     let found = resolve_attested(tenant, link.0, "revocation status list entry")?
     let list = read_content<RevocationStatusList>(found.content, "revocation status list")?
     if list.rev_reg_def_id != .Some(rev_reg_id.clone()) { fail rejected("the revocation status list belongs to another registry") }
     // The list itself does not say when it is from. The registry's signed links do.
     list.timestamp = .Some(link.1)
-    (list, found.metadata.clone())
+    // The registry says which list it is, so both count.
+    found.is_own_word = found.is_own_word || about.is_own_word
+    (list, found)
 }
 
 @derive(Copy)
@@ -200,17 +205,17 @@ priv enum Wanted { Schema, Definition, Registry, List(u64) }
 priv struct Lookup {
     schema: Option<Schema> = .None, definition: Option<CredentialDefinition> = .None,
     registry: Option<RevocationRegistryDefinition> = .None, list: Option<RevocationStatusList> = .None,
-    metadata: std.json.Value, why: str = "",
+    metadata: std.json.Value, is_own_word: bool = false, why: str = "",
 }
 
 /// Whatever is wrong with a resource is an answer and no failure, as in Credo.
 priv fn look_up(tenant: plasma.Tenant, id: str, wanted: Wanted) -> Lookup needs { genome.Resolvers, cannula.Cannula, sql.Db, std.sys.Clock } fails { sql.Error } {
     try {
         match wanted {
-            .Schema => { let (schema, metadata) = read_schema(tenant, id)?; Lookup { schema: .Some(schema), metadata } }
-            .Definition => { let (definition, metadata) = read_definition(tenant, id)?; Lookup { definition: .Some(definition), metadata } }
-            .Registry => { let (registry, metadata, _) = read_registry(tenant, id)?; Lookup { registry: .Some(registry), metadata } }
-            .List(at) => { let (list, metadata) = read_list(tenant, id, at)?; Lookup { list: .Some(list), metadata } }
+            .Schema => { let (schema, found) = read_schema(tenant, id)?; Lookup { schema: .Some(schema), metadata: found.metadata.clone(), is_own_word: found.is_own_word } }
+            .Definition => { let (definition, found) = read_definition(tenant, id)?; Lookup { definition: .Some(definition), metadata: found.metadata.clone(), is_own_word: found.is_own_word } }
+            .Registry => { let (registry, found) = read_registry(tenant, id)?; Lookup { registry: .Some(registry), metadata: found.metadata.clone(), is_own_word: found.is_own_word } }
+            .List(at) => { let (list, found) = read_list(tenant, id, at)?; Lookup { list: .Some(list), metadata: found.metadata.clone(), is_own_word: found.is_own_word } }
         }
     } catch {
         Fault.Invalid { why } | Fault.NotFound { why } | Fault.Rejected { why } | Fault.Full { why } | Fault.Busy { why } | Fault.Unavailable { why } =>
@@ -379,21 +384,22 @@ pub layer Registries.WebVh(): Registries needs { genome.Resolvers, cannula.Cannu
     }
     fn get_schema(tenant: plasma.Tenant, id: str) -> Found<Schema> fails { sql.Error } {
         let found = look_up(tenant, id, .Schema)?
-        if found.schema is .Some(object) { Found.of<Schema>(object, found.metadata) } else { Found.nothing<Schema>("invalid", "unable to resolve schema: ${found.why}") }
+        if found.schema is .Some(object) { Found.of<Schema>(object, found.metadata).kept_by(found.is_own_word) }
+        else { Found.nothing<Schema>("invalid", "unable to resolve schema: ${found.why}") }
     }
     fn get_credential_definition(tenant: plasma.Tenant, id: str) -> Found<CredentialDefinition> fails { sql.Error } {
         let found = look_up(tenant, id, .Definition)?
-        if found.definition is .Some(object) { Found.of<CredentialDefinition>(object, found.metadata) }
+        if found.definition is .Some(object) { Found.of<CredentialDefinition>(object, found.metadata).kept_by(found.is_own_word) }
         else { Found.nothing<CredentialDefinition>("invalid", "unable to resolve credential definition: ${found.why}") }
     }
     fn get_revocation_registry_definition(tenant: plasma.Tenant, id: str) -> Found<RevocationRegistryDefinition> fails { sql.Error } {
         let found = look_up(tenant, id, .Registry)?
-        if found.registry is .Some(object) { Found.of<RevocationRegistryDefinition>(object, found.metadata) }
+        if found.registry is .Some(object) { Found.of<RevocationRegistryDefinition>(object, found.metadata).kept_by(found.is_own_word) }
         else { Found.nothing<RevocationRegistryDefinition>("invalid", "unable to resolve revocation registry definition: ${found.why}") }
     }
     fn get_revocation_status_list(tenant: plasma.Tenant, rev_reg_id: str, timestamp: u64) -> Found<RevocationStatusList> fails { sql.Error } {
         let found = look_up(tenant, rev_reg_id, .List(timestamp))?
-        if found.list is .Some(object) { Found.of<RevocationStatusList>(object, found.metadata) }
+        if found.list is .Some(object) { Found.of<RevocationStatusList>(object, found.metadata).kept_by(found.is_own_word) }
         else { Found.nothing<RevocationStatusList>("notFound", "unable to resolve revocation registry status list: ${found.why}") }
     }
     fn register_schema(tenant: plasma.Tenant, schema: Schema, options: std.json.Value) -> Registered fails { sql.Error, Fault } {

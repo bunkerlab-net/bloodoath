@@ -84,6 +84,8 @@ The files are data in the records. The application serves them.
 
 One location has one DID, for all tenants.
 
+`Resolver.authority` is the host and port of `Config.public_url`. Only DIDs of this host are read from the database for other tenants. A tenant can import a DID of any other host too, and then only that tenant sees it so.
+
 ## Where it differs from Credo
 
 - `did:webvh` update: the `id` stays the DID. `didwebvh-ts` would make another `controller` of the input the `id`, which gives a document that does not resolve where the log is published. The `controller` member itself is set as asked. Everything else is as in Credo, also that capability relationships come from the `purpose` of the methods only, and that an update fails if the first method with a multikey is not an update key.
@@ -92,6 +94,7 @@ One location has one DID, for all tenants.
 - `public_key_of` also reads `JsonWebKey` and `X25519KeyAgreementKey2020`.
 - `did:web`: a decoded part of the DID may not hold `/`, `?`, `#`, `@`, `\` or a space. As everywhere, `cannula` refuses private addresses.
 - A `did:peer:2` has at most 100 keys and services.
+- What a DID record of a tenant says never gets into the cache that all tenants share. A tenant can import the DID of anybody, with any document.
 
 These come from Credo 0.8, because 0.7.5 is wrong or unsafe here:
 

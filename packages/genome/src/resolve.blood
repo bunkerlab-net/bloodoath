@@ -49,12 +49,15 @@ pub struct Resolution {
 }
 
 /// What the resolver of a method does.
-@derive(Copy, Eq)
+@derive(Eq)
 pub struct Resolver {
     pub allows_caching: bool,
     pub allows_local_record: bool,
     /// Whether all tenants share the cached documents.
     pub is_public: bool,
+    /// The host and port whose DIDs of this method the application serves itself, out of its database. Only for them,
+    /// what the database hosts is what everybody sees. A tenant can store a DID of any other host as its own.
+    pub authority: Option<str> = .None,
 }
 
 /// The layer needs the database, so a server provides it in each worker.
@@ -69,10 +72,20 @@ pub service Resolvers {
 
 priv const BUILTIN_METHODS: [str; 5] = ["web", "key", "peer", "jwk", "webvh"]
 
+/// The host and port of the application, as in the location of a `did:webvh`.
+priv fn own_authority(config: Config) -> Option<str> {
+    let .Some(public_url) = config.public_url else { return .None }
+    let ours = std.url.parse(public_url) catch { std.Malformed { .. } => return .None }
+    .Some(if ours.port is .Some(port) { "${ours.host}:$port" } else { ours.host.clone() })
+}
+
 priv fn builtin(config: Config, method: str) -> Option<Resolver> {
     if !BUILTIN_METHODS.to_vec().contains(method) { return .None }
     let is_fetched = method == "web" || method == "webvh"
-    .Some(Resolver { allows_caching: is_fetched, allows_local_record: is_fetched, is_public: config.public_did_methods.contains(method) })
+    .Some(Resolver {
+        allows_caching: is_fetched, allows_local_record: is_fetched, is_public: config.public_did_methods.contains(method),
+        authority: if method == "webvh" { own_authority(config) } else { .None },
+    })
 }
 
 /// Credo's resolvers for `key`, `jwk`, `peer` and `web`, and the one of its `webvh` module.
@@ -184,8 +197,9 @@ priv fn resolve_web(did: Did) -> Resolution needs { cannula.Cannula } {
 
 // did:webvh
 
-/// The log and the witness file of a DID that is hosted in this database.
-priv struct Stored { log: str, witnesses: Option<str> }
+/// The log and the witness file of a DID that is hosted in this database. `is_own` if they are the word of the tenant that
+/// asks, and not what everybody sees.
+priv struct Stored { log: str, witnesses: Option<str>, is_own: bool = false }
 
 priv fn stored_files(tenant: plasma.Tenant, did: str) -> Option<Stored> needs { sql.Db } fails { sql.Error } {
     let .Some(log) = hosted_log(tenant, did)? else { return .None }
@@ -196,11 +210,8 @@ priv fn stored_files(tenant: plasma.Tenant, did: str) -> Option<Stored> needs { 
 priv fn local_files(config: Config, tenant: plasma.Tenant, did: str, location: genome.webvh.Location) -> Option<Stored>
     needs { sql.Db } fails { sql.Error }
 {
-    if stored_files(tenant, did)? is .Some(own) { return .Some(Stored { log: own.log.clone(), witnesses: own.witnesses.clone() }) }
-    let .Some(public_url) = config.public_url else { return .None }
-    let ours = std.url.parse(public_url) catch { std.Malformed { .. } => return .None }
-    let authority = if ours.port is .Some(port) { "${ours.host}:$port" } else { ours.host.clone() }
-    if authority != location.authority() { return .None }
+    if stored_files(tenant, did)? is .Some(own) { return .Some(Stored { log: own.log.clone(), witnesses: own.witnesses.clone(), is_own: true }) }
+    if own_authority(config) != .Some(location.authority()) { return .None }
     let .Some(hosted) = hosted_at(location.key())? else { return .None }
     if hosted.did != did { return .None }
     stored_files(hosted.tenant, did)?
@@ -249,7 +260,9 @@ priv fn resolve_webvh(config: Config, tenant: plasma.Tenant, did: Did, options: 
             }
             return out
         }
-        found(DidDocument.from_value(state)?, .None)
+        let out = found(DidDocument.from_value(state)?, .None)
+        if local is .Some(files) { if files.is_own { out.metadata.served_from_did_record = .Some(true) } }
+        out
     } catch {
         genome.webvh.Rejected { reason, why } => rejected(did.did, genome.webvh.Rejected { reason, why })
         Fault.Invalid { why } => unresolved("notFound", did.did, why)
@@ -370,8 +383,10 @@ pub fn resolve(tenant: plasma.Tenant, did_url: str, options: ResolveOptions) -> 
     let result = ensure_id_matches(parsed.did, Resolvers.resolve(tenant, parsed, options)?)
     result.metadata.resolution_time = .Some(plasma.now_ms())
     if result.metadata.served_from_cache.is_none() { result.metadata.served_from_cache = .Some(false) }
-    // A DID that could not be resolved is not kept, so that its owner can repair it.
-    if result.did_document.is_some() && result.metadata.error.is_none() && resolver.allows_caching && options.persist_in_cache {
+    // A DID that could not be resolved is not kept, so that its owner can repair it. What a record of this tenant says
+    // never gets into the cache of all tenants: the tenant wrote that record, and it can say anything.
+    let is_for_all = !resolver.is_public || result.metadata.served_from_did_record != .Some(true)
+    if result.did_document.is_some() && result.metadata.error.is_none() && resolver.allows_caching && options.persist_in_cache && is_for_all {
         let lifetime = std.num.min(options.cache_duration_seconds, 31_536_000).to_i64() * 1_000
         marrow.cache.set(owner, scope, cache_key(parsed.did), result.to_value().encode(), lifetime)?
     }
