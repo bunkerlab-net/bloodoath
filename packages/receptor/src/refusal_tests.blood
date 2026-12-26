@@ -60,6 +60,23 @@ test "a presentation without a required claim or with another value is refused" 
     assert !accepts_one(WANTED.clone(), "a", not_text)?
 }
 
+/// `dcql` 3.0.1 accepts them. An issuer can let a holder disclose the elements of an array one by one, and a holder
+/// without a fitting one holds back all of them.
+test "an array without elements has none of the wanted values" {
+    for (path, empty, fitting) in [
+        ("['nationalities',null]", "{'vct':'urn:t','nationalities':[]}", "{'vct':'urn:t','nationalities':['DE']}"),
+        ("['stays',null,'country']", "{'vct':'urn:t','stays':[]}", "{'vct':'urn:t','stays':[{'country':'FR'},{'country':'DE'}]}"),
+        ("['stays',null,null]", "{'vct':'urn:t','stays':[[],[]]}", "{'vct':'urn:t','stays':[[],['DE']]}"),
+    ] {
+        let query = "{'id':'a','format':'dc+sd-jwt','meta':{'vct_values':['urn:t']},'claims':[{'path':$path,'values':['DE']}]}"
+        assert !accepts_one(query, "a", sd_jwt(empty, "urn:t")?)?
+        assert accepts_one(query, "a", sd_jwt(fitting, "urn:t")?)?
+        // The holder isn't offered such a credential either.
+        let q = dcql.parse(read("{'credentials':[$query]}")?, Limits {})?
+        assert !dcql.match_credentials(q, one(sd_jwt(empty, "urn:t")?).view_of(), Limits {})?.can_be_satisfied
+    }
+}
+
 test "a presentation of another format, type or authority is refused" {
     let other_type = sd_jwt("{'vct':'urn:other','name':'Ada','age':36}", "urn:other")?
     assert !accepts_one(WANTED.clone(), "a", other_type)?

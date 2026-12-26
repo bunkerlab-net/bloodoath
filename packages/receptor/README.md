@@ -71,7 +71,7 @@ filter is never looser than the verifier wrote it: other references, `$dynamicRe
 
 ## Differences from Credo 0.7.5
 
-Both are fixes that Credo made after 0.7.5.
+The first two are fixes that Credo made after 0.7.5.
 
 - A credential is holder-bound only if it is bound to a key or to its subject, and an mdoc always is.
   The caller says which with `holder_bound`. A query refuses any other credential unless it sets
@@ -79,6 +79,9 @@ Both are fixes that Credo made after 0.7.5.
 - A submission descriptor counts only if its `path` leads to one of the presentations, and, for a W3C
   presentation, its `path_nested` is exactly `$.verifiableCredential[n]`, or
   `$.vp.verifiableCredential[n]` for `jwt_vp`.
+- An empty array has none of the `values` that a DCQL query asks for. `dcql` 3.0.1 counts it as a match, so a
+  holder who may disclose the elements of an array one by one passes by holding back all of them. Without
+  `values`, an empty array still answers a query for its elements, as in `dcql`.
 
 ## What a verifier must know
 
