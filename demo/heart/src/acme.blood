@@ -159,7 +159,7 @@ struct AskView { id: str, title: str, way: str, language: str, state: str, link:
 @derive(std.Json)
 priv struct AskViews { requests: Vec<AskView> }
 
-/// What Oath has checked before it calls an answer verified, in the order in which a person would ask.
+/// What Bloodoath has checked before it calls an answer verified, in the order in which a person would ask.
 priv const CHECKS: [str; 6] = [
     "It answers this request, and was not used before", "The issuer signed it, and nothing was changed", "It belongs to whoever showed it", "It is within its dates", "The issuer has not revoked it",
     "It has everything that was asked for",
@@ -205,7 +205,9 @@ fn acme_requests(agent: oath.Config, owner: str) -> http.Response needs { oath.B
                 .ResponseVerified => {
                     view.state = "verified"
                     view.checks = all_checks()
-                    view.claims = shown_claims(vein.vp.verified_response(office.tenant, agent.verifier, session.id)?)
+                    let answer = vein.vp.verified_response(office.tenant, agent.verifier, session.id)?
+                    if has_unexamined_status(answer) { view.checks[4] = Check { name: CHECKS[4].clone(), is_passed: false, detail: .Some("Its status is of a kind that this demo can't read.") } }
+                    view.claims = shown_claims(answer)
                 }
                 .Error => {
                     let why = session.body.errorMessage ?? "The answer was refused."
@@ -221,6 +223,11 @@ fn acme_requests(agent: oath.Config, owner: str) -> http.Response needs { oath.B
     }
     out.sort_by_key({ one => -one.created_at })
     say(AskViews { requests: out })
+}
+
+priv fn has_unexamined_status(own: vein.vp.Verified) -> bool {
+    (own.dcql is .Some(it) && it.presentations.any({ one => one.1.any({ given => given.shown.has_unexamined_status() }) }))
+        || (own.presentation_exchange is .Some(other) && other.presentations.any({ given => given.shown.has_unexamined_status() }))
 }
 
 /// What Acme got to see.
