@@ -60,11 +60,8 @@ These functions need `oath.Body`. From the outside to the inside:
 | `vein.vci.Issuing` | The application's own, which makes the credentials. `Issuing.Nothing()` for an application that issues none |
 | `vein.vci.Authorizing` | `Authorizing.Nothing()`, or the application's own |
 | `vein.vci.Approving` | `Approving.Everything()`, or the application's own |
+| `nerve.Choices` | `Choices.Settings()`, or the application's own, which decides about credentials and proofs over DIDComm |
 | `synapse.Handlers` | `Handlers.Nothing()`, and one layer inside of it for each DIDComm protocol of the application's own. `config.didcomm.spoken` turns on those of `nerve` |
 
 An application adds a DID method, a registry or a protocol with a layer that asks the one around it for everything else.
 `src/oath_tests.blood` has the whole list in the order that compiles.
-
-## Not here yet
-
-The protocols of DIDComm for credentials and proofs.
