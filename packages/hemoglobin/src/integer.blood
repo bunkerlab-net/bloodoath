@@ -96,22 +96,32 @@ fn Int.append(x: Int, mut b: std.bytes.Bytes) {
     }
 }
 
+// Nine decimal digits fit beside a 32-bit half-word during division.
+priv const RADIX: u64 = 1000000000
+
 fn decimal(text: str) -> Int fails { Error } {
     let x = Int { neg: text.starts_with("-") }
     let first: u64 = if x.neg { 1 } else { 0 }
     if text.len() <= first || text.len() > 965 { fail .Invalid }
-    for j in first..text.len() {
-        let d = text.byte(j)
-        if d < 48 || d > 57 { fail .Invalid }
-        let carry = d.to_u64() - 48
+    let start = first
+    let end = first + 1 + (text.len() - first - 1) % 9
+    while start < text.len() {
+        let carry: u64 = 0
+        for j in start..end {
+            let d = text.byte(j)
+            if d < 48 || d > 57 { fail .Invalid }
+            carry = carry * 10 + (d.to_u64() - 48)
+        }
         for i: u64 in 0..50 {
-            let p = x.w[i].mul_wide(10)
+            let p = x.w[i].mul_wide(RADIX)
             let (lo, c) = std.u64.carrying_add(p.lo, carry, false)
             let (hi, _) = std.u64.carrying_add(p.hi, 0, c)
             x.w[i] = lo
             carry = hi
         }
         if carry != 0 { fail .Invalid }
+        start = end
+        end += 9
     }
     if x.bits() == 0 { x.neg = false }
     x
@@ -128,13 +138,18 @@ fn Int.text(x: Int) -> str {
         for j: u64 in 0..50 {
             let word = a.w[49 - j]
             let hi = (rem << 32) | (word >> 32)
-            let lo = ((hi % 10) << 32) | (word & 0xffffffff)
-            a.w[49 - j] = ((hi / 10) << 32) | (lo / 10)
-            rem = lo % 10
+            let lo = ((hi % RADIX) << 32) | (word & 0xffffffff)
+            a.w[49 - j] = ((hi / RADIX) << 32) | (lo / RADIX)
+            rem = lo % RADIX
         }
-        i -= 1
-        digits[i] = rem.to_u8() + 48
-        if a.bits() == 0 { break }
+        let last = a.bits() == 0
+        for _: u64 in 0..9 {
+            i -= 1
+            digits[i] = (rem % 10).to_u8() + 48
+            rem /= 10
+            if last && rem == 0 { break }
+        }
+        if last { break }
     }
     if x.neg { i -= 1; digits[i] = 45 }
     std.text.from_utf8_slice(digits[i..965]) ?? "0"
