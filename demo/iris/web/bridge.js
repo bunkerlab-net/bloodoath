@@ -9,7 +9,8 @@ const bytes = new TextEncoder()
 
 const kinds = {
   // { method, path, body? }: only this server, and always JSON.
-  async fetch({ method, path, body }) {
+  async fetch({ method, path, body, poll }) {
+    if (poll && document.hidden) return { status: 0, body: 'Hidden' }
     const url = new URL(path, location.origin)
     if (url.origin !== location.origin) throw new DOMException('another server', 'SecurityError')
     const init = { method, headers: { Accept: 'application/json' } }
@@ -17,7 +18,7 @@ const kinds = {
       init.body = JSON.stringify(body)
       init.headers['Content-Type'] = 'application/json'
     }
-    const reply = await fetch(url, init)
+    const reply = await fetch(url, { ...init, signal: AbortSignal.timeout(60000) })
     return { status: reply.status, body: await reply.text() }
   },
   // The options are the JSON forms of WebAuthn Level 3.
@@ -34,10 +35,11 @@ const kinds = {
     await navigator.clipboard.writeText(text)
     return { status: 200, body: '' }
   },
-  // { url }
-  async open({ url }) {
-    window.open(url, '_blank', 'noopener')
-    return { status: 200, body: '' }
+  // Keep enrollment codes out of the address bar, history and outgoing URLs.
+  async enrollment() {
+    const code = new URLSearchParams(location.hash.slice(1)).get('enroll') || ''
+    if (code) history.replaceState(null, '', location.pathname + location.search)
+    return { status: 200, body: code }
   },
 }
 
@@ -83,3 +85,22 @@ WebAssembly.instantiate = async (source, imports) => {
 
   return { module, instance: { exports: { ...wasm, step_surface } } }
 }
+
+// ui.web scrolls on wheel and page keys. Translate a finger swipe to the
+// same event without treating it as a press on the control underneath.
+const surface = document.getElementById('surface')
+let touch
+surface.addEventListener('touchstart', e => {
+  touch = e.touches.length === 1 ? e.touches[0] : null
+})
+surface.addEventListener('touchmove', e => {
+  if (!touch || e.touches.length !== 1) return
+  const next = e.touches[0]
+  surface.dispatchEvent(new WheelEvent('wheel', {
+    clientX: next.clientX, clientY: next.clientY, deltaY: touch.clientY - next.clientY,
+  }))
+  touch = next
+})
+window.addEventListener('hashchange', () => {
+  if (location.hash.startsWith('#enroll=')) location.reload()
+})

@@ -1,0 +1,41 @@
+namespace iris
+
+fn account(s: Model, mut v: ui.View<Msg>) {
+    if s.me.get_view("person") is .Some(p) {
+        body(mut v, text(p, "name"))
+        note(mut v, "@${text(p, "username")}")
+    }
+    heading(mut v, "Passkeys")
+    let keys = s.rows(s.me, "passkeys")
+    for k in keys {
+        let id = text(k, "id").to_owned()
+        let label = text(k, "label")
+        v.col(id, ui.Box { gap: 10.0 }) { mut v =>
+            body(mut v, label)
+            note(mut v, "Added ${date(k, "created_at")}")
+            if !date(k, "used_at").is_empty() { note(mut v, "Last used ${date(k, "used_at")}") }
+            if s.confirm == "rename-$id" {
+                field(s, mut v, id, "New passkey name")
+                action(mut v, "Save name", .Send("passkeys/rename", "{\"id\":${q(id)},\"label\":${q(s.field(id))}}"))
+                secondary(mut v, "Cancel", .Confirm(""))
+            } else {
+                secondary(mut v, "Rename passkey", .Confirm("rename-$id"))
+                v.describe(0, label)
+                if keys.len > 1 { danger(s, mut v, id, "Remove passkey", "You won’t be able to sign in with this passkey.", .Send("passkeys/remove", by_id(id))) }
+            }
+        }
+    }
+    gap(mut v, 6.0)
+    field(s, mut v, "new", "Passkey name")
+    action(mut v, "Add a passkey", .AddKey)
+    gap(mut v, 12.0)
+    heading(mut v, "Sessions")
+    let sessions = s.rows(s.me, "sessions")
+    for visit in sessions {
+        let which = if yes(visit, "is_this") { "This session" } else { "Another session" }
+        body(mut v, which)
+        note(mut v, "Last active ${date(visit, "seen_at")}")
+    }
+    if sessions.len > 1 { secondary(mut v, "Sign out elsewhere", .Send("sign-out-elsewhere", "{}")) }
+    danger(s, mut v, "leave", "Delete my account", "This permanently deletes your wallet and all your keys.", .Send("leave", "{}"))
+}

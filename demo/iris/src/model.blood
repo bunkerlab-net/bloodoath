@@ -1,0 +1,220 @@
+namespace iris
+
+@derive(Copy, Eq, Show)
+enum Page { Welcome, Account, People, DIDs }
+
+pub enum Msg {
+    Start, Tick, Reply(Reply), Go(Page), Menu, Edit(str, str), Choose(str, str),
+    Send(str, str), Copy(str), Confirm(str), Register, SignIn, AddKey,
+    Search(u64), CreateDid,
+}
+
+struct Pending { id: u32, path: str, background: bool }
+
+pub struct Model {
+    outbox: Outbox = Outbox {}
+    pending: Vec<Pending> = []
+    ticking: bool = false
+    page: Page = .Welcome
+    menu: bool = false
+    data: Map<str, std.json.Value> = Map.new()
+    offset: u64 = 0
+    link: str = ""
+    me: std.json.Value = .Null
+    empty: Vec<std.json.Value> = []
+    enrollment: str = ""
+    returning: str = ""
+    admin_link: bool = false
+    fields: Map<str, str> = Map.new()
+    confirm: str = ""
+    problem: str = ""
+    note: str = ""
+}
+
+fn text(value: std.json.Value, key: str) -> view str {
+    if value.get_view(key) is .Some(v) { if v.as_str_view() is .Some(t) { return t } }
+    ""
+}
+
+fn yes(value: std.json.Value, key: str) -> bool {
+    if value.get_view(key) is .Some(v) { v.as_bool() ?? false } else { false }
+}
+
+fn Model.rows(s: Model, value: std.json.Value, key: str) -> [std.json.Value] {
+    if value.get_view(key) is .Some(a) { if a is .List(items) { return items.view_of() } }
+    s.empty.view_of()
+}
+
+fn Model.list(s: Model, path: str, key: str) -> [std.json.Value] {
+    if s.data.get_view_str(path) is .Some(value) { return s.rows(value, key) }
+    s.empty.view_of()
+}
+
+fn Model.choice(s: Model, key: str, fallback: str) -> view str {
+    if s.fields.get_view_str(key) is .Some(value) { return value }
+    fallback
+}
+
+fn date(value: std.json.Value, key: str) -> str {
+    let .Some(t) = value.get_view(key) else { return "" }
+    let ms = t.as_i64() ?? 0
+    if ms <= 0 || ms > 9_223_372_036_854 { return "" }
+    std.time.format_civil(std.time.utc(std.time.Timestamp { ns: ms * 1_000_000 }), "%Y-%m-%d %H:%M UTC")
+}
+
+fn q(t: str) -> str { std.json.encode(t) }
+fn by_id(id: str) -> str { "{\"id\":${q(id)}}" }
+fn Model.field(s: Model, key: str) -> view str {
+    if s.fields.get_view_str(key) is .Some(t) { return t }
+    ""
+}
+fn Model.busy(s: Model) -> bool {
+    for p in s.pending { if !p.background { return true } }
+    false
+}
+
+fn Model.ask(mut s: Model, kind: str, path: str, options: str, background: bool) {
+    let id = s.outbox.ask(kind, options)
+    s.pending.push(Pending { id, path: path.clone(), background })
+}
+
+fn Model.fetch(mut s: Model, path: str, body: str, background: bool) {
+    let verb = if path == "me" { "\"method\":\"GET\"" } else { "\"method\":\"POST\",\"body\":$body" }
+    s.ask("fetch", path, "{$verb,\"path\":\"/demo/api/$path\",\"poll\":$background}", background)
+}
+
+fn Model.send(mut s: Model, path: str, body: str) { s.fetch(path, body, false) }
+
+fn Model.clear_form(mut s: Model) {
+    s.fields = Map.new()
+    s.confirm = ""
+    s.note = ""
+    s.problem = ""
+}
+
+fn Model.go(mut s: Model, page: Page) {
+    s.clear_form()
+    s.pending.clear()
+    s.data = Map.new()
+    s.link = ""
+    s.menu = false
+    s.page = page
+    match page {
+        .People => if admin(s) { s.people_search(0) }
+        .DIDs => s.send("dids", "{}")
+        .Welcome => { s.me = .Null; s.returning = ""; s.enrollment = ""; s.admin_link = false }
+        .Account => s.send("me", "{}")
+    }
+}
+
+priv fn Model.received(mut s: Model, path: str, body: str) {
+    if path == "enrollment" {
+        if body.is_empty() { s.send("me", "{}") } else {
+            s.enrollment = body.clone()
+            s.send("link", "{\"code\":${q(body)}}")
+        }
+        return
+    }
+    let value = if body.is_empty() { std.json.Value.Null } else {
+        std.json.Value.parse(body) catch { _ => { s.problem = "The reply was unreadable. Try again."; return } }
+    }
+    if !value.is_object() && !body.is_empty() { s.problem = "The reply was incomplete. Try again."; return }
+    match path {
+        "me" => {
+            if value.get_view("person") is .Some(p) && !text(p, "username").is_empty() {
+                s.me = move value
+                if s.page == .Welcome { s.clear_form(); s.page = .Account }
+            } else { s.problem = "Missing account details. Sign in again." }
+        }
+        "link" => { s.returning = text(value, "username").to_owned(); s.admin_link = yes(value, "is_admin") }
+        "sign-in/start" => s.ask("passkey_get", "sign-in/answer", body, false)
+        "sign-up/start" | "return/start" => s.ask("passkey_create", "sign-up/answer", body, false)
+        "passkeys/start" => s.ask("passkey_create", "passkeys/answer", body, false)
+        "sign-in/answer" => s.send("sign-in/finish", "{\"answer\":$body}")
+        "sign-up/answer" => s.send("sign-up/finish", "{\"answer\":$body,\"label\":\"My passkey\"}")
+        "passkeys/answer" => {
+            let label = q(s.field("new"))
+            s.send("passkeys/finish", "{\"answer\":$body,\"label\":$label}")
+        }
+        "sign-in/finish" | "sign-up/finish" => { s.go(.Welcome); s.send("me", "{}") }
+        "sign-out" | "leave" => s.go(.Welcome)
+        "passkeys/rename" | "passkeys/remove" | "passkeys/finish" | "sign-out-elsewhere" => {
+            s.go(.Account)
+            s.note = if path == "sign-out-elsewhere" { "Other sessions ended." } else { "Passkeys updated." }
+        }
+        "copy" => s.note = "Copied."
+        "dids" => s.data.insert(path.clone(), move value)
+        "dids/create" | "dids/change" | "dids/resolve" | "dids/end" => s.did_reply(path, value)
+        "people" => {
+            if value.get_view("people") is .Some(items) && items.is_array() { s.data.insert(path.clone(), move value) }
+            else { s.problem = "Missing directory. Search again." }
+        }
+        "people/invite" | "people/invite-back" => s.link = text(value, "link").to_owned()
+        "people/disable" | "people/enable" | "people/sign-out" | "people/role" | "people/remove" => {
+            s.confirm = ""
+            s.note = "Account updated."
+            s.people_search(s.offset)
+        }
+        _ => s.problem = "Unexpected reply. Open the page again."
+    }
+}
+
+fn Model.reply(mut s: Model, r: Reply) {
+    // A reply from a screen we left must never replace the current form.
+    let .Some(i) = s.pending.find_index({ p => p.id == r.id }) else { return }
+    let p = s.pending.remove(i) catch { _ => return }
+    if r.status >= 200 && r.status < 300 { s.received(p.path, r.body); return }
+    if r.status == 0 && r.body == "Hidden" { return }
+    if r.status == 401 {
+        let initial = s.page == .Welcome && p.path == "me"
+        s.go(.Welcome)
+        if initial { return }
+    }
+    if p.path == "link" { s.go(.Welcome) }
+    let err = std.json.Value.parse(r.body) catch { _ => std.json.Value.Null }
+    s.problem = text(err, "message").to_owned()
+    if s.problem.is_empty() {
+        s.problem = if p.path.ends_with("/answer") { "The browser didn’t complete the passkey check. Try again on a device with a passkey." }
+            else if p.path == "copy" { "Allow clipboard access and try again." }
+            else { "Couldn’t reach the server. Check your connection and try again." }
+    }
+}
+
+fn Model.act(mut s: Model, move msg: Msg) {
+    match move msg {
+        .Start => s.ask("enrollment", "enrollment", "{}", false)
+        .Tick => s.ticking = false
+        .Reply(r) => s.reply(r)
+        .Edit(key, value) | .Choose(key, value) => s.fields.insert(move key, move value)
+        .Menu => s.menu = !s.menu
+        .Confirm(key) => s.confirm = move key
+        .Go(page) => s.go(page)
+        .Search(offset) => s.people_search(offset)
+        .CreateDid => s.create_did()
+        .Send(path, body) => s.send(path, body)
+        .Copy(value) => s.ask("copy", "copy", "{\"text\":${q(value)}}", false)
+        .Register => {
+            let code = if s.enrollment.is_empty() { "null" } else { q(s.enrollment) }
+            let username = q(s.field("username"))
+            let name = q(s.field("name"))
+            if s.returning.is_empty() { s.send("sign-up/start", "{\"username\":$username,\"name\":$name,\"code\":$code}") }
+            else { s.send("return/start", "{\"code\":$code}") }
+        }
+        .SignIn => s.send("sign-in/start", "{}")
+        .AddKey => if s.field("new").is_empty() { s.problem = "Name the new passkey first." } else { s.send("passkeys/start", "{}") }
+    }
+}
+
+pub fn on(mut s: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if !(msg is .Tick | .Reply(_) | .Edit(_, _)) {
+        if s.busy() { return move cmds }
+        s.problem = ""
+        s.note = ""
+    }
+    s.act(move msg)
+    if s.outbox.open > 0 && !s.ticking {
+        cmds.after(std.time.millis(50), Msg.Tick)
+        s.ticking = true
+    }
+    move cmds
+}

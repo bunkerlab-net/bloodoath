@@ -1,0 +1,116 @@
+namespace iris
+
+fn Model.create_did(mut s: Model) {
+    let method = s.choice("method", "key")
+    let extra = match method {
+        "webvh" => "\"name\":${q(s.field("path"))}"
+        "peer" => {
+            let variant = match s.field("variant") { "0" => 0u64, "2" => 2u64, _ => 4u64 }
+            "\"variant\":$variant"
+        }
+        _ => "\"key_type\":${q(s.choice("key", "Ed25519"))}"
+    }
+    let request = "{\"method\":${q(method)},$extra}"
+    s.send("dids/create", request)
+}
+
+fn Model.did_reply(mut s: Model, path: str, result: std.json.Value) {
+    if path == "dids/end" { s.go(.DIDs); s.note = "Identifier deactivated."; return }
+    if path == "dids/resolve" {
+        if result.get_view("didDocument") is .Some(doc) && doc.is_object() {
+            s.fields.insert("document", doc.encode())
+            s.fields.insert("shown", text(doc, "id").to_owned())
+            s.confirm = ""
+        } else {
+            s.problem = "No document found. Check the DID and try again."
+            if result.get_view("didResolutionMetadata") is .Some(meta) {
+                s.note = text(meta, "error").to_owned()
+                if !s.note.is_empty() { s.problem = "${s.problem} (${s.note})" }
+            }
+        }
+        return
+    }
+    if result.get_view("didState") is .Some(state) && !text(state, "did").is_empty() {
+        let id = by_id(text(state, "did"))
+        s.go(.DIDs)
+        s.send("dids/resolve", id)
+    } else { s.problem = "The server didn’t return a DID. Reload the list." }
+}
+
+priv fn make_did(s: Model, mut v: ui.View<Msg>) {
+    heading(mut v, "Create an identifier")
+    let method = s.choice("method", "key")
+    for pair in [["key", "jwk"], ["peer", "webvh"]] {
+        v.row("methods-${pair[0]}", ui.Box { gap: 8.0 }) { mut v =>
+            for name in pair { choice(mut v, "method", name, "did:$name", method == name) }
+        }
+    }
+    if method == "webvh" {
+        field(s, mut v, "path", "Public name")
+        note(mut v, "Use up to 40 lowercase letters, digits or hyphens. Changes stay in a public log.")
+    } else if method == "peer" {
+        note(mut v, "Variant 0 uses one key. Variants 2 and 4 include a separate encryption key.")
+        v.row("variants", ui.Box { gap: 8.0 }) { mut v =>
+            for name in ["0", "2", "4"] { choice(mut v, "variant", name, name, s.choice("variant", "4") == name) }
+        }
+    } else {
+        note(mut v, "Signing key")
+        for pair in [["Ed25519", "P-256"], ["P-384", "secp256k1"]] {
+            v.row("keys-${pair[0]}", ui.Box { gap: 8.0 }) { mut v =>
+                for name in pair { choice(mut v, "key", name, name, s.choice("key", "Ed25519") == name) }
+            }
+        }
+    }
+    action(mut v, "Create DID", .CreateDid)
+    secondary(mut v, "Cancel", .Go(.DIDs))
+}
+
+priv fn document(s: Model, mut v: ui.View<Msg>) {
+    let did = s.field("shown")
+    body(mut v, did)
+    v.row("copy", ui.Box { gap: 8.0 }) { mut v =>
+        secondary(mut v, "Copy DID", .Copy(did.to_owned()))
+        secondary(mut v, "Copy JSON", .Copy(s.field("document").to_owned()))
+    }
+    secondary(mut v, "Back to identifiers", .Go(.DIDs))
+    for item in s.list("dids", "dids") {
+        if text(item, "did") != did { continue }
+        heading(mut v, "Your keys")
+        for key in s.rows(item, "keys") {
+            body(mut v, text(key, "id"))
+            note(mut v, if yes(key, "is_sealed") { "Never leaves OpenBao" } else { "Read from OpenBao for each use" })
+        }
+        if did.starts_with("did:webvh:") && !yes(item, "is_deactivated") {
+            field(s, mut v, "website", "Website address")
+            note(mut v, "Clear the address to remove the website from the public document.")
+            let url = if s.field("website").is_empty() { "null" } else { q(s.field("website")) }
+            action(mut v, "Update website", .Send("dids/change", "{\"id\":${q(did)},\"url\":$url}"))
+            danger(s, mut v, did, "Deactivate DID", "This permanently ends this identifier.", .Send("dids/end", by_id(did)))
+        }
+    }
+    heading(mut v, "DID document")
+    note(mut v, s.field("document"))
+}
+
+fn dids(s: Model, mut v: ui.View<Msg>) {
+    if !s.field("document").is_empty() { document(s, mut v); return }
+    if s.field("mode") == "make" { make_did(s, mut v); return }
+    body(mut v, "A decentralised identifier (DID) points to a document with public keys. Look up any supported DID, including did:web.")
+    field(s, mut v, "resolve", "DID to look up")
+    secondary(mut v, "Look up DID", .Send("dids/resolve", by_id(s.field("resolve"))))
+    gap(mut v, 8.0)
+    heading(mut v, "Your identifiers")
+    action(mut v, "New DID", .Choose("mode", "make"))
+    let items = s.list("dids", "dids")
+    if items.len == 0 && !s.busy() { note(mut v, "Create a DID to inspect its keys.") }
+    for item in items {
+        let did = text(item, "did")
+        v.col(did, ui.Box { gap: 6.0 }) { mut v =>
+            let end = std.text.floor_char_boundary(did, std.num.min(46u64, did.len()))
+            body(mut v, if end < did.len() { "${did[0..end]}…" } else { did.to_owned() })
+            note(mut v, date(item, "created_at"))
+            if yes(item, "is_deactivated") { body(mut v, "Deactivated") }
+            else { secondary(mut v, "View document", .Send("dids/resolve", by_id(did))); v.describe(0, did) }
+        }
+    }
+}

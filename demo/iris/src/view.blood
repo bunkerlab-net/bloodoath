@@ -1,35 +1,222 @@
-/// The proof that a passkey works from a view: two buttons and what came of them. The screens replace it.
 namespace iris
 
-pub enum Msg { Register, SignIn, Tick, Reply(Reply) }
+const MARROW: u32 = 0x411326
+const VEIN: u32 = 0x691c38
+const ARTERY: u32 = 0xb62849
+const CELL: u32 = 0xff807e
+const PLASMA: u32 = 0xffdb91
+const LIGHT: u32 = 0xfff2ef
+const ROSE: u32 = 0xf2bcc9
+const EDGE: u32 = 0xb67589
 
-pub struct Model { outbox: Outbox = Outbox {}, status: str = "Nothing yet", credential: str = "" }
+fn ink(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+fn wide(mut v: ui.View<Msg>) -> bool { v.width() >= 840.0 }
+fn paper(mut v: ui.View<Msg>, rgb: u32) -> ui.StyleId { v.style(ui.Style { bg: .Some(ink(rgb)) }) }
+fn gap(mut v: ui.View<Msg>, n: f32) { v.spacer("", .Fill, .Fixed(n)) }
+fn typeface(mut v: ui.View<Msg>, size: f32, face: u8, rgb: u32) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(ink(rgb)), font: ui.Font.sized(size, face) })
+}
+fn line(mut v: ui.View<Msg>, t: str, size: f32, face: u8, rgb: u32) {
+    let style = typeface(mut v, size, face, rgb)
+    v.text_box("", t, .Fill, .Fixed(size * 1.32), style)
+}
+fn title(mut v: ui.View<Msg>, t: str) { line(mut v, t, 32.0, ui.FACE_BOLD, LIGHT) }
+fn heading(mut v: ui.View<Msg>, t: str) { line(mut v, t, 21.0, ui.FACE_SEMIBOLD, LIGHT) }
 
-/// While a request is open, the view asks to be woken, because the host sleeps between frames.
-priv const TICK_MS: i64 = 50
+// The web host paints one line per run. Break at spaces when possible and
+// at UTF-8 boundaries for long identifiers. Keep the copy action lossless.
+fn paragraph(mut v: ui.View<Msg>, t: str, size: f32, rgb: u32) {
+    if t.is_empty() { return }
+    let room = if wide(mut v) { std.num.min(420.0, v.width() * 0.54 - 86.0) } else { std.num.min(458.0, v.width() - 72.0) }
+    let limit = std.num.max(12u64, (room / (size * 0.54)).to_u64())
+    let style = typeface(mut v, size, ui.FACE_REGULAR, rgb)
+    v.col("", ui.Box {}) { mut v =>
+        let at = 0u64
+        let bytes: [u8] = t
+        while at < t.len() {
+            let end = std.text.floor_char_boundary(t, std.num.min(at + limit, t.len()))
+            if end < t.len() {
+                let k = end
+                while k > at + limit / 3 && bytes[k] != ' ' { k -= 1 }
+                if bytes[k] == ' ' { end = k }
+            }
+            v.text_box("", t[at..end], .Fill, .Fixed(size * 1.42), style)
+            at = end
+            while at < t.len() && bytes[at] == ' ' { at += 1 }
+        }
+    }
+}
+fn body(mut v: ui.View<Msg>, t: str) { paragraph(mut v, t, 16.0, LIGHT) }
+fn note(mut v: ui.View<Msg>, t: str) { paragraph(mut v, t, 14.0, ROSE) }
 
-priv const CREATE: str = r#"{"challenge":"AAAAAAAAAAAAAAAAAAAAAA","rp":{"name":"Oath"},"user":{"id":"AQ","name":"ann","displayName":"Ann"},"pubKeyCredParams":[{"type":"public-key","alg":-7}],"authenticatorSelection":{"residentKey":"required","userVerification":"required"}}"#
-priv const GET: str = r#"{"challenge":"AAAAAAAAAAAAAAAAAAAAAA","userVerification":"required"}"#
+fn button(mut v: ui.View<Msg>, key: str, label: str, primary: bool, move action: Msg) {
+    let fill = if primary { PLASMA } else { VEIN }
+    let fg = if primary { MARROW } else { LIGHT }
+    let hover = if primary { LIGHT } else { 0x892844u32 }
+    let style = v.style(ui.Style {
+        bg: .Some(ink(fill)), color: .Some(ink(fg)), hover_bg: .Some(ink(hover)),
+        pressed_bg: .Some(ink(LIGHT)), pressed_color: .Some(ink(MARROW)),
+        radius: 8.0, font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), text_align: .Some(.Center),
+    })
+    v.button_box(key, label, .Fill, .Fixed(46.0), style, move action)
+}
+fn action(mut v: ui.View<Msg>, label: str, move msg: Msg) { button(mut v, label, label, true, move msg) }
+fn secondary(mut v: ui.View<Msg>, label: str, move msg: Msg) { button(mut v, label, label, false, move msg) }
+fn field(s: Model, mut v: ui.View<Msg>, key: str, label: str) {
+    let style = v.style(ui.Style {
+        bg: .Some(ink(MARROW)), color: .Some(ink(LIGHT)), border: .Some(ink(EDGE)), border_w: 1.5,
+        pressed_border: .Some(ink(PLASMA)), radius: 8.0, font: ui.Font.sized(16.0, ui.FACE_REGULAR),
+    })
+    v.col("field-$key", ui.Box { gap: 5.0 }) { mut v =>
+        line(mut v, label, 15.0, ui.FACE_MEDIUM, LIGHT)
+        v.field(key, label, s.field(key), ui.FieldSpec { h: .Fixed(46.0), style }, { move t => Msg.Edit(key.clone(), move t) })
+    }
+}
+fn danger(s: Model, mut v: ui.View<Msg>, id: str, label: str, warning: str, move msg: Msg) {
+    if s.confirm == id {
+        body(mut v, warning)
+        v.row("danger", ui.Box { gap: 10.0 }) { mut v =>
+            secondary(mut v, "Cancel", .Confirm(""))
+            action(mut v, "Confirm", move msg)
+        }
+    } else { secondary(mut v, label, .Confirm(id.clone())) }
+}
 
-pub fn draw(s: Model, mut v: ui.View<Msg>) {
-    let t = ui.Theme.dark()
-    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(24.0) })
-    v.col("root", ui.Box { h: .Fill, gap: 12.0, style: root }) { mut v =>
-        v.text("title", "Oath", ui.StyleId.none())
-        ui.kit.button(mut v, "register", "Register", ui.kit.ButtonStyle { kind: .Primary }, .Dark, Msg.Register)
-        ui.kit.button(mut v, "sign-in", "Sign in", ui.kit.ButtonStyle {}, .Dark, Msg.SignIn)
-        v.text("status", s.status, ui.StyleId.none())
+// Concentric, off-axis impressions give each cell its pale rim and well.
+priv fn disc(mut v: ui.View<Msg>, x: f32, y: f32, d: f32, rgb: u32) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, d, d), fill: ink(rgb), radius: d / 2.0 })
+}
+fn cell(mut v: ui.View<Msg>, x: f32, y: f32, d: f32) {
+    disc(mut v, x, y, d, 0x961b3d)
+    disc(mut v, x, y, d * 0.96, CELL)
+    disc(mut v, x + d * 0.024, y + d * 0.041, d * 0.93, 0xe64052)
+    disc(mut v, x + d * 0.15, y + d * 0.13, d * 0.61, 0xff665e)
+    disc(mut v, x + d * 0.17, y + d * 0.14, d * 0.59, ARTERY)
+    disc(mut v, x + d * 0.25, y + d * 0.25, d * 0.48, 0x861936)
+    disc(mut v, x + d * 0.29, y + d * 0.32, d * 0.41, 0xa42446)
+}
+fn banner(mut v: ui.View<Msg>, big: bool) {
+    let style = v.style(ui.Style { bg: .Some(ink(VEIN)), clip_children: true })
+    let width = if big { std.num.min(v.width() * 0.46, 630.0) } else { v.width() }
+    let height = if big { std.num.max(580.0, v.height()) } else { 198.0 }
+    let p = if big { 52.0 } else { 22.0 }
+    v.col("film", ui.Box { style, w: .Fixed(width), h: .Fixed(height), pad: ui.Insets.all(p), justify: .Center }) { mut v =>
+        if big {
+            cell(mut v, -54.0, -105.0, 244.0)
+            cell(mut v, width * 0.51, -width * 0.32, width * 0.61)
+            cell(mut v, width * 0.79, height * 0.40, width * 0.26)
+            cell(mut v, -width * 0.24, height - width * 0.31, width * 0.56)
+            cell(mut v, width * 0.48, height - width * 0.46, width * 0.62)
+            cell(mut v, width * 0.29, height - width * 0.26, width * 0.23)
+        } else {
+            cell(mut v, width - 120.0, -45.0, 168.0)
+            cell(mut v, width - 166.0, 102.0, 72.0)
+            cell(mut v, width - 75.0, 144.0, 107.0)
+        }
+        line(mut v, "Oath", if big { 96.0 } else { 64.0 }, ui.FACE_BOLD, LIGHT)
+        line(mut v, "Trust in Blood", if big { 30.0 } else { 23.0 }, ui.FACE_LIGHT, PLASMA)
+    }
+}
+fn feedback(s: Model, mut v: ui.View<Msg>) {
+    if !s.problem.is_empty() {
+        let style = v.style(ui.Style { bg: .Some(ink(PLASMA)), radius: 6.0 })
+        v.col("problem", ui.Box { style, pad: ui.Insets.all(12.0) }) { mut v =>
+            paragraph(mut v, "!  ${s.problem}", 15.0, MARROW)
+        }
+    } else if s.busy() { note(mut v, "Loading…") }
+    else if !s.note.is_empty() { paragraph(mut v, s.note, 16.0, PLASMA) }
+}
+fn welcome(s: Model, mut v: ui.View<Msg>) {
+    let big = wide(mut v)
+    let pad = if big { 40.0 } else { 22.0 }
+    v.col("join", ui.Box { gap: 14.0, max_w: 510.0, pad: ui.Insets.all(pad) }) { mut v =>
+        heading(mut v, "Try a digital wallet")
+        paragraph(mut v, "Get a credential from Faber College. Choose what to show Acme and see how it checks your proof.", 16.0, LIGHT)
+        note(mut v, "Use made-up details. This is a demo.")
+        feedback(s, mut v)
+        if !s.returning.is_empty() {
+            body(mut v, "Your invitation lets you add a passkey for ${s.returning}.")
+            action(mut v, "Add a passkey", .Register)
+        } else {
+            if !s.enrollment.is_empty() { body(mut v, if s.admin_link { "Invitation to register as an administrator." } else { "Invitation to register." }) }
+            field(s, mut v, "username", "Username")
+            note(mut v, "3 to 32 lowercase letters, digits, dots, hyphens or underscores.")
+            field(s, mut v, "name", "Display name (optional)")
+            action(mut v, "Register with a passkey", .Register)
+        }
+        if !s.enrollment.is_empty() { secondary(mut v, "Discard invitation", .Go(.Welcome)) }
+        else { secondary(mut v, "Sign in", .SignIn) }
+    }
+}
+fn navigation(s: Model, mut v: ui.View<Msg>) {
+    let big = wide(mut v)
+    let width: ui.Sizing = if big { .Fixed(222.0) } else { .Fill }
+    v.col("nav", ui.Box { w: width, gap: 8.0, pad: ui.Insets.all(16.0) }) { mut v =>
+        v.row("brand", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            v.col("seal", ui.Box { w: .Fixed(42.0), h: .Fixed(42.0) }) { mut v => cell(mut v, 0.0, 0.0, 42.0) }
+            line(mut v, "Oath", 28.0, ui.FACE_BOLD, LIGHT)
+            if !big { secondary(mut v, if s.menu { "Close" } else { "Menu" }, .Menu) }
+        }
+        if big { note(mut v, "Trust in Blood") }
+        if big || s.menu {
+            gap(mut v, 10.0)
+            button(mut v, "dids", "DIDs", s.page == .DIDs, .Go(.DIDs))
+            button(mut v, "account", "Account", s.page == .Account, .Go(.Account))
+            if admin(s) { button(mut v, "people", "People", s.page == .People, .Go(.People)) }
+            secondary(mut v, "Sign out", .Send("sign-out", "{}"))
+        }
+    }
+}
+fn page(s: Model, mut v: ui.View<Msg>) {
+    let pad = if wide(mut v) { 38.0 } else { 20.0 }
+    v.col("work", ui.Box { max_w: 710.0, pad: ui.Insets.all(pad), gap: 14.0 }) { mut v =>
+        title(mut v, page_name(s.page))
+        feedback(s, mut v)
+        if s.busy() { return }
+        if !s.problem.is_empty() { secondary(mut v, "Reload page", .Go(s.page)) }
+        match s.page {
+            .DIDs => dids(s, mut v)
+            .Account => account(s, mut v)
+            .People => people(s, mut v)
+            .Welcome => {}
+        }
     }
 }
 
-pub fn on(mut s: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
-    match move msg {
-        .Register => { let _ = s.outbox.ask("passkey_create", CREATE); cmds.after(std.time.millis(TICK_MS), Msg.Tick) }
-        .SignIn => { let _ = s.outbox.ask("passkey_get", GET); cmds.after(std.time.millis(TICK_MS), Msg.Tick) }
-        .Tick => if s.outbox.open > 0 { cmds.after(std.time.millis(TICK_MS), Msg.Tick) }
-        .Reply(reply) => {
-            s.status = "${reply.id}: ${reply.status} ${reply.body}"
+pub fn draw(s: Model, mut v: ui.View<Msg>) {
+    let big = wide(mut v)
+    let root = paper(mut v, MARROW)
+    v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        if s.page == .Welcome {
+            v.scroll("welcome", ui.Box { h: .Fill }) { mut v =>
+                if big {
+                    v.row("spread", ui.Box { align: .Center }) { mut v =>
+                        banner(mut v, true)
+                        v.col("form", ui.Box { align: .Center }) { mut v => welcome(s, mut v) }
+                    }
+                } else { banner(mut v, false); welcome(s, mut v) }
+            }
+        } else if big {
+            v.row("desk", ui.Box { h: .Fill }) { mut v =>
+                v.scroll("rail", ui.Box { w: .Fixed(222.0), h: .Fill, style: paper(mut v, 0x56152e) }) { mut v => navigation(s, mut v) }
+                v.scroll(page_name(s.page), ui.Box { h: .Fill, align: .Center }) { mut v => page(s, mut v) }
+            }
+        } else if s.menu {
+            v.scroll("menu", ui.Box { h: .Fill }) { mut v => navigation(s, mut v) }
+        } else {
+            navigation(s, mut v)
+            v.scroll(page_name(s.page), ui.Box { h: .Fill }) { mut v => page(s, mut v) }
         }
     }
-    move cmds
+}
+
+fn choice(mut v: ui.View<Msg>, key: str, value: str, label: str, selected: bool) {
+    button(mut v, "$key-$value", label, selected, .Choose(key.clone(), value.clone()))
+    v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+}
+
+fn page_name(page: Page) -> str {
+    match page {
+        .Welcome => "Oath", .Account => "Account", .People => "People", .DIDs => "DIDs",
+    }
 }
