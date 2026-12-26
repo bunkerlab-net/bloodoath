@@ -1,0 +1,409 @@
+/// Exchanges that two agents of real Credo had, message by message: 0.7.5 for every format that it has, and the 0.8.0
+/// alpha for `sdJwtVc` and `dcql`.
+///
+/// Our side receives each of them, and checks the signatures and proofs in them. And we write the same exchanges
+/// ourselves, with the same input, and compare every message with Credo's, down to the content of the attachments.
+namespace nerve
+
+const CREDO: str = "packages/nerve/testdata/credo-0.7.5.json"
+const CREDO_ALPHA: str = "packages/nerve/testdata/credo-0.8.0-alpha.json"
+
+priv fn recording(path: str) -> std.json.Value needs { std.sys.Fs } fails { synapse.Fault, std.json.Bad } {
+    let text = std.sys.Fs.read_text(path) catch { _ => fail synapse.Fault.NotFound { what: path.clone() } }
+    std.json.Value.parse(text)?
+}
+
+/// The messages of an exchange, as they were before they were packed.
+priv fn taped(all: std.json.Value, name: str) -> Vec<std.json.Value> fails { synapse.Fault } {
+    let cases = member(all, "cases") ?? fail synapse.Fault.NotFound { what: "the recorded cases" }
+    let own = member(cases, name) ?? fail synapse.Fault.NotFound { what: "the recorded case $name" }
+    genome.elements(member(own, "messages") ?? std.json.Value.Null)
+}
+
+/// Reads a message of either version of DIDComm. The headers of an envelope belong to its sender.
+priv fn read_taped(v: std.json.Value) -> synapse.Message fails { synapse.Fault } {
+    if member(v, "@type").is_some() { return synapse.Message.from_value(v.clone())? }
+    let own = v.clone()
+    for name in ["from", "to", "created_time"] { genome.remove_member(mut own, name) }
+    synapse.Message.from_v2(own)?
+}
+
+/// Who sends a message, and the states that it brings to the sender and to the other side. Bob holds and proves.
+priv fn turn_of(m: synapse.Message) -> (bool, str, str) {
+    let parts = m.kind().split("/")
+    let is_proof = m.kind().contains("/present-proof/")
+    match parts[parts.len() - 1] {
+        "propose-credential" | "propose-presentation" => (true, PROPOSAL_SENT, PROPOSAL_RECEIVED)
+        "offer-credential" => (false, OFFER_SENT, OFFER_RECEIVED)
+        "request-credential" => (true, REQUEST_SENT, REQUEST_RECEIVED)
+        "issue-credential" => (false, CREDENTIAL_ISSUED, CREDENTIAL_RECEIVED)
+        "request-presentation" => (false, REQUEST_SENT, REQUEST_RECEIVED)
+        "presentation" => (true, PRESENTATION_SENT, PRESENTATION_RECEIVED)
+        "ack" => (!is_proof, DONE, DONE)
+        _ => (true, ABANDONED, ABANDONED)
+    }
+}
+
+/// Our records after we would have sent this message.
+priv fn pretend(who: Person, connection_id: str, m: synapse.Message, by_bob: bool, state: str) needs { Stage } fails { synapse.Fault, sql.Error } {
+    let version = if m.kind().contains("/1.0/") { "v1" } else { "v2" }
+    let id = new_id()?
+    let change = Change.new(who.tenant)
+    if m.kind().contains("/present-proof/") {
+        let role = if by_bob { PROVER } else { VERIFIER }
+        let known = find_proof_exchanges(who.tenant, .tag("threadId", m.thread_id()))?
+        if known.is_empty() {
+            change.writes.push(.NewProof { id: id.clone(), body: ProofRecord { connectionId: .Some(connection_id.clone()), threadId: m.thread_id(), state: state.clone(), role: role.clone(), protocolVersion: version.clone() } })
+        } else {
+            let own = known[0].clone()
+            id = own.id.clone()
+            own.body.state = state.clone()
+            change.writes.push(.Proof(own))
+        }
+    } else {
+        let role = if by_bob { HOLDER } else { ISSUER }
+        let known = find_credential_exchanges(who.tenant, .tag("threadId", m.thread_id()))?
+        if known.is_empty() {
+            change.writes.push(.NewCredential { id: id.clone(), body: CredentialRecord { connectionId: .Some(connection_id.clone()), threadId: m.thread_id(), state: state.clone(), role: role.clone(), protocolVersion: version.clone(), metadata: genome.empty_object() } })
+        } else {
+            let own = known[0].clone()
+            id = own.id.clone()
+            own.body.state = state.clone()
+            change.writes.push(.Credential(own))
+        }
+    }
+    change.writes.push(.Keep { message: m.clone(), role: synapse.SENDER, associated: id })
+    let _ = change.commit()?
+}
+
+/// The state and the error of the only exchange in a thread.
+priv fn state_in(who: Person, m: synapse.Message) -> (str, str) needs { sql.Db } fails { synapse.Fault } {
+    if m.kind().contains("/present-proof/") {
+        let all = find_proof_exchanges(who.tenant, .tag("threadId", m.thread_id()))?
+        if all.len() != 1 { fail synapse.Fault.NotFound { what: "one proof in the thread of ${m.kind()}, but ${all.len()}\n" } }
+        return (all[0].body.state.clone(), all[0].body.errorMessage.clone() ?? "")
+    }
+    let all = find_credential_exchanges(who.tenant, .tag("threadId", m.thread_id()))?
+    if all.len() != 1 { fail synapse.Fault.NotFound { what: "one credential in the thread of ${m.kind()}, but ${all.len()}\n" } };
+    (all[0].body.state.clone(), all[0].body.errorMessage.clone() ?? "")
+}
+
+/// Both of our people get what the other one's Credo sent. `refusal` is why a holder can't take the credential, if it
+/// is bound to a link secret that only Credo's holder has.
+priv fn replay(world: World, name: str, messages: [std.json.Value], didcomm: synapse.Version, refusal: str = "") needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (alice, bob) = (world.people[0].clone(), world.people[1].clone())
+    let (at_alice, at_bob) = connected(world, didcomm)?
+    for one in messages {
+        let m = read_taped(one)?
+        let (by_bob, sent, received) = turn_of(m)
+        let (from, to) = if by_bob { (bob.clone(), alice.clone()) } else { (alice.clone(), bob.clone()) }
+        let (of_sender, _) = if by_bob { (at_bob.clone(), at_alice.clone()) } else { (at_alice.clone(), at_bob.clone()) }
+        pretend(from, of_sender, m, by_bob, sent)?
+        let given = try give(to, sealed(from, of_sender, m)?, didcomm)
+        if sent == CREDENTIAL_ISSUED && !refusal.is_empty() {
+            refused(given, refusal)
+            continue
+        }
+        if given is .Err(e) { std.test.assert_eq("$name: ${m.kind()} is refused: $e\n${diary()}", true, false) }
+        if name.starts_with("prove-dcql") && sent == REQUEST_SENT {
+            // The audience is the DID of Credo's verifier, so for Bob this is a request that somebody forwards.
+            std.test.assert_eq("Bob does not keep it", find_proof_exchanges(to.tenant, .tag("threadId", m.thread_id()))?.is_empty(), true)
+            continue
+        }
+        let (state, why) = state_in(to, m)?
+        std.test.assert_eq("$name: after ${m.kind()} we are in $state and not $received: $why\n${diary()}", state, received)
+    }
+    lose_errands()?
+}
+
+/// Puts the definition that Credo made on the ledger of the tests.
+priv fn seed_recorded(alice: Person, all: std.json.Value) needs { sql.Db, std.sys.Random } fails { synapse.Fault, sql.Error } {
+    let nothing = genome.empty_object()
+    let ledger = member(all, "ledger") ?? nothing.clone()
+    let (schema, definition) = (member(ledger, "schema") ?? nothing.clone(), member(ledger, "definition") ?? nothing.clone())
+    let done: Option<bool> = try {
+        let own = antibody.read_value<antibody.CredentialDefinition>(member(definition, "value") ?? nothing.clone())?
+        let (schema_id, id) = (need_text(schema, "id")?, need_text(definition, "id")?)
+        let _ = marrow.record.create(alice.tenant, new_id()?, antibody.AnonCredsSchemaRecord { schema_id: schema_id.clone(), schema: antibody.read_value<antibody.Schema>(member(schema, "value") ?? nothing.clone())?, method_name: "indy" })?
+        let _ = marrow.record.create(alice.tenant, new_id()?, antibody.AnonCredsCredentialDefinitionRecord {
+            state: "ready", issuer_id: PARTY, schema_id, tag: "job", support_revocation: false, method_name: "indy", options: genome.empty_object(),
+            credential_definition_id: .Some(id), credential_definition: .Some(own), metadata: genome.empty_object(),
+        })?
+        true
+    }
+    if done.is_none() { fail synapse.Fault.NotFound { what: "Credo's definition" } }
+}
+
+/// Every recorded exchange, received by us.
+fn replays(world: World) needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (alice, bob) = (world.people[0].clone(), world.people[1].clone())
+    let all = recording(CREDO)?
+    seed_recorded(alice, all)?
+    for name in ["prove-1.0-indy", "prove-1.0-indy-asked", "prove-2.0-indy", "prove-2.0-anoncreds", "issue-2.0-jsonld", "prove-2.0-exchange", "issue-2.0-w3c-sd-jwt", "issue-2.0-integrity", "refuse-2.0"] {
+        replay(world, name, taped(all, name)?, .V1)?
+    }
+    for name in ["issue-1.0-indy", "issue-2.0-indy", "issue-2.0-anoncreds", "issue-2.0-link-secret"] {
+        replay(world, name, taped(all, name)?, .V1, "request metadata")?
+    }
+    // The problem report of version 1.0 has no thread in Credo 0.7.5, so nobody can tell what it is about. Credo can't
+    // either.
+    let given_up = taped(all, "refuse-1.0")?
+    replay(world, "refuse-1.0", [given_up[0].clone()], .V1)?
+    let (_, at_bob) = connected(world)?
+    turned_away(alice, bob, at_bob, read_taped(given_up[1])?, "no credential exchange with this thread")?
+
+    let alpha = recording(CREDO_ALPHA)?
+    replay(world, "issue-sd-jwt-v1", taped(alpha, "issue-sd-jwt-v1")?, .V1)?
+    replay(world, "prove-dcql-v1", taped(alpha, "prove-dcql-v1")?, .V1)?
+    replay(world, "issue-sd-jwt-v2", taped(alpha, "issue-sd-jwt-v2")?, .V2)?
+    replay(world, "prove-dcql-v2", taped(alpha, "prove-dcql-v2")?, .V2)?
+}
+
+// Writing the same
+
+/// The members whose values say what something is. All others can differ from one exchange to the next.
+const TELLING: [str; 25] = [
+    "@type", "@context", "mime-type", "media_type", "format", "status", "code", "en", "type", "alg", "typ", "kty", "crv", "cryptosuite", "proofPurpose",
+    "proofType", "predicate", "p_type", "vct", "algs_supported", "did_methods_supported", "data_model_versions_supported", "data_model_version", "revocation_format", "comment",
+]
+
+priv fn json_in(text: str) -> Option<std.json.Value> {
+    let read: Option<std.json.Value> = try synapse.Attachment { id: "", base64: .Some(text.clone()) }.content_json()
+    if read is .Some(v) { if v.is_object() { return .Some(v.clone()) } }
+    .None
+}
+
+/// Lists every member with its place, and its value or only the kind of it. What is Base64 or a JWT is taken apart.
+priv fn shape(v: std.json.Value, place: str, name: str, mut out: Vec<str>) {
+    if v.is_object() {
+        let names = genome.member_names(v)
+        if names.is_empty() { out.push("$place = {}") }
+        for n in names {
+            // A referent that somebody made up is a UUID.
+            let shown = if n.len() == 36 && n.split("-").len() == 5 { "*" } else { n.clone() }
+            shape(member(v, n) ?? std.json.Value.Null, "$place.$shown", n, mut out)
+        }
+        return
+    }
+    if v.is_array() {
+        let all = genome.elements(v)
+        if all.is_empty() { out.push("$place = []") }
+        // The numbers of a proof are lists of bytes, whose length differs from one proof to the next.
+        if !all.is_empty() && all.all({ one => one.as_i64().is_some() }) { out.push("$place = a list of numbers"); return }
+        for i in 0..all.len() { shape(all[i], "$place[$i]", name, mut out) }
+        return
+    }
+    let .Str { value } = v else {
+        let text = v.encode()
+        out.push("$place = ${if text == "true" || text == "false" || text == "null" { text } else { "a number" }}")
+        return
+    }
+    if TELLING.any({ t => t == name }) || value.starts_with("libindy") { out.push("$place = '$value'"); return }
+    if name == "base64" || name == "protected" { if json_in(value) is .Some(inner) { shape(inner, "$place:", "", mut out); return } }
+    let sections = value.split("~")
+    let jwt = sections[0].split(".")
+    if jwt.len() == 3 {
+        if json_in(jwt[0]) is .Some(header) {
+            shape(header, "$place<header>", "", mut out)
+            if json_in(jwt[1]) is .Some(payload) { shape(payload, "$place<payload>", "", mut out) }
+            out.push("$place has ${sections.len() - 1} disclosures")
+            return
+        }
+    }
+    out.push("$place = a text")
+}
+
+/// What only one of two messages has, `-` for Credo's and `+` for ours.
+priv fn differences(credo: std.json.Value, ours: std.json.Value) -> Vec<str> {
+    let (theirs, own): (Vec<str>, Vec<str>) = ([], [])
+    shape(credo, "", "", mut theirs)
+    shape(ours, "", "", mut own)
+    let out: Vec<str> = []
+    for one in theirs { if !own.contains(one) { out.push("-$one") } }
+    for one in own { if !theirs.contains(one) { out.push("+$one") } }
+    out
+}
+
+/// Where we differ from Credo on purpose: the end of the message type, and the start of the difference.
+const KNOWN: [(str, str); 3] = [
+    // Credo writes an empty list where there are no more attachments.
+    ("/request-credential", "-.~attach = []"),
+    // `synapse` adds the invitation when it sends a message, until the other side has answered.
+    ("-credential", "-.pthid = a text"), ("/presentation", "-.pthid = a text"),
+]
+
+const DIFFERS: str = "test: not as Credo writes it"
+
+/// Compares our messages of an exchange with the recorded ones, and notes every difference for [[demand_alike]].
+priv fn alike(name: str, messages: [std.json.Value], who: Person, id: str) needs { sql.Db, std.Log, std.test.Asserts } fails { synapse.Fault } {
+    let compared: u64 = 0
+    for one in messages {
+        let is_v2 = member(one, "type").is_some()
+        let kind = genome.member_text(one, if is_v2 { "type" } else { "@type" }) ?? ""
+        let .Some(m) = synapse.find_message(who.tenant, kind, id)? else { continue }
+        let theirs = one.clone()
+        let own = if is_v2 { m.to_v2(synapse.Headers {}) } else { m.to_value() }
+        if is_v2 {
+            for header in ["from", "to", "created_time", "typ"] {
+                genome.remove_member(mut theirs, header)
+                genome.remove_member(mut own, header)
+            }
+        }
+        for d in differences(theirs, own) {
+            if !KNOWN.any({ k => kind.ends_with(k.0) && d.starts_with(k.1) }) { std.Log.warn("$DIFFERS: $name ${kind.split("/")[kind.split("/").len() - 1]}: $d", []) }
+        }
+        compared += 1
+    }
+    std.test.assert_eq("$name: only $compared messages were compared", compared >= 2, true)
+}
+
+priv fn demand_alike() needs { Notes, std.test.Asserts } {
+    let left = [line.clone() for line in Notes.lines() if line.contains(DIFFERS)]
+    std.test.assert_eq(std.text.join(left, "\n"), left.is_empty(), true)
+}
+
+priv fn saying(comment: str) -> Remarks { Remarks { comment: .Some(comment.clone()) } }
+
+/// Proposes to show the employer, and a salary of at least 18.
+priv fn wish(id: str) -> AnonCredsProofProposal {
+    AnonCredsProofProposal {
+        name: .Some("proof"), version: .Some("1.0"), attributes: [ProposedAttribute { name: "employer", credential_definition_id: .Some(id.clone()), value: .Some("Lumon"), referent: .Some("0") }],
+        predicates: [antibody.ProposedPredicate { name: "salary", cred_def_id: id.clone(), p_type: ">=", p_value: 18 }],
+    }
+}
+
+/// An exchange about a credential on a new connection, with the comments of the recording. The result is Alice's.
+priv fn own_deal(world: World, version: str, didcomm: synapse.Version, propose: Option<CredentialProposals>, offer: CredentialOffers, accept: CredentialAnswer = CredentialAnswer {}, issue: CredentialAnswer = CredentialAnswer {}) -> str
+    needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad }
+{
+    let (alice, bob) = (world.people[0].clone(), world.people[1].clone())
+    let (at_alice, at_bob) = connected(world, didcomm)?
+    if propose is .Some(want) {
+        let _ = propose_credential(bob.tenant, bob.config, at_bob, want, CredentialOptions { protocol_version: version.clone(), remarks: saying("a proposal") })?
+        settle(world)?
+        let _ = accept_credential_proposal(alice.tenant, alice.config, deal_of(alice.tenant, .Some(at_alice.clone()))?.id, CredentialAnswer { remarks: saying("an offer") })?
+    } else {
+        let _ = offer_credential(alice.tenant, alice.config, at_alice, offer, CredentialOptions { protocol_version: version.clone(), remarks: saying("an offer") })?
+    }
+    settle(world)?
+    let (hers, his) = (deal_of(alice.tenant, .Some(at_alice))?, deal_of(bob.tenant, .Some(at_bob))?)
+    let (request, credential) = (accept.clone(), issue.clone())
+    request.remarks = saying("a request")
+    credential.remarks = saying("a credential")
+    let _ = accept_credential_offer(bob.tenant, bob.config, his.id, request)?
+    settle(world)?
+    let _ = accept_credential_request(alice.tenant, alice.config, hers.id, credential)?
+    settle(world)?
+    let _ = accept_credential(bob.tenant, bob.config, his.id)?
+    settle(world)?
+    same(need_credential(alice.tenant, hers.id)?.body.state, DONE)
+    hers.id.clone()
+}
+
+priv fn own_proof(world: World, version: str, didcomm: synapse.Version, propose: Option<ProofProposals>, want: ProofDemands, agree: ProofAnswer = ProofAnswer {}) -> str needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (alice, bob) = (world.people[0].clone(), world.people[1].clone())
+    let (at_alice, at_bob) = connected(world, didcomm)?
+    if propose is .Some(own) {
+        let _ = propose_proof(bob.tenant, bob.config, at_bob, own, ProofOptions { protocol_version: version.clone(), remarks: saying("a proposal") })?
+        settle(world)?
+        let answer = agree.clone()
+        answer.remarks = saying("a request")
+        let _ = accept_proof_proposal(alice.tenant, alice.config, proof_of(alice.tenant, .Some(at_alice.clone()))?.id, answer)?
+    } else {
+        let _ = request_proof(alice.tenant, alice.config, at_alice, want, ProofOptions { protocol_version: version.clone(), remarks: saying("a request") })?
+    }
+    settle(world)?
+    let (hers, his) = (proof_of(alice.tenant, .Some(at_alice))?, proof_of(bob.tenant, .Some(at_bob))?)
+    let _ = accept_proof_request(bob.tenant, bob.config, his.id, ProofAnswer { remarks: saying("a presentation") })?
+    settle(world)?
+    std.test.assert_eq("verified: ${need_proof(alice.tenant, hers.id)?.body.errorMessage ?? ""}", need_proof(alice.tenant, hers.id)?.body.isVerified, .Some(true))
+    let _ = accept_presentation(alice.tenant, alice.config, hers.id)?
+    settle(world)?
+    hers.id.clone()
+}
+
+/// The recorded exchanges with AnonCreds, written by us.
+fn writes_as_credo(world: World) needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let alice = world.people[0].clone()
+    let all = recording(CREDO)?
+    let _ = seed_definition(alice, "job")?
+    let short = "A4CYPASJYRZRt98YWrac3H"
+    let attributes: Vec<PreviewAttribute> = [PreviewAttribute { name: "employer", value: "Lumon" }, PreviewAttribute { name: "salary", value: "25" }]
+    let old = AnonCredsProposal {
+        credential_definition_id: .Some(OLD_JOB), schema_id: .Some("$short:2:job:1.0"), schema_name: .Some("job"), schema_version: .Some("1.0"),
+        schema_issuer_id: .Some(short.clone()), issuer_id: .Some(short), attributes: .Some(attributes.clone()),
+    }
+    let new = AnonCredsProposal { credential_definition_id: .Some(JOB), schema_id: .Some("$PARTY/anoncreds/v0/SCHEMA/job/1.0"), schema_name: .Some("job"), schema_version: .Some("1.0"), schema_issuer_id: .Some(PARTY), issuer_id: .Some(PARTY), attributes: .Some(attributes.clone()) }
+    let indy = CredentialOffers { indy: .Some(AnonCredsOffer { credential_definition_id: OLD_JOB, attributes }) }
+    alike("issue-1.0-indy", taped(all, "issue-1.0-indy")?, alice, own_deal(world, "v1", .V1, .Some(CredentialProposals { indy: .Some(old) }), CredentialOffers {})?)?
+    alike("issue-2.0-indy", taped(all, "issue-2.0-indy")?, alice, own_deal(world, "v2", .V1, .None, indy)?)?
+    alike("issue-2.0-anoncreds", taped(all, "issue-2.0-anoncreds")?, alice, own_deal(world, "v2", .V1, .Some(CredentialProposals { anoncreds: .Some(new) }), CredentialOffers {})?)?
+
+    alike("prove-1.0-indy", taped(all, "prove-1.0-indy")?, alice, own_proof(world, "v1", .V1, .Some(ProofProposals { indy: .Some(wish(OLD_JOB)) }), ProofDemands {})?)?
+    alike("prove-1.0-indy-asked", taped(all, "prove-1.0-indy-asked")?, alice, own_proof(world, "v1", .V1, .None, ProofDemands { indy: .Some(paid(OLD_JOB)?) })?)?
+    alike("prove-2.0-indy", taped(all, "prove-2.0-indy")?, alice, own_proof(world, "v2", .V1, .None, ProofDemands { indy: .Some(paid(OLD_JOB)?) })?)?
+    alike("prove-2.0-anoncreds", taped(all, "prove-2.0-anoncreds")?, alice, own_proof(world, "v2", .V1, .Some(ProofProposals { anoncreds: .Some(wish(JOB)) }), ProofDemands {})?)?
+
+    let draft = parsed(fill("""
+        {"@context":["https://www.w3.org/2018/credentials/v1",{"@vocab":"https://www.w3.org/ns/credentials/issuer-dependent#"}],
+         "type":["VerifiableCredential"],"issuer":"@@","issuanceDate":"2024-01-01T00:00:00Z","credentialSubject":{"employer":"Lumon","salary":"25"}}
+        """, PARTY))?
+    let linked = CredentialOffers { data_integrity: .Some(IntegrityOffer { credential: draft, binding_required: true, link_secret: .Some(LinkSecretBinding { credential_definition_id: JOB }) }) }
+    alike("issue-2.0-link-secret", taped(all, "issue-2.0-link-secret")?, alice, own_deal(world, "v2", .V1, .None, linked)?)?
+    demand_alike()
+}
+
+/// The recorded exchanges with signed credentials, written by us.
+fn signs_as_credo(world: World) needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (alice, bob) = (world.people[0].clone(), world.people[1].clone())
+    let all = recording(CREDO)?
+    let (issuer, issuer_key) = new_did(alice, .Ed25519)?
+    let (holder, holder_key) = new_did(bob, .Ed25519)?
+    let proof = Option.Some(HolderProof.Did { did_url: holder_key })
+    let demand = ProofDemand { did_methods: ["key"], algs: ["EdDSA"] }
+
+    let card = parsed("""
+        {"@context":["https://www.w3.org/2018/credentials/v1",{"@vocab":"https://example.com/terms#"}],"type":["VerifiableCredential","ResidentCard"],"issuer":"$issuer",
+         "issuanceDate":"2019-12-03T12:19:52Z","credentialSubject":{"id":"$holder","type":["Person"],"givenName":"JOHN","birthDate":"1958-07-17"}}
+        """)?
+    let detail = CredentialProposals { json_ld: .Some(LinkedDetail { credential: card, proof_type: "Ed25519Signature2018" }) }
+    alike("issue-2.0-jsonld", taped(all, "issue-2.0-jsonld")?, alice, own_deal(world, "v2", .V1, .Some(detail), CredentialOffers {})?)?
+
+    let definition = parsed("""
+        {"id":"e950bfe5-d7ec-4303-ad61-6983fb976ac9","name":"card","purpose":"to see it","input_descriptors":[{"id":"resident","name":"Resident","purpose":"to see it",
+         "schema":[{"uri":"https://www.w3.org/2018/credentials/v1"}],"constraints":{"fields":[{"path":["$$.credentialSubject.givenName"]}]}}]}
+        """)?
+    let occasion = ProofAnswer { exchange: ExchangeOccasion { challenge: .Some("a1b2c3d4-0000-4000-8000-000000000000"), domain: .Some("verifier.example") } }
+    alike("prove-2.0-exchange", taped(all, "prove-2.0-exchange")?, alice, own_proof(world, "v2", .V1, .Some(ProofProposals { presentation_exchange: .Some(definition) }), ProofDemands {}, occasion)?)?
+
+    let badge = parsed("""
+        {"@context":["https://www.w3.org/ns/credentials/v2"],"type":["VerifiableCredential","NameCredential"],"issuer":"$issuer","validFrom":"2024-01-01T00:00:00Z","credentialSubject":{"name":"John","age":"25"}}
+        """)?
+    let token = W3cSdJwtOffer { credential: badge, binding_required: true, signed_attachment: .Some(demand.clone()), frame: .Some(parsed("{\"credentialSubject\":{\"_sd\":[\"name\",\"age\"]}}")?) }
+    alike("issue-2.0-w3c-sd-jwt", taped(all, "issue-2.0-w3c-sd-jwt")?, alice, own_deal(world, "v2", .V1, .None, CredentialOffers { w3c_v2_sd_jwt: .Some(token) }, CredentialAnswer { w3c_v2_sd_jwt_proof: proof.clone() })?)?
+
+    let plain = parsed("""
+        {"@context":["https://www.w3.org/2018/credentials/v1",{"@vocab":"https://www.w3.org/ns/credentials/issuer-dependent#"}],
+         "type":["VerifiableCredential"],"issuer":"$issuer","issuanceDate":"2024-01-01T00:00:00Z","credentialSubject":{"name":"John","age":"25"}}
+        """)?
+    // Credo offers whatever its key service and its resolvers can do, if nobody chooses. Ours has a list of its own.
+    let offered = read_taped(taped(all, "issue-2.0-integrity")?[0])?.attachments("offers~attach")?[0].content_json()?
+    let asked = read_binding(offered)? ?? fail synapse.Fault.NotFound { what: "the binding of Credo's offer" }
+    let integrity = CredentialOffers { data_integrity: .Some(IntegrityOffer { credential: plain, binding_required: true, signed_attachment: .Some(ProofDemand { did_methods: asked.did_methods.clone(), algs: asked.algs.clone() }) }) }
+    let request = CredentialAnswer { data_integrity_request: IntegrityRequest { proof: proof.clone() } }
+    let issue = CredentialAnswer { data_integrity: IntegrityIssue { credential_subject_id: .Some(holder), issuer_verification_method: .Some(issuer_key) } }
+    alike("issue-2.0-integrity", taped(all, "issue-2.0-integrity")?, alice, own_deal(world, "v2", .V1, .None, integrity, request, issue)?)?
+
+    let alpha = recording(CREDO_ALPHA)?
+    let person = parsed("{\"vct\":\"https://credentials.example.com/identity_credential\",\"iss\":\"$issuer\",\"given_name\":\"Erika\",\"family_name\":\"Mustermann\"}")?
+    let identity = CredentialOffers { sd_jwt_vc: .Some(SdJwtVcOffer { credential: person, binding_required: true, signed_attachment: .Some(demand), claims: [parsed("[\"given_name\"]")?, parsed("[\"family_name\"]")?] }) }
+    let query = parsed(r#"{"credentials":[{"id":"pid","format":"dc+sd-jwt","meta":{"vct_values":["https://credentials.example.com/identity_credential"]},"claims":[{"path":["given_name"]}]}]}"#)?
+    let ways: [(str, synapse.Version); 2] = [("v1", .V1), ("v2", .V2)]
+    for way in ways {
+        let name = "issue-sd-jwt-${way.0}"
+        alike(name, taped(alpha, name)?, alice, own_deal(world, "v2", way.1, .None, identity, CredentialAnswer { sd_jwt_vc_proof: proof.clone() })?)?
+        let shown = "prove-dcql-${way.0}"
+        alike(shown, taped(alpha, shown)?, alice, own_proof(world, "v2", way.1, .None, ProofDemands { dcql: .Some(DcqlDemand { query: query.clone() }) })?)?
+    }
+    demand_alike()
+}

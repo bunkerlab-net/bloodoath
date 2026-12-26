@@ -1,0 +1,203 @@
+/// Every format over both versions of DIDComm, the rules for the proof of a holder's key (`w3c-v2-sd-jwt-0881-binding-rules`
+/// of the alpha), the proof of a credential of version 1.1 (`verify-di-v1-credential`), and what Issue Credential 1.0
+/// and Present Proof 1.0 refuse.
+namespace nerve
+
+const BOTH: [synapse.Version; 2] = [.V1, .V2]
+
+/// Each signed format alone, from the offer to the acknowledgement, and then both queries for it.
+fn signed_each_way(world: World) needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (alice, bob) = (world.people[0].clone(), world.people[1].clone())
+    let (issuer, _) = new_did(alice, .Ed25519)?
+    let (holder, key) = new_did(bob, .Ed25519)?
+    let proof = Option.Some(HolderProof.Did { did_url: key })
+    let ways: Vec<(str, CredentialOffers, CredentialAnswer, CredentialAnswer)> = [
+        ("w3c", CredentialOffers { json_ld: .Some(LinkedDetail { credential: card_for(issuer, holder)?, proof_type: "Ed25519Signature2018" }) }, CredentialAnswer {}, CredentialAnswer {}),
+        ("w3c", CredentialOffers { data_integrity: .Some(IntegrityOffer { credential: plain_card(issuer)?, binding_required: true, signed_attachment: .Some(ProofDemand {}) }) },
+            CredentialAnswer { data_integrity_request: IntegrityRequest { proof: proof.clone() } }, CredentialAnswer { data_integrity: IntegrityIssue { credential_subject_id: .Some(holder.clone()) } }),
+        ("w3c-v2", CredentialOffers { w3c_v2_sd_jwt: .Some(W3cSdJwtOffer { credential: degree(issuer)?, binding_required: true, signed_attachment: .Some(ProofDemand {}) }) },
+            CredentialAnswer { w3c_v2_sd_jwt_proof: proof.clone() }, CredentialAnswer {}),
+        ("sd-jwt-vc", CredentialOffers { sd_jwt_vc: .Some(SdJwtVcOffer { credential: employee(issuer)?, binding_required: true, signed_attachment: .Some(ProofDemand {}) }) },
+            CredentialAnswer { sd_jwt_vc_proof: proof.clone() }, CredentialAnswer {}),
+    ]
+    for didcomm in BOTH {
+        for way in ways { same(stored(trade(world, didcomm, way.1, way.2, way.3)?), way.0) }
+        proved(world, didcomm, ProofDemands { presentation_exchange: .Some(ExchangeDemand { definition: parsed(CARD_DEFINITION)? }) })?
+        proved(world, didcomm, ProofDemands { dcql: .Some(DcqlDemand { query: badge_query()? }) })?
+    }
+}
+
+/// The same for the formats with a link secret.
+fn linked_each_way(world: World) needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let alice = world.people[0].clone()
+    let _ = seed_definition(alice, "job")?
+    let draft = parsed(fill("""
+        {"@context":["https://www.w3.org/2018/credentials/v1",{"@vocab":"https://www.w3.org/ns/credentials/issuer-dependent#"}],
+         "type":["VerifiableCredential"],"issuer":"@@","issuanceDate":"2024-01-01T00:00:00Z","credentialSubject":{"employer":"Lumon","salary":"25"}}
+        """, PARTY))?
+    let linked = CredentialOffers { data_integrity: .Some(IntegrityOffer { credential: draft, binding_required: true, link_secret: .Some(LinkSecretBinding { credential_definition_id: JOB }) }) }
+    let old = CredentialOffers { indy: .Some(AnonCredsOffer { credential_definition_id: OLD_JOB, attributes: job_preview() }) }
+    let ways: Vec<CredentialOffers> = [job_offer("v2"), old, linked]
+    for didcomm in BOTH {
+        for offers in ways { same(stored(trade(world, didcomm, offers, CredentialAnswer {}, CredentialAnswer {})?), "anoncreds") }
+        proved(world, didcomm, ProofDemands { anoncreds: .Some(paid(JOB)?) })?
+        proved(world, didcomm, ProofDemands { indy: .Some(paid(OLD_JOB)?) })?
+    }
+}
+
+/// Asks for the employer, and for a salary of at least 18.
+fn paid(definition: str) -> AnonCredsProofDemand fails { synapse.Fault, std.json.Bad } {
+    let read = antibody.ProofRequest.parse(fill("""
+        {"name":"proof","version":"1.0","nonce":"1","requested_attributes":{"who":{"name":"employer","restrictions":[{"cred_def_id":"@@"}]}},
+         "requested_predicates":{"paid":{"name":"salary","p_type":">=","p_value":18,"restrictions":[{"cred_def_id":"@@"}]}}}
+        """, definition)) catch { e => fail of_antibody(e) }
+    AnonCredsProofDemand { name: read.name.clone(), version: read.version.clone(), requested_attributes: read.requested_attributes.clone(), requested_predicates: read.requested_predicates.clone() }
+}
+
+/// A proof with any protected header, whose signature by this key is right.
+priv fn any_proof(who: Person, did_url: str, seal: clot.Seal, head: str, nonce: str) -> synapse.Attachment needs { Stage } fails { synapse.Fault, std.json.Bad } {
+    let own = genome.resolve_verification_method_from_created_did(who.tenant, did_url, [.AssertionMethod]) catch { _ => fail synapse.Fault.NotFound { what: "our key $did_url" } }
+    let key = own.key_ref ?? fail synapse.Fault.NotFound { what: "the name of our key $did_url" }
+    let protected = std.enc.base64_str(std.bytes.of_str(head), .UrlNoPad)
+    let payload = std.enc.base64_str(std.bytes.of_str("{\"nonce\":\"$nonce\"}"), .UrlNoPad)
+    let signature = spleen.Keys.sign(who.tenant, key, seal, "$protected.$payload") catch { e => fail synapse.Fault.Key(e) }
+    let jws = parsed("{\"header\":{},\"protected\":\"$protected\",\"signature\":\"${std.enc.base64_str(signature, .UrlNoPad)}\"}")?
+    synapse.Attachment { id: new_id()?, mime_type: .Some("application/json"), base64: .Some(payload), jws: .Some(jws) }
+}
+
+/// Bob's proofs are signed well, and each breaks one rule. In Credo 0.7.5 the issuer accepts the first three.
+fn wrong_bindings(world: World) needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (alice, bob) = (world.people[0].clone(), world.people[1].clone())
+    let (issuer, _) = new_did(alice, .Ed25519)?
+    let (_, good) = new_did(bob, .Ed25519)?
+    let (_, curve) = new_did(bob, .P256)?
+    let (_, jwk) = new_did(bob, .Ed25519, "jwk")?
+    let silent = "${new_did_of_2020(bob, ["assertionMethod"])?}#key-1"
+    let (at_alice, at_bob) = connected(world)?
+    // The offer is for `EdDSA` with a DID of the methods `key` and `peer`.
+    let demand = ProofDemand { did_methods: ["key", "peer"], algs: ["EdDSA"] }
+    let formats: Vec<(CredentialOffers, str)> = [
+        (CredentialOffers { w3c_v2_sd_jwt: .Some(W3cSdJwtOffer { credential: degree(issuer)?, binding_required: true, signed_attachment: .Some(demand.clone()) }) }, W3C_SD_REQUEST),
+        (CredentialOffers { sd_jwt_vc: .Some(SdJwtVcOffer { credential: employee(issuer)?, binding_required: true, signed_attachment: .Some(demand) }) }, SD_REQUEST),
+    ]
+    let rules: Vec<(str, clot.Seal, str, str)> = [
+        (curve, .ES256, "", "alg 'ES256' is not one of the supported algorithms"),
+        (jwk, .EdDSA, "", "DID method 'jwk' is not supported by the issuer"),
+        (silent, .EdDSA, "", "the key of the proof is not one for authentication"),
+        (good.clone(), .EdDSA, ",\"jwk\":{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"}", "must have one of 'kid' and 'jwk'"),
+        (good, .EdDSA, "", ""),
+    ]
+    for format in formats {
+        for rule in rules {
+            let hers = offer_credential(alice.tenant, alice.config, at_alice, format.0)?
+            settle(world)?
+            let his = find_credential_exchanges(bob.tenant, .tag("threadId", hers.body.threadId))?[0].clone()
+            let content = message_of(alice.tenant, OFFER_CREDENTIAL_V2, hers.id)?.attachments("offers~attach")?[0].content_json()?
+            let binding = read_binding(content)? ?? fail synapse.Fault.NotFound { what: "the binding of the offer" }
+            let proof = any_proof(bob, rule.0, rule.1, "{\"alg\":\"${rule.1.name()}\",\"kid\":\"${rule.0}\"${rule.2}}", binding.nonce)?
+            let request = crafted(REQUEST_CREDENTIAL_V2, "requests~attach", hers.body.threadId, format_entry("a", format.1), json_file("a", "{\"binding_proof\":${proof_value(proof).encode()}}"))?
+            request.add_attachment(proof)
+            let _ = give(alice, sealed(bob, at_bob, request)?)?
+            settle(world)?
+            let state = need_credential(alice.tenant, hers.id)?.body.state
+            // The last one is right, and shows that nothing else was wrong with the others.
+            if rule.3.is_empty() { same(state, REQUEST_RECEIVED); continue }
+            let heard = need_credential(bob.tenant, his.id)?.body.errorMessage ?? ""
+            std.test.assert_eq("Alice is in $state, and Bob heard [$heard], not [${rule.3}]", state == OFFER_SENT && heard.contains(rule.3), true)
+        }
+    }
+}
+
+/// Credentials in the format `dataIntegrity` that say what was offered, but whose signature is another one: of version
+/// 1.1 with the suite of 2018, which Credo 0.7.5 stores, and of 2.0 with `eddsa-jcs-2022`.
+fn wrong_proof(world: World) needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (alice, bob) = (world.people[0].clone(), world.people[1].clone())
+    let (issuer, _) = new_did(alice, .Ed25519)?
+    let (_, key) = new_did(bob, .Ed25519)?
+    let suites: Vec<(std.json.Value, str)> = [(plain_card(issuer)?, "\"jws\":\""), (degree(issuer)?, "\"proofValue\":\"")]
+    for suite in suites {
+        let (at_alice, at_bob) = connected(world)?
+        let hers = offer_credential(alice.tenant, alice.config, at_alice, CredentialOffers { data_integrity: .Some(IntegrityOffer { credential: suite.0.clone(), binding_required: true, signed_attachment: .Some(ProofDemand {}) }) })?
+        settle(world)?
+        let his = deal_of(bob.tenant, .Some(at_bob))?
+        let _ = accept_credential_offer(bob.tenant, bob.config, his.id, CredentialAnswer { data_integrity_request: IntegrityRequest { proof: .Some(.Did { did_url: key.clone() }) } })?
+        settle(world)?
+        let _ = accept_credential_request(alice.tenant, alice.config, hers.id)?
+        lose_errands()?
+        let issued = message_of(alice.tenant, ISSUE_CREDENTIAL_V2, hers.id)?
+        let file = issued.attachments("credentials~attach")?[0].clone()
+        let text = file.content_json()?.encode()
+        let around = text.split(suite.1)
+        std.test.assert_eq("one ${suite.1} in $text", around.len(), 2)
+        let value = around[1].split("\"")[0].clone()
+        let at = value.len() - 20
+        let other = "${value[0..at]}${if value[at..at + 1] == "2" { "3" } else { "2" }}${value[at + 1..]}"
+        let forged = issued.to_value()
+        genome.put_member(mut forged, "credentials~attach", genome.list_value([synapse.Attachment.of_json(file.id, parsed(text.replace(value, other))?).to_value()]))
+        turned_away(bob, alice, at_alice, rethread(message(forged.encode())?, hers.body.threadId)?, "Refused")?
+        let _ = give(bob, sealed(alice, at_alice, issued)?)?
+        same(need_credential(bob.tenant, his.id)?.body.state, CREDENTIAL_RECEIVED)
+    }
+}
+
+/// Issue Credential 1.0 and Present Proof 1.0: another sender, another thread, another state and another nonce.
+fn old_refusals(world: World) needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (alice, bob, eve) = (world.people[0].clone(), world.people[1].clone(), world.people[2].clone())
+    let _ = seed_definition(alice, "job")?
+    let nowhere = "22222222-2222-4222-8222-222222222222"
+    let (at_alice, at_bob) = connected(world)?
+    let (_, from_eve) = join(world, 0, 2)?
+    let options = CredentialOptions { protocol_version: "v1" }
+    // Two exchanges in which only the nonces differ.
+    let first = offer_credential(alice.tenant, alice.config, at_alice, job_offer("v1"), options)?
+    let second = offer_credential(alice.tenant, alice.config, at_alice, job_offer("v1"), options)?
+    settle(world)?
+    let one = find_credential_exchanges(bob.tenant, .tag("threadId", first.body.threadId))?[0].clone()
+    let two = find_credential_exchanges(bob.tenant, .tag("threadId", second.body.threadId))?[0].clone()
+    let _ = accept_credential_offer(bob.tenant, bob.config, one.id)?
+    let _ = accept_credential_offer(bob.tenant, bob.config, two.id)?
+    lose_errands()?
+    let request = message_of(bob.tenant, REQUEST_CREDENTIAL_V1, one.id)?
+    turned_away(alice, eve, from_eve, rethread(request, first.body.threadId)?, "somebody else")?
+    turned_away(alice, bob, at_bob, rethread(request, nowhere)?, "no offer in this thread")?
+    // The nonce is in a proof that only the issuer's key can check, so this one is found when the credential is made.
+    let _ = give(alice, sealed(bob, at_bob, rethread(request, second.body.threadId)?)?)?
+    refused(try accept_credential_request(alice.tenant, alice.config, second.id), "Refused")
+    let _ = give(alice, sealed(bob, at_bob, request)?)?
+    same(need_credential(alice.tenant, first.id)?.body.state, REQUEST_RECEIVED)
+    turned_away(alice, bob, at_bob, rethread(request, first.body.threadId)?, "invalid state request-received")?
+    let ack = message("{\"@type\":\"$CREDENTIAL_ACK_V1\",\"status\":\"OK\",\"~thread\":{\"thid\":\"${first.body.threadId}\"}}")?
+    turned_away(alice, bob, at_bob, ack, "invalid state request-received")?
+
+    let _ = accept_credential_request(alice.tenant, alice.config, first.id)?
+    lose_errands()?
+    let issued = message_of(alice.tenant, ISSUE_CREDENTIAL_V1, first.id)?
+    let (eve_to_bob, _) = join(world, 2, 1)?
+    turned_away(bob, eve, eve_to_bob, rethread(issued, one.body.threadId)?, "somebody else")?
+    turned_away(bob, alice, at_alice, rethread(issued, nowhere)?, "no request in this thread")?
+    turned_away(bob, alice, at_alice, rethread(issued, two.body.threadId)?, "Refused")?
+    let _ = give(bob, sealed(alice, at_alice, issued)?)?
+    turned_away(bob, alice, at_alice, rethread(issued, one.body.threadId)?, "invalid state credential-received")?
+    let _ = accept_credential(bob.tenant, bob.config, one.id)?
+    settle(world)?
+    same(need_credential(alice.tenant, first.id)?.body.state, DONE)
+
+    let (at_eve, for_bob) = join(world, 2, 1)?
+    let (_, from_alice) = join(world, 2, 0)?
+    let want = ProofDemands { indy: .Some(paid(OLD_JOB)?) }
+    let asked = request_proof(eve.tenant, eve.config, at_eve, want, ProofOptions { protocol_version: "v1" })?
+    let again = request_proof(eve.tenant, eve.config, at_eve, want, ProofOptions { protocol_version: "v1" })?
+    settle(world)?
+    let wanted = find_proof_exchanges(bob.tenant, .tag("threadId", asked.body.threadId))?[0].clone()
+    let _ = accept_proof_request(bob.tenant, bob.config, wanted.id)?
+    lose_errands()?
+    let shown = message_of(bob.tenant, PRESENTATION_V1, wanted.id)?
+    turned_away(eve, alice, from_alice, rethread(shown, asked.body.threadId)?, "somebody else")?
+    turned_away(eve, bob, for_bob, rethread(shown, nowhere)?, "no request in this thread")?
+    let _ = give(eve, sealed(bob, for_bob, rethread(shown, again.body.threadId)?)?)?
+    let replayed = need_proof(eve.tenant, again.id)?.body
+    std.test.assert_eq("for another nonce: ${replayed.state}", replayed.state == ABANDONED && replayed.isVerified == .Some(false), true)
+    let _ = give(eve, sealed(bob, for_bob, shown)?)?
+    std.test.assert_eq("for its own", need_proof(eve.tenant, asked.id)?.body.isVerified, .Some(true))
+    turned_away(eve, bob, for_bob, rethread(shown, asked.body.threadId)?, "invalid state presentation-received")?
+}

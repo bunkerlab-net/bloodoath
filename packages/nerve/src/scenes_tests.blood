@@ -21,6 +21,11 @@ priv fn world_of(name: str) -> World {
         config.proof_formats = [.AnonCreds, .Indy, .PresentationExchange, .Dcql]
         if name.contains("signed") { config.credential_formats = [.DataIntegrity, .JsonLd, .W3cV2SdJwt, .SdJwtVc] }
         if name.contains("link secret") { config.credential_formats = [.DataIntegrity] }
+        if name.contains("each way") || name.contains("recorded") {
+            config.credential_formats = [.AnonCreds, .Indy, .DataIntegrity, .JsonLd, .W3cV2SdJwt, .SdJwtVc]
+            // The presentations of the recordings get older every day.
+            config.max_presentation_age_seconds = 3_153_600_000
+        }
         if name.contains("approved") {
             config.auto_accept_credentials = .ContentApproved
             config.auto_accept_proofs = .ContentApproved
@@ -114,6 +119,14 @@ priv fn play(name: str, world: World) needs { Stage, cannula.Recorded, std.tasks
         "deal signed, approved" => approved(world)?
         "deal signed, always at once" => issued_once(world)?
         "deal, places" => places_once(world)?
+        "deal signed, each way" => signed_each_way(world)?
+        "deal, each way" => linked_each_way(world)?
+        "deal signed, wrong bindings" => wrong_bindings(world)?
+        "deal signed, wrong proof" => wrong_proof(world)?
+        "deal, old refusals" => old_refusals(world)?
+        "deal, recorded" => replays(world)?
+        "deal, written as recorded" => writes_as_credo(world)?
+        "deal, signed as recorded" => signs_as_credo(world)?
         _ => std.test.assert_eq("there is no scene $name", true, false)
     }
 }
@@ -209,6 +222,10 @@ test "an old presentation is refused" { provide { std.sys.Host, std.tasks.PoolTa
 test "the application decides about credentials and proofs" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal signed, decided")? } }
 test "what was said before is accepted, and something new waits" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal signed, approved")? } }
 test "replicas issue and verify once" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal signed, always at once")? } }
+test "every signed format runs over both versions of DIDComm" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal signed, each way")? } }
+test "a request with a proof that the offer does not allow is refused" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal signed, wrong bindings")? } }
+test "a credential of version 1.1 with a wrong proof is refused" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal signed, wrong proof")? } }
+test "we write signed credentials and their proofs as Credo does" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal, signed as recorded")? } }
 
 // The arithmetic of AnonCreds takes seconds in a test build.
 @tag("slow")
@@ -225,3 +242,11 @@ test "a credential with a link secret answers a presentation definition" { provi
 test "offers and requests in invitations need no connection" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal, unconnected")? } }
 @tag("slow")
 test "replicas never give out a revocation index twice" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal, places")? } }
+@tag("slow")
+test "every format with a link secret runs over both versions of DIDComm" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal, each way")? } }
+@tag("slow")
+test "both protocols of version 1.0 refuse what does not belong to the exchange" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal, old refusals")? } }
+@tag("slow")
+test "what real Credo wrote is received" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal, recorded")? } }
+@tag("slow")
+test "we write AnonCreds as Credo does" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal, written as recorded")? } }

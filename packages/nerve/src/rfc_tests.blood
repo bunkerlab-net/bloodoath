@@ -1,0 +1,30 @@
+/// The examples of the Aries RFCs that are whole. All others there have words such as `<bytes for base64>` where the
+/// content belongs.
+namespace nerve
+
+/// The content of an attachment.
+priv fn example(all: std.json.Value, name: str, part: str = "") -> Part fails { synapse.Fault } {
+    let own = member(all, name) ?? fail synapse.Fault.NotFound { what: "the example $name" }
+    let content = if part.is_empty() { own } else { member(own, part) ?? fail synapse.Fault.NotFound { what: "$part in the example $name" } }
+    Part { format: "", attachment: synapse.Attachment.of_json("a", content) }
+}
+
+priv fn outcome(result: Result<(), synapse.Fault>) -> str { match result { .Ok(_) => "ok", .Err(e) => "$e" } }
+
+test "the examples of the RFCs are read" {
+    provide { std.sys.Host } {
+        let all = std.json.Value.parse(std.sys.Fs.read_text("packages/nerve/testdata/rfc.json")?)?
+        let got: Vec<str> = []
+        let proposals: [(str, CredentialFormat); 3] = [("0592 filter", .Indy), ("0771 filter", .AnonCreds), ("0593 detail", .JsonLd)]
+        for one in proposals { got.push("${one.0}: ${outcome(try one.1.check_proposal(example(all, one.0)?))}") }
+        let offers: [(str, CredentialFormat); 3] = [("0809 offer", .DataIntegrity), ("0881 offer", .W3cV2SdJwt), ("0884 offer", .SdJwtVc)]
+        for one in offers { got.push("${one.0}: ${outcome(try one.1.check_offer(example(all, one.0)?))}") }
+        got.push("0882 query: ${outcome(try ProofFormat.Dcql.check_proposal(example(all, "0882 query")?, Config {}))}")
+        for one in got { std.test.assert_eq(one, one.ends_with(": ok"), true) }
+        // Both definitions of RFC 0510 have no `id`, which Presentation Exchange requires.
+        for name in ["0510 request", "0510 request 2"] {
+            let said = outcome(try ProofFormat.PresentationExchange.check_proposal(example(all, name, "presentation_definition")?, Config {}))
+            std.test.assert_eq("$name: $said", said.contains("Refused"), true)
+        }
+    }
+}

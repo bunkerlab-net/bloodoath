@@ -215,7 +215,17 @@ a connection's keys at the mediator after a hangup.
 The invitations in `oob_tests.blood` are the fixtures of Credo's `OutOfBandInvitation.test.ts`,
 `ConnectionInvitationMessage.test.ts` and `parseInvitation.test.ts`. The text with the hovercraft is the example of Aries
 RFC 0095. `old_document_tests.blood` has the document of Credo's `connections/__tests__/helpers.test.ts` and what becomes
-of it. All other messages in the tests are written after the RFCs, and are not copied from them.
+of it.
+
+`testdata/credo-*.json` has whole exchanges between two agents of real Credo, as plaintext: 0.7.5 for every format of both
+protocols, and the alpha for `sdJwtVc` and `dcql`. `recorded_tests.blood` receives them, and compares every message with the
+one that we write for the same input, down to the content of the attachments. A holder with a link secret can't take
+Credo's credential there, because only Credo has that secret. `KNOWN` lists the differences that are meant:
+
+- Credo writes an empty `~attach` in requests for credentials.
+- The alpha names the invitation in its first messages of a connection of v2. We do too, but only when they are sent.
+
+`testdata/rfc.json` has the examples of the RFCs that are whole. The others have words where the content belongs.
 
 These cases of Credo have no test here:
 
@@ -227,7 +237,7 @@ These cases of Credo have no test here:
 | `v1-connectionless-proofs.e2e.test.ts`: both sides with a mediator | `mediation_tests.blood` has the way through a mediator, and the scenes for proofs the exchange without a connection |
 | `V*CredentialProtocol*.test.ts`, `V*ProofProtocol.test.ts` | They test mocks. The scenes go through the same steps with real formats |
 | `anoncreds/src/updates/**` | They upgrade databases of old versions of Credo |
-| The recorded messages of Credo's tests for credentials and proofs, and the examples of RFC 0036, 0037, 0453, 0454, 0592, 0593, 0809 and 0510 | Missing. Both sides of every scene are this package, so only the interop test can show that Credo reads what it writes |
+| The examples of RFC 0036, 0037, 0453 and 0454 | They are templates without content. The recorded messages have the same members |
 | `MessagePickupSessionService.test.ts`, `MessagePickupApi.test.ts` | There is no table of sessions. `Socket` belongs to one socket |
 | `mediation.test.ts`: restart of the recipient | Every step here runs with a new connection to the database |
 | `models/did/*.test.ts` | They test classes. `old_document_tests.blood` tests what becomes of such a document |
