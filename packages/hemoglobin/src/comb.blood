@@ -1,20 +1,20 @@
 namespace hemoglobin
 
-// Each table combines four powers spaced 64 bits apart. Reading the
+// Each table combines six powers spaced 64 bits apart. Reading the
 // same bit of each word makes all tables share 64 squarings. Only the
 // public bases of this credential definition go into the tables.
 struct Comb { entries: Vec<Int> }
 
 fn Comb.new(r: Ring, base: Int, width: u64) -> Comb {
     let words = (width + 63) / 64
-    let entries = Vec.filled<Int>(16 * ((words + 3) / 4), r.one)
+    let entries = Vec.filled<Int>(64 * ((words + 5) / 6), r.one)
     let x = base
     let t: [u64; 66] = [0; 66]
     defer std.mem.volatile_zero_slice(mut t)
     for i in 0..words {
         if i != 0 { for _: u64 in 0..64 { x = r.square_into(x, mut t) } }
-        let offset = 16 * (i / 4)
-        let bit = 1u64 << (i % 4)
+        let offset = 64 * (i / 6)
+        let bit = 1u64 << (i % 6)
         entries[offset + bit] = x
         for j in 1..bit {
             let y = r.times_into(entries[offset + j], x, mut t)
@@ -25,8 +25,9 @@ fn Comb.new(r: Ring, base: Int, width: u64) -> Comb {
 }
 
 priv fn digit(e: Int, word: u64, row: u64) -> u64 {
-    ((e.w[word] >> row) & 1) | (((e.w[word + 1] >> row) & 1) << 1) |
-        (((e.w[word + 2] >> row) & 1) << 2) | (((e.w[word + 3] >> row) & 1) << 3)
+    let d: u64 = 0
+    for i: u64 in 0..6 { d = d | (((e.w[word + i] >> row) & 1) << i) }
+    d
 }
 
 // The bit width comes from the protocol. Neither the sign nor a digit
@@ -39,8 +40,8 @@ fn Comb.power(table: Comb, r: Ring, e: Int, width: u64) -> Int {
     let acc = r.one
     for i: u64 in 0..64 {
         acc = r.square_into(acc, mut t)
-        for j in 0..(width + 255) / 256 {
-            r.select_power(mut pick, table.entries, j * 16, digit(e, j * 4, 63 - i))
+        for j in 0..(width + 383) / 384 {
+            r.select_power(mut pick, table.entries, j * 64, 64, digit(e, j * 6, 63 - i))
             acc = r.times_into(acc, pick, mut t)
         }
     }
@@ -52,12 +53,12 @@ fn Comb.response(table: Comb, r: Ring, e: Int, width: u64) -> Int fails { Error 
     if !e.fits(width) { fail .Invalid }
     let t: [u64; 66] = [0; 66]
     let acc = r.one
-    let groups = (e.bits() + 255) / 256
+    let groups = (e.bits() + 383) / 384
     for i: u64 in 0..64 {
         acc = r.square_into(acc, mut t)
         for j in 0..groups {
-            let d = digit(e, j * 4, 63 - i)
-            if d != 0 { acc = r.times_into(acc, table.entries[16 * j + d], mut t) }
+            let d = digit(e, j * 6, 63 - i)
+            if d != 0 { acc = r.times_into(acc, table.entries[64 * j + d], mut t) }
         }
     }
     if e.neg { r.inverse(acc)? } else { acc }
