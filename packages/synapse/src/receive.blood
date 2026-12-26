@@ -423,7 +423,7 @@ pub fn receive_http(config: Config, media: str, body: [u8], owner: Option<plasma
     let is_v1 = config.has(.V1) && (kind == V0_MEDIA || kind == V1_MEDIA || kind == media_type(config.didcomm_mime_type))
     let is_v2 = config.has(.V2) && (kind == V2_ENCRYPTED_MEDIA || kind == V2_SIGNED_MEDIA)
     if !is_v1 && !is_v2 { fail Fault.UnsupportedMedia }
-    let result = try take_in(owner, config, sort_letter(config, read_value(body, config.max_message_bytes)?)?, .None, .OneAnswer)
+    let result = try take_in(owner, config, read_letter(config, body)?, .None, .OneAnswer)
     match result {
         .Ok(handled) => if handled.answer is .Some(text) { .Some(Answer { body: text.clone(), media: media_for(config, handled.inbound.version) }) } else { .None }
         .Err(.Repeated) => .None
@@ -440,9 +440,7 @@ pub fn receive_plain(tenant: plasma.Tenant, config: Config, message: std.json.Va
 /// Handles a sealed message that came inside of another one, such as one that a mediator kept for us. One without an
 /// envelope is refused.
 pub fn receive_sealed(tenant: plasma.Tenant, config: Config, body: [u8]) needs { Wire } fails { Fault } {
-    let letter = sort_letter(config, read_value(body, config.max_message_bytes)?)?
-    if letter is .Plain(_) { fail malformed("the message has no envelope") }
-    let _ = take_in(.Some(tenant.clone()), config, letter, .None, .Nothing)?
+    let _ = take_in(.Some(tenant.clone()), config, read_letter(config, body)?, .None, .Nothing)?
 }
 
 fn media_for(config: Config, version: Version) -> str { match version { .V1 => config.didcomm_mime_type.clone(), .V2 => V2_ENCRYPTED_MEDIA } }

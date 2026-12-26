@@ -58,6 +58,14 @@ fn sort_letter(config: Config, v: std.json.Value) -> Letter fails { Fault } {
     fail malformed("it is no DIDComm message")
 }
 
+/// Reads what came over the network. Without an envelope anybody can have written it, so a plaintext message is refused.
+/// Only [[receive_plain]] takes one, from a protocol that knows where it is from.
+fn read_letter(config: Config, bytes: [u8]) -> Letter fails { Fault } {
+    let letter = sort_letter(config, read_value(bytes, config.max_message_bytes)?)?
+    if letter is .Plain(_) { fail malformed("the message has no envelope") }
+    letter
+}
+
 priv fn read_box(config: Config, v: std.json.Value, head: std.json.Value, alg: str) -> BoxV1 fails { Fault } {
     if alg != "Authcrypt" && alg != "Anoncrypt" { fail malformed("Unsupported pack algorithm") }
     if genome.member_text(head, "enc") != .Some("xchacha20poly1305_ietf") { fail malformed("Unsupported enc algorithm") }
