@@ -180,7 +180,7 @@ priv fn dids_to(message: Message, ours: Option<str>) -> Vec<str> {
     named
 }
 
-priv fn open_letter_v2(tenant: plasma.Tenant, opened: OpenedV2) -> Unpacked needs { Wire } fails { Fault } {
+priv fn open_letter_v2(tenant: plasma.Tenant, config: Config, opened: OpenedV2) -> Unpacked needs { Wire } fails { Fault } {
     check_expiry(opened.plain)?
     let message = Message.from_v2(opened.plain)?
     let inbound = Inbound {
@@ -195,8 +195,11 @@ priv fn open_letter_v2(tenant: plasma.Tenant, opened: OpenedV2) -> Unpacked need
         if !to.is_empty() && !is_among(ours, to) { std.Log.warn("synapse: a message does not name us as its receiver", []) }
     }
     let ours = opened.recipient_did.clone()
-    // A signed message without encryption is for whoever it names, and only for them.
-    if ours.is_none() { for did in to { if own_document(tenant, did)?.is_some() { ours = .Some(did.clone()) } } }
+    // A signed message without encryption is for whoever it names, and only for them. Each name costs a lookup.
+    if ours.is_none() {
+        if to.len() > config.max_v2_envelope_recipients { fail Fault.TooLarge { what: "the number of recipients" } }
+        for did in to { if own_document(tenant, did)?.is_some() { ours = .Some(did.clone()) } }
+    }
     if ours is .Some(did) { find_peer(mut inbound, did)? }
     Unpacked { inbound, plain: opened.plain.encode() }
 }
@@ -250,10 +253,10 @@ priv fn find_peer(mut i: Inbound, ours: str) needs { Wire } fails { Fault } {
 priv fn unpack(tenant: plasma.Tenant, config: Config, letter: Letter, connection_id: Option<str>) -> Unpacked needs { Wire } fails { Fault } {
     match letter {
         .SealedV1(sealed) => open_sealed_v1(tenant, config, sealed)?
-        .SealedV2(v) => open_letter_v2(tenant, open_v2(tenant, config, v)?)?
+        .SealedV2(v) => open_letter_v2(tenant, config, open_v2(tenant, config, v)?)?
         .SignedV2(v) => {
             let (plain, signer) = open_signed(tenant, v)?
-            open_letter_v2(tenant, OpenedV2 { plain, sender_did: .Some(signer), sender: .None, recipient: .None, recipient_did: .None, is_signed: true })?
+            open_letter_v2(tenant, config, OpenedV2 { plain, sender_did: .Some(signer), sender: .None, recipient: .None, recipient_did: .None, is_signed: true })?
         }
         .Plain(v) => {
             // Without an envelope there is only the shape of version 1, as in Credo.
