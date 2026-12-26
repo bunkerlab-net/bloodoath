@@ -13,7 +13,6 @@ for _ in {1..600}; do [[ -s "$profile/DevToolsActivePort" ]] && break; sleep 0.0
 if [[ ! -s "$profile/DevToolsActivePort" ]]; then echo "Chromium did not start" >&2; cat "$profile/log" >&2; exit 1; fi
 node --input-type=module - "$(head -1 "$profile/DevToolsActivePort")" <<'CDP'
 import assert from 'node:assert/strict'
-import {execFileSync} from 'node:child_process'
 import {createServer} from 'node:http'
 import {readFileSync,writeFileSync} from 'node:fs'
 import {once} from 'node:events'
@@ -35,7 +34,7 @@ const url=process.env.IRIS_URL || 'http://localhost:'+server.address().port
 const debug=async path=>(await fetch(`http://127.0.0.1:${process.argv[2]}/json/${path}`)).json()
 let ws
 let invitationRequest
-let seq=0, width, keys, signed, username, passkeys, calls=[]
+let seq=0, width, keys, name, calls=[]
 const pending=new Map(), errors=[]
 function send(method,params={}) {
   return new Promise((resolve,reject)=>{
@@ -43,7 +42,6 @@ function send(method,params={}) {
     ws.send(JSON.stringify({id:seq,method,params}))
   })
 }
-const me=()=>({person:{id:'a',username,name:'Alice',is_admin:true,is_disabled:false,created_at:1700000000000},passkeys,sessions:[{is_this:true,seen_at:1700000000000,created_at:1700000000000}]})
 const issuer='Faber College', format='SD-JWT VC', title='University degree'
 const degree={name:'degree',label:'Degree',kind:'text',sample:'Biology',is_suggested:true}
 const course={id:'diploma',title,about:'A degree from Faber College.',format,ways:['openid','didcomm'],claims:[degree],can_be_revoked:true}
@@ -53,12 +51,13 @@ const card={id:'credential',shelf:'sd',format,title,issuer,claims:[claim],status
 const request={verifier:'Acme',is_verified:true,purpose:'Confirm a graduate’s qualification.',can_answer:true,asks:[{id:'a',title:'Degree',is_needed:true,options:[{...card,shows:[claim],proves:[]}]}]}
 let cards,offers,requests,dids
 let messages
-let disabled
 const requestLink='openid4vp:request?request_uri=https://acme.example/'+('q'.repeat(240))
 const peer={id:'peer',name:'Faber College',version:'v2',state:'connected',is_ready:true,created_at:1700000000000}
 function api(path,b) {
   switch(path) {
-    case 'me': return signed?me():{error:'signed_out',message:'Sign in first.'}
+    case 'me': return name?{name}:{error:'no_wallet',message:'Open a wallet first.'}
+    case 'visit': name=b.name; return
+    case 'leave': name=''; return
     case 'wallet/cards': return {cards}
     case 'wallet/waiting': return {waiting:[]}
     case 'wallet/inbox': return {items:[]}
@@ -103,23 +102,12 @@ function api(path,b) {
     case 'connections/answer': assert.deepEqual(b,{question:'q',text:'Yes'}); return
     case 'connections/menu/pick': assert.deepEqual(b,{id:'peer',name:'help'}); return
     case 'connections/mediate': assert.equal(b.id,'peer'); return
-    case 'sign-up/start': username=b.username; return create()
-    case 'passkeys/start': return create()
-    case 'sign-up/finish': case 'passkeys/finish':
-      assert(b.answer.response.attestationObject); signed=true; passkeys.push({id:b.answer.id,label:b.label,created_at:1700000000000,used_at:0,has_backup:false}); return
-    case 'sign-out': signed=false; return
-    case 'sign-in/start': return {challenge:'AAAAAAAAAAAAAAAAAAAAAA',userVerification:'required'}
-    case 'sign-in/finish': assert(b.answer.response.signature); signed=true; return
-    case 'passkeys/remove': passkeys=passkeys.filter(k=>k.id!==b.id); return
-    case 'people': return {people:[{id:'b',username:'bob',name:'Bob',is_admin:false,is_disabled:disabled}]}
-    case 'people/disable': assert.equal(b.id,'b'); disabled=true; return
     case 'dids': return {dids}
     case 'dids/create': assert.equal(b.method,'key'); dids.push({did:'did:key:demo'}); return {didState:dids[0]}
     case 'dids/resolve': return {didDocument:{id:b.id,verificationMethod:[]}}
     default: throw Error('Unhandled '+path)
   }
 }
-function create(){return {challenge:'AAAAAAAAAAAAAAAAAAAAAA',rp:{name:'Oath'},user:{id:Buffer.from(username).toString('base64url'),name:username,displayName:'Alice'},pubKeyCredParams:[{type:'public-key',alg:-7}],authenticatorSelection:{residentKey:'required',userVerification:'required'}}}
 async function route({requestId,request}) {
   const path=new URL(request.url).pathname.slice('/demo/api/'.length)
   if(path==='wallet/inbox' && card.status==='revoked'){
@@ -150,7 +138,7 @@ const browser=await attach((await debug('version')).webSocketDebuggerUrl)
 const first=await attach((await debug('list')).find(t=>t.type==='page').webSocketDebuggerUrl)
 async function setup(socket){
   ws=socket
-  for(const domain of ['Page','Runtime','WebAuthn','Network']) await send(domain+'.enable')
+  for(const domain of ['Page','Runtime','Network']) await send(domain+'.enable')
   await send('Emulation.setEmulatedMedia',{features:[{name:'prefers-reduced-motion',value:keys?'reduce':'no-preference'}]})
   if(!live) await send('Page.addScriptToEvaluateOnNewDocument',{source:`
     window.irisFrames=[]
@@ -236,30 +224,20 @@ async function expectText(pattern){
   throw Error('Missing text: '+pattern)
 }
 async function fill(name,text){await use(name,'textbox'); await send('Input.insertText',{text})}
-const authenticator=()=>send('WebAuthn.addVirtualAuthenticator',{options:{protocol:'ctap2',ctap2Version:'ctap2_1',transport:'internal',hasResidentKey:true,hasUserVerification:true,isUserVerified:true,automaticPresenceSimulation:true}})
 async function go(name){
   await use('Menu')
   await use(name)
 }
-async function register(person){
-  const {authenticatorId}=await authenticator()
+async function visit(person){
   await send('Emulation.setDeviceMetricsOverride',{width,height:844,deviceScaleFactor:1,mobile:false})
-  let start=url+'/'
-  if(live && process.env.IRIS_COMPOSE && person==='Alice'){
-    const link=execFileSync('docker',['compose','-p',process.env.IRIS_COMPOSE,'exec','-T','demo-1','oath-demo','invite-admin'],{encoding:'utf8'}).trim()
-    if(!link.startsWith(start+'#enroll='))throw Error('Expected an enrollment link for this local demo')
-    start=link
-  }
-  await send('Page.navigate',{url:start})
-  await locate('Register with a passkey')
+  await send('Page.navigate',{url:url+'/'})
+  await locate('Open a wallet')
   await delay(160)
   if(person==='Alice')await shot('welcome')
-  await fill('Username',person.toLowerCase()+Date.now())
-  await fill('Display name (optional)',person)
-  await use('Register with a passkey')
+  await fill('Your name',person)
+  await use('Open a wallet')
   await locate('Get a credential')
   if(person==='Alice')await shot('empty')
-  return authenticatorId
 }
 async function present(refused){
   await locate('Ask: Do you have a degree?')
@@ -340,7 +318,7 @@ async function chat(){
   const {targetId}=await send('Target.createTarget',{url:'about:blank',browserContextId})
   const second=await attach((await debug('list')).find(t=>t.id===targetId).webSocketDebuggerUrl)
   await setup(second)
-  await register('Bob')
+  await visit('Bob')
   for(const version of ['v1','v2']){
     await focus(first); await go('Connections')
     await use('Invite someone'); await choose('DIDComm '+version); await use('Create invitation')
@@ -390,9 +368,9 @@ async function frameCost(){
   console.log('30 cards, pointer and scroll event through host paint (ms)', {samples:times.length,median:times[Math.floor(times.length/2)],p95:times[Math.floor(times.length*.95)]})
 }
 async function test(){
-  signed=false; passkeys=[]; calls=[]; cards=[]; offers=[]; requests=[]
-  messages=[]; dids=[]; disabled=false; card.status='valid'
-  let authenticatorId=await register('Alice')
+  name=''; calls=[]; cards=[]; offers=[]; requests=[]
+  messages=[]; dids=[]; card.status='valid'
+  await visit('Alice')
   await use('Menu'); await locate('Close'); await shot('navigation'); await use('Close')
   await use('Get a credential')
   await locate('Offer University degree'); await shot('faber')
@@ -413,22 +391,9 @@ async function test(){
   await expectText(/Credential revoked/)
   await go('Acme'); await present(true)
   if(live)await issuanceOptions()
-  await go('Account'); await locate('Add a passkey'); await shot('account')
-  await go('Sign out'); await use('Sign in'); await locate(/^View University degree/)
-  await go('Account')
-  await send('WebAuthn.removeVirtualAuthenticator',{authenticatorId})
-  ;({authenticatorId}=await authenticator())
-  await fill('Passkey name','Second device'); await use('Add a passkey')
-  await use(/^× +Remove My passkey/); await use('Confirm')
-  await locate('Add a passkey')
-  assert(calls.includes('passkeys/remove'))
-  if(!live){
-    await go('People'); await locate('Manage @bob'); await shot('people')
-    await use('Manage @bob'); await use('Disable account'); await locate('Enable account')
-    await frameCost()
-  } else if(process.env.IRIS_COMPOSE){
-    await go('People'); await locate(/^Manage @/); await shot('people')
-  }
+  // The browser still has the wallet after a reload.
+  await send('Page.reload'); await locate(/^View University degree/)
+  if(!live)await frameCost()
   await go('DIDs'); await locate('New DID'); await shot('dids')
   await use('New DID'); await use('Create DID'); await locate('Copy JSON')
   await shot('document')
@@ -446,8 +411,9 @@ async function test(){
     await locate(/^× +End connection/)
     assert(calls.includes('connections/mediate'))
   }
-  await go('Sign out'); await locate('Register with a passkey')
-  await send('WebAuthn.removeVirtualAuthenticator',{authenticatorId})
+  await use('Menu'); await use(/^× +Delete my wallet/); await use('Confirm')
+  await locate('Open a wallet')
+  await send('Page.reload'); await locate('Open a wallet')
 }
 try {
   for(width of (process.env.IRIS_WIDTH?[+process.env.IRIS_WIDTH]:[390,1280]))

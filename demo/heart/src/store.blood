@@ -13,7 +13,7 @@ pub shareable service Store {
     /// Does an errand that waits in a lane, and returns whether there was one.
     fn work(agent: oath.Config, lane: oath.Lane) -> bool fails { sql.Error }
     /// Answers a call of the frontend.
-    fn attend(site: antigen.Config, agent: oath.Config, call: Call) -> http.Response
+    fn attend(site: Site, agent: oath.Config, call: Call) -> http.Response
     /// Answers a request that is for Oath.
     fn serve(agent: oath.Config, call: vein.Call) -> http.Response
 }
@@ -39,19 +39,21 @@ fn prepare_file(path: str) needs { std.sys.Fs, std.sys.Clock } fails { Arrest } 
     } catch { e => fail arrest("could not open the SQLite file $path: $e") }
 }
 
-priv fn sweep_all() -> i64 needs { sql.Db } fails { sql.Error } { oath.sweep()? + antigen.account.sweep(SWEEP_BATCH)? }
+/// Without random numbers from the system, the visits end at a later sweep.
+priv fn sweep_all() -> i64 needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    oath.sweep()? + (sweep_visitors(SWEEP_BATCH) catch { std.os.Errno { .. } => 0, _ => ? })
+}
 
 priv fn work_one(agent: oath.Config, lane: oath.Lane) -> bool needs { Marrow } fails { sql.Error } {
-    if lane is .Quick && marrow.outbox.take([antigen.WALLET_ERRAND], antigen.ERRAND_TTL_MS)? is .Some(errand) { antigen.work(errand)? }
-    work_for_oath(agent, lane)
+    (lane is .Quick && delete_wallet()?) || work_for_oath(agent, lane)
 }
 
 pub layer Store.Sqlite(path: str): Store needs { cannula.Cannula, spleen.Keys, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    fn migrate() -> u64 fails { sql.Error } { provide { sql.sqlite.Open(path, trusted: true) } { marrow.migrate()? + antigen.migrate()? } }
+    fn migrate() -> u64 fails { sql.Error } { provide { sql.sqlite.Open(path, trusted: true) } { marrow.migrate()? + migrate_visitors()? } }
     fn count_lost() -> i64 fails { sql.Error } { provide { sql.sqlite.Open(path, trusted: true) } { marrow.outbox.count_lost()? } }
     fn sweep() -> i64 fails { sql.Error } { provide { sql.sqlite.Open(path, trusted: true) } { sweep_all()? } }
     fn work(agent: oath.Config, lane: oath.Lane) -> bool fails { sql.Error } { provide { sql.sqlite.Open(path, trusted: true) } { work_one(agent, lane)? } }
-    fn attend(site: antigen.Config, agent: oath.Config, call: Call) -> http.Response {
+    fn attend(site: Site, agent: oath.Config, call: Call) -> http.Response {
         try { provide { sql.sqlite.Open(path, trusted: true) } { answer(site, agent, call) } } catch { _ => unavailable() }
     }
     fn serve(agent: oath.Config, call: vein.Call) -> http.Response {
@@ -65,7 +67,7 @@ pub layer Store.Postgres(url: str, pool: sql.pg.Pool): Store
 {
     fn migrate() -> u64 fails { sql.Error } {
         let applied = marrow.migrate_postgres(url)?
-        applied + provide { sql.pg.Pooled(pool) } { antigen.migrate()? }
+        applied + provide { sql.pg.Pooled(pool) } { migrate_visitors()? }
     }
     fn count_lost() -> i64 fails { sql.Error } {
         provide { marrow.Tourniquet.Net(READ_TIMEOUT_MS), marrow.Tourniquet.Poll(READ_TIMEOUT_MS), sql.pg.Pooled(pool) } { marrow.outbox.count_lost()? }
@@ -76,7 +78,7 @@ pub layer Store.Postgres(url: str, pool: sql.pg.Pool): Store
     fn work(agent: oath.Config, lane: oath.Lane) -> bool fails { sql.Error } {
         provide { marrow.Tourniquet.Net(READ_TIMEOUT_MS), marrow.Tourniquet.Poll(READ_TIMEOUT_MS), sql.pg.Pooled(pool) } { work_one(agent, lane)? }
     }
-    fn attend(site: antigen.Config, agent: oath.Config, call: Call) -> http.Response {
+    fn attend(site: Site, agent: oath.Config, call: Call) -> http.Response {
         provide { marrow.Tourniquet.Net(READ_TIMEOUT_MS), marrow.Tourniquet.Poll(READ_TIMEOUT_MS), sql.pg.Pooled(pool) } { answer(site, agent, call) }
     }
     fn serve(agent: oath.Config, call: vein.Call) -> http.Response {

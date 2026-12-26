@@ -72,8 +72,7 @@ wine `#691C38` and plasma `#FFDB91`. Keep pigment out of the reading area.
 
 Use the credential or DID to place rings and granules. Leave only the
 membrane after revocation. Give each verification check a clear or clotted
-well and a spoken result. Use vessels for messages and a ridge pattern for
-passkeys. Motion answers a decision, not the passage of time.
+well and a spoken result. Use vessels for messages. Motion answers a decision, not the passage of time.
 
 The host draws clipped two-stop gradients, alpha, rounded shapes, shadows,
 scale and canvas curves. The triangle in the renderer study disappeared on
@@ -91,14 +90,11 @@ the 2D path and a custom material fell back to its plain fill. Avoid both.
 | Acme | The introduction repeated the page's purpose | Give the question or the checks the space instead. |
 | DIDs | A wall of identifiers | Pair each with its own recognisable specimen. |
 | Connections | A message and its sender looked unrelated | Group them and show a paired vessel for v2. |
-| Account | A passkey looked like a session | Set a ridge signature beside the key name. |
-| People | No correspondence with Account | Use the same portrait in both places. |
 
 ### Reading the slide with real data
 
 | Surface | Weakest part of the second drawing | Revision |
 | --- | --- | --- |
-| Welcome | The passkey action crowded its label | Leave space beyond the estimated bold text width. |
 | Navigation | A wall of bars hid the specimen | Keep the microscope in place and change just the slide. |
 | Wallet | Consecutive degrees blended together | Separate rows with hairlines. Keep a checked revocation visible on return. |
 | Consent | The lens showed the latest credential even when sharing another | Magnify the selected answer. |
@@ -106,5 +102,3 @@ the 2D path and a custom material fell back to its plain fill. Avoid both.
 | Acme | Long checks ran off the phone screen | Wrap beside the well and give the reason a quiet line of its own. |
 | DIDs | The edges of the copy labels were cut off | Reserve space on both sides of their text. |
 | Connections | Machine timestamps dominated the message | Show the same UTC date and time as on the other pages. |
-| Account | The rename label crowded the button | Size it for the actual key name and leave a margin. |
-| People | The lens showed the administrator, not the selected person | Follow the highlighted or open account. |

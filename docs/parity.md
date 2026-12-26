@@ -26,7 +26,7 @@ why it does not.
 | `TenantsApi.deleteTenantById` | `spleen.Keys.clear`, then `marrow.tenant.delete` |
 | `TenantsApi.updateTenantStorage`, `getTenantsWithOutdatedStorage` | None. All tenants share one schema, which `marrow.migrate` brings up to date |
 
-Demo: every account is a tenant with its own records. The offices are two more.
+Demo: every visitor's wallet is a tenant with its own records. The offices are two more.
 
 ## Keys
 

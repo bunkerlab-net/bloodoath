@@ -10,7 +10,7 @@ bundle Host = {
 }
 
 fn help() -> str {
-    let page: str = "Oath demo $VERSION\n\nUsage:\n  oath-demo start         Serve\n  oath-demo invite-admin  Print a link that makes an administrator. It works once, for an hour\n\nSettings, read from environment variables:\n"
+    let page: str = "Oath demo $VERSION\n\nUsage:\n  oath-demo start  Serve\n\nSettings, read from environment variables:\n"
     for own in settings() {
         let fallback = match own.fallback { .None => "required", .Some("") => "optional", .Some(value) => "default $value" }
         page.push("  ${own.name}\n      ${own.help} [$fallback]\n")
@@ -67,30 +67,11 @@ priv fn start() needs { std.sys.Host, std.tasks.Tasks, std.sys.Signals, marrow.S
     }
 }
 
-/// Prints the link for the first administrator. The server must have made its tables already.
-priv fn invite_admin() needs { std.sys.Host, marrow.SocketOptions } fails { Arrest } {
-    let config = Config.from_env()?
-    let link = try {
-        match config.database {
-            .Sqlite(path) => provide { sql.sqlite.Open(path, trusted: true) } { antigen.invite_admin(config.site)? }
-            .Postgres(url) => {
-                let pool = sql.pg.Pool.open_url(url) catch { _ => fail arrest("OATH_DB_URL is not a valid PostgreSQL URL") }
-                defer pool.close()
-                provide { sql.pg.Pooled(pool) } { antigen.invite_admin(config.site)? }
-            }
-        }
-    } catch {
-        Arrest { message } => fail Arrest { message }
-        _ => fail arrest("the database did not store the link. Did the server start once?")
-    }
-    std.sys.Stdio.write_out("$link\n") catch { std.sys.IoError { .. } => fail arrest("the link could not be printed") }
-}
-
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, marrow.SocketOptions } {
         let args = std.os.args()
-        if args.len() == 1 && (args[0] == "start" || args[0] == "invite-admin") {
-            try { if args[0] == "start" { start()? } else { invite_admin()? }; return 0 } catch { Arrest { message } => { std.sys.Stdio.eprintln("oath-demo: $message"); return 1 } }
+        if args.len() == 1 && args[0] == "start" {
+            try { start()?; return 0 } catch { Arrest { message } => { std.sys.Stdio.eprintln("oath-demo: $message"); return 1 } }
         }
         let is_help = args.len() == 1 && (args[0] == "--help" || args[0] == "help")
         if !is_help {

@@ -26,8 +26,7 @@ priv layer Loop(file: str): cannula.Cannula needs { cannula.Cannula, spleen.Keys
 
 /// Asks as `who`, and gives the status and the JSON.
 priv fn at(who: str, action: Action, body: str) -> (u16, std.json.Value) needs { Marrow } {
-    let site = antigen.Config.new(TOWN) ?? antigen.Config { origin: "", rp_id: "" }
-    let made = answer(site, agent_at(TOWN), Call { action, cookie: "oath_session=$who", origin: .Some(TOWN), content_type: .Some("application/json"), body: std.bytes.of_str(body) })
+    let made = answer(Site { origin: TOWN }, agent_at(TOWN), Call { action, cookie: "oath_wallet=$who", origin: .Some(TOWN), content_type: .Some("application/json"), body: std.bytes.of_str(body) })
     (made.status, std.json.Value.parse(std.text.from_utf8_lossy(made.body.as_bytes())) ?? std.json.Value.Null)
 }
 
@@ -263,16 +262,11 @@ priv fn check_talks() needs { Marrow, std.test.Asserts } {
     assert answers[0] == "204" && answers.contains("429")
 }
 
-priv fn person_of(name: str) needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
-    antigen.account.create(name, name, name, marrow.tenant.create(name)?, .User)?
-    antigen.account.open_session(std.enc.base64_str(std.crypto.sha256(name), .UrlNoPad), name, 600_000)?
-}
-
 /// The offices open once, whoever comes first, and before that the desks say that they are closed.
 priv fn open_town() needs { Marrow, std.test.Asserts } fails { sql.Error, std.os.Errno } {
     let _ = marrow.migrate()?
-    let _ = antigen.migrate()?
-    for name in ["ann", "bob", "carl", "eve"] { person_of(name)? }
+    let _ = migrate_visitors()?
+    for name in ["ann", "bob", "carl", "eve"] { add_visitor(name, name)? }
     assert no_from("ann", .FaberOffers, "{}") == "503 unavailable"
     assert work_for_oath(agent_at(TOWN), .Quick) && find_office(FABER)?.is_some() && find_office(ACME)?.is_some()
     let first = (find_office(FABER)? ?? fail sql.Error.NotFound).did.clone()

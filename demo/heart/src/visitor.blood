@@ -1,0 +1,147 @@
+/// Whoever tries the demo: a name, a wallet, and a cookie that opens it. Nobody signs in, so whoever has the cookie has the
+/// wallet, and without the cookie nobody gets it back. A real application puts its own login here.
+namespace heart
+
+/// Where the demo is, as browsers see it.
+pub struct Site {
+    /// Such as `https://demo.example`, without a path.
+    pub origin: str,
+}
+
+/// The origin of a URL as browsers write it, or `.None` if it is no `http` or `https` URL.
+priv fn origin_of(url: str) -> Option<str> {
+    let made = try std.url.parse(std.text.ascii_lower_str(url))
+    let .Ok(own) = made else { return .None }
+    if (own.scheme != "http" && own.scheme != "https") || own.host.is_empty() { return .None }
+    let usual: u16 = if own.scheme == "https" { 443 } else { 80 }
+    .Some(if own.port is .Some(port) && port != usual { "${own.scheme}://${own.host}:$port" } else { "${own.scheme}://${own.host}" })
+}
+
+pub fn Site.new(public_url: str) -> Option<Site> { .Some(Site { origin: origin_of(public_url)? }) }
+
+/// Whether a request that changes something comes from our own page. Another site can't set these two headers to these
+/// values, so it can't use the wallet of somebody who has one here.
+fn Site.is_own_request(s: Site, origin: Option<str>, content_type: Option<str>) -> bool {
+    let kind = std.text.ascii_lower_str((content_type ?? "").split(";")[0].trim())
+    origin is .Some(own) && origin_of(own) == .Some(s.origin.clone()) && kind == "application/json"
+}
+
+const COOKIE: str = "oath_wallet"
+/// A wallet that nobody opens for a week goes, with its keys.
+priv const IDLE_MS: i64 = 604_800_000
+
+/// The value of `Set-Cookie`. A page of another site can't send the cookie, and no script can read it.
+fn Site.cookie(s: Site, token: str) -> str {
+    let age = if token.is_empty() { 0 } else { IDLE_MS / 1_000 }
+    "$COOKIE=$token; Path=/; HttpOnly; SameSite=Strict${if s.origin.starts_with("https://") { "; Secure" } else { "" }}; Max-Age=$age"
+}
+
+/// The token in a `Cookie` header, or an empty text.
+fn token_in(header: str) -> str {
+    for part in header.split(";") {
+        let own = part.trim()
+        if own.starts_with("$COOKIE=") { return own[COOKIE.len() + 1..].clone() }
+    }
+    ""
+}
+
+/// What the database has of a token. It is random, so a plain hash is enough.
+priv fn hash_of(token: str) -> str { std.enc.base64_str(std.crypto.sha256(token), .UrlNoPad) }
+
+/// The advisory lock that a migrating replica holds: `demo` in ASCII.
+priv const MIGRATION_LOCK: i64 = 0x64_65_6d_6f
+
+priv const VISITORS: str = """
+CREATE TABLE visitor (
+    token_hash TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    seen_at BIGINT NOT NULL
+);
+CREATE INDEX visitor_seen ON visitor (seen_at);
+"""
+
+/// Applies the demo's migrations, by the rules of `marrow.migrate`, and returns how many there were.
+fn migrate_visitors() -> u64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> u64 {
+        if sql.Db.dialect() is .Postgres { let _ = tx.exec(sql"SELECT pg_advisory_xact_lock($MIGRATION_LOCK)")? }
+        provide { sql.InTx(tx.id()) } { sql.migrate([sql.Migration { version: 1, name: "visitors", up: VISITORS }])? }
+    })?
+}
+
+@derive(sql.Row)
+struct Visitor { tenant_id: str, name: str }
+
+/// 1 to 64 characters, and none that changes how a line looks.
+fn check_name(text: str) -> Option<str> {
+    let name = text.trim().clone()
+    let count: u64 = 0
+    for c in name.chars() {
+        // Controls, and marks that turn or hide text.
+        if c < 0x20 || (c >= 0x7f && c < 0xa0) || (c >= 0x200b && c <= 0x200f) || (c >= 0x2028 && c <= 0x202e) || (c >= 0x2060 && c <= 0x206f) || c == 0xfeff { return .None }
+        count += 1
+    }
+    if count == 0 || count > 64 { .None } else { .Some(name) }
+}
+
+/// Makes a wallet, and returns the token that opens it.
+fn begin_visit(name: str) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let token = std.enc.base64_str(std.sys.Random.bytes(32)?, .UrlNoPad)
+    add_visitor(name, token)?
+    token
+}
+
+fn add_visitor(name: str, token: str) needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            let wallet = marrow.tenant.create(name)?
+            let _ = sql"INSERT INTO visitor (token_hash, tenant_id, name, seen_at) VALUES (${hash_of(token)}, ${wallet.id()}, $name, ${marrow.clock()})".exec()?
+        }
+    })?
+}
+
+/// How old `seen_at` may get before a request writes it again.
+priv const SEEN_MS: i64 = 60_000
+
+/// Whose cookie this is.
+fn find_visitor(token: str) -> Option<Visitor> needs { sql.Db } fails { sql.Error } {
+    let (hash, now) = (hash_of(token), marrow.clock())
+    let found = sql"SELECT tenant_id, name FROM visitor WHERE token_hash = $hash AND seen_at > $now - $IDLE_MS".query_opt<Visitor>()?
+    if found.is_some() { let _ = sql"UPDATE visitor SET seen_at = $now WHERE token_hash = $hash AND seen_at < $now - $SEEN_MS".exec()? }
+    found
+}
+
+/// The kind of the errand in `marrow`'s outbox that deletes a wallet.
+priv const WALLET_ERRAND: str = "demo-delete-wallet"
+priv const ERRAND_TTL_MS: i64 = 300_000
+
+/// Ends a visit. The wallet goes later, because its keys are in OpenBao. The errand is stored together with the deletion.
+fn end_visit(tenant_id: str) needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            // Two replicas can do this at once, and only one of them finds the row.
+            if sql"DELETE FROM visitor WHERE tenant_id = $tenant_id".exec()? > 0 { let _ = marrow.outbox.put(plasma.Tenant.root(), WALLET_ERRAND, tenant_id, 0)? }
+        }
+    })?
+}
+
+/// Ends at most `batch` visits of people who did not come back, and returns how many.
+fn sweep_visitors(batch: i64) -> i64 needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let old = marrow.database_time()? - IDLE_MS
+    let gone = sql"SELECT tenant_id, name FROM visitor WHERE seen_at <= $old ORDER BY seen_at LIMIT $batch".query_as<Visitor>()?
+    let count: i64 = 0
+    for own in gone { end_visit(own.tenant_id)?; count += 1 }
+    count
+}
+
+/// Deletes a wallet: the keys first, because only the tenant says where they are. Safe to repeat. Returns whether there was
+/// one to delete.
+fn delete_wallet() -> bool needs { spleen.Keys, sql.Db } fails { sql.Error } {
+    let .Some(errand) = marrow.outbox.take([WALLET_ERRAND], ERRAND_TTL_MS)? else { return false }
+    let .Some(wallet) = plasma.Tenant.parse(errand.body) else { marrow.outbox.abandon(errand)?; return true }
+    if wallet.is_root() { marrow.outbox.abandon(errand)?; return true }
+    if (try spleen.Keys.clear(wallet)).is_err() { marrow.outbox.fail_errand(errand)?; return true }
+    marrow.tenant.delete(wallet)?
+    let _ = marrow.outbox.finish(errand)?
+    true
+}

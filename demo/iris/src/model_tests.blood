@@ -4,40 +4,40 @@ priv fn Model.answer(mut s: Model, status: u32, body: str) {
     s.reply(Reply { id: s.pending[0].id, status, body: body.clone() })
 }
 
-test "An invitation to an existing account adds a passkey without creating an account" {
+test "A name opens a wallet, and a browser that has one goes straight there" {
     let s = Model {}
     s.act(.Start)
-    s.answer(200, "invitation")
-    assert s.pending[0].path == "link"
-    s.answer(200, r#"{"username":"alice","is_admin":true}"#)
-    s.act(.Register)
-    assert s.pending[0].path == "return/start"
-    s.answer(200, r#"{"challenge":"abc"}"#)
-    s.answer(200, r#"{"response":{}}"#)
-    assert s.pending[0].path == "sign-up/finish"
+    s.answer(401, r#"{"message":"Open a wallet first."}"#)
+    assert s.page == .Welcome && s.problem.is_empty()
+    s.act(.Visit)
+    assert s.pending.is_empty() && !s.problem.is_empty()
+    s.fields.insert("name", "Alice")
+    s.act(.Visit)
+    assert s.pending[0].path == "visit"
     s.answer(204, "")
-    assert s.enrollment.is_empty() && s.pending[0].path == "me"
+    assert s.pending[0].path == "me"
+    s.answer(200, r#"{"name":"Alice"}"#)
+    assert s.page == .Wallet && text(s.me, "name") == "Alice"
 }
 
-test "Account expiry clears the form and doesn't adopt an old reply" {
+test "A wallet that is gone clears the form and doesn't adopt an old reply" {
     let s = Model {}
-    s.go(.Account)
-    s.fields.insert("new", "Personal device")
+    s.go(.DIDs)
+    s.fields.insert("url", "https://alice.example")
     let old = s.pending[0].id
-    s.answer(401, r#"{"message":"Sign in first."}"#)
-    s.reply(Reply { id: old, status: 200, body: r#"{"person":{"username":"alice"}}"# })
-    assert s.page == .Welcome && s.field("new").is_empty() && s.me.is_null()
-    assert s.problem == "Sign in first."
+    s.answer(401, r#"{"message":"Open a wallet first."}"#)
+    s.reply(Reply { id: old, status: 200, body: r#"{"name":"Alice"}"# })
+    assert s.page == .Welcome && s.field("url").is_empty() && s.me.is_null()
+    assert s.problem == "Open a wallet first."
 }
 
-test "A damaged account or date doesn't open the wallet" {
+test "A damaged reply or date doesn't open the wallet" {
     let s = Model {}
-    s.send("me", "{}")
-    s.answer(200, "[")
-    assert !s.problem.is_empty() && s.page == .Welcome
-    s.send("me", "{}")
-    s.answer(200, r#"{"person":[]}"#)
-    assert s.me.is_null()
+    for damaged in ["[", "[]", "{}", r#"{"name":7}"#] {
+        s.send("me", "{}")
+        s.answer(200, damaged)
+        assert !s.problem.is_empty() && s.page == .Welcome && s.me.is_null()
+    }
     assert date(std.json.Value.parse(r#"{"seen_at":9223372036854775807}"#)?, "seen_at").is_empty()
 }
 

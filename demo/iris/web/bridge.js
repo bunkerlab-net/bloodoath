@@ -2,7 +2,7 @@
 // Blood's own and unchanged. src/bridge.blood is the other end.
 //
 // The host calls step_surface inside of the browser's event. Taking the requests right after it keeps them inside
-// of a click, without which the browser refuses to ask for a passkey.
+// of a click, without which the browser refuses to use the clipboard.
 
 import { RUN, STRIDE } from './abi.js'
 
@@ -23,25 +23,10 @@ const kinds = {
     const reply = await fetch(url, { ...init, signal: AbortSignal.timeout(60000) })
     return { status: reply.status, body: await reply.text() }
   },
-  // The options are the JSON forms of WebAuthn Level 3.
-  async passkey_create(options) {
-    const publicKey = PublicKeyCredential.parseCreationOptionsFromJSON(options)
-    return { status: 200, body: JSON.stringify((await navigator.credentials.create({ publicKey })).toJSON()) }
-  },
-  async passkey_get(options) {
-    const publicKey = PublicKeyCredential.parseRequestOptionsFromJSON(options)
-    return { status: 200, body: JSON.stringify((await navigator.credentials.get({ publicKey })).toJSON()) }
-  },
   // { text }
   async copy({ text }) {
     await navigator.clipboard.writeText(text)
     return { status: 200, body: '' }
-  },
-  // Keep enrollment codes out of the address bar, history and outgoing URLs.
-  async enrollment() {
-    const code = new URLSearchParams(location.hash.slice(1)).get('enroll') || ''
-    if (code) history.replaceState(null, '', location.pathname + location.search)
-    return { status: 200, body: code }
   },
 }
 
@@ -131,7 +116,4 @@ surface.addEventListener('touchmove', e => {
     clientX: next.clientX, clientY: next.clientY, deltaY: touch.clientY - next.clientY,
   }))
   touch = next
-})
-window.addEventListener('hashchange', () => {
-  if (location.hash.startsWith('#enroll=')) location.reload()
 })

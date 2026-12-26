@@ -155,29 +155,21 @@ fn welcome(s: Model, mut v: ui.View<Msg>) {
         paragraph(mut v, "Get a credential from Faber College. Choose what to show Acme and see how it checks your proof.", 16.0, MARROW, true)
         note(mut v, "Use made-up details. This is a demo.")
         feedback(s, mut v)
-        if !s.returning.is_empty() {
-            body(mut v, "Your invitation lets you add a passkey for ${s.returning}.")
-            action(mut v, "Add a passkey", .Register)
-        } else {
-            if !s.enrollment.is_empty() { body(mut v, if s.admin_link { "Invitation to register as an administrator." } else { "Invitation to register." }) }
-            field(s, mut v, "username", "Username")
-            paragraph(mut v, "3 to 32 lowercase letters, digits, dots, hyphens or underscores.", 14.0, ROSE, true)
-            field(s, mut v, "name", "Display name (optional)")
-            action(mut v, "Register with a passkey", .Register)
-        }
-        if !s.enrollment.is_empty() { secondary(mut v, "Discard invitation", .Go(.Welcome)) }
-        else { secondary(mut v, "Sign in", .SignIn) }
+        field(s, mut v, "name", "Your name")
+        action(mut v, "Open a wallet", .Visit)
+        paragraph(mut v, "This browser keeps your wallet open. If you stay away for a week, Oath deletes it with its keys.", 14.0, ROSE, true)
     }
 }
 fn dark_width(mut v: ui.View<Msg>) -> f32 { std.num.min(660.0, v.width() * 0.38) }
 
 fn navigation(s: Model, mut v: ui.View<Msg>) {
-    for page in [Page.Wallet, .Faber, .Acme, .Connections, .DIDs, .Account, .People] {
-        if page == .People && !admin(s) { continue }
+    if !s.problem.is_empty() { feedback(s, mut v) }
+    for page in [Page.Wallet, .Faber, .Acme, .Connections, .DIDs] {
         destination(mut v, page_name(page), s.page == page, .Go(page))
     }
     divider(mut v)
-    secondary(mut v, "Sign out", .Send("sign-out", "{}"))
+    note(mut v, "This wallet belongs to ${text(s.me, "name")}.")
+    danger(s, mut v, "leave", "Delete my wallet", "This deletes your credentials, DIDs, connections and keys. You can’t get them back.", .Send("leave", "{}"))
 }
 fn page(s: Model, mut v: ui.View<Msg>) {
     let pad = if wide(mut v) { 38.0 } else { 20.0 }
@@ -191,8 +183,6 @@ fn page(s: Model, mut v: ui.View<Msg>) {
             .Faber | .Acme => office(s, mut v)
             .Connections => connections(s, mut v)
             .DIDs => dids(s, mut v)
-            .Account => account(s, mut v)
-            .People => people(s, mut v)
             .Welcome => {}
         }
     }
@@ -208,7 +198,7 @@ pub fn draw(s: Model, mut v: ui.View<Msg>) {
                     specimen(s, mut v, true)
                     v.scroll("welcome", ui.Box { h: .Fill }) { mut v =>
                         v.col("form", ui.Box { align: .Center }) { mut v =>
-                            gap(mut v, std.num.max(0.0, (v.height() - 555.0) * 0.45))
+                            gap(mut v, std.num.max(0.0, (v.height() - 420.0) * 0.45))
                             welcome(s, mut v)
                         }
                     }
@@ -239,7 +229,7 @@ fn choice(mut v: ui.View<Msg>, key: str, value: str, label: str, selected: bool)
 
 fn page_name(page: Page) -> str {
     match page {
-        .Welcome => "Oath", .Account => "Account", .People => "People", .DIDs => "DIDs",
+        .Welcome => "Oath", .DIDs => "DIDs",
         .Wallet => "Wallet", .Faber => "Faber College", .Acme => "Acme",
         .Connections => "Connections",
     }

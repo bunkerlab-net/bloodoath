@@ -1,13 +1,13 @@
-# Oath
+# Bloodoath
 
 Trust in Blood.
 
-Oath is a library for applications that issue, hold and verify digital credentials. It is [Credo](https://github.com/digital-credential-frameworks/credo-ts) 0.7.5 with DIDComm v2 added, rewritten in [Blood](https://github.com/anomalyco/blood), with its keys in [OpenBao](https://openbao.org).
+This is the repository of Oath, a library for applications that issue, hold and verify digital credentials. It is [Credo](https://github.com/digital-credential-frameworks/credo-ts) 0.7.5 with DIDComm v2 added, rewritten in [Blood](https://github.com/anomalyco/blood), with its keys in [OpenBao](https://openbao.org).
 
 **Do not protect anything real with it.** Oath is unfinished, and nobody has audited its cryptography or Blood's.
 
 - `packages/` is the library. [Library and application](docs/architecture.md#library-and-application) says what it does and what is left to you.
-- `demo/` is an application that uses it, with a server, passkeys and a frontend.
+- `demo/` is an application that uses it, with a server and a frontend.
 
 ## Develop
 
@@ -29,9 +29,9 @@ hk install --mise
 docker compose up --build --wait
 ```
 
-Then open <http://localhost:8080>. It runs two replicas behind a proxy, with PostgreSQL and OpenBao. So far the demo shows
-two buttons and checks its own health: accounts and credentials come later. `compose.yaml` says how to stop it and how to
-delete its data. `scripts/test-demo.sh` tests all of this, also what happens when a replica or OpenBao is lost.
+Then open <http://localhost:8080>. It runs two replicas behind a proxy, with PostgreSQL and OpenBao. Enter a name to get a
+wallet, take a credential from Faber College, and show it to Acme. There is no login: a cookie opens the wallet, so use
+made-up data. `compose.yaml` says how to stop the demo and how to delete its data. `scripts/test-demo.sh` tests all of this, also what happens when a replica or OpenBao is lost.
 
 For Kubernetes there is a chart in `deploy/helm/oath-demo`. `scripts/cluster-up.sh` makes a local Kind cluster with Istio
 and OpenBao, and prints the Tilt command that runs the chart there. The chart knows OpenBao's Kubernetes login only: a
