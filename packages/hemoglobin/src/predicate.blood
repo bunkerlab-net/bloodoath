@@ -73,7 +73,12 @@ priv fn prepare_predicate(ring: Ring, s: Comb, z: Comb, inverse_s: Int, spec: Pr
         u: squares(delta)?, alpha: random_bits(2787)?,
     }
     errdefer p.wipe()
-    let q = s.power(ring, p.alpha, 2787)
+    // Collect the exponents of the four commitments before raising
+    // their common bases. Each square root has at most 16 bits.
+    let z_exp = Int {}
+    let s_exp = p.alpha
+    defer z_exp.wipe()
+    defer s_exp.wipe()
     for i: u64 in 0..5 {
         p.r[i] = random_bits(2128)?
         p.rt[i] = random_bits(672)?
@@ -85,12 +90,14 @@ priv fn prepare_predicate(ring: Ring, s: Comb, z: Comb, inverse_s: Int, spec: Pr
             p.ut[i] = random_bits(592)?
             let tau = ring.product(z.power(ring, p.ut[i], 592), s.power(ring, p.rt[i], 672))
             ring.leave(tau).append(mut transcript.tau)
-            q = ring.product(q, ring.power(base, p.ut[i], 592))
+            z_exp = z_exp.plus(small(n).times(p.ut[i]))
+            s_exp = s_exp.plus(p.r[i].times(p.ut[i]))
         }
     }
     // Only the public predicate direction chooses the inverse.
     let sv = if spec.less() { ring.power(inverse_s, p.rt[4], 672) } else { s.power(ring, p.rt[4], 672) }
     ring.leave(ring.product(z.power(ring, mj, 592), sv)).append(mut transcript.tau)
+    let q = ring.product(z.power(ring, z_exp, 610), s.power(ring, s_exp, 2788))
     ring.leave(q).append(mut transcript.tau)
     p
 }

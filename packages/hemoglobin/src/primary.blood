@@ -74,15 +74,21 @@ fn Primary.commitment(k: Primary, m: Int, m_bits: u64, v: Int, v_bits: u64) -> I
 }
 fn Primary.rx(k: Primary, m2: Int, sv: Int, values: Values, u: Int) -> Int fails { Error } {
     let r = k.ring
-    let a = r.product(sv, r.power(k.context, m2, 256))
-    a = r.product(a, u)
+    let powers = Powers.new(values.known.len() + values.hidden.len() + 1)
+    defer powers.wipe()
     for name in values.known.keys_view() {
-        a = r.product(a, r.exp(lookup(k.bases, name)?, lookup(values.known, name)?, 256)?)
+        let e = lookup(values.known, name)?
+        if !e.fits(256) { fail .Invalid }
+        powers.add(lookup(k.bases, name)?, e, 256)
     }
     for name in values.hidden.keys_view() {
-        a = r.product(a, r.exp(lookup(k.bases, name)?, lookup(values.hidden, name)?, 256)?)
+        let e = lookup(values.hidden, name)?
+        if !e.fits(256) { fail .Invalid }
+        powers.add(lookup(k.bases, name)?, e, 256)
     }
-    a
+    powers.apply_signs(r)?
+    powers.add(k.context, m2, 256)
+    r.product(r.product(sv, u), powers.product(r))
 }
 priv fn verify_challenge(b: std.bytes.Bytes, c: Int) fails { Error } {
     if !digest(b).eq(c) { fail .Rejected }

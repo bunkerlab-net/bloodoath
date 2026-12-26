@@ -1,0 +1,83 @@
+namespace hemoglobin
+
+// Invert public bases together. The product is a unit exactly when
+// every base is, even when its exponent happens to be zero.
+fn Ring.inverses(r: Ring, bases: [Int]) -> Vec<Int> fails { Error } {
+    let out = Vec.with_capacity<Int>(bases.len)
+    if bases.len == 0 { return move out }
+    let product = r.one
+    for base in bases {
+        out.push(product)
+        product = r.product(product, base)
+    }
+    let inverse = r.inverse(product)?
+    for i in 0..bases.len {
+        let j = bases.len - 1 - i
+        let value = r.product(inverse, out[j])
+        out[j] = value
+        inverse = r.product(inverse, bases[j])
+    }
+    move out
+}
+
+struct Term { exponent: Int, digits: u64 }
+struct Powers { bases: Vec<Int>, terms: Vec<Term>, digits: u64 = 0 }
+fn Powers.new(capacity: u64) -> Powers {
+    Powers { bases: Vec.with_capacity<Int>(capacity), terms: Vec.with_capacity<Term>(capacity) }
+}
+fn Powers.wipe(mut p: Powers) {
+    wipe_ints(mut p.bases)
+    for term in mut p.terms { term.exponent.wipe() }
+}
+fn Powers.add(mut p: Powers, base: Int, e: Int, bits: u64) {
+    let digits = (bits + 3) / 4
+    if digits > p.digits { p.digits = digits }
+    p.bases.push(base)
+    p.terms.push(Term { exponent: e, digits })
+}
+
+// Call before adding any unsigned terms. The signs can be hidden, but
+// all bases passed to the variable-time inverse must be public.
+fn Powers.apply_signs(mut p: Powers, r: Ring) fails { Error } {
+    let inverse = r.inverses(p.bases)?
+    for i in 0..p.bases.len() {
+        let (sign, _) = std.u64.carrying_add(0, 0, p.terms[i].exponent.neg)
+        for j in 0..r.k {
+            p.bases[i].w[j] = std.crypto.ct_select_u64(sign, inverse[i].w[j], p.bases[i].w[j])
+        }
+    }
+}
+
+// Straus with four-bit windows. Skip only leading windows outside the
+// protocol width of a term, never a zero digit within that width.
+fn Powers.product(p: Powers, r: Ring) -> Int {
+    let t: [u64; 66] = [0; 66]
+    defer std.mem.volatile_zero_slice(mut t)
+    let table = Vec.with_capacity<Int>(16 * p.bases.len())
+    defer wipe_ints(mut table)
+    for base in p.bases {
+        table.push(r.one)
+        table.push(base)
+        let value = base
+        defer value.wipe()
+        for _: u64 in 2..16 {
+            value = r.times_into(value, base, mut t)
+            table.push(value)
+        }
+    }
+    let acc = r.one
+    let pick = Int {}
+    defer pick.wipe()
+    let digit = p.digits
+    while digit > 0 {
+        digit -= 1
+        for _: u64 in 0..4 { acc = r.square_into(acc, mut t) }
+        for i in 0..p.terms.len() {
+            if digit >= p.terms[i].digits { continue }
+            let d = (p.terms[i].exponent.w[digit / 16] >> (4 * (digit % 16))) & 15
+            r.select_power(mut pick, table, i * 16, d)
+            acc = r.times_into(acc, pick, mut t)
+        }
+    }
+    acc
+}

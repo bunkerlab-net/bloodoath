@@ -56,8 +56,10 @@ pub fn Prover.add(mut prover: Prover, s: Statement, credential: Credential, valu
     let t = Transcript.new()
     if s.registry.is_some() { p.rev = .Some(prepare_rev(s, credential, p.m2t, mut t)?) }
     t.commit(p.a)
-    let tau = r.product(r.power(a, p.et, 456), powers.power(r, p.vt, 3060))
-    tau = r.product(tau, r.power(k.context, p.m2t, 2432))
+    let terms = Powers.new(k.bases.len() + 2)
+    defer terms.wipe()
+    terms.add(a, p.et, 456)
+    terms.add(k.context, p.m2t, 2432)
     for name in prover.common.keys_view() {
         if !k.bases.contains(name) || s.request.revealed_attrs.contains(name) { fail .Invalid }
         if !prover.pending.is_empty() {
@@ -74,12 +76,13 @@ pub fn Prover.add(mut prover: Prover, s: Statement, credential: Credential, valu
         } else {
             let mask = if prover.common.contains(name) { lookup(prover.common, name)? } else { random_bits(592)? }
             defer mask.wipe()
-            tau = r.product(tau, r.power(lookup(k.bases, name)?, mask, 592))
+            terms.add(lookup(k.bases, name)?, mask, 592)
             p.hidden.push(SecretValue { name: name.clone(), value, mask })
         }
     }
+    let tau = r.product(terms.product(r), powers.power(r, p.vt, 3060))
     r.leave(tau).append(mut t.tau)
-    let z = Comb.new(r, k.z, if s.request.predicates.is_empty() { 0 } else { 592 })
+    let z = Comb.new(r, k.z, if s.request.predicates.is_empty() { 0 } else { 610 })
     // Checking the product rejects a non-unit in either base, just as
     // the two signed exponentiations did for each commitment.
     let inverse_s = if s.request.predicates.is_empty() { r.one } else { r.product(k.z, r.inverse(r.product(k.s, k.z))?) }

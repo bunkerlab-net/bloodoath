@@ -63,3 +63,19 @@ test "comb powers agree with signed exponentiation through the largest response"
         assert (try table.response(r, bit_at(3061), 3061)).is_err()
     }
 }
+
+test "joint powers include zero digits, unequal widths and hidden signs" {
+    let r = Ring.new(small(65537))?
+    let terms = Powers.new(4)
+    defer terms.wipe()
+    let expected = r.one
+    for n in [0u64, 1, 256, 3061] {
+        let base = r.enter(small(if n == 1 { 65536 } else { 7 }))
+        let e = small(1).minus(bit_at(n))
+        terms.add(base, e, n)
+        expected = r.product(expected, r.exp(base, e, n)?)
+    }
+    terms.apply_signs(r)?
+    assert terms.product(r).eq(expected)
+    assert (try r.inverses([r.one, Int {}])).is_err()
+}

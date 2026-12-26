@@ -82,21 +82,28 @@ priv fn verify_equality(k: Primary, s: Comb, req: Request, eq: Equality, c: Int,
     }
     if eq.revealed_attrs.len() != req.revealed_attrs.len() || count + eq.revealed_attrs.len() != k.bases.len() { fail .Rejected }
     t.commit(r.leave(a))
-    let target = r.power(a, bit_at(596), 597)
-    let tau = r.power(a, natural(eq.e, 457)?, 457)
-    tau = r.product(tau, s.response(r, decimal(eq.v)?, 3061)?)
-    tau = r.product(tau, r.power(k.context, natural(eq.m2, 2433)?, 2433))
+    let terms = Powers.new(k.bases.len() + 3)
+    defer terms.wipe()
     for name in k.bases.keys_view() {
         let base = lookup(k.bases, name)?
         if req.revealed_attrs.contains(name) {
-            target = r.product(target, r.exp(base, attribute(field(eq.revealed_attrs, name)?)?, 256)?)
+            let e = attribute(field(eq.revealed_attrs, name)?)?.times(c)
+            terms.add(base, e, e.bits())
         } else {
-            tau = r.product(tau, r.exp(base, decimal(eq.response(name)?)?, 593)?)
+            let e = decimal(eq.response(name)?)?
+            if !e.fits(593) { fail .Invalid }
+            terms.add(base, e, e.bits())
         }
     }
+    terms.apply_signs(r)?
+    let e = natural(eq.e, 457)?.plus(bit_at(596).times(c))
+    let m2 = natural(eq.m2, 2433)?
+    terms.add(a, e, e.bits())
+    terms.add(k.context, m2, m2.bits())
     let inverse_z = r.product(k.s, r.inverse(r.product(k.z, k.s))?)
-    let adjust = r.power(r.product(target, inverse_z), c, 256)
-    r.leave(r.product(tau, adjust)).append(mut t.tau)
+    terms.add(inverse_z, c, c.bits())
+    let tau = r.product(terms.product(r), s.response(r, decimal(eq.v)?, 3061)?)
+    r.leave(tau).append(mut t.tau)
 }
 
 fn Predicate.same(a: Predicate, b: Predicate) -> bool {
@@ -111,33 +118,39 @@ fn Predicate.bound(p: Predicate) -> i64 fails { Error } {
     n
 }
 priv fn factor_name(i: u64) -> str { if i == 4 { "DELTA" } else { "$i" } }
-priv fn corrected(r: Ring, tau: Int, base: Int, c: Int) -> Int fails { Error } {
-    r.leave(r.product(tau, r.power(r.inverse(base)?, c, 256)))
+priv fn corrected(r: Ring, tau: Int, inverse: Int, c: Int) -> Int {
+    r.leave(r.product(tau, r.power(inverse, c, 256)))
 }
 priv fn verify_predicate(k: Primary, s: Comb, z: Comb, p: Inequality, c: Int, mut t: Transcript) fails { Error } {
     if p.u.len() != 4 || p.r.len() != 5 || p.t.len() != 5 { fail .Invalid }
     let r = k.ring
-    let q = s.response(r, decimal(p.alpha)?, 2788)?
+    let terms = Powers.new(5)
+    defer terms.wipe()
+    let bases: [Int; 5] = [Int {}; 5]
+    for i: u64 in 0..5 { bases[i] = r.residue(field(p.t, factor_name(i))?)? }
+    let inverses = r.inverses(bases)?
     for i: u64 in 0..4 {
         let name = factor_name(i)
-        let base = r.residue(field(p.t, name)?)?
+        let base = bases[i]
         let u = natural(field(p.u, name)?, 593)?
         let v = natural(field(p.r, name)?, 2385)?
         t.commit(r.leave(base))
         let tau = r.product(z.response(r, u, 593)?, s.response(r, v, 2385)?)
-        corrected(r, tau, base, c)?.append(mut t.tau)
-        q = r.product(q, r.power(base, u, 593))
+        corrected(r, tau, inverses[i], c).append(mut t.tau)
+        terms.add(base, u, u.bits())
     }
-    let delta = r.residue(field(p.t, "DELTA")?)?
+    let delta = bases[4]
     t.commit(r.leave(delta))
     let v = natural(field(p.r, "DELTA")?, 2385)?
     v.neg = p.predicate.less()
-    let sign = if v.neg { r.inverse(delta)? } else { delta }
-    let bound = p.predicate.bound()?
-    let target = r.product(z.response(r, decimal("$bound")?, 33)?, sign)
+    let inverse = if v.neg { delta } else { inverses[4] }
+    let bound = decimal("${p.predicate.bound()?}")?
+    let correction = z.response(r, small(0).minus(bound), 33)?
     let tau = r.product(z.response(r, decimal(p.mj)?, 593)?, s.response(r, v, 2385)?)
-    corrected(r, tau, target, c)?.append(mut t.tau)
-    corrected(r, q, delta, c)?.append(mut t.tau)
+    corrected(r, tau, r.product(correction, inverse), c).append(mut t.tau)
+    terms.add(inverses[4], c, c.bits())
+    let q = r.product(s.response(r, decimal(p.alpha)?, 2788)?, terms.product(r))
+    r.leave(q).append(mut t.tau)
 }
 
 fn Equality.response(eq: Equality, name: str) -> view str fails { Error } {
