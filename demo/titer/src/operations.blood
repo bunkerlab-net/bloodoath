@@ -1,0 +1,244 @@
+/// The operations. Each makes what it needs, checks one result, and then hands the repeated part to [[measure]].
+namespace titer
+
+const OPERATIONS: [str; 23] = [
+    "did-key-create", "did-key-resolve", "did-jwk-create", "did-jwk-resolve", "did-peer-create", "did-peer-resolve", "sd-jwt-issue", "sd-jwt-present", "sd-jwt-verify", "mdoc-issue", "mdoc-verify",
+    "jwt-vc-issue", "jwt-vc-verify", "ldp-vc-issue", "ldp-vc-verify", "dcql-10", "dcql-100", "dcql-1000", "pex-10", "pex-100", "pex-1000", "didcomm-v1-pack", "didcomm-v1-pack-anonymous",
+]
+
+priv fn broken(why: str) -> Broken { Broken { why: why.clone() } }
+
+priv fn part(own: std.json.Value, name: str) -> std.json.Value fails { Broken } { if own.get_view(name) is .Some(found) { found.to_owned() } else { fail Broken { why: "the inputs have no '$name'" } } }
+
+priv fn text(own: std.json.Value, name: str) -> str fails { Broken } { part(own, name)?.as_str() ?? fail Broken { why: "'$name' is no text" } }
+
+/// A DID with a key, whose URL is `kid`.
+struct Party { did: str, kid: str }
+
+priv fn new_party(tenant: plasma.Tenant, method: str, shape: spleen.KeyShape) -> Party needs { Bench } fails { Broken } {
+    let options = genome.CreateOptions { method: .Some(method.clone()), create_key: .Some(genome.NewKey { shape }), num_algo: if method == "peer" { .Some(0) } else { .None } }
+    let made = genome.create(tenant, options)
+    let did = made.did_state.did.clone() ?? fail Broken { why: made.did_state.reason ?? "no DID" }
+    let kid = if method == "jwk" { "$did#0" } else { "$did#${did[method.len() + 5..].clone()}" }
+    Party { did, kid }
+}
+
+priv fn create_dids(name: str, plan: Plan, method: str) -> str needs { Bench, std.sys.Fs } fails { Broken } {
+    let tenant = new_tenant()?
+    let _ = new_party(tenant, method, .Ed25519)?
+    measure(name, plan) { let _ = new_party(tenant, method, .Ed25519)? }?
+}
+
+/// Without the cache, which would only measure the database.
+priv fn resolve_did(name: str, plan: Plan, method: str) -> str needs { Bench, std.sys.Fs } fails { Broken } {
+    // Made elsewhere, so that no record of it helps.
+    let did = new_party(new_tenant()?, method, .Ed25519)?.did
+    let tenant = new_tenant()?
+    let options = genome.ResolveOptions { use_cache: false }
+    let first = genome.resolve(tenant, did, options) catch { _ => fail broken("the database failed") }
+    if first.did_document.is_none() { fail broken("the DID does not resolve") }
+    measure(name, plan) { let _ = genome.resolve(tenant, did, options) catch { _ => fail broken("the database failed") } }?
+}
+
+priv fn new_tenant() -> plasma.Tenant needs { std.sys.Random } fails { Broken } { plasma.Tenant.random() catch { _ => fail broken("no random bytes") } }
+
+// SD-JWT VC
+
+struct Degree { tenant: plasma.Tenant, options: serum.SignOptions, credential: serum.SdJwtVc }
+
+/// ES256 for both keys, and every claim can be held back.
+priv fn sd_jwt(inputs: std.json.Value) -> Degree needs { Bench } fails { Broken } {
+    let tenant = new_tenant()?
+    let (issuer, holder) = (new_party(tenant, "key", .P256)?, new_party(tenant, "key", .P256)?)
+    let payload = part(inputs, "claims")?
+    let frame = std.json.object()
+    frame.push("_sd", genome.texts_value(genome.member_names(payload)))
+    genome.put_member(mut payload, "vct", part(inputs, "vct")?)
+    let options = serum.SignOptions { payload, issuer: .Did { did_url: issuer.kid.clone() }, holder: .Some(.Did { did_url: holder.kid.clone() }), frame: .Some(frame.finish()), now_ms: plasma.now_ms() }
+    let credential = serum.sign(tenant, options) catch { e => fail Broken { why: "$e" } }
+    Degree { tenant, options, credential }
+}
+
+priv const AUDIENCE: str = "https://verifier.example"
+priv const NONCE: str = "n-0S6_WzA2Mj"
+
+priv fn show(d: Degree, paths: Vec<Vec<receptor.Step>>) -> str needs { Bench } fails { Broken } {
+    let options = serum.PresentOptions { disclose: .Paths(paths.clone()), verifier: .Some(serum.Audience { audience: AUDIENCE, nonce: NONCE, issued_at_ms: plasma.now_ms() }) }
+    d.credential.present(d.tenant, options) catch { e => fail Broken { why: "$e" } }
+}
+
+priv fn check(tenant: plasma.Tenant, shown: str) needs { Bench } fails { Broken } {
+    let options = serum.VerifyOptions { moment: capsid.Moment { now_ms: plasma.now_ms() }, key_binding: .Some(serum.Expected { audience: AUDIENCE, nonce: NONCE }) }
+    let made = serum.verify(tenant, shown, options) catch { _ => fail broken("the database failed") }
+    if !made.is_valid() { fail Broken { why: if made.error is .Some(e) { "$e" } else { "it is not valid" } } }
+}
+
+priv fn time_sd_jwt(name: str, plan: Plan, inputs: std.json.Value) -> str needs { Bench, std.sys.Fs } fails { Broken } {
+    let own = sd_jwt(inputs)?
+    let paths: Vec<Vec<receptor.Step>> = []
+    for one in genome.elements(part(inputs, "shown")?) { paths.push([receptor.Step.Key { name: one.as_str() ?? "" }]) }
+    let shown = show(own, paths)?
+    let verifier = new_tenant()?
+    check(verifier, shown)?
+    if shown.split("~").len() != paths.len() + 2 { fail broken("it shows something else than what was asked for") }
+    match name {
+        "sd-jwt-issue" => measure(name, plan) { let _ = serum.sign(own.tenant, own.options) catch { e => fail Broken { why: "$e" } } }?
+        "sd-jwt-present" => measure(name, plan) { let _ = show(own, paths)? }?
+        _ => measure(name, plan) { check(verifier, shown)? }?
+    }
+}
+
+// mdoc
+
+priv const DOCTYPE: str = "org.iso.18013.5.1.mDL"
+priv const DAY_MS: i64 = 86_400_000
+
+priv fn check_mdoc(encoded: str, trust: Vec<capsid.Trust>) needs { Bench } fails { Broken } {
+    let own = capsid.Mdoc.from_base64url(encoded) catch { e => fail Broken { why: "$e" } }
+    let report = own.verify(trust, capsid.Moment { now_ms: plasma.now_ms() }) { query => capsid.no_status(query) }
+    if !report.is_valid() { fail Broken { why: report.fault() ?? "it is not valid" } }
+}
+
+/// A certificate for `key`, signed by `by`.
+priv fn certify(tenant: plasma.Tenant, subject: str, key: clot.Platelet, by: plasma.KeyRef, by_key: clot.Platelet, extensions: Vec<clot.Extension>) -> clot.Certificate needs { Bench } fails { clot.Error, spleen.Fault } {
+    let now_s = plasma.now_ms() / 1_000
+    let draft = clot.CertificateDraft {
+        subject: clot.name_from_text(subject)?, issuer: clot.name_from_text("C=DE,CN=Titer root")?, key: key.clone(), serial: clot.random_serial()?, not_before: now_s - 86_400, not_after: now_s + 31_536_000, extensions: extensions.clone(),
+    }
+    clot.Certificate.build(draft, by_key, .ES256) { message => spleen.Keys.sign(tenant, by, .ES256, message)? }?
+}
+
+/// The issuer's certificate is in the document, and the verifier trusts the root above it.
+priv fn time_mdoc(name: str, plan: Plan, inputs: std.json.Value) -> str needs { Bench, std.sys.Fs } fails { Broken } {
+    let tenant = new_tenant()?
+    let now_ms = plasma.now_ms()
+    let made = try {
+        let (above, above_public) = spleen.Keys.create(tenant, .None, .P256, .Sign)?
+        let (key, public) = spleen.Keys.create(tenant, .None, .P256, .Sign)?
+        let (_, device) = spleen.Keys.create(tenant, .None, .P256, .Sign)?
+        let by = above_public ?? fail spleen.Fault.NotFound
+        let root = certify(tenant, "C=DE,CN=Titer root", by, above, by, [clot.Extension.authority(.None, true), clot.Extension.key_usage([.KeyCertSign], true)])?
+        let leaf = certify(tenant, "C=DE,CN=Titer", public ?? fail spleen.Fault.NotFound, above, by, [clot.Extension.key_usage([.DigitalSignature], true), clot.Extension.subject_alt_names([clot.GeneralName.Dns("issuer.example")], false)?])?
+        (key, leaf, device ?? fail spleen.Fault.NotFound, root)
+    } catch { _ => fail broken("the keys and the certificates could not be made") }
+    let elements = part(inputs, "elements")?
+    let items: Vec<(str, cbor.Value)> = []
+    for element in genome.member_names(elements) {
+        let value = part(elements, element)?
+        items.push((element.clone(), if value is .Bool { value: is_true } { cbor.Value.Bool { v: is_true } } else { cbor.Value.Text { v: value.as_str() ?? "" } }))
+    }
+    let draft = capsid.Draft {
+        doc_type: DOCTYPE, spaces: [capsid.Elements { space: "org.iso.18013.5.1", items }], device_key: made.2.clone(), valid_until: now_ms + 30 * DAY_MS, signed: .Some(now_ms - 1_000), valid_from: .Some(now_ms - 1_000),
+    }
+    let chain: Vec<clot.Certificate> = [made.1.clone()]
+    let trust: Vec<capsid.Trust> = [capsid.Trust { issuance: [made.3.clone()] }]
+    let first = capsid.Mdoc.issue(tenant, draft, made.0, chain, now_ms) catch { e => fail Broken { why: "$e" } }
+    let encoded = first.to_base64url()
+    check_mdoc(encoded, trust)?
+    if name == "mdoc-issue" { return measure(name, plan) { let _ = capsid.Mdoc.issue(tenant, draft, made.0, chain, now_ms) catch { e => fail Broken { why: "$e" } } }? }
+    measure(name, plan) { check_mdoc(encoded, trust)? }?
+}
+
+// W3C credentials
+
+priv fn check_w3c(tenant: plasma.Tenant, encoded: str) needs { Bench } fails { Broken } {
+    let made = tissue.verify_credential_text(tenant, encoded, tissue.VerifyOptions { moment: capsid.Moment { now_ms: plasma.now_ms() } }) catch { _ => fail broken("the database failed") }
+    if !made.is_valid { fail Broken { why: if made.error is .Some(e) { e.why() } else { "it is not valid" } } }
+}
+
+/// EdDSA, and for JSON-LD `Ed25519Signature2018`, which is what a `did:key` has the right key type for.
+priv fn time_w3c(name: str, plan: Plan, inputs: std.json.Value, format: receptor.ClaimFormat) -> str needs { Bench, std.sys.Fs } fails { Broken } {
+    let tenant = new_tenant()?
+    let (issuer, holder) = (new_party(tenant, "key", .Ed25519)?, new_party(tenant, "key", .Ed25519)?)
+    let own = part(inputs, "w3c")?
+    let subject = part(own, "subject")?
+    genome.remove_member(mut own, "subject")
+    genome.put_member(mut subject, "id", genome.text_value(holder.did))
+    genome.put_member(mut own, "issuer", genome.text_value(issuer.did))
+    genome.put_member(mut own, "credentialSubject", subject)
+    let credential = tissue.Credential.from_value(own) catch { e => fail Broken { why: "$e" } }
+    let options = tissue.SignCredentialOptions {
+        credential, format, verification_method: issuer.kid.clone(), proof_type: if format is .LdpVc { .Some("Ed25519Signature2018") } else { .None }, now_ms: plasma.now_ms(),
+    }
+    let signed = tissue.sign_credential(tenant, options) catch { e => fail Broken { why: "$e" } }
+    let encoded = signed.encoded()
+    let verifier = new_tenant()?
+    check_w3c(verifier, encoded)?
+    if name.ends_with("issue") { return measure(name, plan) { let _ = tissue.sign_credential(tenant, options) catch { e => fail Broken { why: "$e" } } }? }
+    measure(name, plan) { check_w3c(verifier, encoded)? }?
+}
+
+// Queries
+
+/// Fills a wallet, in which one credential in ten is of the type that is asked for.
+priv fn fill(tenant: plasma.Tenant, inputs: std.json.Value, count: u64) needs { Bench } fails { Broken } {
+    let (issuer, holder) = (new_party(tenant, "key", .P256)?, new_party(tenant, "key", .P256)?)
+    let claims = part(inputs, "claims")?
+    let frame = std.json.object()
+    frame.push("_sd", genome.texts_value(genome.member_names(claims)))
+    let hidden = frame.finish()
+    for i in 0..count {
+        let payload = claims.clone()
+        genome.put_member(mut payload, "vct", part(inputs, if i % 10 == 9 { "vct" } else { "other_vct" })?)
+        let options = serum.SignOptions { payload, issuer: .Did { did_url: issuer.kid.clone() }, holder: .Some(.Did { did_url: holder.kid.clone() }), frame: .Some(hidden.clone()), now_ms: plasma.now_ms() }
+        let own = serum.sign(tenant, options) catch { e => fail Broken { why: "$e" } }
+        let record = serum.SdJwtVcRecord.new([(own, .None)], .None) catch { e => fail Broken { why: "$e" } }
+        let _ = marrow.record.create(tenant, "c$i", record) catch { _ => fail broken("a credential could not be stored") }
+    }
+}
+
+/// How many stored credentials answer the request. It reads the query and the credentials each time, as a wallet does.
+priv fn find(tenant: plasma.Tenant, request: std.json.Value) -> u64 needs { Bench } fails { Broken } {
+    let made = vein.vp.find_matches(tenant, vein.vp.Wallet {}, request) catch { e => fail Broken { why: "$e" } }
+    if made.dcql is .Some(own) { return own.result.credential_matches[0].valid_credentials.len() }
+    if made.presentation_exchange is .Some(own) { return own.result.requirements[0].submission_entry[0].verifiable_credentials.len() }
+    0
+}
+
+priv fn time_query(name: str, plan: Plan, inputs: std.json.Value) -> str needs { Bench, std.sys.Fs } fails { Broken } {
+    let parts = name.split("-")
+    let count = std.num.parse_u64(parts[1]) ?? 0
+    let tenant = new_tenant()?
+    fill(tenant, inputs, count)?
+    let request = object([(if parts[0] == "dcql" { "dcql_query" } else { "presentation_definition" }, part(inputs, parts[0])?)])
+    if find(tenant, request)? != count / 10 { fail broken("it finds another number of credentials") }
+    measure(name, plan) { let _ = find(tenant, request)? }?
+}
+
+// DIDComm
+
+priv fn time_packing(name: str, plan: Plan, inputs: std.json.Value) -> str needs { Bench, std.sys.Fs } fails { Broken } {
+    let tenant = new_tenant()?
+    let made = try { (spleen.Keys.create(tenant, .None, .Ed25519, .SignAndAgree)?, spleen.Keys.create(tenant, .None, .Ed25519, .SignAndAgree)?) } catch { _ => fail broken("the keys could not be made") }
+    let ((sender, _), (_, receiver)) = made
+    let to: Vec<clot.Platelet> = [receiver ?? fail broken("the key has no public half")]
+    let message = object([("@type", genome.text_value("https://didcomm.org/basicmessage/1.0/message")), ("@id", genome.text_value("0f6c1b7e-6c1a-4a52-8a0b-8b1f3b1f0c11")), ("sent_time", genome.text_value("2026-12-26T08:00:00Z")), ("content", part(inputs, "message")?)])
+    let plain = message.encode()
+    let by: Option<plasma.KeyRef> = if name.ends_with("anonymous") { .None } else { .Some(sender) }
+    let first = synapse.pack_v1(tenant, plain, to, by) catch { e => fail Broken { why: e.name() } }
+    if !first.contains("ciphertext") { fail broken("this is no envelope") }
+    measure(name, plan) { let _ = synapse.pack_v1(tenant, plain, to, by) catch { e => fail Broken { why: e.name() } } }?
+}
+
+priv fn object(members: [(str, std.json.Value)]) -> std.json.Value {
+    let out = std.json.object()
+    for one in members { out.push(one.0, one.1) }
+    out.finish()
+}
+
+fn perform(name: str, plan: Plan, inputs: std.json.Value) -> str needs { Bench, std.sys.Fs } fails { Broken } {
+    match name {
+        "did-key-create" => create_dids(name, plan, "key")?
+        "did-jwk-create" => create_dids(name, plan, "jwk")?
+        "did-peer-create" => create_dids(name, plan, "peer")?
+        "did-key-resolve" => resolve_did(name, plan, "key")?
+        "did-jwk-resolve" => resolve_did(name, plan, "jwk")?
+        "did-peer-resolve" => resolve_did(name, plan, "peer")?
+        "sd-jwt-issue" | "sd-jwt-present" | "sd-jwt-verify" => time_sd_jwt(name, plan, inputs)?
+        "mdoc-issue" | "mdoc-verify" => time_mdoc(name, plan, inputs)?
+        "jwt-vc-issue" | "jwt-vc-verify" => time_w3c(name, plan, inputs, .JwtVc)?
+        "ldp-vc-issue" | "ldp-vc-verify" => time_w3c(name, plan, inputs, .LdpVc)?
+        "didcomm-v1-pack" | "didcomm-v1-pack-anonymous" => time_packing(name, plan, inputs)?
+        _ => if OPERATIONS.to_vec().contains(name) { time_query(name, plan, inputs)? } else { fail Broken { why: "there is no such operation" } }
+    }
+}

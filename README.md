@@ -21,6 +21,8 @@ hk install --mise
 
 `scripts/test-marrow.sh` also tests on PostgreSQL, and `scripts/test-spleen.sh` on OpenBao. Both need Docker.
 
+`scripts/bench.sh` runs the same operations in Oath and in Credo 0.7.5, by turns and on the same core, and prints a table. It needs an idle machine.
+
 ## Run the demo
 
 ```sh

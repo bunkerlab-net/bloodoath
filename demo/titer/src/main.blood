@@ -1,0 +1,110 @@
+/// Runs one operation again and again, and prints what it cost as JSON:
+///
+///     titer sd-jwt-verify 2000 5000 inputs.json      warms up for 2 seconds, then measures for 5
+///     titer list                                     the names of all operations
+///
+/// `peer/src/titer.ts` does the same with Credo: the same names, algorithms and sizes, and the same file of inputs. Keys and
+/// records are in memory on both sides. Everything runs on one thread.
+namespace titer
+
+/// What the operations need.
+bundle Bench = {
+    cannula.Cannula, genome.Registrars, genome.Resolvers, serum.TypeMetadata, spleen.Keys, sql.Db, std.sys.Clock, std.sys.Random, tissue.Contexts, tissue.Grafts,
+}
+
+/// An operation gave a wrong result, or none.
+struct Broken { why: str }
+
+@derive(Copy)
+struct Plan { warm_ns: u64, run_ns: u64 }
+
+@derive(std.Json)
+priv struct Outcome {
+    operation: str,
+    count: u64,
+    /// Of the measured part, by the wall clock.
+    elapsed_ns: u64,
+    cpu_ns: u64,
+    p50_ns: u64,
+    p95_ns: u64,
+    p99_ns: u64,
+    /// The most memory that the process had at any time.
+    peak_kb: u64,
+}
+
+/// User and system time of the process. The kernel counts in ticks of 10 ms, which is little for a run of seconds.
+priv fn cpu_ns() -> u64 needs { std.sys.Fs } fails { Broken } {
+    let text = std.sys.Fs.read_text("/proc/self/stat") catch { _ => fail Broken { why: "/proc/self/stat can't be read" } }
+    // The name of the program can have spaces, and ends with the last bracket.
+    let parts = text.split(") ")
+    let fields = parts[parts.len() - 1].split(" ")
+    if fields.len() < 13 { fail Broken { why: "/proc/self/stat has another form" } }
+    ((std.num.parse_u64(fields[11]) ?? 0) + (std.num.parse_u64(fields[12]) ?? 0)) * 10_000_000
+}
+
+priv fn peak_kb() -> u64 needs { std.sys.Fs } fails { Broken } {
+    let text = std.sys.Fs.read_text("/proc/self/status") catch { _ => fail Broken { why: "/proc/self/status can't be read" } }
+    for line in text.split("\n") {
+        if line.starts_with("VmHWM:") {
+            let own = line.clone()
+            let number = own.replace("VmHWM:", "").replace("kB", "")
+            return std.num.parse_u64(number.trim()) ?? fail Broken { why: "/proc/self/status has another form" }
+        }
+    }
+    fail Broken { why: "/proc/self/status has no VmHWM" }
+}
+
+/// Room for the times of a run, so that the vector does not grow while something is measured.
+priv const MOST: u64 = 4_000_000
+
+/// Of sorted times, the one that so many percent are not above.
+priv fn at(times: Vec<u64>, percent: u64) -> u64 { if times.is_empty() { 0 } else { times[std.num.min(times.len() * percent / 100, times.len() - 1)] } }
+
+fn measure(name: str, plan: Plan, work: || -> () fails E) -> str needs { std.sys.Clock, std.sys.Fs } fails { Broken, E } {
+    let times: Vec<u64> = Vec.with_capacity<u64>(MOST)
+    let warm_until = std.sys.Clock.now() + plan.warm_ns
+    while std.sys.Clock.now() < warm_until { work()? }
+    let cpu = cpu_ns()?
+    let started = std.sys.Clock.now()
+    let last = started
+    while last - started < plan.run_ns && times.len() < MOST {
+        work()?
+        let now = std.sys.Clock.now()
+        times.push(now - last)
+        last = now
+    }
+    let used = cpu_ns()? - cpu
+    times.sort()
+    std.json.encode(Outcome {
+        operation: name.clone(), count: times.len(), elapsed_ns: last - started, cpu_ns: used, p50_ns: at(times, 50), p95_ns: at(times, 95), p99_ns: at(times, 99), peak_kb: peak_kb()?,
+    })
+}
+
+priv fn run(name: str, plan: Plan, file: str) -> Result<str, Broken> needs { std.sys.Host } fails { sql.Error } {
+    let given = std.sys.Fs.read_text(file) catch { _ => return .Err(Broken { why: "$file can't be read" }) }
+    let inputs = std.json.Value.parse(given) catch { _ => return .Err(Broken { why: "$file is no JSON" }) }
+    provide { sql.sqlite.Memory, vial.Keys.Memory(), cannula.Cannula.Canned([]) } {
+        let _ = marrow.migrate() catch { _ => return .Err(Broken { why: "the tables could not be made" }) }
+        provide { genome.Resolvers.Builtin(genome.Config {}), genome.Registrars.Builtin(), serum.TypeMetadata.Https(), tissue.Contexts.Bundled(), tissue.Grafts.Nothing() } {
+            try perform(name, plan, inputs)
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "list" {
+            std.sys.Stdio.write_out("${std.text.join(OPERATIONS.to_vec(), "\n")}\n") ?? ()
+            return 0
+        }
+        if args.len() != 4 { std.sys.Stdio.eprintln("usage: titer OPERATION WARM_MS RUN_MS INPUTS, or titer list"); return 2 }
+        let (warm, time) = (std.num.parse_u64(args[1]) ?? 0, std.num.parse_u64(args[2]) ?? 0)
+        if time == 0 { std.sys.Stdio.eprintln("titer: the times must be numbers, and the second one above 0"); return 2 }
+        let made: Result<str, Broken> = run(args[0], Plan { warm_ns: warm * 1_000_000, run_ns: time * 1_000_000 }, args[3]) catch { _ => Result.Err(Broken { why: "the database could not be opened" }) }
+        match made {
+            .Ok(text) => { std.sys.Stdio.write_out("$text\n") ?? (); 0 }
+            .Err(e) => { std.sys.Stdio.eprintln("titer: ${args[0]}: ${e.why}"); 1 }
+        }
+    }
+}

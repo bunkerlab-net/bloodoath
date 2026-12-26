@@ -34,7 +34,7 @@ test_packages() {
     local output code=0
     output=$(scripts/heavy.sh blood test "$@" --skip-tag slow --timeout 120 2>&1) || code=$?
     printf '%s\n' "$output"
-    if [ "$code" -eq 2 ] && [[ $output == *"refused : no matching tests"* ]]; then return 0; fi
+    if [ "$code" -eq 2 ] && [[ $output == *"refused "*": no matching tests"* ]]; then return 0; fi
     return "$code"
 }
 
