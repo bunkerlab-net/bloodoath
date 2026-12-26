@@ -1,0 +1,306 @@
+/// What an issuer refuses.
+namespace vein.vci
+
+/// Sends a request to the issuer's routes, as anybody could.
+fn knock(config: Config, method: str, url: str, headers: [(str, str)], body: str) -> vein.Reply needs { Serving } {
+    answer(config, call_to(method, url, headers, std.bytes.of_str(body))) ?? vein.Reply { status: 0 }
+}
+
+priv const FORM: str = "application/x-www-form-urlencoded"
+
+fn post_form(config: Config, url: str, fields: [(str, str)], more: [(str, str)]) -> vein.Reply needs { Serving } {
+    let headers: Vec<(str, str)> = [("Content-Type", FORM)]
+    for one in more { headers.push(one.clone()) }
+    knock(config, "POST", url, headers, vein.write_form(fields))
+}
+
+fn post_json(config: Config, url: str, access_token: str, body: std.json.Value) -> vein.Reply needs { Serving } {
+    knock(config, "POST", url, [("Content-Type", "application/json"), ("Authorization", "Bearer $access_token")], body.encode())
+}
+
+fn body_of(reply: vein.Reply) -> std.json.Value { (try std.json.Value.parse(reply.body)).ok() ?? .Null }
+
+fn member_of(reply: vein.Reply, name: str) -> str { genome.member_text(body_of(reply), name) ?? "" }
+
+/// Status and error of an answer. An answer to somebody without a right token has the error in a header.
+fn fault_of(reply: vein.Reply) -> str {
+    for one in reply.headers { if one.0 == "WWW-Authenticate" { return "${reply.status} ${one.1.split(",")[0]}" } }
+    "${reply.status} ${member_of(reply, "error")}"
+}
+
+fn assert_fault(what: str, reply: vein.Reply, wanted: str) needs { std.test.Asserts } { std.test.assert_eq_str("$what: ${reply.body}", fault_of(reply), wanted) }
+
+/// The fields of a token request for an offer.
+fn code_fields(made: CreatedOffer, more: [(str, str)]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("grant_type", PRE_AUTHORIZED), ("pre-authorized_code", made.session.body.preAuthorizedCode.clone() ?? "")]
+    for one in more { out.push(one.clone()) }
+    out
+}
+
+/// An access token for an offer.
+fn admit(config: Config, made: CreatedOffer) -> str needs { Serving } { member_of(post_form(config, "$ISSUER/token", code_fields(made, []), []), "access_token") }
+
+fn nonce_of(config: Config) -> str needs { Serving } { member_of(knock(config, "POST", "$ISSUER/nonce", [], ""), "c_nonce") }
+
+fn proof_by(c: vein.vp.Cast, by: vein.vp.Party, audience: str, nonce: str) -> str needs { spleen.Keys, sql.Db } fails { vein.Error } {
+    make_proof(c.holding, serum.Signatory.new(by.key, by.public) catch { e => fail vein.of_token(e) }, [("kid", vein.text_value(by.kid))], audience, .None, nonce, vein.vp.clock()?)?
+}
+
+fn request_for(id: str, proofs: [str]) -> std.json.Value {
+    vein.object_of([("credential_configuration_id", vein.text_value(id)), ("proofs", vein.object_of([("jwt", genome.texts_value(proofs))]))])
+}
+
+/// The state of the session behind an offer.
+fn stands(c: vein.vp.Cast, made: CreatedOffer) -> str needs { sql.Db } fails { vein.Error } { state_of(c, made)?.state.name() }
+
+fn grant_refusals(c: vein.vp.Cast) needs { Stage } fails { vein.Error, std.json.Bad } {
+    let config = town_config()
+    // A code works once.
+    let made = offer(c, simple(["degree"], .V1))?
+    assert_fault("first use", post_form(config, "$ISSUER/token", code_fields(made, []), []), "200 ")
+    assert_fault("second use", post_form(config, "$ISSUER/token", code_fields(made, []), []), "400 invalid_grant")
+    assert stands(c, made)? == "AccessTokenCreated"
+
+    // tx-code-attempt-limit: Credo 0.7.5 lets anybody guess as often as he likes.
+    let draft = simple(["degree"], .V1)
+    draft.pre_authorized = .Some(PreAuthorizedFlow { tx_code: .Some(TxCode {}) })
+    let made = offer(c, draft)?
+    let code = made.tx_code.clone() ?? ""
+    assert code.len() == 4
+    let wrong = if code == "0000" { "1111" } else { "0000" }
+    assert_fault("no transaction code", post_form(config, "$ISSUER/token", code_fields(made, []), []), "400 invalid_request")
+    for _ in 0..4 { assert_fault("wrong transaction code", post_form(config, "$ISSUER/token", code_fields(made, [("tx_code", wrong.clone())]), []), "400 invalid_grant") }
+    assert stands(c, made)? == "OfferCreated"
+    assert_fault("the last try", post_form(config, "$ISSUER/token", code_fields(made, [("tx_code", wrong.clone())]), []), "400 invalid_grant")
+    assert stands(c, made)? == "Error"
+    assert_fault("the right one, too late", post_form(config, "$ISSUER/token", code_fields(made, [("tx_code", code.clone())]), []), "400 invalid_grant")
+    let made = offer(c, draft)?
+    let code = made.tx_code.clone() ?? ""
+    assert_fault("two codes", post_form(config, "$ISSUER/token", code_fields(made, [("tx_code", code.clone()), ("user_pin", "x")]), []), "400 invalid_request")
+    assert_fault("the right one", post_form(config, "$ISSUER/token", code_fields(made, [("tx_code", code.clone())]), []), "200 ")
+    let made = offer(c, simple(["degree"], .V1))?
+    assert_fault("a code that nobody wants", post_form(config, "$ISSUER/token", code_fields(made, [("tx_code", "1234")]), []), "400 invalid_request")
+
+    // token-endpoint-issuer-scope: another issuer of the same tenant, and one of another tenant.
+    let _ = create_issuer(c.issuing, config, .Some("other"), .New(.P256), issuer_draft()?)?
+    let _ = create_issuer(c.verifying, config, .Some("stranger"), .New(.P256), issuer_draft()?)?
+    for name in ["other", "stranger"] { assert_fault("a code at $name", post_form(config, "$BASE/$name/token", code_fields(made, []), []), "400 invalid_grant") }
+    let token = admit(config, made)
+    let request = request_for("degree", ["x"])
+    for name in ["other", "stranger"] { assert_fault("a token at $name", post_json(config, "$BASE/$name/credential", token, request), "401 Bearer error=\"invalid_token\"") }
+    assert stands(c, made)? == "AccessTokenCreated"
+
+    // An expired session.
+    let made = offer(c, simple(["degree"], .V1))?
+    let token = admit(config, made)
+    let late = offer(c, simple(["degree"], .V1))?
+    for one in [made.session.id.clone(), late.session.id.clone()] {
+        let _ = change_session(c.issuing, one, .None, |mut own: OpenId4VcIssuanceSessionRecord| -> bool { own.expiresAt = "2020-01-01T00:00:00.000Z"; true })?
+    }
+    assert_fault("an expired offer", post_form(config, "$ISSUER/token", code_fields(late, []), []), "400 invalid_grant")
+    assert_fault("an expired offer by reference", knock(config, "GET", late.session.body.credentialOfferUri.clone() ?? "", [], ""), "404 ")
+    assert_fault("an expired session", post_json(config, "$ISSUER/credential", token, request_for("degree", [proof_by(c, c.holder, ISSUER, nonce_of(config))?])), "400 credential_request_denied")
+    // openid4vci-expired-session-no-error-state
+    assert stands(c, made)? == "AccessTokenCreated" && stands(c, late)? == "OfferCreated"
+
+    assert_fault("no grant type", post_form(config, "$ISSUER/token", [], []), "400 invalid_request")
+    assert_fault("another grant type", post_form(config, "$ISSUER/token", [("grant_type", "password")], []), "400 unsupported_grant_type")
+    assert_fault("a refresh token of nobody", post_form(config, "$ISSUER/token", [("grant_type", "refresh_token"), ("refresh_token", "a.b.c")], []), "400 invalid_grant")
+    // An access token of ours is no refresh token, although the same key signed it.
+    assert_fault("an access token to refresh", post_form(config, "$ISSUER/token", [("grant_type", "refresh_token"), ("refresh_token", token)], []), "400 invalid_grant")
+}
+
+test "codes, transaction codes and issuers" { provide { std.sys.Host } { on_sqlite("grants")? } }
+
+fn proof_refusals(c: vein.vp.Cast) needs { Stage } fails { vein.Error, std.json.Bad } {
+    let config = town_config()
+    let url = "$ISSUER/credential"
+    // Somebody without a token, or with one that is damaged.
+    let good = proof_by(c, c.holder, ISSUER, nonce_of(config))?
+    assert_fault("no token", knock(config, "POST", url, [("Content-Type", "application/json")], "{}"), "401 DPoP")
+    let made = offer(c, simple(["degree", "old-degree"], .V1))?
+    let token = admit(config, made)
+    assert_fault("a damaged token", post_json(config, url, "${token}x", request_for("degree", [good.clone()])), "401 Bearer error=\"invalid_token\"")
+    assert_fault("a nonce as a token", post_json(config, url, nonce_of(config), request_for("degree", [good])), "401 Bearer error=\"invalid_token\"")
+
+    // A nonce works once. The session goes on, and the wallet gets another nonce.
+    let nonce = nonce_of(config)
+    let first = post_json(config, url, token, request_for("degree", [proof_by(c, c.holder, ISSUER, nonce)?]))
+    assert_fault("the first use of a nonce", first, "200 ")
+    assert_fault("the second use of a nonce", post_json(config, url, token, request_for("old-degree", [proof_by(c, c.holder, ISSUER, nonce)?])), "400 invalid_nonce")
+    // An old nonce, and a challenge for attestations.
+    let past = Desk.new(c.issuing, config, need_issuer(c.issuing, "faber")?.body, vein.vp.clock()? - 61_000)
+    assert_fault("an old nonce", post_json(config, url, token, request_for("old-degree", [proof_by(c, c.holder, ISSUER, past.new_nonce()?)?])), "400 invalid_nonce")
+    let challenge = member_of(knock(config, "POST", "$ISSUER/client-attestation-challenge", [], ""), "attestation_challenge")
+    assert_fault("a challenge as a nonce", post_json(config, url, token, request_for("old-degree", [proof_by(c, c.holder, ISSUER, challenge)?])), "400 invalid_nonce")
+    // The same credential again. That does not end the session either.
+    assert_fault("a credential twice", post_json(config, url, token, request_for("degree", [proof_by(c, c.holder, ISSUER, nonce_of(config))?])), "400 credential_request_denied")
+    assert stands(c, made)? == "CredentialsPartiallyIssued"
+    assert_fault("the other credential", post_json(config, url, token, request_for("old-degree", [proof_by(c, c.holder, ISSUER, nonce_of(config))?])), "200 ")
+    assert stands(c, made)? == "Completed"
+
+    // Everything that is wrong with a proof ends the session (openid4vc-recoverable-credential-errors).
+    let fake = vein.vp.Party { did: c.holder.did.clone(), kid: c.holder.kid.clone(), key: c.issuer.key.clone(), public: c.issuer.public.clone() }
+    let by_stranger = make_proof(c.issuing, serum.Signatory.new(fake.key, fake.public) catch { e => fail vein.of_token(e) }, [("kid", vein.text_value(c.holder.kid))], ISSUER, .None, nonce_of(config), vein.vp.clock()?)?
+    let device = serum.Signatory.new(c.device.0, c.device.1) catch { e => fail vein.of_token(e) }
+    let both = make_proof(c.holding, device, [("jwk", jwk_value(c.device.1)?), ("kid", vein.text_value(c.holder.kid))], ISSUER, .None, nonce_of(config), vein.vp.clock()?)?
+    // Both have an algorithm that the configuration allows, so that only the binding method is wrong.
+    let holder = serum.Signatory.new(c.holder.key, c.holder.public) catch { e => fail vein.of_token(e) }
+    let by_key = make_proof(c.holding, holder, [("jwk", jwk_value(c.holder.public)?)], ISSUER, .None, nonce_of(config), vein.vp.clock()?)?
+    let device_did = genome.did_key_of(c.device.1)
+    let by_did = make_proof(c.holding, device, [("kid", vein.text_value("$device_did#${device_did["did:key:".len()..]}"))], ISSUER, .None, nonce_of(config), vein.vp.clock()?)?
+    let late = make_proof(c.holding, device, [("jwk", jwk_value(c.device.1)?)], ISSUER, .None, "", vein.vp.clock()?)?
+    let named = make_proof(c.holding, device, [], ISSUER, .None, nonce_of(config), vein.vp.clock()?)?
+    let cases: Vec<(str, str, std.json.Value, str)> = [
+        ("another audience", "degree", request_for("degree", [proof_by(c, c.holder, "https://issuer.example/oid4vci/other", nonce_of(config))?]), "400 invalid_proof"),
+        ("another key", "degree", request_for("degree", [by_stranger]), "400 invalid_proof"),
+        ("two names for the key", "degree", request_for("degree", [both]), "400 invalid_proof"),
+        ("no key at all", "degree", request_for("degree", [named]), "400 invalid_proof"),
+        ("an empty nonce", "degree", request_for("degree", [late]), "400 invalid_nonce"),
+        ("no proof", "degree", vein.object_of([("credential_configuration_id", vein.text_value("degree"))]), "400 invalid_proof"),
+        ("a proof that is none", "degree", request_for("degree", ["x.y.z"]), "400 invalid_proof"),
+        ("a proof with a shared secret", "degree", request_for("degree", ["${vein.base64url("{\"typ\":\"openid4vci-proof+jwt\",\"alg\":\"HS256\",\"jwk\":{\"kty\":\"oct\",\"k\":\"AAAA\"}}")}.${vein.base64url("{\"aud\":\"$ISSUER\"}")}.AAAA"]), "400 invalid_proof"),
+        ("another kind of proof", "degree", json("{\"credential_configuration_id\":\"degree\",\"proof\":{\"proof_type\":\"di_vp\",\"di_vp\":\"x\"}}")?, "400 invalid_proof"),
+        // issuer-binding-methods: 0.7.5 does not look at what the configuration allows.
+        ("a key where only DIDs are allowed", "jwt", request_for("jwt", [by_key]), "400 invalid_proof"),
+        ("a DID where only keys are allowed", "licence", request_for("licence", [by_did]), "400 invalid_proof"),
+    ]
+    for one in cases {
+        let made = offer(c, simple([one.1.clone()], .V1))?
+        let token = admit(config, made)
+        let reply = post_json(config, url, token, one.2)
+        assert_fault(one.0, reply, one.3)
+        if one.0.contains("allowed") && !reply.body.contains("Binding method '") { std.test.fail_msg("${one.0}: ${reply.body}") }
+        std.test.assert_eq_str(one.0, stands(c, made)?, if one.3 == "400 invalid_nonce" { "CredentialRequestReceived" } else { "Error" })
+        if one.3 != "400 invalid_nonce" { assert_fault("${one.0}, and again", post_json(config, url, token, one.2), "400 credential_request_denied") }
+    }
+
+    // What was not offered, or does not exist.
+    let made = offer(c, simple(["degree"], .V1))?
+    let token = admit(config, made)
+    assert_fault("an unknown configuration", post_json(config, url, token, request_for("gold", ["x"])), "400 unknown_credential_configuration")
+    assert_fault("a credential identifier", post_json(config, url, token, json("{\"credential_identifier\":\"x\"}")?), "400 unknown_credential_identifier")
+    assert_fault("no name", post_json(config, url, token, json("{}")?), "400 invalid_credential_request")
+    assert_fault("an unknown format", post_json(config, url, token, json("{\"format\":\"gold\"}")?), "400 invalid_credential_request")
+    assert_fault("no JSON", knock(config, "POST", url, [("Content-Type", "application/json"), ("Authorization", "Bearer $token")], "{"), "400 invalid_credential_request")
+    assert stands(c, made)? == "AccessTokenCreated"
+    assert_fault("a credential that was not offered", post_json(config, url, token, request_for("licence", ["x"])), "400 invalid_credential_request")
+    assert stands(c, made)? == "Error"
+
+    // Older drafts learn the next nonce from the error, and go on.
+    let made = offer(c, simple(["old-degree"], .Draft11))?
+    let token = admit(config, made)
+    let body = json("{\"format\":\"vc+sd-jwt\",\"vct\":\"$VCT\"}")?
+    let reply = post_json(config, url, token, body)
+    assert_fault("draft 11 without a proof", reply, "400 invalid_proof")
+    assert member_of(reply, "c_nonce") != "" && stands(c, made)? == "CredentialRequestReceived"
+    genome.put_member(mut body, "proof", vein.object_of([("proof_type", vein.text_value("jwt")), ("jwt", vein.text_value(proof_by(c, c.holder, ISSUER, member_of(reply, "c_nonce"))?))]))
+    let reply = post_json(config, url, token, body)
+    assert_fault("draft 11 with a proof", reply, "200 ")
+    assert member_of(reply, "credential") != "" && member_of(reply, "format") == "vc+sd-jwt"
+}
+
+test "proofs, nonces and configurations" { provide { std.sys.Host } { on_sqlite("proofs")? } }
+
+/// A proof that we have the device's key, with these claims about time.
+priv fn possession(c: vein.vp.Cast, times: [(str, i64)]) -> str needs { spleen.Keys, std.sys.Random } fails { vein.Error } {
+    let by = serum.Signatory.new(c.device.0, c.device.1) catch { e => fail vein.of_token(e) }
+    let payload: Vec<(str, std.json.Value)> = [("aud", vein.text_value(ISSUER)), ("jti", vein.text_value(vein.random_text(32)?))]
+    for one in times { payload.push((one.0.clone(), vein.number_value(one.1))) }
+    serum.sign_token(c.holding, by, vein.object_of([("typ", vein.text_value(POP_TYPE)), ("alg", vein.text_value(by.seal.name()))]), vein.object_of(payload)) catch { e => fail vein.of_token(e) }
+}
+
+fn possession_refusals(c: vein.vp.Cast) needs { Stage } fails { vein.Error, std.json.Bad } {
+    let config = town_config()
+    let now_s = vein.vp.clock()? / 1_000
+    let attestation = wallet_attestation(c, provider(c), "wallet-1", c.device.1, 3_600)?
+    let made = offer(c, simple(["degree"], .V1))?
+    // Nobody remembers a proof for days, so nobody may accept it for days.
+    let cases: Vec<(str, Vec<(str, i64)>)> = [
+        ("two days without 'iat'", [("exp", now_s + 172_800)]), ("for ever", [("exp", std.i64.MAX)]), ("without any time", []), ("expired", [("exp", now_s - 86_400)]),
+        ("too old", [("iat", now_s - 86_400), ("exp", now_s + 172_800)]),
+    ]
+    for one in cases { assert_fault(one.0, post_form(config, "$ISSUER/token", code_fields(made, []), [("OAuth-Client-Attestation", attestation.clone()), ("OAuth-Client-Attestation-PoP", possession(c, one.1)?)]), "401 invalid_client") }
+    assert stands(c, made)? == "OfferCreated"
+    // A short one is right, and works once.
+    let short = possession(c, [("exp", now_s + 120)])?
+    let headers: Vec<(str, str)> = [("OAuth-Client-Attestation", attestation), ("OAuth-Client-Attestation-PoP", short)]
+    assert_fault("two minutes without 'iat'", post_form(config, "$ISSUER/token", code_fields(made, []), headers), "200 ")
+    assert_fault("the same proof again", post_form(config, "$ISSUER/token", code_fields(offer(c, simple(["degree"], .V1))?, []), headers), "401 invalid_client")
+}
+
+test "proofs of possession that last too long" { provide { std.sys.Host } { on_sqlite("possession")? } }
+
+/// Mistakes of the application must not become credentials.
+fn application_refusals(c: vein.vp.Cast) needs { Stage } fails { vein.Error, std.json.Bad } {
+    let config = town_config()
+    let reasons: Vec<(str, str)> = [("count", "2 credentials for 1 keys"), ("vct", "the 'vct' of the credential"), ("holder", "is not bound to the key"), ("money", "the student has not paid")]
+    for one in reasons {
+        let draft = simple(["degree"], .V1)
+        let _ = draft.issuance_metadata.insert("spoil", vein.text_value(one.0))
+        let made = offer(c, draft)?
+        let reply = post_json(config, "$ISSUER/credential", admit(config, made), request_for("degree", [proof_by(c, c.holder, ISSUER, nonce_of(config))?]))
+        assert reply.status >= 400
+        let own = state_of(c, made)?
+        vein.vp.assert_says(one.0, own.errorMessage ?? "", one.1)
+        assert own.state is .Error && own.issuedCredentials.is_empty()
+        // The wallet does not get to know what the application did wrong.
+        if one.0 != "money" { std.test.assert_eq_str(one.0, reply.body, "{\"error\":\"server_error\"}") }
+    }
+    // The application says no, for now or for ever.
+    for one in ["token", "!token", "credential", "!credential"] {
+        let made = offer(c, simple(["degree"], .V1))?
+        let is_token = one.ends_with("token")
+        let token = if is_token { "" } else { admit(config, made) }
+        provide { Approving.Except(one.clone()) } {
+            let reply = if is_token { post_form(config, "$ISSUER/token", code_fields(made, []), []) } else { post_json(config, "$ISSUER/credential", token, request_for("degree", [proof_by(c, c.holder, ISSUER, nonce_of(config))?])) }
+            assert_fault(one, reply, "400 access_denied")
+        }
+        std.test.assert_eq_str(one, stands(c, made)?, if one.starts_with("!") { "Error" } else if is_token { "OfferCreated" } else { "CredentialRequestReceived" })
+        if one == "token" { assert_fault("later", post_form(config, "$ISSUER/token", code_fields(made, []), []), "200 ") }
+    }
+}
+
+test "mistakes and objections of the application" { provide { std.sys.Host } { on_sqlite("application")? } }
+
+fn address_refusals(c: vein.vp.Cast) needs { Stage } fails { vein.Error, std.json.Bad } {
+    let config = town_config()
+    // Paths, methods and sizes.
+    assert answer(config, call_to("GET", "https://issuer.example/other", [], [])).is_none()
+    assert_fault("an issuer that is not there", knock(config, "POST", "$BASE/nobody/token", [], ""), "404 not_found")
+    assert_fault("another method", knock(config, "GET", "$ISSUER/token", [], ""), "405 invalid_request")
+    assert_fault("metadata of nobody", knock(config, "GET", "https://issuer.example/.well-known/openid-credential-issuer/oid4vci/nobody", [], ""), "404 not_found")
+    let large = std.text.repeat("x", vein.MAX_BODY + 1)
+    for path in ["token", "credential", "par", "notification"] { assert_fault("a large body at $path", knock(config, "POST", "$ISSUER/$path", [("Content-Type", "application/jwt")], large), "413 invalid_request") }
+    assert_fault("an offer that is not there", knock(config, "GET", "$ISSUER/offers/nothing", [], ""), "404 ")
+    let quiet = town_config()
+    quiet.enable_notification_endpoint = false
+    assert answer(quiet, call_to("POST", "$ISSUER/notification", [], [])).is_none()
+
+    // Offers that lead somewhere else.
+    let bad: Vec<(str, str)> = [
+        ("openid-credential-offer://", "no parameters"), ("openid-credential-offer://?x=1", "did not contain either"),
+        ("openid-credential-offer://?credential_offer_uri=http%3A%2F%2Fissuer.example%2Fx", "must be an https URL"),
+        ("openid-credential-offer://?credential_offer=%7B%7D&credential_offer_uri=https%3A%2F%2Fa.example", "can't have both"),
+        ("openid-credential-offer://?credential_offer=%7B%22credential_issuer%22%3A%22http%3A%2F%2Fissuer.example%22%2C%22credential_configuration_ids%22%3A%5B%22a%22%5D%7D", "must be an https URL"),
+        ("openid-credential-offer://?credential_offer=%7B%22credential_issuer%22%3A%22https%3A%2F%2Fissuer.example%22%2C%22credential_configuration_ids%22%3A%5B%5D%7D", "offers nothing"),
+        ("openid-credential-offer://?credential_offer=%5B%5D", "must be an object"),
+    ]
+    for one in bad { vein.vp.assert_says(one.0, why(try resolve_offer(c.holding, Wallet {}, one.0)), one.1) }
+}
+
+test "paths, sizes and addresses" { provide { std.sys.Host } { on_sqlite("addresses")? } }
+
+test "an issuer inside of the network" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(vein.vp.schema())?, trusted: true), vial.Keys.Memory(), cannula.Cannula.Live(cannula.Config {}), vein.Trusts.Unset() } {
+            provide { genome.Resolvers.Builtin(genome.Config {}) } {
+                for host in ["127.0.0.1", "10.0.0.1", "[::1]", "169.254.169.254", "localhost"] {
+                    vein.vp.assert_says(host, why(try resolve_issuer(plasma.Tenant.root(), Wallet {}, "https://$host/oid4vci/faber")), "private_address")
+                    let text = vein.with_query("openid-credential-offer://", [("credential_offer_uri", "https://$host/offers/1")])
+                    vein.vp.assert_says(host, why(try resolve_offer(plasma.Tenant.root(), Wallet {}, text)), "private_address")
+                }
+            }
+        }
+    }
+}

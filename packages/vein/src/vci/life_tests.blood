@@ -1,0 +1,335 @@
+/// Deferred and encrypted credentials, notifications, metadata, and what a wallet refuses.
+namespace vein.vci
+
+fn waiting_for(ids: [str], version: Version) -> OfferDraft {
+    let draft = simple(ids, version)
+    let _ = draft.issuance_metadata.insert("defer", vein.number_value(3_600))
+    draft
+}
+
+/// Lets the time of every transaction pass.
+fn wait_over(c: vein.vp.Cast, made: CreatedOffer, still: bool) needs { sql.Db, std.sys.Random } fails { vein.Error } {
+    let _ = change_session(c.issuing, made.session.id, .None, |mut own: OpenId4VcIssuanceSessionRecord| -> bool {
+        for at in 0..own.transactions.len() { own.transactions[at].deferredUntil = "2020-01-01T00:00:00.000Z" }
+        if still { let _ = own.issuanceMetadata.insert("still", .Null) } else { let _ = own.issuanceMetadata.remove("still") }
+        true
+    })?
+}
+
+fn deferral_cases(c: vein.vp.Cast) needs { Stage } fails { vein.Error, std.json.Bad } {
+    let config = town_config()
+    for version in [Version.V1, Version.Draft15, Version.Draft11] {
+        let label = version.name()
+        let made = offer(c, waiting_for(["degree", "licence"], version))?
+        let resolved = read(c, made)?
+        let got = take(c, resolved, .None)?
+        assert got.credentials.is_empty() && got.deferred.len() == 2
+        assert got.deferred[0].interval_s == .Some(3_600)
+        let own = state_of(c, made)?
+        // The session lives on for as long as the wallet waits, and a week more.
+        assert own.state is .CredentialRequestReceived && own.transactions.len() == 2 && own.expiresAt > plasma.iso_time(vein.vp.clock()? + 604_800_000)
+        // Too early: the issuer answers without asking the application.
+        let early = request_deferred(c.holding, Wallet {}, resolved.metadata, got.tokens, got.deferred[0])?
+        assert early.credentials.is_empty() && (early.deferred[0].interval_s ?? 0) > 3_500
+        wait_over(c, made, true)?
+        assert request_deferred(c.holding, Wallet {}, resolved.metadata, got.tokens, got.deferred[0])?.deferred.len() == 1
+        wait_over(c, made, false)?
+        for at in 0..2u64 {
+            let done = request_deferred(c.holding, Wallet {}, resolved.metadata, got.tokens, got.deferred[at])?
+            std.test.assert_eq_str(label, kind_of(done.credentials[0]), if at == 0 { "SdJwtVc" } else { "Mdoc" })
+            assert done.credentials[0].notification_id.is_some()
+            std.test.assert_eq_str("$label: a transaction twice", error_of(try request_deferred(c.holding, Wallet {}, resolved.metadata, got.tokens, got.deferred[at])), "invalid_transaction_id")
+        }
+        assert stands(c, made)? == "Completed"
+    }
+    // The transaction of another session, and the same credential asked for again.
+    let (one, two) = (offer(c, waiting_for(["degree"], .V1))?, offer(c, waiting_for(["degree"], .V1))?)
+    let (first, second) = (take(c, read(c, one)?, .None)?, take(c, read(c, two)?, .None)?)
+    let _ = change_session(c.issuing, two.session.id, .None, |mut own: OpenId4VcIssuanceSessionRecord| -> bool { own.transactions[0].transactionId = "tx-two"; true })?
+    let body = vein.object_of([("transaction_id", vein.text_value("tx-two"))])
+    assert_fault("the transaction of somebody else", post_json(config, "$ISSUER/deferred-credential", first.tokens.access_token, body), "400 invalid_transaction_id")
+    assert_fault("no transaction", post_json(config, "$ISSUER/deferred-credential", first.tokens.access_token, json("{}")?), "400 invalid_credential_request")
+    assert_fault("no token", knock(config, "POST", "$ISSUER/deferred-credential", [("Content-Type", "application/json")], body.encode()), "401 DPoP")
+    assert_fault("the owner", post_json(config, "$ISSUER/deferred-credential", second.tokens.access_token, body), "202 ")
+    let again = post_json(config, "$ISSUER/credential", first.tokens.access_token, request_for("degree", [proof_by(c, c.holder, ISSUER, nonce_of(config))?]))
+    assert_fault("a deferred credential again", again, "400 credential_request_denied")
+    assert stands(c, one)? == "CredentialRequestReceived"
+}
+
+test "credentials that are ready later" { provide { std.sys.Host } { on_sqlite("deferral")? } }
+
+priv fn agreeing(c: vein.vp.Cast) -> plasma.KeyRef needs { spleen.Keys } fails { vein.Error } {
+    let (key, _) = spleen.Keys.create(c.issuing, .None, .P256, .Agree) catch { e => fail vein.Error.Key(e) }
+    key
+}
+
+fn encryption_cases(c: vein.vp.Cast, t: Town) needs { Stage } fails { vein.Error, std.json.Bad } {
+    let config = town_config()
+    let (old, new) = (agreeing(c)?, agreeing(c)?)
+    let wishes: [Option<EncryptionWish>; 3] = [.None, .Some(.Preferred), .Some(.Required)]
+    for is_required in [false, true] {
+        let draft = issuer_draft()?
+        draft.credential_request_encryption = .Some(RequestEncryptionKeys { required: is_required, keys: [old.clone()] })
+        draft.credential_response_encryption = .Some(ResponseEncryption { required: is_required, encValuesSupported: .Some(["A256GCM"]) })
+        let _ = update_issuer(c.issuing, config, "faber", draft)?
+        for wish in wishes {
+            let made = offer(c, simple(["degree", "licence"], .V1))?
+            let resolved = read(c, made)?
+            assert resolved.metadata.dialect is .V1
+            let tokens = request_token(c.holding, Wallet {}, resolved, .PreAuthorized { tx_code: .None }, .None, .None)?
+            assert request_credentials(c.holding, Wallet {}, resolved, tokens, CredentialWish { encryption: wish })?.credentials.len() == 2
+        }
+        // Deferred ones have a key of their own for each request.
+        let made = offer(c, waiting_for(["degree"], .V1))?
+        let resolved = read(c, made)?
+        let tokens = request_token(c.holding, Wallet {}, resolved, .PreAuthorized { tx_code: .None }, .None, .None)?
+        let got = request_credentials(c.holding, Wallet {}, resolved, tokens, CredentialWish { encryption: .Some(.Required) })?
+        wait_over(c, made, false)?
+        assert request_deferred(c.holding, Wallet {}, resolved.metadata, got.tokens, got.deferred[0])?.credentials.len() == 1
+    }
+
+    // What the issuer refuses, which wants encryption now.
+    let made = offer(c, simple(["degree"], .V1))?
+    let resolved = read(c, made)?
+    let token = admit(config, made)
+    let plain = request_for("degree", [proof_by(c, c.holder, ISSUER, nonce_of(config))?])
+    assert_fault("a plain request", post_json(config, "$ISSUER/credential", token, plain), "400 invalid_encryption_parameters")
+    let to = vein.recipient_in(member(resolved.metadata.issuer, ["credential_request_encryption", "jwks"])) ?? fail vein.refused("no key")
+    let bearer: Vec<(str, str)> = [("Content-Type", "application/jwt"), ("Authorization", "Bearer $token")]
+    let sealed = vein.seal_to(to, .A256GCM, std.bytes.of_str(plain.encode()), [], [])?
+    assert_fault("without a key for the answer", knock(config, "POST", "$ISSUER/credential", bearer, sealed), "400 invalid_encryption_parameters")
+    let mine = spleen.Keys.create(c.holding, .None, .P256, .Agree) catch { e => fail vein.Error.Key(e) }
+    let public = mine.1 ?? fail vein.refused("no public half")
+    for (what, enc, alg) in [("another cipher", "A128GCM", "ECDH-ES"), ("another way to agree", "A256GCM", "ECDH-ES+A256KW")] {
+        let own = plain.clone()
+        genome.put_member(mut own, "credential_response_encryption", vein.object_of([("jwk", jwk_value(public)?), ("enc", vein.text_value(enc)), ("alg", vein.text_value(alg))]))
+        assert_fault(what, knock(config, "POST", "$ISSUER/credential", bearer, vein.seal_to(to, .A256GCM, std.bytes.of_str(own.encode()), [], [])?), "400 invalid_encryption_parameters")
+    }
+    let foreign = vein.Recipient { key: public.clone(), kid: .Some(public.thumbprint()), jwk: jwk_value(public)? }
+    assert_fault("a key of nobody", knock(config, "POST", "$ISSUER/credential", bearer, vein.seal_to(foreign, .A256GCM, std.bytes.of_str(plain.encode()), [], [])?), "400 invalid_encryption_parameters")
+    let disguised = vein.Recipient { key: public.clone(), kid: to.kid.clone(), jwk: jwk_value(public)? }
+    assert_fault("another key under our name", knock(config, "POST", "$ISSUER/credential", bearer, vein.seal_to(disguised, .A256GCM, std.bytes.of_str(plain.encode()), [], [])?), "400 invalid_encryption_parameters")
+    assert_fault("no JWE", knock(config, "POST", "$ISSUER/credential", bearer, "a.b.c"), "400 invalid_encryption_parameters")
+    assert stands(c, made)? == "AccessTokenCreated"
+
+    // The key changes. Who has the metadata from before still gets his credential.
+    let draft = issuer_draft()?
+    draft.credential_request_encryption = .Some(RequestEncryptionKeys { keys: [new.clone()], previous: [old.clone()] })
+    let _ = update_issuer(c.issuing, config, "faber", draft)?
+    let made = offer(c, simple(["degree"], .V1))?
+    let late = ResolvedOffer { offer: read(c, made)?.offer, metadata: resolved.metadata.clone() }
+    assert take(c, late, .None)?.credentials.len() == 1
+    draft.credential_request_encryption = .Some(RequestEncryptionKeys { keys: [new.clone()], previous: [new.clone()] })
+    vein.vp.assert_says("a key twice", why(try update_issuer(c.issuing, config, "faber", draft)), "must be unique")
+    draft.credential_request_encryption = .None
+    draft.credential_response_encryption = .Some(ResponseEncryption {})
+    vein.vp.assert_says("answers without requests", why(try update_issuer(c.issuing, config, "faber", draft)), "requires 'credentialRequestEncryption'")
+    draft.credential_response_encryption = .None
+    let _ = update_issuer(c.issuing, config, "faber", draft)?
+    let made = offer(c, simple(["degree"], .V1))?
+    let resolved = read(c, made)?
+    let tokens = request_token(c.holding, Wallet {}, resolved, .PreAuthorized { tx_code: .None }, .None, .None)?
+    vein.vp.assert_says("an issuer that can't", why(try request_credentials(c.holding, Wallet {}, resolved, tokens, CredentialWish { encryption: .Some(.Required) })), "is not supported")
+    assert_fault("an encrypted request that nobody can read", knock(config, "POST", "$ISSUER/credential", [("Content-Type", "application/jwt"), ("Authorization", "Bearer ${tokens.access_token}")], sealed), "400 invalid_encryption_parameters")
+    assert request_credentials(c.holding, Wallet {}, resolved, tokens, CredentialWish { encryption: .Some(.Preferred) })?.credentials.len() == 1
+
+    // An answer that is not encrypted although it should be.
+    let world = t.clone()
+    world.pages = [("$ISSUER/credential", "{\"credentials\":[{\"credential\":\"x\"}]}")]
+    provide { Cannula.Town(world) } { vein.vp.assert_says("a plain answer", why(try request_credentials(c.holding, Wallet {}, late, tokens, CredentialWish { encryption: .Some(.Required) })), "was not encrypted") }
+}
+
+fn member(value: std.json.Value, path: [str]) -> std.json.Value {
+    let at = value.clone()
+    for name in path { at = if at.get_view(name) is .Some(own) { own.to_owned() } else { .Null } }
+    at
+}
+
+@tag("slow")
+test "encrypted requests and answers" { provide { std.sys.Host } { on_sqlite("encryption")? } }
+
+fn notification_cases(c: vein.vp.Cast) needs { Stage } fails { vein.Error, std.json.Bad, sql.Error } {
+    let config = town_config()
+    let url = "$ISSUER/notification"
+    let made = offer(c, simple(["degree", "licence"], .V1))?
+    let resolved = read(c, made)?
+    let got = take(c, resolved, .None)?
+    let ids: Vec<str> = [one.notification_id.clone() ?? "" for one in got.credentials]
+    assert ids[0] != ids[1]
+    let _ = notify(c.holding, Wallet {}, resolved.metadata, got.tokens, ids[0], .CredentialAccepted, .Some("thank you"))?
+    let _ = notify(c.holding, Wallet {}, resolved.metadata, got.tokens, ids[0], .CredentialAccepted, .None)?
+    std.test.assert_eq_str("another event", error_of(try notify(c.holding, Wallet {}, resolved.metadata, got.tokens, ids[0], .CredentialDeleted, .None)), "invalid_notification_request")
+    let _ = notify(c.holding, Wallet {}, resolved.metadata, got.tokens, ids[1], .CredentialFailure, .None)?
+    let own = state_of(c, made)?
+    assert own.notifications[0].event == .Some("credential_accepted") && own.notifications[0].eventDescription == .Some("thank you") && own.notifications[1].event == .Some("credential_failure")
+    let told = [1u64 for one in marrow.event.since(c.issuing, 0, 1_000)? if one.topic == NOTIFICATION_RECEIVED]
+    assert told.len() == 2
+
+    let stranger = take(c, read(c, offer(c, simple(["degree"], .V1))?)?, .None)?
+    let token = stranger.tokens.access_token.clone()
+    assert_fault("the id of somebody else", post_json(config, url, token, vein.object_of([("notification_id", vein.text_value(ids[0])), ("event", vein.text_value("credential_accepted"))])), "400 invalid_notification_id")
+    assert_fault("an unknown id", post_json(config, url, token, json("{\"notification_id\":\"x\",\"event\":\"credential_accepted\"}")?), "400 invalid_notification_id")
+    assert_fault("an unknown event", post_json(config, url, token, json("{\"notification_id\":\"x\",\"event\":\"credential_sold\"}")?), "400 invalid_notification_request")
+    assert_fault("no id", post_json(config, url, token, json("{\"event\":\"credential_accepted\"}")?), "400 invalid_notification_request")
+    assert_fault("no token", knock(config, "POST", url, [("Content-Type", "application/json")], "{}"), "401 DPoP")
+}
+
+test "notifications" { provide { std.sys.Host } { on_sqlite("notifications")? } }
+
+priv const DOCUMENT: str = "https://issuer.example/.well-known/openid-credential-issuer/oid4vci/faber"
+
+fn metadata_cases(c: vein.vp.Cast, t: Town) needs { Stage } fails { vein.Error, std.json.Bad } {
+    let config = town_config()
+    let need = Wallet { signed_metadata: .Required }
+    vein.vp.assert_says("no signature", why(try resolve_issuer(c.holding, need, ISSUER)), "no signed metadata")
+    let draft = issuer_draft()?
+    draft.metadata_signer = .By(.X509 { chain: c.issuer_chain.clone(), key: c.issuer_key.clone() })
+    draft.display = .Some(json("[{\"name\":\"Faber College\"}]")?)
+    draft.issuer_info = .Some(json("[{\"format\":\"registration_cert\",\"data\":\"x\"}]")?)
+    let made = update_issuer(c.issuing, config, "faber", draft)?
+    for policy in [SignedMetadataPolicy.Required, SignedMetadataPolicy.Preferred, SignedMetadataPolicy.Disallowed] {
+        let own = resolve_issuer(c.holding, Wallet { signed_metadata: policy }, ISSUER)?
+        assert own.is_signed == !(policy is .Disallowed)
+        // openid4vci-issuer-info
+        assert vein.has(own.issuer, "issuer_info") && vein.has(own.issuer, "display")
+    }
+    // Later changes are signed too.
+    draft.metadata_signer = .Keep
+    draft.display = .Some(json("[{\"name\":\"New Faber\"}]")?)
+    let _ = update_issuer(c.issuing, config, "faber", draft)?
+    assert resolve_issuer(c.holding, need, ISSUER)?.issuer.encode().contains("New Faber")
+
+    // Documents that somebody changed or made up.
+    let jwt = if made.body.signedMetadata is .Some(own) { own.jwt.clone() } else { fail vein.refused("not signed") }
+    let parts = [one.clone() for one in jwt.split(".")]
+    let payload = issuer_metadata(config, made.body)
+    genome.put_member(mut payload, "sub", vein.text_value(ISSUER))
+    genome.put_member(mut payload, "iat", vein.number_value(vein.vp.clock()? / 1_000))
+    let changed = payload.clone()
+    genome.put_member(mut changed, "credential_endpoint", vein.text_value("https://evil.example/credential"))
+    let other = vein.vp.new_key(c.verifying, .P256)?
+    let own_root = vein.vp.certify(c.verifying, "CN=Me", other.1, "CN=Me", other, (-1, 100), false, [])?
+    let elsewhere = payload.clone()
+    genome.put_member(mut elsewhere, "sub", vein.text_value("$BASE/other"))
+    let expired = payload.clone()
+    genome.put_member(mut expired, "exp", vein.number_value(1_700_000_000))
+    let by_issuer: vein.OwnSigner = .X509 { chain: c.issuer_chain.clone(), key: c.issuer_key.clone() }
+    let bad: Vec<(str, str, str)> = [
+        ("changed", "${parts[0]}.${vein.base64url(changed.encode())}.${parts[2]}", "signature"),
+        // reject-jwk-signed-issuer-metadata: 0.7.5 takes the key in the header.
+        ("signed by a key in the header", vein.sign_jwt(c.verifying, .Jwk { key: other.0.clone() }, METADATA_TYPE, payload)?, "does not name its signer"),
+        ("signed by an unknown certificate", vein.sign_jwt(c.verifying, .X509 { chain: [own_root], key: other.0.clone() }, METADATA_TYPE, payload)?, "certificate"),
+        ("of another issuer", vein.sign_jwt(c.issuing, by_issuer, METADATA_TYPE, elsewhere)?, "'sub'"), ("expired", vein.sign_jwt(c.issuing, by_issuer, METADATA_TYPE, expired)?, "expired"),
+        ("of another type", vein.sign_jwt(c.issuing, by_issuer, "JWT", payload)?, "'typ'"),
+    ]
+    let world = t.clone()
+    for one in bad {
+        world.pages = [(DOCUMENT, "application/jwt\n${one.1}")]
+        provide { Cannula.Town(world.clone()) } { for wallet in [Wallet {}, Wallet { signed_metadata: .Required }] { vein.vp.assert_says("metadata ${one.0}", why(try resolve_issuer(c.holding, wallet, ISSUER)), one.2) } }
+    }
+    let plain: Vec<(str, str, str)> = [
+        ("of another issuer", "{\"credential_issuer\":\"$BASE/other\",\"credential_endpoint\":\"https://a.example\",\"credential_configurations_supported\":{}}", "does not match"),
+        ("without an endpoint", "{\"credential_issuer\":\"$ISSUER\",\"credential_configurations_supported\":{}}", "credential_endpoint"),
+        ("with a plain endpoint", "{\"credential_issuer\":\"$ISSUER\",\"credential_endpoint\":\"http://a.example\",\"credential_configurations_supported\":{}}", "https"),
+        ("that is no object", "[]", "object"), ("without credentials", "{\"credential_issuer\":\"$ISSUER\",\"credential_endpoint\":\"https://a.example\"}", "credential_configurations_supported"),
+    ]
+    for one in plain {
+        world.pages = [(DOCUMENT, one.1.clone())]
+        provide { Cannula.Town(world.clone()) } { vein.vp.assert_says("metadata ${one.0}", why(try resolve_issuer(c.holding, Wallet {}, ISSUER)), one.2) }
+    }
+    draft.metadata_signer = .By(.Jwk { key: other.0.clone() })
+    vein.vp.assert_says("a key as the signer", why(try update_issuer(c.issuing, config, "faber", draft)), "'jwk' signer is not supported")
+
+    // Where old wallets look, and for which type.
+    for url in [DOCUMENT, "$ISSUER/.well-known/openid-credential-issuer"] {
+        let old = body_of(knock(config, "GET", url, [("Accept", "application/json")], ""))
+        assert vein.has(old, "credentials_supported") && vein.has(old, "token_endpoint") && vein.has(old, "credential_configurations_supported")
+    }
+    let server = body_of(knock(config, "GET", "https://issuer.example/.well-known/oauth-authorization-server/oid4vci/faber", [], ""))
+    // openid4vc-issuer-endpoint-status-codes
+    assert vein.says(server, "issuer", ISSUER) && vein.has(server, "response_types_supported") && !vein.has(server, "challenge_endpoint")
+    assert prefers_jwt("application/jwt") && prefers_jwt("application/json;q=0.5, application/jwt;q=0.9") && !prefers_jwt("*/*") && !prefers_jwt("") && !prefers_jwt("application/json, application/jwt")
+
+    // access-token-key-rotation: 0.7.5 forgets the old key, and with it every token.
+    let made = offer(c, simple(["degree"], .V1))?
+    let resolved = read(c, made)?
+    let tokens = request_token(c.holding, Wallet {}, resolved, .PreAuthorized { tx_code: .None }, .None, .None)?
+    let _ = rotate_access_token_key(c.issuing, "faber", .New(.P256))?
+    assert genome.elements(member(body_of(knock(config, "GET", "$ISSUER/jwks", [], "")), ["keys"])).len() == 2
+    assert request_credentials(c.holding, Wallet {}, resolved, tokens, CredentialWish {})?.credentials.len() == 1
+    let late = request_token(c.holding, Wallet {}, read(c, offer(c, simple(["degree"], .V1))?)?, .PreAuthorized { tx_code: .None }, .None, .None)?
+    let _ = rotate_access_token_key(c.issuing, "faber", .New(.Ed25519))?
+    delete_previous_access_token_keys(c.issuing, "faber", .None)?
+    assert genome.elements(member(body_of(knock(config, "GET", "$ISSUER/jwks", [], "")), ["keys"])).len() == 1
+    assert_fault("a token of a key that is gone", post_json(config, "$ISSUER/credential", late.access_token, request_for("degree", ["x"])), "401 Bearer error=\"invalid_token\"")
+
+    // Settings that make no sense.
+    let settings: Vec<(str, str, str)> = [
+        ("no format", "{\"a\":{}}", "unknown format"), ("no type", "{\"a\":{\"format\":\"dc+sd-jwt\"}}", "misses what belongs"), ("no object", "[]", "must be an object"),
+        ("both types", "{\"a\":{\"format\":\"vc+sd-jwt\",\"vct\":\"x\",\"credential_definition\":{\"type\":[\"A\"]}}}", "misses what belongs"),
+    ]
+    for one in settings { vein.vp.assert_says(one.0, why(try update_issuer(c.issuing, config, "faber", IssuerDraft { credential_configurations_supported: json(one.1)? })), one.2) }
+    // openid4vc-exclude-symmetric-algorithms: 0.7.5 advertises them.
+    let symmetric = issuer_draft()?
+    symmetric.dpop_signing_alg_values_supported = .Some(["ES256", "HS256"])
+    vein.vp.assert_says("a symmetric algorithm", why(try update_issuer(c.issuing, config, "faber", symmetric)), "HS256 is no signature algorithm")
+    vein.vp.assert_says("an issuer twice", why(try create_issuer(c.verifying, config, .Some("faber"), .New(.Ed25519), issuer_draft()?)), "there is an issuer with this id already")
+    vein.vp.assert_says("an offer of nothing", why(try offer(c, simple([], .V1))), "at least one credential")
+    vein.vp.assert_says("an offer twice", why(try offer(c, simple(["degree", "degree"], .V1))), "unique ids")
+    vein.vp.assert_says("an offer of something else", why(try offer(c, simple(["gold"], .V1))), "not found")
+    vein.vp.assert_says("an offer without a flow", why(try offer(c, OfferDraft { configuration_ids: ["degree"] })), "must be provided")
+    // The defaults of 0.7.5.
+    let own = Config { base_url: BASE }
+    assert OfferDraft { configuration_ids: [] }.version is .Draft15 && !own.pkce_required && !own.dpop_required && !own.wallet_attestations_required && own.enable_notification_endpoint && own.tx_code_max_attempts == 5
+}
+
+test "metadata, signatures and keys" { provide { std.sys.Host } { on_sqlite("metadata")? } }
+
+/// What an issuer could send that the wallet must not keep.
+fn receipt_cases(c: vein.vp.Cast, t: Town) needs { Stage } fails { vein.Error, std.json.Bad } {
+    let resolved = read(c, offer(c, simple(["degree", "licence", "jwt"], .V1))?)?
+    let tokens = request_token(c.holding, Wallet {}, resolved, .PreAuthorized { tx_code: .None }, .None, .None)?
+    let now_ms = vein.vp.clock()?
+    let other = json("{\"vct\":\"https://issuer.example/other\"}")?
+    let right = json("{\"vct\":\"$VCT\"}")?
+    let issuer: serum.IssuerKey = .Did { did_url: c.issuer.kid.clone() }
+    let (mine, theirs): (serum.Holder, serum.Holder) = (.Did { did_url: c.holder.kid.clone() }, .Did { did_url: c.verifier.kid.clone() })
+    let made: Vec<str> = []
+    let drafts: Vec<(std.json.Value, Option<serum.Holder>)> = [(other, .Some(mine.clone())), (right.clone(), .Some(theirs)), (right.clone(), .None), (right, .Some(mine))]
+    for (payload, holder) in drafts {
+        let own = serum.sign(c.issuing, serum.SignOptions { payload: payload.clone(), issuer: issuer.clone(), holder: holder.clone(), now_ms }) catch { e => fail vein.of_token(e) }
+        made.push(own.sd_jwt.without_key_binding())
+    }
+    let configuration = member(resolved.metadata.issuer, ["credential_configurations_supported", "jwt"])
+    genome.put_member(mut configuration, "credential_definition", json("{\"type\":[\"VerifiableCredential\"]}")?)
+    let .W3c { credential, verification_method, .. } = draft_for(school_of(c), "jwt", configuration, .Did { did_url: c.holder.kid.clone(), key: c.holder.public.clone() }, now_ms)? else { fail vein.refused("no W3C credential") }
+    let ldp = tissue.sign_credential(c.issuing, tissue.SignCredentialOptions { credential, format: .LdpVc, verification_method, now_ms }) catch { e => fail vein.of_w3c(e) }
+    let licence = vein.vp.keep_licence(c) catch { _ => fail vein.refused("no licence") }
+    let record = stored(try marrow.record.find<capsid.MdocRecord>(c.holding, licence))? ?? fail vein.refused("no licence")
+    let document = record.body.credentialInstances[0].issuerSignedBase64Url.clone()
+    let damaged = "${made[3].replace("~", "")}x~"
+    let cases: Vec<(str, str, str, str)> = [
+        // openid4vci-issued-credential-type: 0.7.5 takes every credential that is genuine.
+        ("another type", "degree", "[{\"credential\":\"${made[0]}\"}]", "Expected the credential vct"), ("another document", "licence", "[{\"credential\":\"${made[3]}\"}]", ""),
+        ("for somebody else", "degree", "[{\"credential\":\"${made[1]}\"}]", "a key that was not in the credential request"), ("for nobody", "degree", "[{\"credential\":\"${made[2]}\"}]", "bound to no key"),
+        ("too many", "degree", "[{\"credential\":\"${made[3]}\"},{\"credential\":\"${made[3]}\"}]", "more credentials than keys"), ("none", "degree", "[]", "1 to 100"),
+        ("damaged", "degree", "[{\"credential\":\"$damaged\"}]", ""), ("in another format", "jwt", "[{\"credential\":${ldp.to_value().encode()}}]", "is a ldp_vc"),
+        ("an SD-JWT as an mdoc", "degree", "[{\"credential\":\"$document\"}]", ""),
+    ]
+    let world = t.clone()
+    for own in cases {
+        world.pages = [("$ISSUER/credential", "{\"credentials\":${own.2}}")]
+        provide { Cannula.Town(world.clone()) } {
+            let text = why(try request_credentials(c.holding, Wallet {}, resolved, tokens, CredentialWish { configuration_ids: .Some([own.1.clone()]) }))
+            if text.is_empty() || !text.contains(own.3) { std.test.assert_eq_str("a credential ${own.0}", text, "..${own.3}..") }
+        }
+    }
+    // The right one is taken from the same page, so the cases above fail for their own reason.
+    world.pages = [("$ISSUER/credential", "{\"credentials\":[{\"credential\":\"${made[3]}\"}]}")]
+    provide { Cannula.Town(world) } { assert request_credentials(c.holding, Wallet {}, resolved, tokens, CredentialWish { configuration_ids: .Some(["degree"]) })?.credentials.len() == 1 }
+    // An issuer that the wallet does not trust.
+    let nobody: Vec<clot.Certificate> = []
+    provide { vein.Trusts.Certificates(nobody) } { vein.vp.assert_says("a licence of a stranger", why(try request_credentials(c.holding, Wallet {}, resolved, tokens, CredentialWish { configuration_ids: .Some(["licence"]) })), "certificate") }
+}
+
+test "credentials that a wallet does not take" { provide { std.sys.Host } { on_sqlite("receipts")? } }

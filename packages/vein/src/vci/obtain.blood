@@ -1,0 +1,594 @@
+/// The wallet with an access token: credentials, deferred credentials, and notifications.
+namespace vein.vci
+
+/// One way to prove keys, as the issuer allows it.
+pub struct ProofRules {
+    /// The algorithms that both sides know.
+    pub algorithms: Vec<str>,
+    /// `.None` if no key attestation is needed. An empty list accepts every level.
+    pub key_storage: Option<Vec<str>>,
+    pub user_authentication: Option<Vec<str>>,
+}
+
+pub fn ProofRules.needs_attestation(r: ProofRules) -> bool { r.key_storage.is_some() }
+
+/// What the credential can be bound to (`OpenId4VciCredentialBindingOptions`).
+pub struct BindingAsk {
+    pub credential_issuer: str,
+    pub configuration_id: str,
+    pub configuration: std.json.Value,
+    /// How many keys one request can have.
+    pub max_batch_size: u64,
+    pub jwt: Option<ProofRules>,
+    pub attestation: Option<ProofRules>,
+    /// Such as `did:key`. `did` stands for every method. `.None` if the issuer does not say what it supports.
+    pub did_methods: Option<Vec<str>>,
+    pub supports_jwk: bool,
+    /// For a key attestation that has a nonce.
+    pub c_nonce: str,
+}
+
+/// The keys for one credential configuration. Each of them gets a copy of the credential.
+pub enum BindingChoice {
+    /// Keys of DIDs of ours, as DID URLs.
+    Dids(Vec<str>),
+    Keys(Vec<plasma.KeyRef>),
+    /// A statement of the wallet's provider about the keys, which are all ours.
+    Attested { jwt: str, keys: Vec<plasma.KeyRef> },
+}
+
+/// Credo's `credentialBindingResolver`. An application puts its own layer here.
+pub service Binding {
+    /// A second call for the same request comes only after an answer `Attested`, if its nonce was too old.
+    fn choose(tenant: plasma.Tenant, ask: BindingAsk) -> BindingChoice fails { vein.Error }
+}
+
+/// Whether to want encrypted answers.
+@derive(Copy, Eq, Show, std.Json)
+pub enum EncryptionWish {
+    /// Fails if the issuer can't.
+    Required,
+    /// If the issuer can.
+    Preferred,
+}
+
+/// Which credentials to get (`OpenId4VciAcceptCredentialOfferOptions`).
+pub struct CredentialWish {
+    /// Everything that was offered if there is nothing.
+    pub configuration_ids: Option<Vec<str>> = .None,
+    /// Without it, an answer is encrypted only if the issuer wants that.
+    pub encryption: Option<EncryptionWish> = .None,
+    /// Whether to refuse W3C credentials whose status nobody can check here.
+    pub verifies_status: bool = false,
+    /// For proofs. Without it, everything that we know.
+    pub algorithms: Option<Vec<str>> = .None,
+}
+
+/// Credentials that were verified. Nothing is stored before [[Received.store]], so that the user can still say no.
+pub enum Stored {
+    SdJwtVc(serum.SdJwtVcRecord),
+    Mdoc(capsid.MdocRecord),
+    W3c(tissue.W3cCredentialRecord),
+    W3cV2(tissue.W3cV2CredentialRecord),
+}
+
+pub struct Received {
+    pub configuration_id: str,
+    pub configuration: std.json.Value,
+    /// All copies of the credential.
+    pub record: Stored,
+    /// For [[notify]].
+    pub notification_id: Option<str>,
+}
+
+/// Stores the credentials in the records of their format, and returns the id of the record.
+pub fn Received.store(r: Received, tenant: plasma.Tenant) -> str needs { sql.Db, std.sys.Random } fails { vein.Error } {
+    let id = new_id()?
+    try {
+        match r.record {
+            .SdJwtVc(own) => { let _ = marrow.record.create(tenant, id, own.clone())? }
+            .Mdoc(own) => { let _ = marrow.record.create(tenant, id, own.clone())? }
+            .W3c(own) => { let _ = marrow.record.create(tenant, id, own.clone())? }
+            .W3cV2(own) => { let _ = marrow.record.create(tenant, id, own.clone())? }
+        }
+    } catch { e => fail vein.Error.Database(e) }
+    id
+}
+
+/// A key that a credential can be bound to.
+@derive(std.Json)
+pub struct HeldKey {
+    pub thumbprint: str,
+    /// The text form of the reference to the key.
+    pub key: str,
+}
+
+/// A credential that is not ready. The application stores this, and calls [[request_deferred]] after `interval_s`.
+@derive(std.Json)
+pub struct Deferred {
+    pub configuration_id: str,
+    pub configuration: std.json.Value,
+    pub transaction_id: str,
+    @std.Json(omit_empty: true) pub interval_s: Option<i64> = .None,
+    /// The keys of the credential request. A credential for another key is refused.
+    pub keys: Vec<HeldKey>,
+    @std.Json(omit_empty: true) pub encryption: Option<EncryptionWish> = .None,
+    pub verifies_status: bool = false,
+}
+
+pub struct Obtained {
+    pub credentials: Vec<Received>,
+    pub deferred: Vec<Deferred>,
+    /// With the latest nonces. Use these from now on.
+    pub tokens: Tokens,
+}
+
+/// The nonce for proofs.
+priv fn fetch_nonce(metadata: IssuerMetadata, allows_http: bool) -> Option<str> needs { cannula.Cannula } fails { vein.Error } {
+    let .Some(url) = genome.member_text(metadata.issuer, "nonce_endpoint") else { return .None }
+    vein.check_url(url, allows_http, "nonce_endpoint")?
+    let request = cannula.Request.post(url, "application/x-www-form-urlencoded", []) catch { _ => fail vein.refused("the request can't be made") }
+    let answer = cannula.Cannula.send(request.at_most(vein.MAX_DOCUMENT)) catch { e => fail vein.Error.Unavailable { why: "the issuer could not be reached (${e.name()})" } }
+    if !answer.is_ok() { fail vein.Error.Unavailable { why: "the issuer gave no nonce" } };
+    .Some(vein.required_text(vein.read_json(answer.body, "the nonce")?, "c_nonce")?)
+}
+
+/// A key for the answer to one request.
+priv struct AnswerKey { key: plasma.KeyRef, public: clot.Platelet, cipher: clot.Cipher }
+
+/// How the next request and its answer are encrypted.
+priv struct Envelope { answer: Option<AnswerKey>, request: Option<(vein.Recipient, clot.Cipher)> }
+
+priv fn cipher_in(settings: std.json.Value) -> Option<clot.Cipher> fails { vein.Error } {
+    let names = vein.optional_texts(settings, "enc_values_supported")? ?? []
+    for one in vein.CIPHERS { if names.contains(one.name()) { return .Some(one) } }
+    .None
+}
+
+priv fn is_true(object: std.json.Value, name: str) -> bool { object.get_view(name) is .Some(.Bool { value: true }) }
+
+/// Decides about encryption (`getCredentialResponseEncryptionEnc`, `getCredentialRequestEncryption`). A new key is in
+/// the result if the answer will be encrypted, and the caller deletes it.
+priv fn make_envelope(tenant: plasma.Tenant, metadata: IssuerMetadata, wish: Option<EncryptionWish>) -> Envelope needs { spleen.Keys } fails { vein.Error } {
+    let to: Option<(vein.Recipient, clot.Cipher)> = .None
+    let must_seal = false
+    if metadata.issuer.get_view("credential_request_encryption") is .Some(own) {
+        must_seal = is_true(own, "encryption_required")
+        if own.get_view("jwks") is .Some(jwks) && vein.recipient_in(jwks) is .Some(key) && cipher_in(own)? is .Some(cipher) { to = .Some((key, cipher)) }
+    }
+    if must_seal && to.is_none() { fail vein.unsupported("every way in which the issuer wants requests to be encrypted") }
+    let settings = metadata.issuer.get_view("credential_response_encryption")
+    let is_needed = wish is .Some(.Required) || (if settings is .Some(own) { is_true(own, "encryption_required") } else { false })
+    if wish.is_none() && !is_needed { return Envelope { answer: .None, request: if must_seal { to } else { .None } } }
+
+    let cipher: Option<clot.Cipher> = .None
+    if settings is .Some(own) && (vein.optional_texts(own, "alg_values_supported")? ?? []).contains("ECDH-ES") { cipher = cipher_in(own)? }
+    // 1.0 wants the request to be encrypted too, or else somebody in the middle puts his own key into it.
+    let needs_request = (metadata.dialect is .V1) || vein.has(metadata.issuer, "credential_request_encryption")
+    if needs_request && to.is_none() { cipher = .None }
+    let .Some(chosen) = cipher else {
+        if is_needed { fail vein.unsupported("every way in which the issuer can encrypt its answer") }
+        return Envelope { answer: .None, request: if must_seal { to } else { .None } }
+    }
+    let (key, public) = spleen.Keys.create(tenant, .None, .P256, .Agree) catch { e => fail vein.Error.Key(e) }
+    Envelope { answer: .Some(AnswerKey { key, public: public ?? fail vein.Error.Key(.NotFound), cipher: chosen }), request: to }
+}
+
+/// Deletes the key for an answer. If that fails, a key stays that nobody uses.
+priv fn Envelope.discard(e: Envelope, tenant: plasma.Tenant) needs { spleen.Keys } { if e.answer is .Some(own) { let _ = try spleen.Keys.delete(tenant, own.key) } }
+
+/// Sends a request, encrypted if the envelope says so, and reads the answer. A failure answer is in JSON.
+priv fn send_in(tenant: plasma.Tenant, wallet: Wallet, url: str, tokens: Tokens, body: std.json.Value, envelope: Envelope) -> Fetched needs { Asking } fails { vein.Error } {
+    let own = body.clone()
+    if envelope.answer is .Some(answer) {
+        let jwk = jwk_value(answer.public)?
+        genome.put_member(mut jwk, "kid", vein.text_value(answer.public.thumbprint()))
+        genome.put_member(mut jwk, "use", vein.text_value("enc"))
+        genome.put_member(mut jwk, "alg", vein.text_value("ECDH-ES"))
+        genome.put_member(mut own, "credential_response_encryption", vein.object_of([("jwk", jwk), ("alg", vein.text_value("ECDH-ES")), ("enc", vein.text_value(answer.cipher.name()))]))
+    }
+    let (kind, text) = if envelope.request is .Some(to) { ("application/jwt", vein.seal_to(to.0, to.1, std.bytes.of_str(own.encode()), [], [])?) } else { ("application/json", own.encode()) }
+    let now_ms = marrow.database_time() catch { e => fail vein.Error.Database(e) }
+    let made = send_authorized(tenant, url, tokens.access_token, tokens.dpop, kind, text, wallet.allows_http, now_ms)?
+    if !made.is_ok() { return made }
+    let .Some(answer) = envelope.answer else {
+        if made.kind != "application/json" { fail vein.refused("the answer of the issuer is not in JSON") }
+        return made
+    }
+    if made.kind != "application/jwt" { fail vein.refused("Encryption was requested via 'credential_response_encryption' but the credential response was not encrypted.") }
+    let jwe = clot.Jwe.parse(made.body.trim()) catch { e => fail vein.Error.Crypto(e) }
+    let plain = vein.open_with(tenant, answer.key, answer.public.thumbprint(), jwe)?
+    Fetched { status: made.status, kind: "application/json", body: std.text.from_utf8_slice(plain) catch { _ => fail vein.malformed("the answer of the issuer is not UTF-8") }, nonce: made.nonce.clone() }
+}
+
+/// The answer, or the error in it.
+priv fn Fetched.check(f: Fetched) -> std.json.Value fails { vein.Error } {
+    let own = f.json()?
+    if f.is_ok() { return own }
+    let error = genome.member_text(own, "error") ?? fail vein.Error.Unavailable { why: "the issuer answered with status ${f.status}" }
+    fail vein.Error.OAuth(vein.OAuthFault { error: vein.excerpt(error), description: if genome.member_text(own, "error_description") is .Some(text) { .Some(vein.excerpt(text)) } else { .None }, status: f.status })
+}
+
+/// Proofs, and the keys in them.
+priv struct Proven { kind: ProofType, texts: Vec<str>, keys: Vec<HeldKey> }
+
+priv fn rules_of(configuration: std.json.Value, dialect: Dialect, kind: str, wanted: Option<Vec<str>>) -> Option<ProofRules> fails { vein.Error } {
+    let known = [one.clone() for one in vein.signature_algorithms() if (if wanted is .Some(own) { own.contains(one) } else { true })]
+    let .Some(all) = configuration.get_view("proof_types_supported") else {
+        // Draft 11 does not need to say it. For the others it means that the credential is bound to nobody.
+        if !(dialect is .Draft11) { fail vein.unsupported("a credential configuration without 'proof_types_supported', whose credentials are not bound to a key,") }
+        return if kind == "jwt" { .Some(ProofRules { algorithms: known, key_storage: .None, user_authentication: .None }) } else { .None }
+    }
+    let .Some(own) = all.get_view(kind) else { return .None }
+    let names = vein.optional_texts(own, "proof_signing_alg_values_supported")? ?? known.clone()
+    // Some issuers have the suites of the credential here.
+    if format_of(configuration) == "ldp_vc" && names.any({ one => one.starts_with("Ed25519Signature") }) { names.push("EdDSA") }
+    let rules = ProofRules { algorithms: [one.clone() for one in known if names.contains(one)], key_storage: .None, user_authentication: .None }
+    if own.get_view("key_attestations_required") is .Some(levels) {
+        rules.key_storage = .Some(vein.optional_texts(levels, "key_storage")? ?? [])
+        rules.user_authentication = .Some(vein.optional_texts(levels, "user_authentication")? ?? [])
+    };
+    .Some(rules)
+}
+
+/// Somebody who can sign a proof with one of the algorithms.
+priv fn signatory(key: plasma.KeyRef, public: clot.Platelet, algorithms: [str]) -> serum.Signatory fails { vein.Error } {
+    for one in algorithms { for seal in public.seals() { if seal.name() == one { return serum.Signatory { key: key.clone(), public: public.clone(), seal } } } }
+    fail vein.refused("the key can't make a proof with one of the algorithms ${std.text.join(algorithms.to_vec(), ", ")}")
+}
+
+priv const PROOF_TTL_S: i64 = 300
+
+/// Signs one proof (1.0, appendix F.1).
+priv fn make_proof(tenant: plasma.Tenant, by: serum.Signatory, names: [(str, std.json.Value)], audience: str, client_id: Option<str>, nonce: str, now_ms: i64) -> str needs { spleen.Keys } fails { vein.Error } {
+    let now_s = std.i64.div_floor(now_ms, 1_000)
+    let payload: Vec<(str, std.json.Value)> = [("aud", vein.text_value(audience)), ("iat", vein.number_value(now_s)), ("nonce", vein.text_value(nonce))]
+    if client_id is .Some(id) { payload.push(("iss", vein.text_value(id))) }
+    let header: Vec<(str, std.json.Value)> = [("alg", vein.text_value(by.seal.name())), ("typ", vein.text_value(PROOF_TYPE))]
+    for one in names { header.push(one.clone()) }
+    serum.sign_token(tenant, by, vein.object_of(header), vein.object_of(payload)) catch { e => fail vein.of_token(e) }
+}
+
+/// Checks a choice against what the issuer allows.
+priv fn check_choice(ask: BindingAsk, choice: BindingChoice) fails { vein.Error } {
+    let count = match choice { .Dids(all) => all.len(), .Keys(all) => all.len(), .Attested { keys, .. } => keys.len() }
+    if count == 0 { fail vein.refused("the binding has no key") }
+    if count > ask.max_batch_size { fail vein.refused("Issuer supports issuing a batch of maximum ${ask.max_batch_size} credential(s). Binding resolver returned $count keys.") }
+    let format = format_of(ask.configuration)
+    let is_w3c = format == "jwt_vc_json" || format == "jwt_vc_json-ld" || format == "ldp_vc" || (format == "vc+sd-jwt" && !vein.has(ask.configuration, "vct"))
+    match choice {
+        .Attested { .. } => return
+        .Dids(all) => {
+            if format == "mso_mdoc" { fail vein.refused("Using a did for credential binding is not supported for the 'mso_mdoc' format.") }
+            let first = genome.parse_did(all[0]) ?? fail vein.malformed("the binding has something that is no DID URL")
+            for one in all { if (genome.parse_did(one) ?? fail vein.malformed("the binding has something that is no DID URL")).method != first.method { fail vein.refused("Expected all did urls for binding method did to use the same did method") } }
+            if ask.did_methods is .Some(methods) && !methods.contains("did") && !methods.contains("did:${first.method}") { fail vein.refused("the issuer does not support to bind to 'did:${first.method}'") }
+        }
+        .Keys(_) => {
+            if !ask.supports_jwk && ask.did_methods.is_some() { fail vein.refused("Resolved credential binding for proof of possession uses jwk, but openid issuer does not support 'jwk' or 'cose_key' cryptographic binding method") }
+            if is_w3c { fail vein.refused("Using a JWK for credential binding is not supported for the '$format' format.") }
+        }
+    }
+    let rules = ask.jwt ?? fail vein.refused("the issuer does not support proofs of the type 'jwt'")
+    if rules.needs_attestation() { fail vein.refused("the issuer requires a key attestation") }
+}
+
+/// Makes the proofs for a choice.
+priv fn prove(tenant: plasma.Tenant, ask: BindingAsk, choice: BindingChoice, client_id: Option<str>, now_ms: i64) -> Proven needs { Asking } fails { vein.Error } {
+    check_choice(ask, choice)?
+    let texts: Vec<str> = []
+    let held: Vec<HeldKey> = []
+    match choice {
+        .Attested { jwt, keys } => {
+            let token = serum.Token.parse(jwt) catch { e => fail vein.of_token(e) }
+            for key in keys { held.push(HeldKey { thumbprint: public_of(tenant, key)?.thumbprint(), key: key.text() }) }
+            let nonce = genome.member_text(token.payload, "nonce")
+            if ask.attestation.is_some() && nonce.is_some() { return Proven { kind: .Attestation, texts: [jwt.clone()], keys: held } }
+            let rules = ask.jwt ?? fail vein.refused("the issuer supports the proof type 'attestation' only, and the key attestation has no 'nonce'")
+            // Any of the attested keys can sign. The nonce of the attestation has to be in the proof too.
+            let public = public_of(tenant, keys[0])?
+            let more: Vec<(str, std.json.Value)> = [("jwk", jwk_value(public)?), ("key_attestation", vein.text_value(jwt))]
+            texts.push(make_proof(tenant, signatory(keys[0], public, rules.algorithms)?, more, ask.credential_issuer, client_id, nonce ?? ask.c_nonce, now_ms)?)
+        }
+        .Dids(all) => {
+            let rules = ask.jwt ?? fail vein.refused("the issuer does not support proofs of the type 'jwt'")
+            for one in all {
+                let made = genome.resolve_verification_method_from_created_did(tenant, one, []) catch {
+                    genome.Fault.Invalid { why } => fail vein.refused(why)
+                    genome.Fault.NotFound { why } => fail vein.refused(why)
+                    genome.Fault.Unsupported { why } => fail vein.unsupported(why)
+                    e => fail vein.Error.Database(e)
+                }
+                let key = made.key_ref ?? fail vein.refused("the record of the DID does not say where the key is")
+                texts.push(make_proof(tenant, signatory(key, made.key, rules.algorithms)?, [("kid", vein.text_value(one))], ask.credential_issuer, client_id, ask.c_nonce, now_ms)?)
+                held.push(HeldKey { thumbprint: made.key.thumbprint(), key: key.text() })
+            }
+        }
+        .Keys(all) => {
+            let rules = ask.jwt ?? fail vein.refused("the issuer does not support proofs of the type 'jwt'")
+            for key in all {
+                let public = public_of(tenant, key)?
+                texts.push(make_proof(tenant, signatory(key, public, rules.algorithms)?, [("jwk", jwk_value(public)?)], ask.credential_issuer, client_id, ask.c_nonce, now_ms)?)
+                held.push(HeldKey { thumbprint: public.thumbprint(), key: key.text() })
+            }
+        }
+    }
+    Proven { kind: .Jwt, texts, keys: held }
+}
+
+/// The members of a request that name the credential.
+priv fn name_credential(dialect: Dialect, id: str, configuration: std.json.Value) -> Vec<(str, std.json.Value)> {
+    if dialect.has_ids() { return [("credential_configuration_id", vein.text_value(id))] }
+    let format = format_of(configuration)
+    let out: Vec<(str, std.json.Value)> = [("format", vein.text_value(if format == "dc+sd-jwt" { "vc+sd-jwt" } else { format }))]
+    for name in ["vct", "doctype"] { if genome.member_text(configuration, name) is .Some(own) { out.push((name.clone(), vein.text_value(own))) } }
+    let .Some(definition) = configuration.get_view("credential_definition") else { return out }
+    let is_first = dialect is .Draft11
+    let members: Vec<(str, std.json.Value)> = []
+    if definition.get_view("@context") is .Some(own) && format != "jwt_vc_json" { members.push(("@context", own.to_owned())) }
+    if definition.get_view("type") is .Some(own) {
+        // Draft 11 has another name for them, and for `jwt_vc_json` another place.
+        if is_first && format == "jwt_vc_json" { out.push(("types", own.to_owned())); return out }
+        members.push((if is_first { "types" } else { "type" }, own.to_owned()))
+    }
+    out.push(("credential_definition", vein.object_of(members)))
+    out
+}
+
+/// Gets offered credentials (`acceptCredentialOffer`). If the issuer says that a nonce is too old, each request is sent
+/// once more with another one.
+///
+/// If a later credential fails, those before it are lost to the wallet. Ask for them one by one if that matters.
+pub fn request_credentials(tenant: plasma.Tenant, wallet: Wallet, resolved: ResolvedOffer, tokens: Tokens, wish: CredentialWish) -> Obtained needs { Obtaining } fails { vein.Error } {
+    let offered = resolved.configurations()
+    let wanted: Vec<(str, std.json.Value)> = []
+    if wish.configuration_ids is .Some(ids) {
+        if ids.is_empty() { fail vein.refused("'credentialConfigurationIds' may not be empty") }
+        for id in ids {
+            let at = offered.find_index({ one => one.0 == id }) ?? fail vein.refused("Credential to request '${vein.excerpt(id)}' is not present in offered credentials.")
+            wanted.push(offered[at].clone())
+        }
+    } else { wanted = offered }
+    if wanted.is_empty() { fail vein.unsupported("every credential in the offer") }
+    let out = Obtained { credentials: [], deferred: [], tokens: tokens.clone() }
+    for one in wanted { request_one(tenant, wallet, resolved.metadata, one.0, one.1, wish, mut out)? }
+    out
+}
+
+priv fn ask_for(metadata: IssuerMetadata, id: str, configuration: std.json.Value, wish: CredentialWish, c_nonce: str) -> BindingAsk fails { vein.Error } {
+    let methods = vein.optional_texts(configuration, "cryptographic_binding_methods_supported")?
+    let size: u64 = 1
+    if metadata.issuer.get_view("batch_credential_issuance") is .Some(own) && own.get_view("batch_size") is .Some(value) && value.as_i64() is .Some(n) { size = std.num.clamp(n, 1, MAX_BATCH.to_i64()).to_u64() }
+    let ask = BindingAsk {
+        credential_issuer: metadata.url(), configuration_id: id.clone(), configuration: configuration.clone(), max_batch_size: size, jwt: rules_of(configuration, metadata.dialect, "jwt", wish.algorithms)?,
+        attestation: rules_of(configuration, metadata.dialect, "attestation", wish.algorithms)?, supports_jwk: if methods is .Some(all) { all.contains("jwk") || all.contains("cose_key") } else { false },
+        did_methods: if methods is .Some(all) { .Some([one.clone() for one in all if one == "did" || one.starts_with("did:")]) } else { .None }, c_nonce: c_nonce.clone(),
+    }
+    if ask.jwt.is_none() && ask.attestation.is_none() { fail vein.unsupported("every proof type of the credential configuration") }
+    ask
+}
+
+priv fn request_one(tenant: plasma.Tenant, wallet: Wallet, metadata: IssuerMetadata, id: str, configuration: std.json.Value, wish: CredentialWish, mut out: Obtained) needs { Obtaining } fails { vein.Error } {
+    let url = vein.required_text(metadata.issuer, "credential_endpoint")?
+    let choice: Option<BindingChoice> = .None
+    let has_tried = false
+    loop {
+        let c_nonce = out.tokens.c_nonce.clone()
+        // It works once.
+        out.tokens.c_nonce = .None
+        if c_nonce.is_none() { c_nonce = fetch_nonce(metadata, wallet.allows_http)? }
+        if c_nonce.is_none() {
+            // Before the endpoint for nonces, an error answer was the only way to get one.
+            let made = send_in(tenant, wallet, url, out.tokens, vein.object_of(name_credential(metadata.dialect, id, configuration)), Envelope { answer: .None, request: .None })?
+            out.tokens.dpop = with_nonce(out.tokens.dpop, made.nonce)
+            c_nonce = genome.member_text(made.json()?, "c_nonce")
+        }
+        let ask = ask_for(metadata, id, configuration, wish, c_nonce ?? fail vein.refused("No cNonce provided and unable to acquire cNonce from the credential issuer"))?
+        // Only an attestation has a nonce in it, so the other keys are not chosen twice.
+        let own = if choice is .Some(before) && !(before is .Attested { .. }) { before.clone() } else { Binding.choose(tenant, ask)? }
+        choice = .Some(own.clone())
+        let now_ms = marrow.database_time() catch { e => fail vein.Error.Database(e) }
+        let proven = prove(tenant, ask, own, out.tokens.client_id, now_ms)?
+        let body = vein.object_of(name_credential(metadata.dialect, id, configuration))
+        // Old issuers know only one proof.
+        let has_batches = vein.has(metadata.issuer, "batch_credential_issuance")
+        if proven.kind is .Jwt && proven.texts.len() == 1 && ((metadata.dialect is .Draft11) || ((metadata.dialect is .Draft14) && !has_batches)) {
+            genome.put_member(mut body, "proof", vein.object_of([("proof_type", vein.text_value("jwt")), ("jwt", vein.text_value(proven.texts[0]))]))
+        } else {
+            if metadata.dialect is .Draft11 { fail vein.unsupported("more than one proof with an issuer of draft 11") }
+            genome.put_member(mut body, "proofs", vein.object_of([(proven.kind.name(), genome.texts_value(proven.texts))]))
+        }
+        let envelope = make_envelope(tenant, metadata, wish.encryption)?
+        let sent = try send_in(tenant, wallet, url, out.tokens, body, envelope)
+        envelope.discard(tenant)
+        let made = match move sent { .Ok(done) => done, .Err(e) => fail e }
+        out.tokens.dpop = with_nonce(out.tokens.dpop, made.nonce)
+        if !made.is_ok() && !has_tried {
+            let answer = made.json()?
+            let fresh = genome.member_text(answer, "c_nonce")
+            if vein.says(answer, "error", "invalid_nonce") || (vein.says(answer, "error", "invalid_proof") && fresh.is_some()) {
+                out.tokens.c_nonce = fresh
+                has_tried = true
+                continue
+            }
+        }
+        let answer = made.check()?
+        out.tokens.c_nonce = vein.optional_text(answer, "c_nonce")?
+        if vein.optional_text(answer, "transaction_id")? is .Some(transaction_id) {
+            out.deferred.push(Deferred {
+                configuration_id: id.clone(), configuration: configuration.clone(), transaction_id, interval_s: interval_of(answer)?, keys: proven.keys, encryption: wish.encryption, verifies_status: wish.verifies_status,
+            })
+        } else {
+            out.credentials.push(Received {
+                configuration_id: id.clone(), configuration: configuration.clone(), record: receive(tenant, wallet, metadata.url(), id, configuration, credentials_in(answer)?, proven.keys, wish.verifies_status)?,
+                notification_id: vein.optional_text(answer, "notification_id")?,
+            })
+        }
+        return
+    }
+}
+
+priv fn interval_of(answer: std.json.Value) -> Option<i64> fails { vein.Error } {
+    let .Some(own) = answer.get_view("interval") else { return .None }
+    let value = own.as_i64() ?? fail vein.malformed("'interval' must be a number")
+    if value <= 0 || value > MAX_SECONDS { fail vein.malformed("'interval' must be a positive number") }
+    .Some(value)
+}
+
+/// The credentials of an answer in every version.
+priv fn credentials_in(answer: std.json.Value) -> Vec<std.json.Value> fails { vein.Error } {
+    if answer.get_view("credentials") is .Some(list) {
+        let all = genome.elements(list)
+        if all.is_empty() || all.len() > MAX_BATCH { fail vein.malformed("'credentials' must have 1 to $MAX_BATCH credentials") }
+        // An `ldp_vc` is an object as well, but has no such member.
+        if !all.all({ one => vein.has(one, "credential") }) { return all }
+        let out: Vec<std.json.Value> = []
+        for one in all { if one.get_view("credential") is .Some(own) { out.push(own.to_owned()) } }
+        return out
+    }
+    if answer.get_view("credential") is .Some(one) { return [one.to_owned()] }
+    fail vein.malformed("Credential response returned neither 'credentials' nor 'credential' parameter.")
+}
+
+/// Asks for a credential that was not ready (`retrieveDeferredCredentials`). It can be deferred again.
+pub fn request_deferred(tenant: plasma.Tenant, wallet: Wallet, metadata: IssuerMetadata, tokens: Tokens, deferred: Deferred) -> Obtained needs { Obtaining } fails { vein.Error } {
+    let url = vein.optional_text(metadata.issuer, "deferred_credential_endpoint")? ?? fail vein.unsupported("deferred credentials at this issuer")
+    // Only 1.0 has a key for the answer in this request.
+    let is_v1 = metadata.dialect is .V1
+    if !is_v1 && deferred.encryption is .Some(.Required) { fail vein.unsupported("an encrypted answer with a deferred credential of an issuer before OpenID4VCI 1.0") }
+    let envelope = if is_v1 { make_envelope(tenant, metadata, deferred.encryption)? } else { Envelope { answer: .None, request: .None } }
+    let sent = try send_in(tenant, wallet, url, tokens, vein.object_of([("transaction_id", vein.text_value(deferred.transaction_id))]), envelope)
+    envelope.discard(tenant)
+    let made = match move sent { .Ok(done) => done, .Err(e) => fail e }
+    let out = Obtained { credentials: [], deferred: [], tokens: tokens.clone() }
+    out.tokens.dpop = with_nonce(tokens.dpop, made.nonce)
+    let answer = made.check()?
+    if vein.has(answer, "credentials") || vein.has(answer, "credential") {
+        out.credentials.push(Received {
+            configuration_id: deferred.configuration_id.clone(), configuration: deferred.configuration.clone(),
+            record: receive(tenant, wallet, metadata.url(), deferred.configuration_id, deferred.configuration, credentials_in(answer)?, deferred.keys, deferred.verifies_status)?,
+            notification_id: vein.optional_text(answer, "notification_id")?,
+        })
+        return out
+    }
+    if vein.optional_text(answer, "transaction_id")? is .Some(id) && id != deferred.transaction_id { fail vein.refused("the answer is for another transaction") }
+    let next = deferred.clone()
+    let interval_s = interval_of(answer)? ?? fail vein.malformed("the answer has neither credentials nor an 'interval'")
+    next.interval_s = .Some(interval_s)
+    out.deferred.push(next)
+    out
+}
+
+/// Verifies credentials and puts them into a record. Each must be of the type that was asked for, bound to a key of the
+/// request, and from an issuer that is trusted (`handleCredentialResponse`).
+priv fn receive(tenant: plasma.Tenant, wallet: Wallet, credential_issuer: str, id: str, configuration: std.json.Value, given: Vec<std.json.Value>, keys: [HeldKey], verifies_status: bool) -> Stored needs { Obtaining } fails { vein.Error } {
+    if given.len() > keys.len { fail vein.refused("the issuer sent more credentials than keys were in the request") }
+    let now_ms = marrow.database_time() catch { e => fail vein.Error.Database(e) }
+    let moment = capsid.Moment { now_ms, skew_s: wallet.skew_s }
+    let format = format_of(configuration)
+    if format == "dc+sd-jwt" || (format == "vc+sd-jwt" && vein.has(configuration, "vct")) { return .SdJwtVc(receive_sd_jwts(tenant, wallet, credential_issuer, id, configuration, given, keys, moment)?) }
+    if format == "mso_mdoc" { return .Mdoc(receive_mdocs(tenant, wallet, credential_issuer, id, configuration, given, keys, moment)?) }
+    let copies: Vec<tissue.VerifiableCredential> = []
+    for one in given {
+        let own = tissue.VerifiableCredential.from_value(one) catch { e => fail vein.of_w3c(e) }
+        let wanted: receptor.ClaimFormat = match format { "ldp_vc" => .LdpVc, "vc+sd-jwt" => .SdJwtW3cVc, _ => .JwtVc }
+        if own.format() != wanted { fail vein.refused("the credential is a ${own.format().name()}, and not a ${wanted.name()}") }
+        check_types(own.credential.types(), configuration)?
+        let cause = vein.Cause.ReceivedCredential { credential_issuer: credential_issuer.clone(), configuration_id: id.clone(), evidence: .W3c { credential: own.clone() } }
+        let trusted = vein.dids_in(vein.Trusts.trusted(tenant, .Did { did_url: own.credential.issuer_id() }, cause)?)
+        let trust: tissue.Trust = if trusted is .Some(dids) { .Dids(dids) } else { .Everybody }
+        let result = tissue.verify_credential(tenant, own, tissue.VerifyOptions { moment, trust, checks_status: .Some(verifies_status) }) catch { e => fail vein.Error.Database(e) }
+        if result.error is .Some(e) { fail vein.of_w3c(e) }
+        if !result.is_valid { fail vein.refused("the credential is not valid") }
+        copies.push(own)
+    }
+    if format == "vc+sd-jwt" { .W3cV2(tissue.W3cV2CredentialRecord.new(copies) catch { e => fail vein.of_w3c(e) }) } else { .W3c(tissue.W3cCredentialRecord.new(copies) catch { e => fail vein.of_w3c(e) }) }
+}
+
+priv fn text_in(value: std.json.Value) -> str fails { vein.Error } { value.as_str() ?? fail vein.malformed("a credential in this format must be a string") }
+
+/// Our reference for the key of a credential.
+priv fn held(keys: [HeldKey], key: clot.Platelet) -> plasma.KeyRef fails { vein.Error } {
+    let thumbprint = key.thumbprint()
+    for one in keys { if one.thumbprint == thumbprint { return plasma.KeyRef.parse(one.key) ?? fail vein.malformed("the reference to a key") } }
+    fail vein.refused("A credential was issued for a key that was not in the credential request.")
+}
+
+priv fn receive_sd_jwts(tenant: plasma.Tenant, wallet: Wallet, credential_issuer: str, id: str, configuration: std.json.Value, given: Vec<std.json.Value>, keys: [HeldKey], moment: capsid.Moment) -> serum.SdJwtVcRecord needs { Obtaining } fails { vein.Error } {
+    let copies: Vec<(serum.SdJwtVc, Option<plasma.KeyRef>)> = []
+    let metadata: Option<serum.ResolvedType> = .None
+    let vct = vein.required_text(configuration, "vct")?
+    for one in given {
+        let text = text_in(one)?
+        let own = serum.SdJwtVc.parse(text) catch { e => fail vein.of_token(e) }
+        let signer: vein.Signer = match own.issuer { .Did { did_url } => .Did { did_url: did_url.clone() }, .X5c { chain, .. } => .X509 { chain: chain.clone() } }
+        let cause = vein.Cause.ReceivedCredential { credential_issuer: credential_issuer.clone(), configuration_id: id.clone(), evidence: .SdJwtVc { credential: own.clone(), metadata: .None } }
+        let trusted = vein.Trusts.trusted(tenant, signer, cause)?
+        // All copies are of one type, so its metadata is fetched once.
+        let made = serum.verify(tenant, text, serum.VerifyOptions { moment, trusted, fetches_type_metadata: copies.is_empty(), revocation: wallet.revocation.clone() }) catch { e => fail vein.Error.Database(e) }
+        if made.error is .Some(e) { fail vein.of_token(e) }
+        if !made.is_valid() { fail vein.refused("the credential is not valid") }
+        if copies.is_empty() { metadata = made.type_metadata.clone() }
+        let found = own.vct() catch { e => fail vein.of_token(e) }
+        // A type can extend the one that was asked for. The record allows only one type for all copies.
+        let known: Vec<str> = if metadata is .Some(types) { types.vct_values() } else { [] }
+        if found != vct && !known.contains(vct) { fail vein.refused("Expected the credential vct to be the vct of the credential configuration, '$vct', or one that extends it, received '${vein.excerpt(found)}'.") }
+        let key: Option<plasma.KeyRef> = match own.holder {
+            .Some(.Jwk { key, .. }) => .Some(held(keys, key)?)
+            .Some(.Did { did_url }) => {
+                let named = vein.did_key(tenant, did_url)?
+                let _ = held(keys, named)?
+                .None
+            }
+            .None => if vein.has(configuration, "cryptographic_binding_methods_supported") { fail vein.refused("the credential is bound to no key") } else { .None }
+        }
+        copies.push((own, key))
+    }
+    serum.SdJwtVcRecord.new(copies, metadata) catch { e => fail vein.of_token(e) }
+}
+
+priv fn receive_mdocs(tenant: plasma.Tenant, wallet: Wallet, credential_issuer: str, id: str, configuration: std.json.Value, given: Vec<std.json.Value>, keys: [HeldKey], moment: capsid.Moment) -> capsid.MdocRecord needs { Obtaining } fails { vein.Error } {
+    let copies: Vec<(capsid.Mdoc, plasma.KeyRef)> = []
+    let doc_type = vein.required_text(configuration, "doctype")?
+    for one in given {
+        let text = text_in(one)?
+        let own = capsid.Mdoc.from_base64url(text) catch { e => fail vein.of_mdoc(e) }
+        if own.doc_type() != doc_type { fail vein.refused("Expected the credential doctype to be the doctype of the credential configuration, '$doc_type', received '${vein.excerpt(own.doc_type())}'.") }
+        let chain = own.chain() catch { e => fail vein.of_mdoc(e) }
+        let cause = vein.Cause.ReceivedCredential { credential_issuer: credential_issuer.clone(), configuration_id: id.clone(), evidence: .Mdoc { mdoc: own.clone() } }
+        let trust = vein.certificates_in(vein.Trusts.trusted(tenant, .X509 { chain: chain.clone() }, cause)?)
+        let roots: Vec<clot.Certificate> = []
+        for some in trust { for root in some.issuance { roots.push(root.clone()) } }
+        if roots.is_empty() { fail vein.refused("no trusted certificates are known for the issuer of ${vein.excerpt(doc_type)}") }
+        let report = own.verify(trust, moment, { query => serum.mdoc_status(query, wallet.revocation)? }) catch { e => fail vein.Error.Database(e) }
+        if report.fault() is .Some(why) { fail vein.refused(why) }
+        if !report.is_valid() { fail vein.refused("the mdoc is not valid") }
+        let _ = serum.validate_chain(chain, roots, std.i64.div_floor(moment.now_ms, 1_000), wallet.revocation) catch { e => fail vein.of_token(e) }
+        let key = own.device_key() catch { e => fail vein.of_mdoc(e) }
+        copies.push((own, held(keys, key)?))
+    }
+    capsid.MdocRecord.new(copies) catch { e => fail vein.of_mdoc(e) }
+}
+
+@derive(Copy, Eq, Show)
+pub enum NotificationEvent {
+    CredentialAccepted,
+    /// The user did not want it.
+    CredentialDeleted,
+    CredentialFailure,
+}
+
+pub fn NotificationEvent.name(e: NotificationEvent) -> str { match e { .CredentialAccepted => "credential_accepted", .CredentialDeleted => "credential_deleted", .CredentialFailure => "credential_failure" } }
+
+/// Tells the issuer what became of a credential (`sendNotification`). Returns the tokens with the latest DPoP nonce.
+pub fn notify(tenant: plasma.Tenant, wallet: Wallet, metadata: IssuerMetadata, tokens: Tokens, notification_id: str, event: NotificationEvent, description: Option<str>) -> Tokens needs { Asking } fails { vein.Error } {
+    let url = vein.optional_text(metadata.issuer, "notification_endpoint")? ?? fail vein.unsupported("notifications at this issuer")
+    let body: Vec<(str, std.json.Value)> = [("notification_id", vein.text_value(notification_id)), ("event", vein.text_value(event.name()))]
+    if description is .Some(text) { body.push(("event_description", vein.text_value(text))) }
+    let now_ms = marrow.database_time() catch { e => fail vein.Error.Database(e) }
+    let made = send_authorized(tenant, url, tokens.access_token, tokens.dpop, "application/json", vein.object_of(body).encode(), wallet.allows_http, now_ms)?
+    let _ = made.check()?
+    let out = tokens.clone()
+    out.dpop = with_nonce(tokens.dpop, made.nonce)
+    out
+}

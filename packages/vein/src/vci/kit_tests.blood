@@ -1,0 +1,285 @@
+/// What the tests of OpenID4VCI share: a school that issues, a wallet, and a way between them without a network.
+namespace vein.vci
+
+const BASE: str = "https://issuer.example/oid4vci"
+const ISSUER: str = "https://issuer.example/oid4vci/faber"
+const OUTSIDE: str = "https://as.example"
+const VCT: str = "https://issuer.example/degree"
+const MDL: str = "org.iso.18013.5.1.mDL"
+
+/// Who signs the credentials.
+struct School { did: str, kid: str, chain: Vec<clot.Certificate>, key: plasma.KeyRef }
+
+fn school_of(c: vein.vp.Cast) -> School {
+    School { did: c.issuer.did.clone(), kid: c.issuer.kid.clone(), chain: c.issuer_chain.clone(), key: c.issuer_key.clone() }
+}
+
+fn town_config() -> Config { Config { base_url: BASE, verifier: .Some(vein.vp.config()) } }
+
+fn json(text: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(text)? }
+
+/// One entry of the credential configurations.
+priv fn entry(id: str, format: str, rest: str, methods: str, algorithms: str) -> str {
+    "\"$id\":{\"format\":\"$format\",$rest,\"scope\":\"$id\",\"cryptographic_binding_methods_supported\":[$methods],\"proof_types_supported\":{\"jwt\":{\"proof_signing_alg_values_supported\":[$algorithms]}}}"
+}
+
+priv const DEGREE_TYPES: str = "\"type\":[\"VerifiableCredential\",\"UniversityDegreeCredential\"]"
+
+/// Everything that the school can issue. Only the first one can't be written in the older drafts.
+fn offerings() -> str {
+    let contexts = "\"@context\":[\"https://www.w3.org/2018/credentials/v1\",{\"@vocab\":\"https://example.org/examples#\"}]"
+    let all: Vec<str> = [
+        entry("degree", "dc+sd-jwt", "\"vct\":\"$VCT\",\"credential_metadata\":{\"display\":[{\"name\":\"Degree\",\"logo\":{\"uri\":\"https://issuer.example/logo.png\"}}],\"claims\":[{\"path\":[\"degree\"]}]}", "\"did:key\",\"jwk\"", "\"EdDSA\",\"ES256\""),
+        entry("old-degree", "vc+sd-jwt", "\"vct\":\"$VCT\"", "\"did:key\",\"jwk\"", "\"EdDSA\",\"ES256\""),
+        entry("licence", "mso_mdoc", "\"doctype\":\"$MDL\"", "\"cose_key\"", "\"ES256\""),
+        entry("jwt", "jwt_vc_json", "\"credential_definition\":{$DEGREE_TYPES}", "\"did:key\"", "\"EdDSA\""),
+        entry("jwt-ld", "jwt_vc_json-ld", "\"credential_definition\":{$contexts,$DEGREE_TYPES}", "\"did:key\"", "\"EdDSA\""),
+        entry("ldp", "ldp_vc", "\"credential_definition\":{$contexts,$DEGREE_TYPES}", "\"did:key\"", "\"EdDSA\""),
+        entry("w3c", "vc+sd-jwt", "\"credential_definition\":{$DEGREE_TYPES}", "\"did\"", "\"EdDSA\""),
+    ]
+    "{${std.text.join(all, ",")}}"
+}
+
+fn issuer_draft() -> IssuerDraft fails { std.json.Bad } { IssuerDraft { credential_configurations_supported: json(offerings())?, batch_size: .Some(10) } }
+
+/// A credential for one key.
+fn draft_for(s: School, id: str, configuration: std.json.Value, key: BoundKey, now_ms: i64) -> Draft fails { vein.Error } {
+    let format = format_of(configuration)
+    if format == "mso_mdoc" {
+        let items: Vec<(str, cbor.Value)> = [("family_name", cbor.Value.Text { v: "Doe" }), ("given_name", cbor.Value.Text { v: "Erika" })]
+        let draft = capsid.Draft { doc_type: MDL, spaces: [capsid.Elements { space: "org.iso.18013.5.1", items }], device_key: key.key(), valid_until: now_ms + 2_592_000_000, signed: .Some(now_ms - 60_000), valid_from: .Some(now_ms - 60_000) }
+        return .Mdoc { draft, key: s.key.clone(), chain: s.chain.clone() }
+    }
+    if vein.has(configuration, "vct") {
+        let payload = vein.object_of([("vct", vein.text_value(VCT)), ("university", vein.text_value("innsbruck")), ("degree", vein.text_value("bachelor")), ("name", vein.text_value("John Doe"))])
+        let frame = vein.object_of([("_sd", genome.texts_value(["university", "name"]))])
+        return .SdJwtVc { payload, issuer: .Did { did_url: s.kid.clone() }, holder: .Some(key.holder()?), frame: .Some(frame) }
+    }
+    let subject = match key { .Did { did_url, .. } => (genome.parse_did(did_url) ?? fail vein.malformed("DID")).did.clone(), .Jwk { key: own } => genome.did_jwk_of(own) }
+    let (from, to) = (plasma.iso_time(now_ms - 86_400_000), plasma.iso_time(now_ms + 86_400_000))
+    let text = if format == "vc+sd-jwt" {
+        "{\"@context\":[\"https://www.w3.org/ns/credentials/v2\",{\"@vocab\":\"https://example.org/examples#\"}],$DEGREE_TYPES,\"issuer\":\"${s.did}\",\"validFrom\":\"$from\",\"validUntil\":\"$to\",\"credentialSubject\":{\"id\":\"$subject\",\"degree\":\"bachelor\"}}"
+    } else {
+        "{\"@context\":[\"https://www.w3.org/2018/credentials/v1\",{\"@vocab\":\"https://example.org/examples#\"}],$DEGREE_TYPES,\"issuer\":\"${s.did}\",\"issuanceDate\":\"$from\",\"expirationDate\":\"$to\",\"credentialSubject\":{\"id\":\"$subject\",\"degree\":\"bachelor\"}}"
+    }
+    let credential = tissue.Credential.parse(text) catch { e => fail vein.of_w3c(e) }
+    let holder: Option<serum.Holder> = if format == "vc+sd-jwt" { .Some(key.holder()?) } else { .None };
+    .W3c { credential, verification_method: s.kid.clone(), holder, frame: .None }
+}
+
+/// Issues to everybody. `issuanceMetadata` of a session says what to do differently: `defer` is how many seconds the
+/// wallet has to wait, `still` defers again, and `spoil` makes a mistake that the package has to find.
+layer Issuing.School(s: School): Issuing needs { sql.Db } {
+    fn issue(_tenant: plasma.Tenant, ask: CredentialAsk) -> Decision fails { vein.Error } {
+        let notes = ask.session.body.issuanceMetadata
+        if (try notes.get("defer")) is .Ok(own) && own.as_i64() is .Some(wait) { return .Later { transaction_id: "tx-${ask.configuration_id}", interval_s: wait } }
+        let drafts = drafts_for(s, ask.configuration_id, ask.configuration, ask.binding)?
+        if (try notes.get("spoil")) is .Ok(own) {
+            match own.as_str() ?? "" {
+                "count" => drafts.push(drafts[0].clone())
+                "vct" => drafts = [.SdJwtVc { payload: vein.object_of([("vct", vein.text_value("https://issuer.example/other"))]), issuer: .Did { did_url: s.kid.clone() }, holder: .Some(ask.binding.keys[0].holder()?), frame: .None }]
+                "holder" => drafts = [.SdJwtVc { payload: vein.object_of([("vct", vein.text_value(VCT))]), issuer: .Did { did_url: s.kid.clone() }, holder: .Some(.Did { did_url: s.kid.clone() }), frame: .None }]
+                _ => fail vein.refused("the student has not paid")
+            }
+        };
+        .Credentials(drafts)
+    }
+    fn issue_deferred(_tenant: plasma.Tenant, ask: DeferredAsk) -> Decision fails { vein.Error } {
+        if ask.session.body.issuanceMetadata.contains("still") { return .Later { transaction_id: ask.transaction_id.clone(), interval_s: 3_600 } };
+        .Credentials(drafts_for(s, ask.configuration_id, ask.configuration, ask.binding)?)
+    }
+}
+
+fn drafts_for(s: School, id: str, configuration: std.json.Value, binding: HolderBinding) -> Vec<Draft> needs { sql.Db } fails { vein.Error } {
+    let now_ms = marrow.database_time() catch { e => fail vein.Error.Database(e) }
+    let out: Vec<Draft> = []
+    for key in binding.keys { out.push(draft_for(s, id, configuration, key, now_ms)?) }
+    out
+}
+
+/// Asks for the degree before issuance. Clients whose name starts with `roaming` may come without an offer.
+layer Authorizing.School(s: School): Authorizing needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } {
+    fn presentation(tenant: plasma.Tenant, _session: marrow.record.Record<OpenId4VcIssuanceSessionRecord>, _configuration_ids: Vec<str>, scopes: Vec<str>) -> PresentationAsk fails { vein.Error } {
+        let query = std.json.Value.parse(vein.vp.degree_query(VCT)) catch { _ => fail vein.malformed("the query") }
+        let request = vein.vp.create_request(tenant, vein.vp.config(), "registry", vein.vp.RequestDraft { signer: .Did { did_url: s.kid.clone() }, dcql: .Some(query) })?
+        PresentationAsk { request, scopes: scopes.clone() }
+    }
+    fn chain(_tenant: plasma.Tenant, session: marrow.record.Record<OpenId4VcIssuanceSessionRecord>, _server: AuthorizationServerConfig, _configuration_ids: Vec<str>) -> Option<ChainParameters> fails { vein.Error } {
+        if !session.body.issuanceMetadata.contains("callback") { return .None };
+        .Some(ChainParameters { scopes: ["openid", "other"], redirect_uris: .Some(["https://wallet.example/back"]), additional: [("prompt", "login")] })
+    }
+    fn begin(_tenant: plasma.Tenant, ask: DynamicAsk) -> Option<DynamicSession> fails { vein.Error } {
+        let name = ask.client_id ?? ""
+        if !name.starts_with("roaming") { return .None }
+        let flow: Flow = if name == "roaming-shown" { .Presentation } else if ask.access_token.is_some() { .External } else { .Chained };
+        .Some(DynamicSession { flow, configuration_ids: ask.configuration_ids.clone(), authorization_server: .Some(OUTSIDE), expiration_in_seconds: .Some(300) })
+    }
+}
+
+/// Refuses one step. `text` is the name of the step, with `!` before it if the session ends with that.
+layer Approving.Except(text: str): Approving {
+    fn approve(_tenant: plasma.Tenant, request: VerifiedRequest) fails { Objection } {
+        let name = match request.step { .PushedAuthorizationRequest => "par", .AuthorizationChallengeRequest => "challenge", .AccessTokenRequest => "token", .CredentialRequest => "credential" }
+        if text == name || text == "!$name" { fail Objection { answer: vein.OAuthFault { error: "access_denied", description: .Some("not today") }, ends_session: text.starts_with("!") } }
+    }
+}
+
+/// Gives what a page says, and has no network.
+layer Cannula.Pages(pages: Vec<(str, str)>): cannula.Cannula needs { cannula.Cannula } {
+    fn send(request: cannula.Request) -> cannula.Response fails { cannula.Fault } { page_in(pages, request.url) ?? fail cannula.Fault.NoAddress { host: "nobody" } }
+    fn open(request: cannula.Request) -> cannula.Socket fails { cannula.Fault } { cannula.Cannula.open(request)? }
+    fn transmit(mut socket: cannula.Socket, message: cannula.Message) fails { cannula.Fault } { cannula.Cannula.transmit(mut socket, message)? }
+    fn receive(mut socket: cannula.Socket, limit_ms: u64) -> Option<cannula.Incoming> fails { cannula.Fault } { cannula.Cannula.receive(mut socket, limit_ms)? }
+    fn close(move socket: cannula.Socket) { cannula.Cannula.close(move socket) }
+}
+
+/// A page starts with its content type and a line end if it is something else than JSON.
+priv fn page_in(pages: Vec<(str, str)>, url: str) -> Option<cannula.Response> {
+    for one in pages {
+        if one.0 != url { continue }
+        let (kind, text) = if one.1.starts_with("application/") { (one.1.split("\n")[0].clone(), one.1.split("\n")[1].clone()) } else { ("application/json", one.1.clone()) }
+        return .Some(response_of(vein.Reply { status: 200, headers: [("Content-Type", kind)], body: text }))
+    }
+    .None
+}
+
+fn response_of(reply: vein.Reply) -> cannula.Response {
+    let headers = http.ClientHeaders.new()
+    for one in reply.headers { let _ = try headers.append(one.0, one.1) }
+    cannula.Response { status: reply.status, headers, body: std.bytes.of_str(reply.body) }
+}
+
+/// Everything behind the addresses that a wallet can reach.
+struct Town { file: str, roots: str, school: School, config: Config, pages: Vec<(str, str)> = [], objects_to: str = "" }
+
+/// The servers, which have their own connection to the database.
+priv fn serve(t: Town, call: vein.Call) -> Option<vein.Reply> needs { cannula.Cannula, spleen.Keys, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { sql.Error, clot.Error } {
+    let roots: Vec<clot.Certificate> = [clot.Certificate.from_pem(t.roots)?]
+    provide { sql.sqlite.Open(t.file, trusted: true), Cannula.Pages(t.pages.clone()) } {
+        provide { vein.Trusts.Certificates(roots), vein.vp.Vetting.Nothing(), serum.TypeMetadata.Https(), tissue.Contexts.Bundled(), tissue.Grafts.Nothing(), genome.Resolvers.Builtin(genome.Config {}) } {
+            provide { Issuing.School(t.school.clone()), Authorizing.School(t.school.clone()), Approving.Except(t.objects_to.clone()) } {
+                let own = answer(t.config, call)
+                if own.is_some() { own } else { vein.vp.answer(vein.vp.config(), call) }
+            }
+        }
+    }
+}
+
+/// Carries requests of the wallet to the routes of the issuer and the verifier.
+layer Cannula.Town(t: Town): cannula.Cannula needs { cannula.Cannula, spleen.Keys, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    fn send(request: cannula.Request) -> cannula.Response fails { cannula.Fault } {
+        if page_in(t.pages, request.url) is .Some(page) { return page }
+        let headers: Vec<(str, str)> = []
+        for name in ["Accept", "Authorization", "Content-Type", "DPoP", "OAuth-Client-Attestation", "OAuth-Client-Attestation-PoP"] { if request.headers.get(name) is .Some(value) { headers.push((name.clone(), value)) } }
+        let served = serve(t, call_to(if request.method == http.Method.Post { "POST" } else { "GET" }, request.url, headers, request.body)) catch { _ => fail cannula.Fault.Dropped }
+        response_of(served ?? fail cannula.Fault.NoAddress { host: "nobody" })
+    }
+    fn open(request: cannula.Request) -> cannula.Socket fails { cannula.Fault } { cannula.Cannula.open(request)? }
+    fn transmit(mut socket: cannula.Socket, message: cannula.Message) fails { cannula.Fault } { cannula.Cannula.transmit(mut socket, message)? }
+    fn receive(mut socket: cannula.Socket, limit_ms: u64) -> Option<cannula.Incoming> fails { cannula.Fault } { cannula.Cannula.receive(mut socket, limit_ms)? }
+    fn close(move socket: cannula.Socket) { cannula.Cannula.close(move socket) }
+}
+
+/// A request to one of our two hosts, as a server sees it.
+fn call_to(method: str, url: str, headers: [(str, str)], body: [u8]) -> vein.Call {
+    let rest = if url.starts_with("https://issuer.example") { url["https://issuer.example".len()..].clone() } else if url.starts_with("https://verifier.example") { url["https://verifier.example".len()..].clone() } else { "/elsewhere" }
+    let at: Option<u64> = std.bytes.find_byte_opt(rest, '?')
+    let end = at ?? rest.len()
+    let path = rest[0..end].clone()
+    let query = if at.is_some() { rest[end + 1..].clone() } else { "" }
+    vein.Call { method: method.clone(), path, query, headers: headers.to_vec(), body: body.to_vec() }
+}
+
+/// The wallet's keys: its DID, or the key for mdocs.
+layer Binding.Natural(did_url: str, device: plasma.KeyRef): Binding {
+    fn choose(_tenant: plasma.Tenant, ask: BindingAsk) -> BindingChoice fails { vein.Error } {
+        if ask.did_methods is .Some(methods) && !methods.is_empty() { .Dids([did_url.clone()]) } else { .Keys([device.clone()]) }
+    }
+}
+
+/// Always the same answer.
+layer Binding.Fixed(choice: BindingChoice): Binding { fn choose(_tenant: plasma.Tenant, _ask: BindingAsk) -> BindingChoice fails { vein.Error } { choice.clone() } }
+
+/// Everything that cases may use.
+bundle Stage = {
+    Issuing, Authorizing, Approving, Binding, vein.Trusts, vein.vp.Vetting, cannula.Cannula, genome.Resolvers, serum.TypeMetadata, spleen.Keys, sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Random,
+    std.test.Asserts, tissue.Contexts, tissue.Grafts,
+}
+
+fn cases_of(what: str, c: vein.vp.Cast, t: Town) needs { Stage } fails { vein.Error, std.json.Bad, std.os.Errno, sql.Error } {
+    match what {
+        "formats" => format_cases(c)?
+        "grants" => grant_refusals(c)?
+        "proofs" => proof_refusals(c)?
+        "application" => application_refusals(c)?
+        "addresses" => address_refusals(c)?
+        "chained" => chained_cases(c, t)?
+        "chained refusals" => chained_refusals(c, t)?
+        "roaming" => roaming_cases(c, t)?
+        "presentation" => presentation_cases(c, t)?
+        "tokens" => dpop_cases(c)?
+        "wallets" => wallet_cases(c, t)?
+        "keys" => key_cases(c)?
+        "deferral" => deferral_cases(c)?
+        "encryption" => encryption_cases(c, t)?
+        "notifications" => notification_cases(c)?
+        "metadata" => metadata_cases(c, t)?
+        "receipts" => receipt_cases(c, t)?
+        "races" => race_cases(c)?
+        "library" => library_cases(c)?
+        "possession" => possession_refusals(c)?
+        "others" => other_cases(c)?
+        "library issuer" => recorded_issuer_cases(c)?
+        _ => std.test.fail_msg("no such case")
+    }
+}
+
+/// Runs cases on a new SQLite file, with an issuer `faber` and a verifier `acme`.
+fn on_sqlite(what: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env, std.test.Asserts }
+    fails { vein.Error, std.json.Bad, std.os.Errno, sql.Error, std.sys.IoError }
+{
+    let file = vial.sqlite(vein.vp.schema())?
+    provide { sql.sqlite.Open(file, trusted: true), vial.Keys.Memory(), cannula.Cannula.Canned([]) } {
+        provide { serum.TypeMetadata.Https(), tissue.Contexts.Bundled(), tissue.Grafts.Nothing(), vein.vp.Vetting.Nothing(), genome.Resolvers.Builtin(genome.Config {}) } {
+            let c = vein.vp.cast()?
+            let _ = vein.vp.create_verifier(c.verifying, .Some("acme"), .None)?
+            let _ = vein.vp.create_verifier(c.issuing, .Some("registry"), .None)?
+            let _ = create_issuer(c.issuing, town_config(), .Some("faber"), .New(.Ed25519), issuer_draft()?)?
+            let roots: Vec<clot.Certificate> = [c.root.clone()]
+            let t = Town { file: file.clone(), roots: c.root.to_pem(), school: school_of(c), config: town_config() }
+            provide { vein.Trusts.Certificates(roots), Issuing.School(school_of(c)), Authorizing.School(school_of(c)), Approving.Everything(), Binding.Natural(c.holder.kid.clone(), c.device.0.clone()), Cannula.Town(t.clone()) } {
+                try { cases_of(what, c, t)? } catch {
+                    vein.Error.Malformed { what: why } => std.test.fail_msg("$what stopped: $why")
+                    vein.Error.Refused { why } => std.test.fail_msg("$what stopped: $why")
+                    vein.Error.OAuth(own) => std.test.fail_msg("$what stopped: ${own.error} ${own.description ?? ""} ${own.detail ?? ""}")
+                    e => fail e
+                }
+            }
+        }
+    }
+}
+
+/// Why something failed, or nothing.
+fn why<T>(made: Result<T, vein.Error>) -> str { if made is .Err(e) { e.why() } else { "" } }
+
+/// The OAuth error that somebody got, or what else happened.
+fn error_of<T>(made: Result<T, vein.Error>) -> str {
+    match made { .Ok(_) => "", .Err(.OAuth(own)) => own.error.clone(), .Err(e) => e.why() }
+}
+
+/// An offer with a pre-authorized code.
+fn simple(ids: [str], version: Version) -> OfferDraft { OfferDraft { configuration_ids: ids.to_vec(), pre_authorized: .Some(PreAuthorizedFlow {}), version } }
+
+fn offer(c: vein.vp.Cast, draft: OfferDraft) -> CreatedOffer needs { sql.Db, std.sys.Random } fails { vein.Error } { create_credential_offer(c.issuing, town_config(), "faber", draft)? }
+
+fn read(c: vein.vp.Cast, made: CreatedOffer) -> ResolvedOffer needs { Stage } fails { vein.Error } { resolve_offer(c.holding, Wallet {}, made.credential_offer)? }
+
+fn state_of(c: vein.vp.Cast, made: CreatedOffer) -> OpenId4VcIssuanceSessionRecord needs { sql.Db } fails { vein.Error } { (find_session(c.issuing, made.session.id)? ?? fail vein.Error.NotFound { what: "the session" }).body }
+
+/// The wallet takes everything in an offer with a pre-authorized code.
+fn take(c: vein.vp.Cast, resolved: ResolvedOffer, tx_code: Option<str>) -> Obtained needs { Stage } fails { vein.Error } {
+    let tokens = request_token(c.holding, Wallet {}, resolved, .PreAuthorized { tx_code: tx_code.clone() }, .None, .None)?
+    request_credentials(c.holding, Wallet {}, resolved, tokens, CredentialWish {})?
+}
+
+fn kind_of(own: Received) -> str { match own.record { .SdJwtVc(_) => "SdJwtVc", .Mdoc(_) => "Mdoc", .W3c(_) => "W3c", .W3cV2(_) => "W3cV2" } }

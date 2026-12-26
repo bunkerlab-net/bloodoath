@@ -1,0 +1,383 @@
+/// Issuers of a tenant (`OpenId4VcIssuerRecord`), and the key of their authorization server.
+namespace vein.vci
+
+/// A key of ours with its public half, so that nobody has to ask the key service for that.
+@derive(std.Json)
+pub struct StoredKey {
+    pub publicJwk: std.json.Value,
+    /// The text form of the reference to the key.
+    pub keyId: str,
+}
+
+fn StoredKey.public(k: StoredKey) -> clot.Platelet fails { vein.Error } { read_jwk(k.publicJwk, "the key of the issuer")? }
+
+fn StoredKey.reference(k: StoredKey) -> plasma.KeyRef fails { vein.Error } { plasma.KeyRef.parse(k.keyId) ?? fail vein.malformed("the reference to a key of the issuer") }
+
+/// Whether to use DPoP with a chained authorization server.
+@derive(Copy, Eq, Show, std.Json)
+pub enum DpopPolicy {
+    /// Fails if the server does not support it.
+    Required,
+    /// If the server says that it supports it.
+    Preferred,
+    /// Never for new sessions. Those that use it go on.
+    Disallowed,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ServerKind {
+    /// In `authorization_servers` of the metadata. Wallets use it themselves.
+    Direct,
+    /// Wallets see only our own server, which asks this one.
+    Chained,
+}
+
+/// Another authorization server, for the credentials of an issuer.
+@derive(std.Json)
+pub struct AuthorizationServerConfig {
+    pub kind: ServerKind,
+    /// Its `issuer`, where its metadata is.
+    pub issuer: str,
+    /// For token introspection, or for the authorization request of a chained server.
+    @std.Json(omit_empty: true) pub clientId: Option<str> = .None,
+    /// The text form of the reference to the client secret, which `spleen.Keys.keep` gave. Credo has the secret here.
+    @std.Json(omit_empty: true) pub clientSecretKey: Option<str> = .None,
+    /// The rest is for a chained server.
+    pub dpopPolicy: DpopPolicy = .Preferred,
+    /// A key of ours for DPoP. Without it, each session gets a new one.
+    @std.Json(omit_empty: true) pub dpopKeyId: Option<str> = .None,
+    @std.Json(omit_empty: true) pub dpopSigningAlgValuesSupported: Option<Vec<str>> = .None,
+    /// The scopes there for each scope here. Each scope of an offer needs an entry.
+    @std.Json(omit_empty: true) pub scopesMapping: Option<std.Map<str, Vec<str>>> = .None,
+    /// Where wallets may be sent afterwards. `.None` allows every address.
+    @std.Json(omit_empty: true) pub redirectUris: Option<Vec<str>> = .None,
+}
+
+@derive(std.Json)
+pub struct ResponseEncryption { pub required: bool = false, @std.Json(omit_empty: true) pub encValuesSupported: Option<Vec<str>> = .None }
+
+@derive(std.Json)
+pub struct RequestEncryption {
+    pub required: bool = false,
+    pub keys: Vec<StoredKey>,
+    /// They are not published any more, and still decrypt.
+    pub previousKeys: Vec<StoredKey> = [],
+}
+
+@derive(std.Json)
+pub struct SignedMetadata { pub signer: vein.vp.StoredSigner, pub jwt: str }
+
+/// Somebody who issues credentials. A tenant can have several.
+@derive(std.Json)
+pub struct OpenId4VcIssuerRecord {
+    /// Part of the addresses of the issuer, and public. It is not the id of the record.
+    pub issuerId: str,
+    pub accessTokenKey: StoredKey,
+    /// Tokens that they signed still count.
+    pub previousAccessTokenKeys: Vec<StoredKey> = [],
+    pub credentialConfigurationsSupported: std.json.Value,
+    @std.Json(omit_empty: true) pub display: Option<std.json.Value> = .None,
+    @std.Json(omit_empty: true) pub issuerInfo: Option<std.json.Value> = .None,
+    pub authorizationServerConfigs: Vec<AuthorizationServerConfig> = [],
+    @std.Json(omit_empty: true) pub dpopSigningAlgValuesSupported: Option<Vec<str>> = .None,
+    @std.Json(omit_empty: true) pub clientAttestationSigningAlgValuesSupported: Option<Vec<str>> = .None,
+    @std.Json(omit_empty: true) pub clientAttestationPopSigningAlgValuesSupported: Option<Vec<str>> = .None,
+    /// How many credentials one request can ask for.
+    @std.Json(omit_empty: true) pub batchSize: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub credentialResponseEncryption: Option<ResponseEncryption> = .None,
+    @std.Json(omit_empty: true) pub credentialRequestEncryption: Option<RequestEncryption> = .None,
+    @std.Json(omit_empty: true) pub signedMetadata: Option<SignedMetadata> = .None,
+    pub tags: std.Map<str, str> = std.Map.new(),
+}
+
+impl marrow.record.Kept for OpenId4VcIssuerRecord {
+    fn kind() -> str { "OpenId4VcIssuerRecord" }
+    fn tags(x: Self) -> Vec<(str, str)> {
+        let out = x.tags.entries()
+        out.push(("issuerId", x.issuerId.clone()))
+        out
+    }
+    fn uniques(x: Self) -> Vec<(str, str)> { [("issuerId", x.issuerId.clone())] }
+}
+
+/// The current key for access tokens, and then the older ones.
+fn OpenId4VcIssuerRecord.token_keys(r: OpenId4VcIssuerRecord) -> Vec<StoredKey> {
+    let out: Vec<StoredKey> = [r.accessTokenKey.clone()]
+    for one in r.previousAccessTokenKeys { out.push(one.clone()) }
+    out
+}
+
+/// The chained server with this `issuer`.
+fn OpenId4VcIssuerRecord.chained(r: OpenId4VcIssuerRecord, url: str) -> Option<AuthorizationServerConfig> {
+    for one in r.authorizationServerConfigs { if one.kind is .Chained && one.issuer == url { return .Some(one.clone()) } }
+    .None
+}
+
+/// Who signs the metadata of an issuer.
+pub enum MetadataSigner {
+    /// The one that signed before, if there was one.
+    Keep,
+    Nobody,
+    By(vein.OwnSigner),
+}
+
+/// Keys for encrypted credential requests. Each is for `Agree` and on P-256, P-384, P-521, secp256k1 or X25519.
+pub struct RequestEncryptionKeys { pub required: bool = false, pub keys: Vec<plasma.KeyRef>, pub previous: Vec<plasma.KeyRef> = [] }
+
+/// The settings of an issuer (`OpenId4VciCreateIssuerOptions`).
+pub struct IssuerDraft {
+    /// As in the metadata of OpenID4VCI 1.0, by id.
+    pub credential_configurations_supported: std.json.Value,
+    pub display: Option<std.json.Value> = .None,
+    /// Statements of others about the issuer (ETSI TS 119 472-3).
+    pub issuer_info: Option<std.json.Value> = .None,
+    pub authorization_servers: Vec<AuthorizationServerConfig> = [],
+    /// What wallets can use for DPoP. Without it, the metadata doesn't offer DPoP unless [[Config.dpop_required]].
+    pub dpop_signing_alg_values_supported: Option<Vec<str>> = .None,
+    pub client_attestation_signing_alg_values_supported: Option<Vec<str>> = .None,
+    pub client_attestation_pop_signing_alg_values_supported: Option<Vec<str>> = .None,
+    pub batch_size: Option<u64> = .None,
+    pub credential_response_encryption: Option<ResponseEncryption> = .None,
+    pub credential_request_encryption: Option<RequestEncryptionKeys> = .None,
+    pub metadata_signer: MetadataSigner = .Keep,
+}
+
+/// Which key signs access tokens.
+pub enum TokenKey { New(spleen.KeyShape), Existing(plasma.KeyRef) }
+
+priv const ROLE: str = "issuer"
+
+priv fn store_key(tenant: plasma.Tenant, key: plasma.KeyRef) -> StoredKey needs { spleen.Keys } fails { vein.Error } {
+    let public = spleen.Keys.public(tenant, key) catch { e => fail vein.Error.Key(e) }
+    StoredKey { publicJwk: jwk_value(public ?? fail vein.refused("a shared key has no public half"))?, keyId: key.text() }
+}
+
+/// The key, and whether it was made here.
+priv fn token_key(tenant: plasma.Tenant, wanted: TokenKey) -> (StoredKey, bool) needs { spleen.Keys } fails { vein.Error } {
+    match wanted {
+        .New(shape) => {
+            let (key, public) = spleen.Keys.create(tenant, .None, shape, .Sign) catch { e => fail vein.Error.Key(e) };
+            (StoredKey { publicJwk: jwk_value(public ?? fail vein.refused("a shared key can't sign access tokens"))?, keyId: key.text() }, true)
+        }
+        .Existing(key) => {
+            let own = store_key(tenant, key)?
+            if own.public()?.seals().is_empty() { fail vein.refused("the key can't sign access tokens") };
+            (own, false)
+        }
+    }
+}
+
+priv const LISTED_ALGORITHMS: str = "an algorithm in the settings of the issuer"
+
+/// Checks the settings, and puts them into the record.
+priv fn apply(tenant: plasma.Tenant, mut record: OpenId4VcIssuerRecord, draft: IssuerDraft) needs { spleen.Keys } fails { vein.Error } {
+    check_configurations(draft.credential_configurations_supported)?
+    for list in [draft.dpop_signing_alg_values_supported.clone(), draft.client_attestation_signing_alg_values_supported.clone(), draft.client_attestation_pop_signing_alg_values_supported.clone()] {
+        if list is .Some(names) {
+            if names.is_empty() { fail vein.refused("a list of algorithms is empty") }
+            for one in names { if !vein.signature_algorithms().contains(one) { fail vein.refused("${vein.excerpt(one)} is no signature algorithm that this side can check") } }
+        }
+    }
+    if draft.batch_size is .Some(size) && (size == 0 || size > MAX_BATCH) { fail vein.refused("the batch size must be 1 to $MAX_BATCH") }
+    for one in draft.authorization_servers {
+        let _ = vein.host_of(one.issuer)?
+        if one.kind is .Chained && (one.clientId.is_none() || one.clientSecretKey.is_none()) { fail vein.refused("a chained authorization server needs a client id and a client secret") }
+    }
+    if draft.credential_response_encryption is .Some(own) {
+        if draft.credential_request_encryption.is_none() { fail vein.refused("'credentialResponseEncryption' requires 'credentialRequestEncryption' to be configured, as OID4VCI requires an encrypted credential request when response encryption is used.") }
+        if own.encValuesSupported is .Some(names) { if names.is_empty() || names.any({ one => !supported_ciphers().contains(one) }) { fail vein.refused("this 'enc' is not supported") } }
+    }
+    record.credentialRequestEncryption = .None
+    if draft.credential_request_encryption is .Some(own) {
+        if own.keys.is_empty() { fail vein.refused("encrypted credential requests need a key") }
+        let seen: Vec<str> = []
+        let (keys, previous): (Vec<StoredKey>, Vec<StoredKey>) = ([], [])
+        for group in [(own.keys.clone(), true), (own.previous.clone(), false)] {
+            for one in group.0 {
+                if seen.contains(one.text()) { fail vein.refused("Credential request encryption key must be unique across 'keys' and 'previousKeys'.") }
+                seen.push(one.text())
+                let made = store_key(tenant, one)?
+                if !(made.public()?.kind() is .Ec { .. } | .X25519) { fail vein.refused("Credential request encryption key does not support 'ECDH-ES' key agreement.") }
+                if group.1 { keys.push(made) } else { previous.push(made) }
+            }
+        }
+        record.credentialRequestEncryption = .Some(RequestEncryption { required: own.required, keys, previousKeys: previous })
+    }
+    record.credentialConfigurationsSupported = draft.credential_configurations_supported.clone()
+    record.display = draft.display.clone()
+    record.issuerInfo = draft.issuer_info.clone()
+    record.authorizationServerConfigs = draft.authorization_servers.clone()
+    record.dpopSigningAlgValuesSupported = draft.dpop_signing_alg_values_supported.clone()
+    record.clientAttestationSigningAlgValuesSupported = draft.client_attestation_signing_alg_values_supported.clone()
+    record.clientAttestationPopSigningAlgValuesSupported = draft.client_attestation_pop_signing_alg_values_supported.clone()
+    record.batchSize = draft.batch_size
+    record.credentialResponseEncryption = draft.credential_response_encryption.clone()
+}
+
+/// Signs the metadata as it is now, if somebody should.
+priv fn sign_metadata(tenant: plasma.Tenant, config: Config, mut record: OpenId4VcIssuerRecord, by: MetadataSigner) needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock } fails { vein.Error } {
+    let signer: vein.OwnSigner = match by {
+        .Nobody => { record.signedMetadata = .None; return }
+        .Keep => {
+            let .Some(own) = record.signedMetadata else { return }
+            read_signer(own.signer)?
+        }
+        .By(own) => own.clone()
+    }
+    if signer is .Jwk { .. } { fail vein.refused("Signing the credential issuer metadata with a 'jwk' signer is not supported. Use 'x5c' or 'did' to sign the credential issuer metadata.") }
+    let now_ms = marrow.database_time() catch { e => fail vein.Error.Database(e) }
+    let payload = issuer_metadata(config, record)
+    let url = genome.member_text(payload, "credential_issuer") ?? ""
+    genome.put_member(mut payload, "sub", vein.text_value(url))
+    genome.put_member(mut payload, "iat", vein.number_value(std.i64.div_floor(now_ms, 1_000)))
+    let jwt = vein.sign_jwt(tenant, signer, METADATA_TYPE, payload)?
+    record.signedMetadata = .Some(SignedMetadata { signer: vein.vp.store_signer(signer), jwt })
+}
+
+/// The `typ` of signed metadata.
+const METADATA_TYPE: str = "openidvci-issuer-metadata+jwt"
+
+priv fn read_signer(stored: vein.vp.StoredSigner) -> vein.OwnSigner fails { vein.Error } {
+    if stored.didUrl is .Some(did_url) { return .Did { did_url: did_url.clone() } }
+    let key = plasma.KeyRef.parse(stored.leafCertificateKeyId ?? "") ?? fail vein.malformed("the signer of the metadata");
+    .X509 { chain: vein.read_chain(stored.x5c ?? [])?, key }
+}
+
+/// Makes an issuer. Without `issuer_id`, it gets a random one. Fails with `Refused` if anybody has the id already.
+pub fn create_issuer(tenant: plasma.Tenant, config: Config, issuer_id: Option<str>, key: TokenKey, draft: IssuerDraft) -> marrow.record.Record<OpenId4VcIssuerRecord>
+    needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { vein.Error }
+{
+    let id = issuer_id ?? new_id()?
+    vein.check_actor_id(id)?
+    vein.check_url(config.base_url, config.allows_http, "the base URL")?
+    let (own, is_new) = token_key(tenant, key)?
+    let made = try {
+        let record = OpenId4VcIssuerRecord { issuerId: id.clone(), accessTokenKey: own.clone(), credentialConfigurationsSupported: genome.empty_object() }
+        apply(tenant, mut record, draft)?
+        sign_metadata(tenant, config, mut record, draft.metadata_signer)?
+        store_issuer(tenant, record)?
+    }
+    match move made {
+        .Ok(done) => done
+        .Err(e) => {
+            // Nobody would ever delete it. If this fails too, the first failure is the one to report.
+            if is_new { if plasma.KeyRef.parse(own.keyId) is .Some(unused) { let _ = try spleen.Keys.delete(tenant, unused) } }
+            fail e
+        }
+    }
+}
+
+priv fn store_issuer(tenant: plasma.Tenant, record: OpenId4VcIssuerRecord) -> marrow.record.Record<OpenId4VcIssuerRecord> needs { sql.Db, std.sys.Random } fails { vein.Error } {
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> marrow.record.Record<OpenId4VcIssuerRecord> {
+            provide { sql.InTx(tx.id()) } {
+                vein.claim_actor(tenant, ROLE, record.issuerId)?
+                marrow.record.create(tenant, plasma.new_id()?, record.clone())?
+            }
+        })?
+    } catch {
+        std.os.Errno { .. } => fail vein.Error.Crypto(.NoEntropy)
+        sql.Error.UniqueViolation => fail vein.refused("there is an issuer with this id already")
+        e => fail vein.Error.Database(e)
+    }
+}
+
+pub fn find_issuer(tenant: plasma.Tenant, issuer_id: str) -> Option<marrow.record.Record<OpenId4VcIssuerRecord>> needs { sql.Db } fails { vein.Error } {
+    stored(try marrow.record.find_unique<OpenId4VcIssuerRecord>(tenant, "issuerId", issuer_id))?
+}
+
+fn need_issuer(tenant: plasma.Tenant, issuer_id: str) -> marrow.record.Record<OpenId4VcIssuerRecord> needs { sql.Db } fails { vein.Error } {
+    find_issuer(tenant, issuer_id)? ?? fail vein.Error.NotFound { what: "the issuer" }
+}
+
+/// How often to start again if somebody else changes the issuer at the same time.
+priv const TRIES: u64 = 10
+
+/// Whether nobody else changed the record meanwhile.
+priv fn is_saved(tenant: plasma.Tenant, mut record: marrow.record.Record<OpenId4VcIssuerRecord>) -> bool needs { sql.Db } fails { vein.Error } {
+    try {
+        marrow.record.save(tenant, mut record)?
+        true
+    } catch {
+        marrow.Conflict { .. } => false
+        e => fail vein.Error.Database(e)
+    }
+}
+
+/// Replaces all settings of an issuer (`updateIssuerMetadata`), and signs the metadata again if it was signed. The keys
+/// for access tokens stay.
+pub fn update_issuer(tenant: plasma.Tenant, config: Config, issuer_id: str, draft: IssuerDraft) -> marrow.record.Record<OpenId4VcIssuerRecord>
+    needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock } fails { vein.Error }
+{
+    for _ in 0..TRIES {
+        let own = need_issuer(tenant, issuer_id)?
+        apply(tenant, mut own.body, draft)?
+        sign_metadata(tenant, config, mut own.body, draft.metadata_signer)?
+        if is_saved(tenant, mut own)? { return own }
+    }
+    fail vein.Error.Database(.Busy)
+}
+
+/// Signs access tokens with another key from now on. What the old key signed still counts, until
+/// [[delete_previous_access_token_keys]].
+pub fn rotate_access_token_key(tenant: plasma.Tenant, issuer_id: str, key: TokenKey) -> marrow.record.Record<OpenId4VcIssuerRecord> needs { spleen.Keys, sql.Db } fails { vein.Error } {
+    let _ = need_issuer(tenant, issuer_id)?
+    let (made, _) = token_key(tenant, key)?
+    for _ in 0..TRIES {
+        let own = need_issuer(tenant, issuer_id)?
+        if own.body.token_keys().any({ one => one.keyId == made.keyId }) { fail vein.refused("the key is an access token signing key of the issuer already") }
+        own.body.previousAccessTokenKeys = own.body.token_keys()
+        own.body.accessTokenKey = made.clone()
+        if is_saved(tenant, mut own)? { return own }
+    }
+    fail vein.Error.Database(.Busy)
+}
+
+/// Deletes keys that were rotated out, so that nothing that they signed counts any more. Without `only`, all of them.
+pub fn delete_previous_access_token_keys(tenant: plasma.Tenant, issuer_id: str, only: Option<Vec<plasma.KeyRef>>) needs { spleen.Keys, sql.Db } fails { vein.Error } {
+    for _ in 0..TRIES {
+        let own = need_issuer(tenant, issuer_id)?
+        let (kept, gone): (Vec<StoredKey>, Vec<StoredKey>) = ([], [])
+        for one in own.body.previousAccessTokenKeys {
+            let goes = if only is .Some(names) { names.any({ name => name.text() == one.keyId }) } else { true }
+            if goes { gone.push(one.clone()) } else { kept.push(one.clone()) }
+        }
+        if only is .Some(names) && gone.len() != names.len() { fail vein.refused("No previous access token signing keys found with these key ids.") }
+        own.body.previousAccessTokenKeys = kept
+        if !is_saved(tenant, mut own)? { continue }
+        // After the record, so that a failure leaves a key that nobody uses, and not a record without its key.
+        for one in gone {
+            let key = one.reference()?
+            let _ = spleen.Keys.delete(tenant, key) catch { e => fail vein.Error.Key(e) }
+        }
+        return
+    }
+    fail vein.Error.Database(.Busy)
+}
+
+/// Deletes an issuer. Its keys and sessions stay, and nobody can use the sessions any more.
+pub fn delete_issuer(tenant: plasma.Tenant, issuer_id: str) -> bool needs { sql.Db } fails { vein.Error } {
+    let .Some(own) = find_issuer(tenant, issuer_id)? else { return false }
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> bool {
+            provide { sql.InTx(tx.id()) } {
+                vein.release_actor(tenant, ROLE, issuer_id)?
+                marrow.record.delete<OpenId4VcIssuerRecord>(tenant, own.id)?
+            }
+        })?
+    } catch { e => fail vein.Error.Database(e) }
+}
+
+/// The issuer in an address, and its tenant.
+fn route_issuer(issuer_id: str) -> Option<(plasma.Tenant, OpenId4VcIssuerRecord)> needs { sql.Db } fails { vein.Error } {
+    if (try vein.check_actor_id(issuer_id)).is_err() { return .None }
+    let .Some(tenant) = stored(try vein.find_actor(ROLE, issuer_id))? else { return .None }
+    let .Some(own) = find_issuer(tenant, issuer_id)? else { return .None };
+    .Some((tenant, own.body))
+}
+
+/// The metadata that wallets get, without the parts for old drafts (`getIssuerMetadata`).
+pub fn metadata_of(tenant: plasma.Tenant, config: Config, issuer_id: str) -> (std.json.Value, std.json.Value) needs { sql.Db } fails { vein.Error } {
+    let own = need_issuer(tenant, issuer_id)?.body;
+    (issuer_metadata(config, own), server_metadata(config, own))
+}

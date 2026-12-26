@@ -1,0 +1,203 @@
+/// Credential offers (`createCredentialOffer`).
+namespace vein.vci
+
+/// What the user must type besides having the offer.
+pub struct TxCode {
+    /// `numeric` (default) or `text`.
+    pub is_text: bool = false,
+    pub length: u64 = 4,
+    /// At most 300 characters.
+    pub description: Option<str> = .None,
+}
+
+/// The wallet needs only the offer, and maybe a code that the user got another way.
+pub struct PreAuthorizedFlow {
+    /// Random if there is none.
+    pub code: Option<str> = .None,
+    pub tx_code: Option<TxCode> = .None,
+    /// Which of the issuer's authorization servers it is for. `.None` is ours.
+    pub authorization_server: Option<str> = .None,
+}
+
+/// The user authorizes the wallet.
+pub struct AuthorizationCodeFlow {
+    /// Random if there is none.
+    pub issuer_state: Option<str> = .None,
+    /// A direct or a chained server of the issuer. `.None` is ours.
+    pub authorization_server: Option<str> = .None,
+    /// Asks for a presentation first. See [[Authorizing.presentation]].
+    pub requires_presentation: bool = false,
+    /// For wallets that want to know the scope from the offer (HAIP).
+    pub scope: Option<str> = .None,
+}
+
+/// What to offer (`OpenId4VciCreateCredentialOfferOptions`). One flow must be there, and both can.
+pub struct OfferDraft {
+    pub configuration_ids: Vec<str>,
+    pub pre_authorized: Option<PreAuthorizedFlow> = .None,
+    pub authorization_code: Option<AuthorizationCodeFlow> = .None,
+    /// As in Credo 0.7.5. A wallet of the drafts 11 to 14 needs its own version here.
+    pub version: Version = .Draft15,
+    /// Instead of `openid-credential-offer://`: another scheme, or an https address.
+    pub base_uri: Option<str> = .None,
+    pub require_dpop: Option<bool> = .None,
+    pub require_wallet_attestation: Option<bool> = .None,
+    pub require_pkce: Option<bool> = .None,
+    pub generate_refresh_tokens: bool = false,
+    pub expiration_in_seconds: Option<i64> = .None,
+    /// For [[Issuing]], such as who gets the credential.
+    pub issuance_metadata: std.Map<str, std.json.Value> = std.Map.new(),
+}
+
+pub struct CreatedOffer {
+    /// The address for the wallet, such as for a QR code. The offer itself is not in it.
+    pub credential_offer: str,
+    pub offer: std.json.Value,
+    /// What the user must type. Send it another way than the offer.
+    pub tx_code: Option<str>,
+    pub session: marrow.record.Record<OpenId4VcIssuanceSessionRecord>,
+}
+
+const OFFER_SCHEME: str = "openid-credential-offer://"
+
+/// Random characters without a bias.
+priv fn new_tx_code(own: TxCode) -> str needs { std.sys.Random } fails { vein.Error } {
+    let letters = if own.is_text { "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ" } else { "0123456789" }
+    let most = 256 - 256 % letters.len()
+    let out = ""
+    while out.len() < own.length {
+        let bytes = std.sys.Random.bytes(32) catch { _ => fail vein.Error.Crypto(.NoEntropy) }
+        for b in bytes {
+            if b.to_u64() >= most || out.len() >= own.length { continue }
+            let at = b.to_u64() % letters.len()
+            out.push(letters[at..at + 1])
+        }
+    }
+    out
+}
+
+/// The members of a grant, for the drafts that a wallet may have.
+priv fn check_reference(text: str, what: str) fails { vein.Error } { if !is_reference(text) { fail vein.refused("the $what must have 1 to 1024 visible ASCII characters") } }
+
+/// Offers credentials, and makes the session that waits for the wallet.
+pub fn create_credential_offer(tenant: plasma.Tenant, config: Config, issuer_id: str, draft: OfferDraft) -> CreatedOffer needs { sql.Db, std.sys.Random } fails { vein.Error } {
+    let issuer = need_issuer(tenant, issuer_id)?.body
+    let url = issuer_url(config, issuer_id)
+    if draft.pre_authorized.is_none() && draft.authorization_code.is_none() { fail vein.refused("Authorization Config or Pre-Authorized Config must be provided.") }
+    let lasts = draft.expiration_in_seconds ?? config.stateful_credential_offer_expiration_in_seconds
+    if lasts <= 0 || lasts > MAX_SECONDS { fail vein.refused("Credential offer expiration must be a positive integer if provided.") }
+    check_offered(issuer, draft.configuration_ids)?
+    let offered = configurations_in(issuer.credentialConfigurationsSupported, draft.configuration_ids)
+    let direct: Vec<str> = [one.issuer.clone() for one in issuer.authorizationServerConfigs if one.kind is .Direct]
+    let has_several = !direct.is_empty()
+
+    let now_ms = marrow.database_time() catch { e => fail vein.Error.Database(e) }
+    let id = new_id()?
+    let offer_uri = plasma.join_uri(url, [config.paths.credential_offer.clone(), id.clone()])
+    let record = OpenId4VcIssuanceSessionRecord {
+        issuerId: issuer_id.clone(), state: .OfferCreated, expiresAt: plasma.iso_time(now_ms + lasts * 1_000), openId4VciVersion: draft.version, credentialOfferUri: .Some(offer_uri.clone()),
+        credentialOfferId: id, credentialOfferPayload: .Null, generateRefreshTokens: draft.generate_refresh_tokens, issuanceMetadata: draft.issuance_metadata.clone(),
+    }
+    if draft.require_dpop is .Some(wanted) { record.dpop = .Some(SessionDpop { required: wanted }) }
+    if draft.require_wallet_attestation is .Some(wanted) { record.walletAttestation = .Some(SessionAttestation { required: wanted }) }
+    if draft.require_pkce is .Some(wanted) { record.pkce = .Some(SessionPkce { required: wanted }) }
+
+    let grants: Vec<(str, std.json.Value)> = []
+    if draft.authorization_code is .Some(own) {
+        // Without a scope nobody could ask for the credential.
+        if offered.any({ one => genome.member_text(one.1, "scope").is_none() }) { fail vein.refused("a credential configuration in the offer has no 'scope', which the authorization code flow needs") }
+        let state = own.issuer_state.clone() ?? vein.random_text(32)?
+        check_reference(state, "issuer state")?
+        let named = own.authorization_server ?? url
+        let server = named.clone()
+        if own.requires_presentation {
+            if named != url { fail vein.refused("When 'requirePresentationDuringIssuance' is set, 'authorizationServerUrl' must be undefined or match the credential issuer identifier") }
+            record.presentation = .Some(SessionPresentation {})
+        } else if issuer.chained(named) is .Some(chained) {
+            // A mapping that is not there is found here, and not by the first wallet. With parameters of the application
+            // there is no mapping to look at.
+            if chained.scopesMapping.is_some() { let _ = chained_scopes(chained, scopes_of(offered))? }
+            record.chainedIdentity = .Some(SessionChain { externalAuthorizationServerUrl: chained.issuer.clone() })
+            server = url.clone()
+        } else if named != url && !direct.contains(named) { fail vein.refused("the issuer has no authorization server '${vein.excerpt(named)}'") }
+        let members: Vec<(str, std.json.Value)> = [("issuer_state", vein.text_value(state))]
+        // Credo leaves this out if nobody named a server, and then no wallet can tell which one to ask.
+        if has_several { members.push(("authorization_server", vein.text_value(server))) }
+        if own.scope is .Some(scope) { members.push(("scope", vein.text_value(scope))) }
+        grants.push(("authorization_code", vein.object_of(members)))
+        record.authorization = .Some(SessionAuthorization { issuerState: .Some(state) })
+    }
+    if draft.pre_authorized is .Some(own) {
+        let code = own.code.clone() ?? vein.random_text(32)?
+        check_reference(code, "pre-authorized code")?
+        let members: Vec<(str, std.json.Value)> = [("pre-authorized_code", vein.text_value(code))]
+        if own.tx_code is .Some(wanted) {
+            if wanted.length == 0 || wanted.length > 64 { fail vein.refused("a transaction code must have 1 to 64 characters") }
+            let about: Vec<(str, std.json.Value)> = [("input_mode", vein.text_value(if wanted.is_text { "text" } else { "numeric" })), ("length", vein.number_value(wanted.length.to_i64()))]
+            if wanted.description is .Some(text) { if text.len() > 300 { fail vein.refused("the description of a transaction code can have 300 characters") }; about.push(("description", vein.text_value(text))) }
+            members.push(("tx_code", vein.object_of(about)))
+            if draft.version is .Draft11 { members.push(("user_pin_required", genome.bool_value(true))) }
+            record.userPin = .Some(new_tx_code(wanted)?)
+        }
+        let server = own.authorization_server ?? url
+        if server != url && !direct.contains(server) { fail vein.refused("the issuer has no authorization server '${vein.excerpt(server)}'") }
+        if has_several { members.push(("authorization_server", vein.text_value(server))) }
+        grants.push((PRE_AUTHORIZED, vein.object_of(members)))
+        record.preAuthorizedCode = .Some(code)
+    }
+    let offer = vein.object_of([("credential_issuer", vein.text_value(url)), ("credential_configuration_ids", genome.texts_value(draft.configuration_ids)), ("grants", vein.object_of(grants))])
+    // Draft 11 has another name for them.
+    if draft.version is .Draft11 { genome.put_member(mut offer, "credentials", genome.texts_value(draft.configuration_ids)) }
+    record.credentialOfferPayload = offer.clone()
+    let tx_code = record.userPin.clone()
+    let shown = offer_link(draft.base_uri, [("credential_offer_uri", offer_uri)])?
+    CreatedOffer { credential_offer: shown, offer, tx_code, session: store_session(tenant, record)? }
+}
+
+priv fn check_offered(issuer: OpenId4VcIssuerRecord, ids: [str]) fails { vein.Error } {
+    if ids.len == 0 { fail vein.refused("You need to offer at least one credential.") }
+    let seen: Set<str> = Set.new()
+    for id in ids {
+        if !seen.insert(id.clone()) { fail vein.refused("All offered credentials must have unique ids.") }
+        if !vein.has(issuer.credentialConfigurationsSupported, id) { fail vein.refused("Credential configuration id '${vein.excerpt(id)}' not found in the credential issuer metadata 'credential_configurations_supported'.") }
+    }
+}
+
+priv fn offer_link(base_uri: Option<str>, fields: [(str, str)]) -> str fails { vein.Error } {
+    let base = base_uri ?? OFFER_SCHEME
+    vein.vp.check_redirect(base)?
+    vein.with_query(base, fields)
+}
+
+/// An offer without a session, which only another authorization server can serve (`createStatelessCredentialOffer`). Its
+/// access tokens then need [[Authorizing.begin]] or [[Config.allow_dynamic_issuance_sessions]].
+pub fn create_stateless_offer(tenant: plasma.Tenant, config: Config, issuer_id: str, configuration_ids: Vec<str>, authorization_server: str, base_uri: Option<str>) -> (str, std.json.Value) needs { sql.Db } fails { vein.Error } {
+    let issuer = need_issuer(tenant, issuer_id)?.body
+    check_offered(issuer, configuration_ids)?
+    let offered = configurations_in(issuer.credentialConfigurationsSupported, configuration_ids)
+    if offered.any({ one => genome.member_text(one.1, "scope").is_none() }) { fail vein.refused("a credential configuration in the offer has no 'scope', which the authorization code flow needs") }
+    if !issuer.authorizationServerConfigs.any({ one => (one.kind is .Direct) && one.issuer == authorization_server }) {
+        fail vein.refused("Stateless offers can only be created for external authorization servers. Make sure to configure an external authorization server on the issuer record, and provide the authoriation server url.")
+    }
+    let offer = vein.object_of([
+        ("credential_issuer", vein.text_value(issuer_url(config, issuer_id))), ("credential_configuration_ids", genome.texts_value(configuration_ids)),
+        ("grants", vein.object_of([("authorization_code", vein.object_of([("authorization_server", vein.text_value(authorization_server))]))])),
+    ]);
+    (offer_link(base_uri, [("credential_offer", offer.encode())])?, offer)
+}
+
+/// `GET /offers/<id>`.
+fn Desk.give_offer(d: Desk, id: str) -> vein.Reply needs { sql.Db, std.sys.Random } fails { vein.Error } {
+    let nothing = vein.Reply { status: 404, headers: [("Cache-Control", "no-store")] }
+    let .Some(session) = session_by(d.tenant, d.issuer.issuerId, "credentialOfferId", id)? else { return nothing }
+    if session.body.credentialOfferUri.is_none() || !session.body.state.is_offer() || is_past(session.body.expiresAt, d.now_ms) { return nothing }
+    // A wallet may fetch it several times.
+    if session.body.state is .OfferCreated {
+        let _ = change_session(d.tenant, session.id, .None, |mut one: OpenId4VcIssuanceSessionRecord| -> bool {
+            if !(one.state is .OfferCreated) { return false }
+            one.state = .OfferUriRetrieved
+            true
+        })?
+    }
+    vein.Reply.json(200, session.body.credentialOfferPayload)
+}

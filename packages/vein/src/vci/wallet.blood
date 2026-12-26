@@ -1,0 +1,418 @@
+/// The wallet up to the access token: offers, metadata, authorization, tokens (`OpenId4VciHolderService`).
+namespace vein.vci
+
+/// What the functions of the wallet need.
+pub bundle Obtaining = { Binding, vein.Trusts, cannula.Cannula, genome.Resolvers, serum.TypeMetadata, spleen.Keys, sql.Db, std.sys.Clock, std.sys.Random, tissue.Contexts, tissue.Grafts }
+
+/// What requests to an authorization server need.
+pub bundle Asking = { cannula.Cannula, genome.Resolvers, spleen.Keys, sql.Db, std.sys.Clock, std.sys.Random }
+
+/// Whether to want metadata with a signature.
+@derive(Copy, Eq, Show)
+pub enum SignedMetadataPolicy {
+    /// Fails without.
+    Required,
+    /// Takes both. If there is a signature, its signer must be trusted.
+    Preferred,
+    /// Asks for metadata without a signature.
+    Disallowed,
+}
+
+/// Settings of the wallet.
+pub struct Wallet {
+    /// Credo's `allowInsecureHttpUrls`, for development.
+    pub allows_http: bool = false,
+    pub signed_metadata: SignedMetadataPolicy = .Preferred,
+    pub revocation: serum.RevocationCheck = serum.RevocationCheck {},
+    pub skew_s: i64 = capsid.SKEW_S,
+}
+
+/// The metadata of an issuer and of its authorization servers. An application can store it between two steps.
+@derive(std.Json)
+pub struct IssuerMetadata {
+    /// As in OpenID4VCI 1.0, whatever the version of the issuer is.
+    pub issuer: std.json.Value,
+    pub servers: Vec<std.json.Value>,
+    /// Which version the issuer speaks.
+    pub dialect: Dialect,
+    /// Whether the metadata had a signature. It was checked, and the signer is trusted.
+    pub is_signed: bool,
+}
+
+/// The `credential_issuer`.
+pub fn IssuerMetadata.url(m: IssuerMetadata) -> str { genome.member_text(m.issuer, "credential_issuer") ?? "" }
+
+/// A credential offer with what belongs to it (`OpenId4VciResolvedCredentialOffer`).
+@derive(std.Json)
+pub struct ResolvedOffer {
+    /// As in 1.0. An offer of draft 11 was translated.
+    pub offer: std.json.Value,
+    pub metadata: IssuerMetadata,
+}
+
+/// For a wallet that starts by itself, without an offer: what it would like from an issuer, for [[start]]. The issuer
+/// decides whether it allows that. `authorization_server` is needed if the issuer has several.
+pub fn IssuerMetadata.wish(m: IssuerMetadata, configuration_ids: Vec<str>, authorization_server: Option<str>) -> ResolvedOffer {
+    let grant: Vec<(str, std.json.Value)> = if authorization_server is .Some(url) { [("authorization_server", vein.text_value(url))] } else { [] }
+    let offer = vein.object_of([
+        ("credential_issuer", vein.text_value(m.url())), ("credential_configuration_ids", genome.texts_value(configuration_ids)),
+        ("grants", vein.object_of([("authorization_code", vein.object_of(grant))])),
+    ])
+    ResolvedOffer { offer, metadata: m.clone() }
+}
+
+/// The offered configurations that this wallet knows, by id.
+pub fn ResolvedOffer.configurations(r: ResolvedOffer) -> Vec<(str, std.json.Value)> {
+    let .Some(all) = r.metadata.issuer.get_view("credential_configurations_supported") else { return [] }
+    let ids: Vec<str> = if r.offer.get_view("credential_configuration_ids") is .Some(list) { [one.as_str() ?? "" for one in genome.elements(list)] } else { [] }
+    [one.clone() for one in configurations_in(all, ids) if is_known(one.1)]
+}
+
+/// The parameters of a grant in the offer.
+fn ResolvedOffer.grant(r: ResolvedOffer, name: str) -> Option<std.json.Value> {
+    if r.offer.get_view("grants") is .Some(all) && all.get_view(name) is .Some(own) { .Some(own.to_owned()) } else { .None }
+}
+
+/// What the user has to type, as the offer describes it: `input_mode`, `length` and `description`. `.None` if there is
+/// no transaction code.
+pub fn ResolvedOffer.tx_code(r: ResolvedOffer) -> Option<std.json.Value> {
+    if r.grant(PRE_AUTHORIZED) is .Some(own) && own.get_view("tx_code") is .Some(code) { .Some(code.to_owned()) } else { .None }
+}
+
+/// Fetches and checks the metadata of an issuer, in any version (`resolveIssuerMetadata`).
+pub fn resolve_issuer(tenant: plasma.Tenant, wallet: Wallet, credential_issuer: str) -> IssuerMetadata needs { vein.Trusts, cannula.Cannula, genome.Resolvers, sql.Db, std.sys.Clock } fails { vein.Error } {
+    vein.check_url(credential_issuer, wallet.allows_http, "credential_issuer")?
+    let accept: Vec<str> = match wallet.signed_metadata { .Required => ["application/jwt"], .Preferred => ["application/jwt", "application/json"], .Disallowed => ["application/json"] }
+    let first = vein.well_known_url(credential_issuer, "openid-credential-issuer")?
+    let places: Vec<str> = [first.clone()]
+    // Where the drafts had it.
+    let second = plasma.join_uri(credential_issuer, [".well-known/openid-credential-issuer"])
+    if second != first { places.push(second) }
+    let trouble: Option<vein.Error> = .None
+    let found: Option<(str, str)> = .None
+    for place in places {
+        match try vein.fetch_text(place, accept, wallet.allows_http) {
+            .Ok(.Some(own)) => { found = .Some(own.clone()); break }
+            .Ok(.None) => {}
+            .Err(e) => if trouble.is_none() { trouble = .Some(e.clone()) }
+        }
+    }
+    let .Some((kind, text)) = found else { fail trouble ?? vein.Error.NotFound { what: "the well known metadata of the credential issuer" } }
+    let is_signed = kind == "application/jwt"
+    if !is_signed && kind != "application/json" { fail vein.malformed("the metadata of the issuer has another content type") }
+    if is_signed && (wallet.signed_metadata is .Disallowed) { fail vein.refused("the issuer sent signed metadata, which nobody asked for") }
+    if !is_signed && (wallet.signed_metadata is .Required) { fail vein.refused("the issuer has no signed metadata") }
+    let document = if is_signed { read_signed_metadata(tenant, wallet, credential_issuer, text)? } else { vein.read_json(text, "the metadata of the issuer")? }
+    if !document.is_object() { fail vein.malformed("the metadata of the issuer must be an object") }
+    let (issuer, dialect) = read_issuer_metadata(document, credential_issuer, wallet.allows_http)?
+
+    let names = vein.optional_texts(issuer, "authorization_servers")? ?? [credential_issuer.clone()]
+    if names.is_empty() { fail vein.malformed("Credential issuer metadata has 'authorization_servers' value with length of 0") }
+    // An issuer could send us around the world otherwise.
+    if names.len() > 10 { fail vein.refused("the issuer has too many authorization servers") }
+    let servers: Vec<std.json.Value> = []
+    for name in names {
+        let own = vein.fetch_authorization_server_metadata(name, wallet.allows_http)?
+        if own is .Some(server) { servers.push(server.clone()); continue }
+        // Old issuers have the address in their own metadata. Such a server knows pre-authorized codes only.
+        if name != credential_issuer { fail vein.Error.NotFound { what: "the metadata of the authorization server" } }
+        let token_endpoint = vein.optional_text(document, "token_endpoint")? ?? fail vein.Error.NotFound { what: "the metadata of the authorization server" }
+        servers.push(vein.object_of([("issuer", vein.text_value(name)), ("token_endpoint", vein.text_value(token_endpoint)), ("grant_types_supported", genome.texts_value([PRE_AUTHORIZED]))]))
+    }
+    IssuerMetadata { issuer, servers, dialect, is_signed }
+}
+
+/// Checks signed metadata (1.0, section 12.2.3). A key in the header proves nothing, so the signer has to be a DID or a
+/// certificate.
+priv fn read_signed_metadata(tenant: plasma.Tenant, wallet: Wallet, credential_issuer: str, text: str) -> std.json.Value needs { vein.Trusts, cannula.Cannula, genome.Resolvers, sql.Db, std.sys.Clock } fails { vein.Error } {
+    let token = serum.Token.parse(text.trim()) catch { e => fail vein.of_token(e) }
+    if !is_type(token.typ(), METADATA_TYPE) { fail vein.refused("the signed metadata has another 'typ'") }
+    if !vein.says(token.payload, "sub", credential_issuer) { fail vein.refused("the 'sub' of the signed metadata is not the credential issuer") }
+    let now_ms = marrow.database_time() catch { e => fail vein.Error.Database(e) }
+    let moment = capsid.Moment { now_ms, skew_s: wallet.skew_s }
+    let signer = vein.signer_of(token, [.X509, .Did])?
+    let _ = vein.verify_jwt(tenant, token, signer, .Some(vein.Cause.IssuerMetadata { jwt: text.clone(), payload: token.payload.clone() }), .None, moment, wallet.revocation)?
+    if token.payload.get_view("iat").is_none() || !is_current(token.payload, moment) { fail vein.refused("the signed metadata has expired, or has no 'iat'") }
+    token.payload.clone()
+}
+
+/// Reads an address such as `openid-credential-offer://?credential_offer_uri=..`, and fetches what it names
+/// (`resolveCredentialOffer`).
+pub fn resolve_offer(tenant: plasma.Tenant, wallet: Wallet, credential_offer: str) -> ResolvedOffer needs { vein.Trusts, cannula.Cannula, genome.Resolvers, sql.Db, std.sys.Clock } fails { vein.Error } {
+    let offer = read_offer(wallet, credential_offer)?
+    let url = vein.required_text(offer, "credential_issuer")?
+    ResolvedOffer { offer, metadata: resolve_issuer(tenant, wallet, url)? }
+}
+
+priv fn read_offer(wallet: Wallet, text: str) -> std.json.Value needs { cannula.Cannula } fails { vein.Error } {
+    if text.len() > vein.MAX_DOCUMENT { fail vein.malformed("the credential offer is too large") }
+    let at: Option<u64> = std.bytes.find_byte_opt(text, '?')
+    let start = at ?? fail vein.malformed("the credential offer has no parameters")
+    let query = text[start + 1..].clone()
+    let hash: Option<u64> = std.bytes.find_byte_opt(query, '#')
+    let given = vein.read_form(query[0..hash ?? query.len()])?
+    let (inline, uri) = (value_in(given, "credential_offer"), value_in(given, "credential_offer_uri"))
+    if inline.is_some() && uri.is_some() { fail vein.malformed("a credential offer can't have both 'credential_offer' and 'credential_offer_uri'") }
+    let own = if uri is .Some(place) { vein.fetch_json(place, wallet.allows_http)? ?? fail vein.Error.NotFound { what: "the credential offer" } } else {
+        vein.read_json(inline ?? fail vein.malformed("Credential offer did not contain either 'credential_offer' or 'credential_offer_uri' param."), "the credential offer")?
+    }
+    if !own.is_object() { fail vein.malformed("the credential offer must be an object") }
+    vein.check_url(vein.required_text(own, "credential_issuer")?, wallet.allows_http, "credential_issuer")?
+    if !vein.has(own, "credential_configuration_ids") {
+        // Draft 11. It can also describe a credential right in the offer, which Credo does not support.
+        let ids = vein.optional_texts(own, "credentials")? ?? fail vein.malformed("the credential offer has no 'credential_configuration_ids'")
+        genome.put_member(mut own, "credential_configuration_ids", genome.texts_value(ids))
+    }
+    let ids = vein.optional_texts(own, "credential_configuration_ids")? ?? []
+    if ids.is_empty() || ids.len() > MAX_CONFIGURATIONS { fail vein.malformed("the credential offer offers nothing, or too much") }
+    if own.get_view("grants") is .Some(found) {
+        if !found.is_object() { fail vein.malformed("'grants' must be an object") }
+        let grants = found.to_owned()
+        if grants.get_view(PRE_AUTHORIZED) is .Some(view_of) {
+            let one = view_of.to_owned()
+            if !one.is_object() || vein.required_text(one, "pre-authorized_code")?.is_empty() { fail vein.malformed("the pre-authorized code is missing") }
+            if one.get_view("user_pin_required") is .Some(.Bool { value: true }) && !vein.has(one, "tx_code") {
+                genome.put_member(mut one, "tx_code", vein.object_of([("input_mode", vein.text_value("text"))]))
+                genome.put_member(mut grants, PRE_AUTHORIZED, one)
+                genome.put_member(mut own, "grants", grants)
+            }
+        }
+    }
+    own
+}
+
+/// The authorization server for a grant (`determineAuthorizationServerForCredentialOffer`). The offer can come from
+/// anybody, so it can only choose among those of the issuer.
+priv fn ResolvedOffer.server(r: ResolvedOffer, grant: str) -> std.json.Value fails { vein.Error } {
+    let own = r.grant(grant) ?? fail vein.refused("The credential offer does not contain the '$grant' grant.")
+    r.metadata.server(vein.optional_text(own, "authorization_server")?)?
+}
+
+priv fn IssuerMetadata.server(m: IssuerMetadata, named: Option<str>) -> std.json.Value fails { vein.Error } {
+    if named is .Some(url) {
+        for one in m.servers { if vein.says(one, "issuer", url) { return one.clone() } }
+        fail vein.refused("the credential issuer does not have the authorization server '${vein.excerpt(url)}'")
+    }
+    if m.servers.len() != 1 { fail vein.refused("the credential issuer has several authorization servers, and the offer does not say which one to use") }
+    m.servers[0].clone()
+}
+
+/// How the wallet authorizes itself (`OpenId4VciAuthCodeFlowOptions`).
+pub struct AuthorizationAsk {
+    /// Taken from the attestation if there is one.
+    pub client_id: str,
+    pub redirect_uri: str,
+    /// Everything that was offered if there is nothing.
+    pub scopes: Option<Vec<str>> = .None,
+    /// Comes back with the answer, so that the application finds the request that it belongs to.
+    pub state: Option<str> = .None,
+    pub attestation: Option<WalletAttestation> = .None,
+}
+
+/// What the user has to do. Keep `code_verifier` and `dpop` for the next steps.
+@derive(std.Json)
+pub enum Started {
+    /// Open this address in a browser. The answer goes to the redirect address. See [[read_authorization_response]].
+    Browser { url: str, code_verifier: Option<str>, dpop: Option<DpopKey> },
+    /// Answer this request with `vein.vp.resolve` and `vein.vp.accept`, and then call [[finish_presentation]].
+    Presentation { authorization_request: str, auth_session: str, code_verifier: Option<str>, dpop: Option<DpopKey> },
+}
+
+priv fn methods_of(server: std.json.Value) -> Vec<str> fails { vein.Error } { vein.optional_texts(server, "token_endpoint_auth_methods_supported")? ?? [] }
+
+/// The key in an attestation as a DPoP key, if one proof can do the work of both.
+priv fn instance_key(server: std.json.Value, attestation: Option<WalletAttestation>) -> Option<DpopKey> fails { vein.Error } {
+    if attestation is .Some(own) && methods_of(server)?.contains("attest_jwt_client_auth_dpop") { .Some(DpopKey { key: own.key.text() }) } else { .None }
+}
+
+/// How to say who the client is (`clientAuthentication`).
+priv fn auth_for(server: std.json.Value, attestation: Option<WalletAttestation>, client_id: Option<str>, is_dpop_bound: bool) -> ClientAuth fails { vein.Error } {
+    if attestation is .Some(own) {
+        let methods = methods_of(server)?
+        if methods.contains("attest_jwt_client_auth") || methods.contains("attest_jwt_client_auth_dpop") { return .Attestation { attestation: own.clone(), is_dpop_bound } }
+    }
+    if client_id is .Some(id) { .Id(id.clone()) } else { .Anonymous }
+}
+
+/// The next DPoP key: what was given, or a new one if the server supports DPoP.
+priv fn dpop_for(tenant: plasma.Tenant, server: std.json.Value, given: Option<DpopKey>, attestation: Option<WalletAttestation>) -> Option<DpopKey> needs { spleen.Keys } fails { vein.Error } {
+    if given.is_some() { return given.clone() }
+    let .Some(algorithms) = vein.optional_texts(server, "dpop_signing_alg_values_supported")? else { return .None }
+    let bound = instance_key(server, attestation)?
+    if bound.is_some() { return bound };
+    .Some(new_dpop_key(tenant, algorithms)?)
+}
+
+priv fn with_nonce(dpop: Option<DpopKey>, nonce: Option<str>) -> Option<DpopKey> {
+    if dpop is .Some(own) { .Some(DpopKey { key: own.key.clone(), nonce: first_of(nonce, own.nonce) }) } else { .None }
+}
+
+/// Starts the authorization code flow for an offer (`resolveAuthorizationRequest`).
+pub fn start(tenant: plasma.Tenant, wallet: Wallet, resolved: ResolvedOffer, ask: AuthorizationAsk) -> Started needs { Asking } fails { vein.Error } {
+    let server = resolved.server("authorization_code")?
+    let grant = resolved.grant("authorization_code") ?? genome.empty_object()
+    let now_ms = marrow.database_time() catch { e => fail vein.Error.Database(e) }
+    let scopes = ask.scopes.clone() ?? scopes_of(resolved.configurations())
+    let dpop = dpop_for(tenant, server, .None, ask.attestation)?
+    let auth = auth_for(server, ask.attestation, .Some(ask.client_id.clone()), false)?
+    let challenges = vein.optional_texts(server, "code_challenge_methods_supported")?
+    let pkce: Option<vein.Pkce> = if challenges.is_some() { .Some(vein.create_pkce(challenges)?) } else { .None }
+    let verifier: Option<str> = if pkce is .Some(own) { .Some(own.verifier.clone()) } else { .None }
+
+    let fields: Vec<(str, str)> = [
+        ("response_type", "code"), ("client_id", ask.client_id.clone()), ("redirect_uri", ask.redirect_uri.clone()), ("resource", resolved.metadata.url()),
+    ]
+    if !scopes.is_empty() { fields.push(("scope", std.text.join(scopes, " "))) }
+    if ask.state is .Some(state) { fields.push(("state", state.clone())) }
+    if vein.optional_text(grant, "issuer_state")? is .Some(state) { fields.push(("issuer_state", state)) }
+    if pkce is .Some(own) {
+        fields.push(("code_challenge", own.challenge.clone()))
+        fields.push(("code_challenge_method", own.method.name()))
+    }
+
+    let known = dpop.clone()
+    if genome.member_text(server, "authorization_challenge_endpoint") is .Some(url) {
+        // The server says what it needs with an error (OAuth 2.0 for first-party applications).
+        let made = send_form(tenant, server, url, fields, auth, known, wallet.allows_http, now_ms)?
+        known = with_nonce(known, made.nonce)
+        let error = genome.member_text(made.body, "error") ?? ""
+        if made.status < 400 { fail vein.refused("the authorization server gave a code without asking the user") }
+        if error == "insufficient_authorization" && vein.optional_text(made.body, "presentation")? is .Some(request) {
+            return .Presentation { authorization_request: request, auth_session: vein.required_text(made.body, "auth_session")?, code_verifier: verifier, dpop: known }
+        }
+        if error != "redirect_to_web" { let _ = made.check()? }
+        if vein.optional_text(made.body, "request_uri")? is .Some(request_uri) {
+            let place = vein.required_text(server, "authorization_endpoint")?
+            vein.check_url(place, wallet.allows_http, "authorization_endpoint")?
+            return .Browser { url: vein.with_query(place, [("request_uri", request_uri), ("client_id", ask.client_id.clone())]), code_verifier: verifier, dpop: known }
+        }
+        // Without an address, the usual way works.
+    }
+    let (url, nonce) = start_authorization(tenant, server, ask.client_id, fields, auth, known, wallet.allows_http, now_ms)?;
+    .Browser { url, code_verifier: verifier, dpop: with_nonce(known, nonce) }
+}
+
+/// Gets the authorization code after a presentation (`retrieveAuthorizationCodeUsingPresentation`).
+/// `presentation_session` is what the verifier returned (`presentation_during_issuance_session`).
+pub fn finish_presentation(tenant: plasma.Tenant, wallet: Wallet, resolved: ResolvedOffer, auth_session: str, presentation_session: Option<str>, dpop: Option<DpopKey>, attestation: Option<WalletAttestation>) -> (str, Option<DpopKey>) needs { Asking } fails { vein.Error } {
+    let server = resolved.server("authorization_code")?
+    let url = genome.member_text(server, "authorization_challenge_endpoint") ?? fail vein.unsupported("an authorization server without 'authorization_challenge_endpoint'")
+    let now_ms = marrow.database_time() catch { e => fail vein.Error.Database(e) }
+    let fields: Vec<(str, str)> = [("auth_session", auth_session.clone())]
+    if presentation_session is .Some(own) { fields.push(("presentation_during_issuance_session", own.clone())) }
+    let made = send_form(tenant, server, url, fields, auth_for(server, attestation, .None, false)?, dpop, wallet.allows_http, now_ms)?;
+    (vein.required_text(made.check()?, "authorization_code")?, with_nonce(dpop, made.nonce))
+}
+
+/// The code in the address that the browser came back with (`parseAuthorizationCodeFromAuthorizationResponse`). `state`
+/// is the one that [[start]] got.
+pub fn read_authorization_response(resolved: ResolvedOffer, url: str, state: Option<str>) -> str fails { vein.Error } {
+    let server = resolved.server("authorization_code")?
+    let at: Option<u64> = std.bytes.find_byte_opt(url, '?')
+    let start = at ?? fail vein.malformed("the authorization response has no parameters")
+    let rest = url[start + 1..].clone()
+    let hash: Option<u64> = std.bytes.find_byte_opt(rest, '#')
+    let given = vein.read_form(rest[0..hash ?? rest.len()])?
+    // RFC 9207: a code of another server would go to the wrong one.
+    let iss = value_in(given, "iss")
+    if iss is .Some(own) && genome.member_text(server, "issuer") != .Some(own.clone()) { fail vein.refused("the 'iss' of the authorization response is another authorization server") }
+    if iss.is_none() && (server.get_view("authorization_response_iss_parameter_supported") is .Some(.Bool { value: true })) { fail vein.refused("the authorization response has no 'iss'") }
+    if state.is_some() && value_in(given, "state") != state { fail vein.refused("the 'state' of the authorization response is another one") }
+    if value_in(given, "error") is .Some(error) {
+        fail vein.Error.OAuth(vein.OAuthFault { error: vein.excerpt(error), description: if value_in(given, "error_description") is .Some(text) { .Some(vein.excerpt(text)) } else { .None } })
+    }
+    value_in(given, "code") ?? fail vein.malformed("the authorization response has neither 'code' nor 'error'")
+}
+
+/// What to exchange for a token.
+pub enum TokenAsk {
+    /// The code is in the offer. `tx_code` is what the user typed.
+    PreAuthorized { tx_code: Option<str> },
+    /// `redirect_uri` is the one of the authorization request, and `.None` after a presentation.
+    Code { code: str, client_id: str, code_verifier: Option<str>, redirect_uri: Option<str> },
+}
+
+/// Access to the credentials (`OpenId4VciRequestTokenResponse`). It holds secrets: the application stores it encrypted, if at all.
+@derive(std.Json)
+pub struct Tokens {
+    pub access_token: str,
+    @std.Json(omit_empty: true) pub refresh_token: Option<str> = .None,
+    /// Only issuers of old drafts have it here.
+    @std.Json(omit_empty: true) pub c_nonce: Option<str> = .None,
+    /// Set if the access token works only with this key.
+    @std.Json(omit_empty: true) pub dpop: Option<DpopKey> = .None,
+    /// `issuer` of the server that gave it.
+    pub authorization_server: str,
+    /// For the proofs in credential requests.
+    @std.Json(omit_empty: true) pub client_id: Option<str> = .None,
+    @std.Json(omit_empty: true) pub expires_in: Option<i64> = .None,
+    @std.Json(omit_empty: true) pub scope: Option<str> = .None,
+}
+
+priv fn Tokens.read(answer: std.json.Value, server: std.json.Value, dpop: Option<DpopKey>, client_id: Option<str>) -> Tokens fails { vein.Error } {
+    let kind = std.text.ascii_lower_str(vein.required_text(answer, "token_type")?)
+    let is_bound = kind == "dpop"
+    if !is_bound && kind != "bearer" { fail vein.unsupported("the token type '${vein.excerpt(kind)}'") }
+    if is_bound && dpop.is_none() { fail vein.refused("the server gave a token for a key that it does not know") }
+    let access_token = vein.required_text(answer, "access_token")?
+    if access_token.is_empty() || access_token.len() > 65_536 { fail vein.malformed("'access_token'") }
+    Tokens {
+        access_token, refresh_token: vein.optional_text(answer, "refresh_token")?, c_nonce: vein.optional_text(answer, "c_nonce")?, dpop: if is_bound { dpop.clone() } else { .None },
+        authorization_server: genome.member_text(server, "issuer") ?? "", client_id: client_id.clone(), expires_in: if answer.get_view("expires_in") is .Some(own) { own.as_i64() } else { .None },
+        scope: vein.optional_text(answer, "scope")?,
+    }
+}
+
+/// `sub` of an attestation, which is the name of the client.
+priv fn attested_id(attestation: WalletAttestation) -> Option<str> {
+    if (try serum.Token.parse(attestation.jwt)) is .Ok(token) { genome.member_text(token.payload, "sub") } else { .None }
+}
+
+/// Asks the token endpoint. One proof of DPoP stands for the attestation too, if the server and the key allow it.
+priv fn exchange(tenant: plasma.Tenant, wallet: Wallet, server: std.json.Value, fields: Vec<(str, str)>, client_id: Option<str>, given: Option<DpopKey>, attestation: Option<WalletAttestation>) -> Tokens needs { Asking } fails { vein.Error } {
+    let now_ms = marrow.database_time() catch { e => fail vein.Error.Database(e) }
+    let dpop = dpop_for(tenant, server, given, attestation)?
+    let instance = instance_key(server, attestation)?
+    let is_dpop_bound = if instance is .Some(own) && dpop is .Some(key) { own.key == key.key } else { false }
+    let auth = auth_for(server, attestation, client_id, is_dpop_bound)?
+    let made = send_form(tenant, server, vein.required_text(server, "token_endpoint")?, fields, auth, dpop, wallet.allows_http, now_ms)?
+    let name = if auth is .Attestation { .. } && attestation is .Some(own) { attested_id(own) } else { client_id.clone() }
+    Tokens.read(made.check()?, server, with_nonce(dpop, made.nonce), name)?
+}
+
+/// Exchanges a code for tokens (`requestAccessToken`). `dpop` is the one of the authorization, if there was one.
+pub fn request_token(tenant: plasma.Tenant, wallet: Wallet, resolved: ResolvedOffer, ask: TokenAsk, dpop: Option<DpopKey>, attestation: Option<WalletAttestation>) -> Tokens needs { Asking } fails { vein.Error } {
+    match ask {
+        .PreAuthorized { tx_code } => {
+            let server = resolved.server(PRE_AUTHORIZED)?
+            let grant = resolved.grant(PRE_AUTHORIZED) ?? genome.empty_object()
+            if vein.has(grant, "tx_code") && tx_code.is_none() { fail vein.refused("Retrieving access token requires a 'tx_code' in the request, but the 'txCode' parameter was not provided.") }
+            let fields: Vec<(str, str)> = [("grant_type", PRE_AUTHORIZED), ("pre-authorized_code", vein.required_text(grant, "pre-authorized_code")?), ("resource", resolved.metadata.url())]
+            if tx_code is .Some(code) {
+                fields.push(("tx_code", code.clone()))
+                // The name in draft 11.
+                if resolved.metadata.dialect is .Draft11 { fields.push(("user_pin", code.clone())) }
+            }
+            exchange(tenant, wallet, server, fields, .None, dpop, attestation)?
+        }
+        .Code { code, client_id, code_verifier, redirect_uri } => {
+            let server = resolved.server("authorization_code")?
+            let fields: Vec<(str, str)> = [("grant_type", "authorization_code"), ("code", code.clone()), ("resource", resolved.metadata.url())]
+            if code_verifier is .Some(verifier) { fields.push(("code_verifier", verifier.clone())) }
+            if redirect_uri is .Some(uri) { fields.push(("redirect_uri", uri.clone())) }
+            exchange(tenant, wallet, server, fields, .Some(client_id.clone()), dpop, attestation)?
+        }
+    }
+}
+
+/// Gets new tokens for the refresh token in `tokens` (`refreshAccessToken`). The old ones may stop working, so store the
+/// new ones at once.
+pub fn refresh_token(tenant: plasma.Tenant, wallet: Wallet, metadata: IssuerMetadata, tokens: Tokens, attestation: Option<WalletAttestation>) -> Tokens needs { Asking } fails { vein.Error } {
+    let refresh = tokens.refresh_token.clone() ?? fail vein.refused("there is no refresh token")
+    let server = metadata.server(.Some(tokens.authorization_server.clone()))?
+    let fields: Vec<(str, str)> = [("grant_type", "refresh_token"), ("refresh_token", refresh.clone()), ("resource", metadata.url())]
+    let own = exchange(tenant, wallet, server, fields, tokens.client_id, tokens.dpop, attestation)?
+    // RFC 6749, section 6: without a new one, the old one goes on.
+    if own.refresh_token.is_none() { own.refresh_token = .Some(refresh) }
+    own
+}

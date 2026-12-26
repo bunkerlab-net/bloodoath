@@ -1,0 +1,271 @@
+/// DPoP, refresh tokens, and attestations of wallets and keys, after Credo's `openid4vc-wallet-key-attestation` tests.
+namespace vein.vci
+
+priv fn dpop_draft() -> IssuerDraft fails { std.json.Bad } {
+    let draft = issuer_draft()?
+    draft.dpop_signing_alg_values_supported = .Some(["ES256", "EdDSA"])
+    draft
+}
+
+fn renewing(ids: [str]) -> OfferDraft {
+    let draft = simple(ids, .V1)
+    draft.generate_refresh_tokens = true
+    draft
+}
+
+fn dpop_cases(c: vein.vp.Cast) needs { Stage } fails { vein.Error, std.json.Bad } {
+    let config = town_config()
+    let url = "$ISSUER/token"
+    let _ = update_issuer(c.issuing, config, "faber", dpop_draft()?)?
+    let now_ms = vein.vp.clock()?
+
+    // A proof works once, for one address and one method.
+    let request = vein.DpopRequest { method: "POST", url: url.clone() }
+    let (first, second) = (offer(c, simple(["degree"], .V1))?, offer(c, simple(["degree"], .V1))?)
+    let own = vein.create_dpop(c.holding, c.device.0, request, now_ms)?
+    let reply = post_form(config, url, code_fields(first, []), [("DPoP", own.clone())])
+    assert_fault("the first use of a proof", reply, "200 ")
+    assert member_of(reply, "token_type") == "DPoP"
+    assert_fault("the second use of a proof", post_form(config, url, code_fields(second, []), [("DPoP", own)]), "400 invalid_dpop_proof")
+    let elsewhere = vein.create_dpop(c.holding, c.device.0, vein.DpopRequest { method: "POST", url: "$BASE/other/token" }, now_ms)?
+    assert_fault("a proof for another address", post_form(config, url, code_fields(second, []), [("DPoP", elsewhere)]), "400 invalid_dpop_proof")
+    let old = vein.create_dpop(c.holding, c.device.0, request, now_ms - 3_600_000)?
+    assert_fault("an old proof", post_form(config, url, code_fields(second, []), [("DPoP", old)]), "400 invalid_dpop_proof")
+    assert stands(c, second)? == "OfferCreated"
+    let strict = town_config()
+    strict.dpop_required = true
+    assert_fault("no proof", post_form(strict, url, code_fields(second, []), []), "400 invalid_dpop_proof")
+
+    // A stolen token is of no use without the key.
+    let token = member_of(reply, "access_token")
+    let body = request_for("degree", [proof_by(c, c.holder, ISSUER, nonce_of(config))?])
+    assert_fault("a bound token as a bearer", post_json(config, "$ISSUER/credential", token, body), "401 Bearer error=\"invalid_dpop_proof\"")
+    let thief = vein.vp.new_key(c.holding, .P256)?
+    let at = vein.DpopRequest { method: "POST", url: "$ISSUER/credential", access_token: .Some(token.clone()) }
+    let by_thief = vein.create_dpop(c.holding, thief.0, at, now_ms)?
+    let json_type: (str, str) = ("Content-Type", "application/json")
+    assert_fault("a bound token with another key", knock(config, "POST", "$ISSUER/credential", [json_type.clone(), ("Authorization", "DPoP $token"), ("DPoP", by_thief)], body.encode()), "401 DPoP error=\"invalid_dpop_proof\"")
+    let by_owner = vein.create_dpop(c.holding, c.device.0, at, now_ms)?
+    assert_fault("the right key", knock(config, "POST", "$ISSUER/credential", [json_type.clone(), ("Authorization", "DPoP $token"), ("DPoP", by_owner.clone())], body.encode()), "200 ")
+    assert_fault("the same proof again", knock(config, "POST", "$ISSUER/credential", [json_type, ("Authorization", "DPoP $token"), ("DPoP", by_owner)], body.encode()), "401 DPoP error=\"invalid_dpop_proof\"")
+
+    // openid4vci-refresh-before-credential-request: 0.7.5 refuses this.
+    let made = offer(c, renewing(["degree", "old-degree"]))?
+    let resolved = read(c, made)?
+    let tokens = request_token(c.holding, Wallet {}, resolved, .PreAuthorized { tx_code: .None }, .None, .None)?
+    assert tokens.dpop.is_some() && tokens.refresh_token.is_some()
+    let next = refresh_token(c.holding, Wallet {}, resolved.metadata, tokens, .None)?
+    assert next.access_token != tokens.access_token && next.refresh_token != tokens.refresh_token
+    assert stands(c, made)? == "AccessTokenCreated"
+    std.test.assert_eq_str("a refresh token twice", error_of(try refresh_token(c.holding, Wallet {}, resolved.metadata, tokens, .None)), "invalid_grant")
+    // The older access token has another subject than the session now.
+    std.test.assert_eq_str("an access token that was replaced", error_of(try request_credentials(c.holding, Wallet {}, resolved, tokens, CredentialWish {})), "credential_request_denied")
+    // openid4vci-refresh-token-dpop-binding: 0.7.5 takes this, and gives a token without a key.
+    let fields: Vec<(str, str)> = [("grant_type", "refresh_token"), ("refresh_token", next.refresh_token.clone() ?? "")]
+    assert_fault("a bound refresh token without a proof", post_form(config, url, fields, []), "400 invalid_dpop_proof")
+    let by_thief = vein.create_dpop(c.holding, thief.0, request, now_ms)?
+    assert_fault("a bound refresh token with another key", post_form(config, url, fields, [("DPoP", by_thief)]), "400 invalid_dpop_proof")
+    let _ = create_issuer(c.issuing, config, .Some("other"), .New(.P256), dpop_draft()?)?
+    let elsewhere = vein.create_dpop(c.holding, c.device.0, vein.DpopRequest { method: "POST", url: "$BASE/other/token" }, now_ms)?
+    assert_fault("a refresh token at another issuer", post_form(config, "$BASE/other/token", fields, [("DPoP", elsewhere)]), "400 invalid_grant")
+    // openid4vci-verify-refresh-token-first: 0.7.5 answers with a server error.
+    let damaged = "${next.refresh_token.clone() ?? ""}x"
+    for (what, text) in [("a refresh token that is no token", "x.y.z"), ("a damaged refresh token", damaged), ("an access token to refresh", next.access_token.clone())] {
+        assert_fault(what, post_form(config, url, [("grant_type", "refresh_token"), ("refresh_token", text.clone())], []), "400 invalid_grant")
+    }
+    // Between two credentials.
+    let one = CredentialWish { configuration_ids: .Some(["degree"]) }
+    let got = request_credentials(c.holding, Wallet {}, resolved, next, one)?
+    let last = refresh_token(c.holding, Wallet {}, resolved.metadata, got.tokens, .None)?
+    let two = CredentialWish { configuration_ids: .Some(["old-degree"]) }
+    assert request_credentials(c.holding, Wallet {}, resolved, last, two)?.credentials.len() == 1
+    assert stands(c, made)? == "Completed"
+    std.test.assert_eq_str("a refresh after the end", error_of(try refresh_token(c.holding, Wallet {}, resolved.metadata, last, .None)), "invalid_grant")
+    // Without DPoP a refresh token still works once only.
+    let _ = update_issuer(c.issuing, config, "faber", issuer_draft()?)?
+    let resolved = read(c, offer(c, renewing(["degree"]))?)?
+    let plain = request_token(c.holding, Wallet {}, resolved, .PreAuthorized { tx_code: .None }, .None, .None)?
+    assert plain.dpop.is_none() && refresh_token(c.holding, Wallet {}, resolved.metadata, plain, .None)?.dpop.is_none()
+    std.test.assert_eq_str("an unbound refresh token twice", error_of(try refresh_token(c.holding, Wallet {}, resolved.metadata, plain, .None)), "invalid_grant")
+}
+
+test "proofs of possession and refresh tokens" { provide { std.sys.Host } { on_sqlite("tokens")? } }
+
+/// What the provider of the wallet says about an instance of it. The provider has the verifier's certificate, whose root
+/// everybody here trusts.
+fn wallet_attestation(c: vein.vp.Cast, by: vein.OwnSigner, client_id: str, key: clot.Platelet, lasts_s: i64) -> str needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock } fails { vein.Error } {
+    let now_s = vein.vp.clock()? / 1_000
+    vein.sign_jwt(c.verifying, by, ATTESTATION_TYPE, vein.object_of([
+        ("sub", vein.text_value(client_id)), ("iat", vein.number_value(now_s - 60)), ("exp", vein.number_value(now_s + lasts_s)), ("cnf", vein.object_of([("jwk", jwk_value(key)?)])),
+    ]))?
+}
+
+fn provider(c: vein.vp.Cast) -> vein.OwnSigner { .X509 { chain: c.verifier_chain.clone(), key: c.verifier_key.0.clone() } }
+
+fn attesting_draft(has_pop: bool) -> IssuerDraft fails { std.json.Bad } {
+    let draft = dpop_draft()?
+    draft.client_attestation_signing_alg_values_supported = .Some(["ES256"])
+    if has_pop { draft.client_attestation_pop_signing_alg_values_supported = .Some(["ES256"]) }
+    draft
+}
+
+fn wallet_cases(c: vein.vp.Cast, t: Town) needs { Stage } fails { vein.Error, std.json.Bad } {
+    let config = town_config()
+    config.client_attestation_pop_challenge_required = true
+    let world = t.clone()
+    world.config = config.clone()
+    let good = WalletAttestation { jwt: wallet_attestation(c, provider(c), "wallet-1", c.device.1, 3_600)?, key: c.device.0.clone() }
+    provide { Cannula.Town(world) } {
+        let _ = update_issuer(c.issuing, config, "faber", attesting_draft(true)?)?
+        let draft = simple(["degree"], .V1)
+        draft.require_wallet_attestation = .Some(true)
+        draft.generate_refresh_tokens = true
+        let made = offer(c, draft)?
+        let resolved = read(c, made)?
+        assert vein.has(resolved.metadata.servers[0], "challenge_endpoint")
+        std.test.assert_eq_str("no attestation", error_of(try request_token(c.holding, Wallet {}, resolved, .PreAuthorized { tx_code: .None }, .None, .None)), "invalid_client")
+        // reject-jwk-wallet-attestations, and signers that nobody trusts.
+        let other = vein.vp.new_key(c.verifying, .P256)?
+        let own_root = vein.vp.certify(c.verifying, "CN=Me", other.1, "CN=Me", other, (-1, 100), false, [])?
+        let bad: Vec<(str, str)> = [
+            ("signed by the wallet itself", wallet_attestation(c, .Jwk { key: other.0.clone() }, "wallet-1", c.device.1, 3_600)?),
+            ("signed by an unknown certificate", wallet_attestation(c, .X509 { chain: [own_root], key: other.0.clone() }, "wallet-1", c.device.1, 3_600)?),
+            ("expired", wallet_attestation(c, provider(c), "wallet-1", c.device.1, -50)?), ("damaged", "${good.jwt}x"),
+        ]
+        for one in bad {
+            let attestation = WalletAttestation { jwt: one.1.clone(), key: c.device.0.clone() }
+            std.test.assert_eq_str("an attestation ${one.0}", error_of(try request_token(c.holding, Wallet {}, resolved, .PreAuthorized { tx_code: .None }, .None, .Some(attestation))), "invalid_client")
+        }
+        let stolen = WalletAttestation { jwt: good.jwt.clone(), key: vein.vp.new_key(c.holding, .P256)?.0 }
+        std.test.assert_eq_str("a stolen attestation", error_of(try request_token(c.holding, Wallet {}, resolved, .PreAuthorized { tx_code: .None }, .None, .Some(stolen))), "invalid_client")
+        assert stands(c, made)? == "OfferUriRetrieved"
+
+        // One proof is for DPoP and for the attestation. The proofs for the credential then name the client.
+        let tokens = request_token(c.holding, Wallet {}, resolved, .PreAuthorized { tx_code: .None }, .None, .Some(good.clone()))?
+        assert tokens.client_id == .Some("wallet-1") && (if tokens.dpop is .Some(own) { own.key == c.device.0.text() } else { false })
+        let own = state_of(c, made)?
+        assert own.clientId == .Some("wallet-1") && (if own.walletAttestation is .Some(it) { it.clientAttestationJwt == .Some(good.jwt.clone()) } else { false })
+        // openid4vci-bind-client-instance-key: another instance of the same wallet can't go on.
+        let twin = vein.vp.new_key(c.holding, .P256)?
+        let next = WalletAttestation { jwt: wallet_attestation(c, provider(c), "wallet-1", twin.1, 3_600)?, key: twin.0.clone() }
+        std.test.assert_eq_str("no attestation to refresh", error_of(try refresh_token(c.holding, Wallet {}, resolved.metadata, tokens, .None)), "invalid_client")
+        std.test.assert_eq_str("another instance", error_of(try refresh_token(c.holding, Wallet {}, resolved.metadata, tokens, .Some(next))), "invalid_client")
+        let tokens = refresh_token(c.holding, Wallet {}, resolved.metadata, tokens, .Some(good.clone()))?
+        assert request_credentials(c.holding, Wallet {}, resolved, tokens, CredentialWish {})?.credentials.len() == 1
+
+        // With a proof of its own, which works once, as its challenge does.
+        let now_ms = vein.vp.clock()?
+        let challenge = member_of(knock(config, "POST", "$ISSUER/client-attestation-challenge", [], ""), "attestation_challenge")
+        let (one, two) = (offer(c, draft)?, offer(c, draft)?)
+        let pop = attestation_proof(c.holding, c.device.0, ISSUER, .Some(challenge.clone()), now_ms)?
+        let missing = post_form(config, "$ISSUER/token", code_fields(one, []), [("OAuth-Client-Attestation", good.jwt.clone()), ("OAuth-Client-Attestation-PoP", attestation_proof(c.holding, c.device.0, ISSUER, .None, now_ms)?)])
+        assert_fault("no challenge", missing, "400 use_attestation_challenge")
+        assert missing.headers.any({ it => it.0 == "OAuth-Client-Attestation-Challenge" })
+        assert_fault("another audience", post_form(config, "$ISSUER/token", code_fields(one, []), [("OAuth-Client-Attestation", good.jwt.clone()), ("OAuth-Client-Attestation-PoP", attestation_proof(c.holding, c.device.0, "$BASE/other", .Some(challenge.clone()), now_ms)?)]), "401 invalid_client")
+        assert_fault("a challenge", post_form(config, "$ISSUER/token", code_fields(one, []), [("OAuth-Client-Attestation", good.jwt.clone()), ("OAuth-Client-Attestation-PoP", pop.clone())]), "200 ")
+        assert_fault("the proof twice", post_form(config, "$ISSUER/token", code_fields(two, []), [("OAuth-Client-Attestation", good.jwt.clone()), ("OAuth-Client-Attestation-PoP", pop)]), "401 invalid_client")
+        assert_fault("the challenge twice", post_form(config, "$ISSUER/token", code_fields(two, []), [("OAuth-Client-Attestation", good.jwt.clone()), ("OAuth-Client-Attestation-PoP", attestation_proof(c.holding, c.device.0, ISSUER, .Some(challenge), now_ms)?)]), "400 use_attestation_challenge")
+        assert_fault("a nonce as a challenge", post_form(config, "$ISSUER/token", code_fields(two, []), [("OAuth-Client-Attestation", good.jwt.clone()), ("OAuth-Client-Attestation-PoP", attestation_proof(c.holding, c.device.0, ISSUER, .Some(nonce_of(config)), now_ms)?)]), "400 use_attestation_challenge")
+        assert_fault("the name of another client", post_form(config, "$ISSUER/token", code_fields(two, [("client_id", "wallet-2")]), [("OAuth-Client-Attestation", good.jwt.clone()), ("OAuth-Client-Attestation-PoP", attestation_proof(c.holding, c.device.0, ISSUER, .None, now_ms)?)]), "401 invalid_client")
+    }
+    // An attestation that nobody asked for has to be right too, unless the settings say otherwise.
+    let made = offer(c, simple(["degree"], .V1))?
+    let headers: Vec<(str, str)> = [("OAuth-Client-Attestation", "${good.jwt}x"), ("OAuth-Client-Attestation-PoP", "a.b.c")]
+    assert_fault("a wrong one", post_form(town_config(), "$ISSUER/token", code_fields(made, []), headers), "401 invalid_client")
+    let relaxed = town_config()
+    relaxed.ignore_wallet_attestations_when_not_required = true
+    assert_fault("a wrong one that nobody looks at", post_form(relaxed, "$ISSUER/token", code_fields(made, []), headers), "200 ")
+}
+
+test "attestations of the wallet" { provide { std.sys.Host } { on_sqlite("wallets")? } }
+
+fn key_attestation(c: vein.vp.Cast, by: vein.OwnSigner, keys: [clot.Platelet], level: str, nonce: Option<str>) -> str needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock } fails { vein.Error } {
+    let now_s = vein.vp.clock()? / 1_000
+    let jwks: Vec<std.json.Value> = []
+    for one in keys { jwks.push(jwk_value(one)?) }
+    let claims: Vec<(str, std.json.Value)> = [
+        ("iat", vein.number_value(now_s)), ("exp", vein.number_value(now_s + 600)), ("attested_keys", genome.list_value(jwks)), ("key_storage", genome.texts_value([level.clone()])), ("user_authentication", genome.texts_value([level.clone()])),
+    ]
+    if nonce is .Some(own) { claims.push(("nonce", vein.text_value(own))) }
+    vein.sign_jwt(c.verifying, by, "key-attestation+jwt", vein.object_of(claims))?
+}
+
+/// The licence, for keys with an attestation only. `proofs` are the types of proofs.
+fn guarded_draft(proofs: [str]) -> IssuerDraft fails { std.json.Bad } {
+    let kinds = std.text.join(["\"$one\":{\"proof_signing_alg_values_supported\":[\"ES256\"],\"key_attestations_required\":{\"key_storage\":[\"iso_18045_moderate\"],\"user_authentication\":[\"iso_18045_moderate\"]}}" for one in proofs], ",")
+    let all = "{\"licence\":{\"format\":\"mso_mdoc\",\"doctype\":\"$MDL\",\"scope\":\"licence\",\"cryptographic_binding_methods_supported\":[\"cose_key\"],\"proof_types_supported\":{$kinds}}}"
+    IssuerDraft { credential_configurations_supported: json(all)?, batch_size: .Some(10) }
+}
+
+fn key_cases(c: vein.vp.Cast) needs { Stage } fails { vein.Error, std.json.Bad } {
+    let config = town_config()
+    let (refs, publics): (Vec<plasma.KeyRef>, Vec<clot.Platelet>) = ([], [])
+    for _ in 0..3u64 {
+        let own = vein.vp.new_key(c.holding, .P256)?
+        refs.push(own.0.clone())
+        publics.push(own.1.clone())
+    }
+    for kind in ["jwt", "attestation"] {
+        let _ = update_issuer(c.issuing, config, "faber", guarded_draft([kind.clone()])?)?
+        // A stronger level than the one that is wanted is fine.
+        for level in ["iso_18045_moderate", "iso_18045_high"] {
+            let nonce: Option<str> = if kind == "attestation" { .Some(nonce_of(config)) } else { .None }
+            let made = offer(c, simple(["licence"], .V1))?
+            provide { Binding.Fixed(.Attested { jwt: key_attestation(c, provider(c), publics, level, nonce)?, keys: refs.clone() }) } {
+                let got = take(c, read(c, made)?, .None)?
+                let .Mdoc(own) = got.credentials[0].record else { fail vein.refused("no mdoc") }
+                assert own.credentialInstances.len() == 3
+                assert stands(c, made)? == "Completed"
+            }
+        }
+        // reject-jwk-wallet-attestations is for these too.
+        let other = vein.vp.new_key(c.verifying, .P256)?
+        let own_root = vein.vp.certify(c.verifying, "CN=Me", other.1, "CN=Me", other, (-1, 100), false, [])?
+        let cases: Vec<(str, vein.OwnSigner, str, str)> = [
+            ("a weaker level", provider(c), "iso_18045_enhanced-basic", "Insufficient key_storage"), ("signed by the wallet itself", .Jwk { key: other.0.clone() }, "iso_18045_high", "Error verifying key attestation jwt"),
+            ("signed by an unknown certificate", .X509 { chain: [own_root], key: other.0.clone() }, "iso_18045_high", "Error verifying key attestation jwt"),
+        ]
+        for one in cases {
+            let made = offer(c, simple(["licence"], .V1))?
+            let nonce: Option<str> = if kind == "attestation" { .Some(nonce_of(config)) } else { .None }
+            provide { Binding.Fixed(.Attested { jwt: key_attestation(c, one.1, publics, one.2, nonce)?, keys: refs.clone() }) } {
+                std.test.assert_eq_str("$kind: ${one.0}", error_of(try take(c, read(c, made)?, .None)), "invalid_proof")
+                vein.vp.assert_says("$kind: ${one.0}", state_of(c, made)?.errorMessage ?? "", one.3)
+            }
+        }
+    }
+    // The wallet notices that an attestation is needed. An issuer has to notice it too.
+    let _ = update_issuer(c.issuing, config, "faber", guarded_draft(["jwt"])?)?
+    let made = offer(c, simple(["licence"], .V1))?
+    vein.vp.assert_says("no attestation", why(try take(c, read(c, made)?, .None)), "requires a key attestation")
+    let device = serum.Signatory.new(c.device.0, c.device.1) catch { e => fail vein.of_token(e) }
+    let bare = make_proof(c.holding, device, [("jwk", jwk_value(c.device.1)?)], ISSUER, .None, nonce_of(config), vein.vp.clock()?)?
+    let made = offer(c, simple(["licence"], .V1))?
+    assert_fault("no attestation at the issuer", post_json(config, "$ISSUER/credential", admit(config, made), request_for("licence", [bare])), "400 invalid_proof")
+    // The key of the proof has to be one of those in the attestation.
+    let foreign = make_proof(c.holding, device, [("jwk", jwk_value(c.device.1)?), ("key_attestation", vein.text_value(key_attestation(c, provider(c), publics, "iso_18045_high", .None)?))], ISSUER, .None, nonce_of(config), vein.vp.clock()?)?
+    let made = offer(c, simple(["licence"], .V1))?
+    assert_fault("a proof by another key", post_json(config, "$ISSUER/credential", admit(config, made), request_for("licence", [foreign])), "400 invalid_proof")
+    vein.vp.assert_says("a proof by another key", state_of(c, made)?.errorMessage ?? "", "is not signed with a key in the 'key_attestation'")
+
+    // Batches without an attestation, and more than the issuer allows.
+    let _ = update_issuer(c.issuing, config, "faber", issuer_draft()?)?
+    provide { Binding.Fixed(.Keys(refs.clone())) } {
+        for id in ["licence", "degree"] {
+            for version in [Version.V1, Version.Draft15] {
+                let got = take(c, read(c, offer(c, simple([id.clone()], version))?)?, .None)?
+                let count = match got.credentials[0].record { .Mdoc(own) => own.credentialInstances.len(), .SdJwtVc(own) => own.credentialInstances.len(), _ => 0 }
+                assert count == 3
+            }
+        }
+        let small = issuer_draft()?
+        small.batch_size = .Some(2)
+        let _ = update_issuer(c.issuing, config, "faber", small)?
+        vein.vp.assert_says("a batch that is too large", why(try take(c, read(c, offer(c, simple(["licence"], .V1))?)?, .None)), "maximum 2 credential(s)")
+    }
+    let made = offer(c, simple(["licence"], .V1))?
+    assert_fault("a batch that is too large for the issuer", post_json(config, "$ISSUER/credential", admit(config, made), request_for("licence", ["a", "b", "c"])), "400 invalid_proof")
+}
+
+@tag("slow")
+test "attested keys and batches" { provide { std.sys.Host } { on_sqlite("keys")? } }

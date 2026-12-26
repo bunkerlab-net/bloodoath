@@ -1,0 +1,171 @@
+/// The endpoints of an issuer, and its work in the background.
+namespace vein.vci
+
+/// The parts of a path below the base URL. `.None` if the path is not below it.
+priv fn base_path(config: Config) -> str { if (try std.url.parse(config.base_url)) is .Ok(own) { own.path.clone() } else { "" } }
+
+/// The id of the issuer and what comes after it, as `/token`.
+priv fn split_path(config: Config, path: str) -> Option<(str, str)> {
+    let base = base_path(config)
+    let prefix = if base.ends_with("/") { base } else { "$base/" }
+    if !path.starts_with(prefix) { return .None }
+    let below = path[prefix.len()..].clone()
+    let at: Option<u64> = std.bytes.find_byte_opt(below, '/')
+    let .Some(end) = at else { return .None };
+    .Some((below[0..end].clone(), below[end..].clone()))
+}
+
+priv const WELL_KNOWN: [str; 2] = ["openid-credential-issuer", "oauth-authorization-server"]
+
+/// Which metadata a path is for, and of which issuer: `/.well-known/<name><path of the issuer>` (RFC 8615), or the same
+/// name behind the address of the issuer, as in older drafts.
+priv fn split_well_known(config: Config, path: str) -> Option<(str, str)> {
+    for name in WELL_KNOWN {
+        let front = "/.well-known/$name"
+        if path.starts_with("$front/") {
+            let base = base_path(config)
+            let prefix = if base.ends_with("/") { base } else { "$base/" }
+            let rest = path[front.len()..].clone()
+            if !rest.starts_with(prefix) { return .None }
+            return .Some((name.clone(), rest[prefix.len()..].clone()))
+        }
+        if split_path(config, path) is .Some(own) && own.1 == front { return .Some((name.clone(), own.0.clone())) }
+    }
+    .None
+}
+
+priv fn not_found() -> vein.Reply { vein.Reply.fault(vein.OAuthFault { error: "not_found", description: .Some("Not found"), status: 404 }, []) }
+
+priv fn wrong_method(allowed: str) -> vein.Reply {
+    let out = vein.Reply.fault(vein.OAuthFault { error: "invalid_request", description: .Some("The method is not allowed here."), status: 405 }, [])
+    out.headers.push(("Allow", allowed.clone()))
+    out
+}
+
+/// What is behind a path.
+@derive(Copy, Eq)
+priv enum Place { Nonce, Challenge, AttestationChallenge, Credential, Deferred, Notification, Token, Par, Authorize, Redirect, Jwks }
+
+priv fn Place.is_get(p: Place) -> bool { p is .Authorize | .Redirect | .Jwks }
+
+priv fn place_of(config: Config, below: str) -> Option<Place> {
+    let paths = config.paths
+    let all: [(str, Place); 11] = [
+        (paths.nonce, .Nonce), (paths.authorization_challenge, .Challenge), (paths.client_attestation_challenge, .AttestationChallenge), (paths.credential, .Credential),
+        (paths.deferred_credential, .Deferred), (paths.notification, .Notification), (paths.access_token, .Token), (paths.pushed_authorization_request, .Par), (paths.authorization, .Authorize),
+        (paths.redirect, .Redirect), (paths.jwks, .Jwks),
+    ]
+    for one in all {
+        if below == plasma.join_uri("", [one.0.clone()]) {
+            if one.1 is .Notification && !config.enable_notification_endpoint { return .None }
+            return .Some(one.1)
+        }
+    }
+    .None
+}
+
+/// Answers a request for one of these paths, and gives `.None` for every other path:
+///
+/// - all of [[Paths]] below `<base>/<issuer>`
+/// - `GET /.well-known/openid-credential-issuer<path of the issuer>`, and the same for `oauth-authorization-server`. The
+///   application has to hand over these paths too, which are not below the base URL.
+///
+/// It waits for the database, the key service and `cannula`, and for what the application does in [[Serving]].
+pub fn answer(config: Config, call: vein.Call) -> Option<vein.Reply> needs { Serving } {
+    if split_well_known(config, call.path) is .Some(own) { return .Some(give_metadata(config, own.0, own.1, call)) }
+    let .Some((issuer_id, below)) = split_path(config, call.path) else { return .None }
+    let offers = "${plasma.join_uri("", [config.paths.credential_offer.clone()])}/"
+    let offer: Option<str> = if below.starts_with(offers) { .Some(below[offers.len()..].clone()) } else { .None }
+    let place = place_of(config, below)
+    if offer.is_none() && place.is_none() { return .None }
+    let allowed = if offer.is_some() || (if place is .Some(own) { own.is_get() } else { false }) { "GET" } else { "POST" }
+    // The issuer first, so that nobody can make us read a large body for an address that does not exist.
+    let made = try route_issuer(issuer_id)
+    let found = match move made { .Ok(own) => own, .Err(e) => return .Some(vein.Reply.fault(e.answer(), [])) }
+    let .Some((tenant, issuer)) = found else { return .Some(not_found()) }
+    if call.method != allowed { return .Some(wrong_method(allowed)) }
+    if call.body.len() > vein.MAX_BODY { return .Some(vein.Reply.fault(vein.OAuthFault { error: "invalid_request", description: .Some("The request body exceeds the maximum allowed limit."), status: 413 }, [])) }
+    let reply = try {
+        let now_ms = marrow.database_time() catch { e => fail vein.Error.Database(e) }
+        let desk = Desk.new(tenant, config, issuer, now_ms)
+        if offer is .Some(id) { desk.give_offer(id)? } else { desk.serve(place ?? .Nonce, call)? }
+    } catch {
+        Denied { scheme, error, description, status } => Denied { scheme: scheme.clone(), error: error.clone(), description: description.clone(), status }.reply()
+        e => vein.Reply.fault(e.answer(), [])
+    };
+    .Some(reply)
+}
+
+fn Desk.serve(d: Desk, place: Place, call: vein.Call) -> vein.Reply needs { Serving } fails { vein.Error, Denied } {
+    match place {
+        .Nonce => {
+            let nonce = d.new_nonce()?
+            vein.Reply { status: 200, headers: [("Content-Type", "application/json"), ("Cache-Control", "no-store"), ("Pragma", "no-cache")], body: vein.object_of([("c_nonce", vein.text_value(nonce))]).encode() }
+        }
+        .AttestationChallenge => vein.Reply.json(200, vein.object_of([("attestation_challenge", vein.text_value(d.new_challenge()?))]))
+        .Challenge => d.take_challenge(call)?
+        .Credential => d.take_credential_request(call)?
+        .Deferred => d.take_deferred_request(call)?
+        .Notification => d.take_notification(call)?
+        .Token => d.take_token_request(call)?
+        .Par => d.take_pushed_request(call)?
+        .Authorize => d.take_authorization(call)?
+        .Redirect => d.take_redirect(call)?
+        .Jwks => vein.Reply { status: 200, headers: [("Content-Type", "application/jwk-set+json"), ("Cache-Control", "no-store")], body: d.key_set()?.encode() }
+    }
+}
+
+/// The keys for access tokens, the current one first.
+priv fn Desk.key_set(d: Desk) -> std.json.Value fails { vein.Error } {
+    let keys: Vec<std.json.Value> = []
+    for one in d.issuer.token_keys() {
+        let own = one.publicJwk.clone()
+        genome.put_member(mut own, "kid", vein.text_value(one.public()?.thumbprint()))
+        genome.put_member(mut own, "use", vein.text_value("sig"))
+        keys.push(own)
+    }
+    vein.object_of([("keys", genome.list_value(keys))])
+}
+
+/// Whether a wallet would rather have the signed metadata. Without a word about it, it gets JSON.
+fn prefers_jwt(accept: str) -> bool {
+    let (json, jwt): (f64, f64) = (0.0, 0.0)
+    let count: u64 = 0
+    for one in accept.split(",") {
+        count += 1
+        if count > 32 { break }
+        let parts = one.split(";")
+        let quality: f64 = 1.0
+        for part in parts { if part.trim().starts_with("q=") { quality = (try std.num.parse_f64(part.trim()[2..])).ok() ?? 0.0 } }
+        // Of two that are wanted as much, the first one wins, as in Credo.
+        match std.text.ascii_lower_str(parts[0].trim()) {
+            "application/jwt" => if jwt == 0.0 && quality > json { jwt = quality }
+            "application/json" => if json == 0.0 && quality > jwt { json = quality }
+            _ => {}
+        }
+    }
+    jwt > json
+}
+
+priv fn give_metadata(config: Config, name: str, issuer_id: str, call: vein.Call) -> vein.Reply needs { sql.Db } {
+    let made = try route_issuer(issuer_id)
+    let found = match move made { .Ok(own) => own, .Err(e) => return vein.Reply.fault(e.answer(), []) }
+    let .Some((_, issuer)) = found else { return not_found() }
+    if call.method != "GET" { return wrong_method("GET") }
+    if name == "oauth-authorization-server" { return vein.Reply.json(200, server_metadata(config, issuer)) }
+    if issuer.signedMetadata is .Some(own) && prefers_jwt(call.header("Accept") ?? "") {
+        return vein.Reply { status: 200, headers: [("Content-Type", "application/jwt"), ("Cache-Control", "no-store"), ("Vary", "Accept")], body: own.jwt.clone() }
+    }
+    vein.Reply.json(200, published_metadata(config, issuer))
+}
+
+/// The errands of this protocol. Use [[vein.errands]] for those of the package.
+fn errands() -> Vec<str> { [KEY_ERRAND] }
+
+/// Deletes the key of a session that was deleted. It is no failure if it is gone already.
+fn work(errand: marrow.outbox.Errand) needs { spleen.Keys, sql.Db } fails { sql.Error } {
+    let tenant = plasma.Tenant.parse(errand.tenant_id)
+    let key = plasma.KeyRef.parse(errand.body)
+    let (.Some(owner), .Some(own)) = (tenant, key) else { marrow.outbox.abandon(errand)?; return }
+    if (try spleen.Keys.delete(owner, own)).is_ok() { let _ = marrow.outbox.finish(errand)? } else { marrow.outbox.fail_errand(errand)? }
+}

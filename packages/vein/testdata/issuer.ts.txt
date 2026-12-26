@@ -1,0 +1,165 @@
+// An issuer made with @openid4vc/openid4vci 0.6.0. It checks what the wallet of Oath sends, without a network: each
+// request comes through a file of issuer_bridge_tests.blood. Writes its answers as JSON. See README.md.
+import {
+  type AuthorizationServerMetadata, type CallbackContext, type HttpMethod, type Jwk, type JwtSignerJwk, Oauth2AuthorizationServer, Oauth2ResourceServer, SupportedAuthenticationScheme, clientAuthenticationNone,
+} from '@openid4vc/oauth2'
+import { Openid4vciIssuer } from '@openid4vc/openid4vci'
+import { createHash, createPrivateKey, randomBytes, sign as signBytes } from 'node:crypto'
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { base64url, compactVerify, importJWK } from 'jose'
+
+const folder = '/tmp/vci-peer/bridge'
+// The P-256 key of RFC 7515, appendix A.3.
+const d = 'jpsQnnGQmL-YBIffH1136cspYG6-0iY7X1fCE9-E9LI'
+const publicJwk = { kty: 'EC', crv: 'P-256', x: 'f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU', y: 'x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0' }
+const key = createPrivateKey({ key: { ...publicJwk, d }, format: 'jwk' })
+const signer: JwtSignerJwk = { method: 'jwk', alg: 'ES256', publicJwk }
+const did = `did:jwk:${base64url.encode(JSON.stringify(publicJwk))}`
+
+const encoded = (value: unknown) => base64url.encode(JSON.stringify(value))
+const seal = (header: unknown, payload: unknown) => {
+  const head = `${encoded(header)}.${encoded(payload)}`
+  return `${head}.${base64url.encode(signBytes('sha256', Buffer.from(head), { key, dsaEncoding: 'ieee-p1363' }))}`
+}
+
+const callbacks: Omit<CallbackContext, 'decryptJwe' | 'encryptJwe'> = {
+  fetch: () => { throw new Error('there is no network') },
+  hash: (data, alg) => createHash(alg.replace('-', '')).update(data).digest(),
+  generateRandom: (length) => randomBytes(length),
+  signJwt: async (_signer, { header, payload }) => ({ jwt: seal(header, payload), signerJwk: publicJwk }),
+  verifyJwt: async (by, { compact }) => {
+    if (by.method !== 'jwk') return { verified: false }
+    try {
+      await compactVerify(compact, await importJWK(by.publicJwk, by.alg))
+      return { verified: true, signerJwk: by.publicJwk }
+    } catch { return { verified: false } }
+  },
+  clientAuthentication: clientAuthenticationNone({ clientId: 'oath' }),
+  getJwks: async () => ({ keys: [publicJwk] }),
+}
+const issuer = new Openid4vciIssuer({ callbacks })
+const server = new Oauth2AuthorizationServer({ callbacks })
+const resource = new Oauth2ResourceServer({ callbacks })
+
+const VCT = 'https://issuer.example/degree'
+const flows = ['v1', 'draft-11', 'pushed', 'deferred']
+type Setup = { metadata: Parameters<typeof issuer.parseCredentialRequest>[0]['issuerMetadata']; server: AuthorizationServerMetadata; challenge?: string }
+const setups: Record<string, Setup> = {}
+const offers: Record<string, string> = {}
+const pages: [string, string][] = []
+
+for (const flow of flows) {
+  const url = `https://library.example/${flow}`
+  const credentialIssuer = issuer.createCredentialIssuerMetadata({
+    credential_issuer: url, credential_endpoint: `${url}/credential`, deferred_credential_endpoint: `${url}/deferred`, nonce_endpoint: `${url}/nonce`, notification_endpoint: `${url}/notification`,
+    batch_credential_issuance: { batch_size: 5 },
+    credential_configurations_supported: {
+      degree: {
+        format: flow === 'draft-11' ? 'vc+sd-jwt' : 'dc+sd-jwt', vct: VCT, scope: 'degree', cryptographic_binding_methods_supported: ['jwk'],
+        proof_types_supported: { jwt: { proof_signing_alg_values_supported: ['ES256'] } },
+      },
+    },
+  })
+  const authorization = server.createAuthorizationServerMetadata({
+    issuer: url, token_endpoint: `${url}/token`, authorization_endpoint: `${url}/authorize`, pushed_authorization_request_endpoint: `${url}/par`, require_pushed_authorization_requests: true,
+    code_challenge_methods_supported: ['S256'], dpop_signing_alg_values_supported: ['ES256'], jwks_uri: `${url}/jwks`,
+  })
+  const metadata = { originalDraftVersion: 'V1' as const, credentialIssuer, authorizationServers: [authorization], knownCredentialConfigurations: issuer.getKnownCredentialConfigurationsSupported(credentialIssuer) }
+  setups[flow] = { metadata, server: authorization }
+  const grants = flow === 'pushed'
+    ? { authorization_code: { issuer_state: 'state-pushed' } }
+    : { 'urn:ietf:params:oauth:grant-type:pre-authorized_code': { 'pre-authorized_code': `code-${flow}`, ...(flow === 'v1' ? { tx_code: { input_mode: 'numeric' as const, length: 4 } } : {}) } }
+  offers[flow] = (await issuer.createCredentialOffer({ issuerMetadata: metadata, credentialConfigurationIds: ['degree'], grants })).credentialOffer
+  pages.push([`https://library.example/.well-known/openid-credential-issuer/${flow}`, JSON.stringify(flow === 'draft-11' ? issuer.getCredentialIssuerMetadataDraft11(credentialIssuer) : credentialIssuer)])
+  pages.push([`https://library.example/.well-known/oauth-authorization-server/${flow}`, JSON.stringify(authorization)])
+}
+
+type Request = { method: HttpMethod; url: string; headers: Record<string, string>; body: string }
+const checked: string[] = []
+const credentialFor = (jwk: Jwk) => `${seal({ alg: 'ES256', typ: 'dc+sd-jwt', kid: `${did}#0` }, { iss: did, vct: VCT, iat: 1766700000, cnf: { jwk }, degree: 'bachelor' })}~`
+
+async function answerTo(own: Request): Promise<{ status: number; body: string }> {
+  const [flow, step] = new URL(own.url).pathname.slice(1).split('/')
+  const setup = setups[flow]
+  const url = `https://library.example/${flow}`
+  const request = { method: own.method, url: own.url, headers: new Headers(own.headers) }
+  const form = own.headers['content-type']?.startsWith('application/x-www-form-urlencoded') ? Object.fromEntries(new URLSearchParams(own.body)) : undefined
+  if (step === 'par') {
+    const { authorizationRequest, dpop } = await server.parsePushedAuthorizationRequest({ request, authorizationRequest: form })
+    await server.verifyPushedAuthorizationRequest({ authorizationRequest, authorizationServerMetadata: setup.server, request, dpop: { ...dpop, required: true, allowedSigningAlgs: ['ES256'] } })
+    if (authorizationRequest.issuer_state !== 'state-pushed' || authorizationRequest.code_challenge_method !== 'S256') throw new Error('the request misses something')
+    setup.challenge = authorizationRequest.code_challenge
+    checked.push(`${flow}: a pushed request with PKCE and DPoP`)
+    return { status: 201, body: JSON.stringify(server.createPushedAuthorizationResponse({ requestUri: 'urn:ietf:params:oauth:request_uri:library', expiresInSeconds: 60 }).pushedAuthorizationResponse) }
+  }
+  if (step === 'token') {
+    const parsed = server.parseAccessTokenRequest({ request, accessTokenRequest: form ?? {} })
+    const common = { accessTokenRequest: parsed.accessTokenRequest, authorizationServerMetadata: setup.server, request, dpop: { required: true, allowedSigningAlgs: ['ES256'], jwt: parsed.dpop?.jwt } }
+    let jwk: Jwk | undefined
+    if (parsed.grant.grantType === 'urn:ietf:params:oauth:grant-type:pre-authorized_code') {
+      const made = await server.verifyPreAuthorizedCodeAccessTokenRequest({ ...common, grant: parsed.grant, expectedPreAuthorizedCode: `code-${flow}`, expectedTxCode: flow === 'v1' ? '1234' : undefined })
+      jwk = made.dpop?.jwk
+    } else if (parsed.grant.grantType === 'authorization_code') {
+      const made = await server.verifyAuthorizationCodeAccessTokenRequest({ ...common, grant: parsed.grant, expectedCode: 'code-pushed', pkce: { codeChallenge: setup.challenge ?? '', codeChallengeMethod: 'S256', codeVerifier: parsed.pkceCodeVerifier } })
+      if (form?.redirect_uri !== 'https://wallet.example/back') throw new Error('another redirect address')
+      jwk = made.dpop?.jwk
+    }
+    if (!jwk) throw new Error('no key for DPoP')
+    const answer = await server.createAccessTokenResponse({ audience: url, authorizationServer: url, expiresInSeconds: 300, signer, subject: 'somebody', dpop: { jwk }, ...(flow === 'draft-11' ? { cNonce: 'nonce-draft-11', cNonceExpiresIn: 300 } : {}) })
+    checked.push(`${flow}: ${parsed.grant.grantType} with DPoP`)
+    return { status: 200, body: JSON.stringify(answer) }
+  }
+  if (step === 'nonce') return { status: 200, body: JSON.stringify(issuer.createNonceResponse({ cNonce: `nonce-${flow}` })) }
+
+  // Everything else needs the access token and a proof for its key.
+  const allowed = await resource.verifyResourceRequest({ request, resourceServer: url, authorizationServers: [setup.server], allowedAuthenticationSchemes: [SupportedAuthenticationScheme.DPoP] })
+  if (!allowed.dpop) throw new Error('the access token is bound to no key')
+  const body = JSON.parse(own.body)
+  if (step === 'credential') {
+    const credentialRequest = issuer.parseCredentialRequest({ issuerMetadata: setup.metadata, credentialRequest: body })
+    if (credentialRequest.credentialConfigurationId !== 'degree' && flow !== 'draft-11') throw new Error('another credential')
+    const [jwt] = credentialRequest.proofs?.jwt ?? []
+    const proof = await issuer.verifyCredentialRequestJwtProof({ jwt, issuerMetadata: setup.metadata, expectedNonce: `nonce-${flow}` })
+    if (proof.signer.method !== 'jwk') throw new Error('another signer')
+    checked.push(`${flow}: a credential request as ${Object.keys(body).sort().join(', ')}`)
+    const credential = credentialFor(proof.signer.publicJwk)
+    if (flow === 'deferred') return { status: 202, body: JSON.stringify((await issuer.createCredentialResponse({ credentialRequest, transactionId: 'transaction', interval: 5 })).credentialResponse) }
+    const made = await issuer.createCredentialResponse({ credentialRequest, notificationId: `note-${flow}`, ...(flow === 'draft-11' ? { credential } : { credentials: [{ credential }] }) })
+    return { status: 200, body: JSON.stringify(made.credentialResponse) }
+  }
+  if (step === 'deferred') {
+    const parsed = issuer.parseDeferredCredentialRequest({ deferredCredentialRequest: body })
+    if (parsed.deferredCredentialRequest.transaction_id !== 'transaction') throw new Error('another transaction')
+    checked.push(`${flow}: a deferred credential request`)
+    const made = await issuer.createDeferredCredentialResponse({ credentials: [{ credential: credentialFor(publicJwk) }], notificationId: 'note-deferred' })
+    return { status: 200, body: JSON.stringify(made.deferredCredentialResponse) }
+  }
+  if (step === 'notification') {
+    if (body.notification_id !== `note-${flow}` || body.event !== 'credential_accepted') throw new Error('another notification')
+    checked.push(`${flow}: a notification`)
+    return { status: 204, body: '' }
+  }
+  throw new Error(`there is nothing at ${own.url}`)
+}
+
+writeFileSync(`${folder}/part`, JSON.stringify({ offers, pages }))
+renameSync(`${folder}/part`, `${folder}/issuer.json`)
+let failures = 0
+for (let count = 1; ; count += 1) {
+  const from = `${folder}/request-${count}.json`
+  for (let tries = 0; !existsSync(from); tries += 1) {
+    if (existsSync(`${folder}/end`) || tries > 60_000) break
+    await Bun.sleep(5)
+  }
+  if (!existsSync(from)) break
+  await Bun.sleep(20)
+  const own = JSON.parse(readFileSync(from, 'utf8')) as Request
+  let reply = { status: 500, body: '{"error":"server_error"}' }
+  try { reply = await answerTo(own) } catch (e) { failures += 1; console.log(own.url, e) }
+  if (reply.status < 300) pages.push([own.url, reply.body])
+  writeFileSync(`${folder}/part`, JSON.stringify(reply))
+  renameSync(`${folder}/part`, `${folder}/answer-${count}.json`)
+}
+writeFileSync('/tmp/vci-peer/library-issuer.json', `${JSON.stringify({ library: '@openid4vc/openid4vci 0.6.0', offers, pages }, null, 1)}\n`)
+console.log(checked.join('\n'))
+process.exit(failures === 0 ? 0 : 1)

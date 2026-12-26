@@ -6,7 +6,7 @@ The README of each package lists what it refuses although Credo 0.7.5 accepts it
 Every function takes the tenant where Credo has an agent context. Constructors and `config` are left out, because Oath has
 layers and values in their place.
 
-Still missing here: the DIDComm protocols, OpenID4VCI, and the ledger packages, which Oath leaves out.
+Still missing here: the DIDComm protocols, and the ledger packages, which Oath leaves out.
 
 ## Records and tenants
 
@@ -152,3 +152,29 @@ chooses with `?` or `try`.
 | `OpenId4VcHolderApi.resolveOpenId4VpAuthorizationRequest` | `vein.vp.resolve` |
 | `OpenId4VcHolderApi.acceptOpenId4VpAuthorizationRequest` | `vein.vp.accept` |
 | `OpenId4VcHolderApi.selectCredentialsForDcqlRequest`, `selectCredentialsForPresentationExchangeRequest` | `vein.vp.Matches.select` |
+
+## OpenID4VCI
+
+| Credo | Oath |
+| --- | --- |
+| `OpenId4VcIssuerApi.createIssuer` | `vein.vci.create_issuer` |
+| `OpenId4VcIssuerApi.getIssuerByIssuerId` | `vein.vci.find_issuer` |
+| `OpenId4VcIssuerApi.getAllIssuers` | `marrow.record.search` with `vein.vci.OpenId4VcIssuerRecord` |
+| `OpenId4VcIssuerApi.updateIssuerMetadata`, `updateIssuer` | `vein.vci.update_issuer` |
+| `OpenId4VcIssuerApi.rotateAccessTokenSigningKey` | `vein.vci.rotate_access_token_key`, and `delete_previous_access_token_keys` |
+| `OpenId4VcIssuerApi.createCredentialOffer` | `vein.vci.create_credential_offer` |
+| `OpenId4VcIssuerApi.createStatelessCredentialOffer` | `vein.vci.create_stateless_offer` |
+| `OpenId4VcIssuerApi.createCredentialResponse`, `createDeferredCredentialResponse` | `vein.vci.answer`, which asks the application's layer of `vein.vci.Issuing` |
+| `OpenId4VcIssuerApi.getIssuerMetadata` | `vein.vci.metadata_of` |
+| `OpenId4VcIssuerApi.getIssuanceSessionById` | `vein.vci.find_session` |
+| `OpenId4VcIssuerApi.deleteIssuanceSessionById` | `vein.vci.delete_session` |
+| `OpenId4VcHolderApi.resolveIssuerMetadata` | `vein.vci.resolve_issuer` |
+| `OpenId4VcHolderApi.resolveCredentialOffer` | `vein.vci.resolve_offer` |
+| `OpenId4VcHolderApi.resolveOpenId4VciAuthorizationRequest` | `vein.vci.start` |
+| `OpenId4VcHolderApi.retrieveAuthorizationCodeUsingPresentation` | `vein.vci.finish_presentation` |
+| `OpenId4VcHolderApi.parseAuthorizationCodeFromAuthorizationResponse` | `vein.vci.read_authorization_response` |
+| `OpenId4VcHolderApi.requestToken` | `vein.vci.request_token` |
+| `OpenId4VcHolderApi.refreshToken` | `vein.vci.refresh_token` |
+| `OpenId4VcHolderApi.requestCredentials` | `vein.vci.request_credentials` |
+| `OpenId4VcHolderApi.requestDeferredCredentials` | `vein.vci.request_deferred` |
+| `OpenId4VcHolderApi.sendNotification` | `vein.vci.notify` |

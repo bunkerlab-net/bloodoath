@@ -1,0 +1,196 @@
+/// The token endpoint (`accessTokenEndpoint.ts`).
+namespace vein.vci
+
+/// What a token request brings.
+priv enum Grant {
+    PreAuthorized { code: str, tx_code: Option<str> },
+    Code { code: str, verifier: Option<str> },
+    /// The claims of the refresh token.
+    Refresh { id: str, thumbprint: Option<str>, claims: std.json.Value },
+}
+
+priv fn Grant.is_refresh(g: Grant) -> bool { g is .Refresh { .. } }
+
+/// Whether a session in this state can answer the grant.
+priv fn Grant.allows(g: Grant, state: IssuanceState) -> bool {
+    match g {
+        .PreAuthorized { .. } => state.is_offer()
+        .Code { .. } => state is .AuthorizationGranted
+        .Refresh { .. } => state is .AccessTokenCreated | .CredentialRequestReceived | .CredentialsPartiallyIssued
+    }
+}
+
+priv fn bad_grant() -> vein.Error { vein.oauth("invalid_grant", "Invalid authorization code") }
+
+priv fn Desk.read_grant(d: Desk, parameters: std.json.Value) -> Grant fails { vein.Error } {
+    let kind = vein.optional_text(parameters, "grant_type")? ?? fail vein.invalid_request("Missing required 'grant_type' parameter")
+    match kind {
+        own if own == PRE_AUTHORIZED => {
+            let code = vein.optional_text(parameters, "pre-authorized_code")? ?? fail vein.invalid_request("Missing required 'pre-authorized_code' for grant type '$PRE_AUTHORIZED'")
+            // Draft 11 has another name for it. Credo's wallet sends both.
+            let (newer, older) = (vein.optional_text(parameters, "tx_code")?, vein.optional_text(parameters, "user_pin")?)
+            if newer.is_some() && older.is_some() && newer != older { fail vein.invalid_request("If both 'tx_code' and 'user_pin' are present they must match") };
+            .PreAuthorized { code, tx_code: first_of(newer, older) }
+        }
+        "authorization_code" => .Code { code: vein.optional_text(parameters, "code")? ?? fail vein.invalid_request("Missing required 'code' for grant type 'authorization_code'"), verifier: vein.optional_text(parameters, "code_verifier")? }
+        "refresh_token" => {
+            let text = vein.optional_text(parameters, "refresh_token")? ?? fail vein.invalid_request("Missing required 'refresh_token' for grant type 'refresh_token'")
+            // Before anything is looked up, so that a token that nobody signed can't choose a session.
+            let bad = vein.oauth("invalid_grant", "Invalid refresh token")
+            let claims = d.read_own(text, [REFRESH_TYPE]) ?? fail bad
+            if !names_audience(claims, d.url) { fail bad };
+            .Refresh { id: genome.member_text(claims, "jti") ?? fail bad, thumbprint: if claims.get_view("cnf") is .Some(cnf) { genome.member_text(cnf, "jkt") } else { .None }, claims }
+        }
+        _ => fail vein.oauth("unsupported_grant_type", "Unsupported grant type")
+    }
+}
+
+/// The session that a token of ours belongs to, by the claims that [[Desk.mint]] put into it.
+fn Desk.session_of(d: Desk, claims: std.json.Value) -> Option<marrow.record.Record<OpenId4VcIssuanceSessionRecord>> needs { sql.Db } fails { vein.Error } {
+    let (code, state) = (genome.member_text(claims, "pre-authorized_code"), genome.member_text(claims, "issuer_state"))
+    let found: Option<marrow.record.Record<OpenId4VcIssuanceSessionRecord>> = if code is .Some(own) { session_by(d.tenant, d.issuer.issuerId, "preAuthorizedCode", own)? } else if state is .Some(own) { session_by(d.tenant, d.issuer.issuerId, "issuerState", own)? } else { .None }
+    let .Some(session) = found else { return .None }
+    // An offer can have both, and then both must fit.
+    if code.is_some() && state is .Some(own) { if session.body.authorization is .Some(it) { if it.issuerState != .Some(own.clone()) { return .None } } else { return .None } };
+    .Some(session)
+}
+
+/// `POST /token`.
+fn Desk.take_token_request(d: Desk, call: vein.Call) -> vein.Reply needs { Serving } fails { vein.Error } {
+    let parameters = call.parameters()?
+    let grant = d.read_grant(parameters)?
+    let found = match grant {
+        .PreAuthorized { code, .. } => session_by(d.tenant, d.issuer.issuerId, "preAuthorizedCode", code)?
+        .Code { code, .. } => session_by(d.tenant, d.issuer.issuerId, "authorizationCode", hash_of(code))?
+        .Refresh { claims, .. } => d.session_of(claims)?
+    }
+    let session = found ?? fail bad_grant()
+    let own = session.body
+    if !grant.allows(own.state) { fail bad_grant() }
+    if is_past(own.expiresAt, d.now_ms) { fail vein.oauth("invalid_grant", "Session expired") }
+    let authorization = own.authorization.clone() ?? SessionAuthorization {}
+
+    // The key and the wallet.
+    let bound: Option<str> = match grant { .Refresh { thumbprint, .. } => thumbprint.clone(), _ => if own.dpop is .Some(it) { it.dpopJkt.clone() } else { .None } }
+    // A refresh token that is bound to a key works with a proof only, whatever the session wants (RFC 9449, section 5).
+    let needs_dpop = (if own.dpop is .Some(it) { it.required } else { d.config.dpop_required }) || (grant.is_refresh() && bound.is_some())
+    let dpop = d.check_dpop(call, d.config.paths.access_token, needs_dpop, bound)?
+    let known = own.walletAttestation.clone()
+    let needs_client = if known is .Some(it) { it.required } else { d.config.wallet_attestations_required }
+    let asked_id = vein.optional_text(parameters, "client_id")?
+    let client = d.check_client(session.id, call, ClientCheck {
+        is_required: needs_client, client_id: own.clientId.clone(), thumbprint: if known is .Some(it) { it.confirmationJwkThumbprint.clone() } else { .None }, asked_id: asked_id.clone(), dpop: dpop.clone(), takes_dpop: true,
+    })?
+    if asked_id is .Some(asked) && own.clientId is .Some(first) && asked != first { fail vein.oauth("invalid_grant", "The code belongs to another client") }
+
+    match grant {
+        .PreAuthorized { tx_code, .. } => d.check_tx_code(session, tx_code)?
+        .Code { verifier, .. } => {
+            if is_past(authorization.codeExpiresAt ?? "", d.now_ms) { fail vein.oauth("invalid_grant", "Expired 'code' provided") }
+            let challenge: Option<str> = if own.pkce is .Some(it) { it.codeChallenge.clone() } else { .None }
+            if challenge is .Some(text) { vein.verify_pkce(verifier ?? fail vein.oauth("invalid_grant", "Missing required 'code_verifier' in access token request"), text, .S256)? } else if verifier.is_some() {
+                // RFC 9700, section 4.8.2: somebody could have put a code of a request without PKCE into another one.
+                fail vein.oauth("invalid_grant", "Unexpected 'code_verifier' in access token request, no code challenge is bound to the grant")
+            }
+            if vein.optional_text(parameters, "redirect_uri")? is .Some(uri) && authorization.redirectUri is .Some(first) && uri != first { fail vein.oauth("invalid_grant", "The 'redirect_uri' is another one than in the authorization request") }
+        }
+        .Refresh { id, .. } => if authorization.refreshTokenId != .Some(id.clone()) { fail vein.oauth("invalid_grant", "Invalid refresh token") }
+    }
+    if client is .Some(it) {
+        let is_good = d.spend_challenge(it)?
+        if is_good != .Some(true) && d.config.client_attestation_pop_challenge_required {
+            let reply = vein.Reply.fault(vein.OAuthFault { error: "use_attestation_challenge", description: .Some("A fresh client attestation challenge is required in the client attestation pop jwt.") }, [])
+            reply.headers.push(("OAuth-Client-Attestation-Challenge", d.new_challenge()?))
+            return reply
+        }
+        // The nonce of a DPoP proof can be for something else, but a proof of possession has only this one.
+        if is_good == .Some(false) && call.header("OAuth-Client-Attestation-PoP").is_some() { fail vein.oauth("invalid_client", "Invalid 'challenge' claim in client attestation pop jwt.") }
+    }
+    let thumbprint: Option<str> = if dpop is .Some(it) { .Some(it.thumbprint.clone()) } else { .None }
+    d.approve(VerifiedRequest {
+        step: .AccessTokenRequest, session: session.clone(), parameters: parameters.clone(), client_attestation: if client is .Some(it) { .Some(it.attestation()) } else { .None }, dpop_thumbprint: thumbprint.clone(),
+        configuration_id: .None, binding: .None,
+    })?
+
+    // The tokens are made first, so that a key service that does not answer costs nobody the code. Only the request that
+    // changes the session gives them away.
+    let client_id: Option<str> = if client is .Some(it) { .Some(it.client_id.clone()) } else { own.clientId.clone() }
+    let subject = "credo:${new_id()?}"
+    let origin: Vec<(str, std.json.Value)> = []
+    if own.preAuthorizedCode is .Some(code) && (grant is .PreAuthorized { .. } || (if grant is .Refresh { claims, .. } { vein.has(claims, "pre-authorized_code") } else { false })) { origin.push(("pre-authorized_code", vein.text_value(code))) }
+    if authorization.issuerState is .Some(state) { origin.push(("issuer_state", vein.text_value(state))) }
+    if thumbprint is .Some(jkt) { origin.push(("cnf", vein.object_of([("jkt", vein.text_value(jkt))]))) }
+    let claims: Vec<(str, std.json.Value)> = [("aud", vein.text_value(d.url)), ("sub", vein.text_value(subject))]
+    if client_id is .Some(id) { claims.push(("client_id", vein.text_value(id))) }
+    if !vein.has(vein.object_of(origin), "pre-authorized_code") { if authorization.scopes is .Some(scopes) { claims.push(("scope", vein.text_value(std.text.join(scopes, " ")))) } }
+    for one in origin { claims.push(one.clone()) }
+    let access_token = d.mint("at+jwt", claims, d.config.access_token_expires_in_seconds)?
+
+    // A refresh token works once, and the answer has the next one.
+    let refresh: Option<(str, str)> = .None
+    if own.generateRefreshTokens {
+        let more: Vec<(str, std.json.Value)> = [("aud", vein.text_value(d.url))]
+        for one in origin { more.push(one.clone()) }
+        let text = d.mint(REFRESH_TYPE, more, d.config.refresh_token_expires_in_seconds)?
+        let made = d.read_own(text, [REFRESH_TYPE]) ?? fail server_fault("the refresh token can't be read")
+        refresh = .Some((text, genome.member_text(made, "jti") ?? ""))
+    }
+    let answer: Vec<(str, std.json.Value)> = [
+        ("access_token", vein.text_value(access_token)), ("token_type", vein.text_value(if thumbprint.is_some() { "DPoP" } else { "Bearer" })), ("expires_in", vein.number_value(d.config.access_token_expires_in_seconds)),
+    ]
+    if refresh is .Some(it) { answer.push(("refresh_token", vein.text_value(it.0))) }
+    // Later versions have an endpoint for nonces.
+    if own.openId4VciVersion is .Draft11 {
+        answer.push(("c_nonce", vein.text_value(d.new_nonce()?)))
+        answer.push(("c_nonce_expires_in", vein.number_value(d.config.c_nonce_expires_in_seconds)))
+    }
+
+    let most = d.config.tx_code_max_attempts
+    let changed = change_session(d.tenant, session.id, if grant.is_refresh() { .None } else { .Some(.AccessTokenRequested) }, |mut one: OpenId4VcIssuanceSessionRecord| -> bool {
+        if !grant.allows(one.state) || one.failedTxCodeAttempts >= most { return false }
+        let next = one.authorization.clone() ?? SessionAuthorization {}
+        match grant {
+            .Refresh { id, .. } => if next.refreshTokenId != .Some(id.clone()) { return false }
+            .Code { code, .. } => if next.codeHash != .Some(hash_of(code)) { return false }
+            .PreAuthorized { .. } => {}
+        }
+        next.codeHash = .None
+        next.subject = .Some(subject.clone())
+        next.refreshTokenId = if refresh is .Some(it) { .Some(it.1.clone()) } else { .None }
+        one.authorization = .Some(next)
+        if client is .Some(it) {
+            // Another wallet that was as fast can't take the session over.
+            let before = one.walletAttestation.clone() ?? SessionAttestation { required: true }
+            if before.confirmationJwkThumbprint is .Some(first) && first != it.thumbprint { return false }
+            one.walletAttestation = .Some(SessionAttestation { required: true, confirmationJwkThumbprint: .Some(it.thumbprint.clone()), clientAttestationJwt: .Some(it.jwt.clone()) })
+            one.clientId = .Some(it.client_id.clone())
+        }
+        if !grant.is_refresh() { one.state = .AccessTokenCreated }
+        true
+    })?
+    if changed.is_none() { fail bad_grant() }
+    vein.Reply.json(200, vein.object_of(answer))
+}
+
+/// Checks the transaction code. A wrong one is counted, and the last one that is allowed ends the session. The counter is
+/// in the session, so all replicas count together.
+priv fn Desk.check_tx_code(d: Desk, session: marrow.record.Record<OpenId4VcIssuanceSessionRecord>, given: Option<str>) needs { sql.Db, std.sys.Random } fails { vein.Error } {
+    let .Some(pin) = session.body.userPin else {
+        if given.is_some() { fail vein.invalid_request("Request contains 'tx_code' that was not expected") }
+        return
+    }
+    let code = given ?? fail vein.invalid_request("Missing required 'tx_code' in request")
+    if vein.is_same_secret(pin, code) { return }
+    let most = d.config.tx_code_max_attempts
+    let changed = change_session(d.tenant, session.id, .None, |mut one: OpenId4VcIssuanceSessionRecord| -> bool {
+        if !one.state.is_offer() { return false }
+        one.failedTxCodeAttempts = std.num.min(one.failedTxCodeAttempts, 1_000_000) + 1
+        if one.failedTxCodeAttempts >= most {
+            one.state = .Error
+            one.errorMessage = .Some("Maximum number of tx_code attempts reached")
+        }
+        true
+    })?
+    let .Some(own) = changed else { fail bad_grant() }
+    fail vein.oauth("invalid_grant", if own.body.state is .Error { "Invalid 'tx_code' provided. The maximum number of attempts has been reached" } else { "Invalid 'tx_code' provided" })
+}

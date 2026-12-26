@@ -1,0 +1,41 @@
+/// Temporary: answers the requests of the real library, which come through files. See `testdata/README.md`.
+namespace vein.vci
+
+/// The key of RFC 7515, appendix A.3, signs our tokens, so that a recording can be read again.
+fn bridge_cases(c: vein.vp.Cast) needs { Stage } fails { vein.Error, std.json.Bad } {
+    let folder = "/tmp/vci-peer/bridge"
+    let config = library_config()
+    library_issuer(c)?
+    let offers: Vec<std.json.Value> = []
+    for (label, draft) in library_offers() {
+        let made = create_credential_offer(c.issuing, config, "library", draft)?
+        offers.push(vein.object_of([
+            ("label", vein.text_value(label)), ("url", vein.text_value(made.credential_offer)), ("tx_code", if made.tx_code is .Some(code) { vein.text_value(code) } else { .Null }),
+            ("shows", genome.bool_value(label == "presentation")),
+        ]))
+    }
+    let _ = try std.sys.write_text("$folder/offers.json", genome.list_value(offers).encode())
+    let _ = try std.sys.write_text("$folder/ready", "")
+    let count: u64 = 1
+    let idle: u64 = 0
+    while idle < 12_000 {
+        let text = (try std.sys.Fs.read_text("$folder/request-$count.json")).ok() ?? ""
+        if text.is_empty() { idle += 1; std.sys.Clock.sleep(std.time.millis(5)); continue }
+        let own = json(text)?
+        let url = genome.member_text(own, "url") ?? ""
+        let headers: Vec<(str, str)> = []
+        let given = member(own, ["headers"])
+        for name in genome.member_names(given) { headers.push((name.clone(), genome.member_text(given, name) ?? "")) }
+        let reply = answer(config, call_to(genome.member_text(own, "method") ?? "", url, headers, std.bytes.of_str(genome.member_text(own, "body") ?? ""))) ?? vein.Reply { status: 404 }
+        let out = vein.object_of([
+            ("status", vein.number_value(reply.status.to_i64())), ("headers", genome.list_value([genome.texts_value([one.0.clone(), one.1.clone()]) for one in reply.headers])), ("body", vein.text_value(reply.body)),
+        ])
+        let _ = try std.sys.write_text("$folder/answer-$count.json", out.encode())
+        if url.ends_with("/end") { return }
+        count += 1
+        idle = 0
+    }
+    std.test.fail_msg("the library did not come")
+}
+
+test "bridge to the library" { provide { std.sys.Host } { on_sqlite("bridge")? } }

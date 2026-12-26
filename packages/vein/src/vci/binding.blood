@@ -1,0 +1,276 @@
+/// The keys that new credentials are bound to: proofs of the wallet, and key attestations of its provider.
+namespace vein.vci
+
+/// What a refused credential request does to its session.
+@derive(Copy, Eq, Show)
+enum Consequence {
+    /// It ends. The wallet did something that it can't repair.
+    Ends,
+    /// Nothing. The request came too late, or twice.
+    Stays,
+    /// The nonce was used or is too old. The wallet gets another one and tries again.
+    Nonce,
+    /// A proof is wrong. Wallets of the drafts 11 to 14 learn about nonces this way, so there the session stays.
+    Proof,
+}
+
+/// A credential request that is refused.
+struct Refusal { error: vein.Error, consequence: Consequence = .Ends }
+
+fn bad_proof(description: str) -> Refusal { Refusal { error: vein.oauth("invalid_proof", description), consequence: .Proof } }
+
+fn too_late(description: str) -> Refusal { Refusal { error: vein.oauth("credential_request_denied", description), consequence: .Stays } }
+
+fn bad_encryption(description: str) -> vein.Error { vein.oauth("invalid_encryption_parameters", description) }
+
+const PROOF_TYPE: str = "openid4vci-proof+jwt"
+const KEY_ATTESTATION_TYPES: [str; 2] = ["key-attestation+jwt", "keyattestation+jwt"]
+
+/// The proofs of a request: their type, and the JWTs.
+fn read_proofs(request: std.json.Value) -> Option<(str, Vec<str>)> fails { vein.Error } {
+    let (one, many) = (request.get_view("proof"), request.get_view("proofs"))
+    if one.is_some() && many.is_some() { fail vein.oauth("invalid_credential_request", "Both 'proof' and 'proofs' are defined. Only one is allowed") }
+    if one is .Some(own) {
+        let kind = vein.required_text(own, "proof_type")?
+        // A type that nobody here knows has its value under its own name too.
+        return .Some((kind.clone(), [vein.optional_text(own, kind)? ?? ""]))
+    }
+    let .Some(own) = many else { return .None }
+    let names = genome.member_names(own)
+    if names.len() != 1 { fail vein.oauth("invalid_credential_request", "The 'proofs' object in a credential request should contain exactly one attribute") };
+    let list = vein.optional_texts(own, names[0])? ?? [];
+    .Some((names[0].clone(), list))
+}
+
+priv fn rank(level: str) -> i64 { match level { "iso_18045_high" => 4, "iso_18045_moderate" => 3, "iso_18045_enhanced-basic" => 2, "iso_18045_basic" => 1, _ => 0 } }
+
+/// Whether one of the levels that a wallet attests is as good as one that is wanted. Levels of ISO 18045 have an order.
+fn is_level_enough(wanted: [str], attested: [str]) -> bool {
+    for need in wanted {
+        for has in attested { if need == has || (rank(need) > 0 && rank(has) >= rank(need)) { return true } }
+    }
+    false
+}
+
+/// A key attestation that is right, with the keys in it.
+priv struct Attested { attestation: KeyAttestation, keys: Vec<clot.Platelet>, nonce: Option<str>, algorithm: str }
+
+/// Checks who signed a key attestation, and reads it. A key in its header would let every wallet attest itself.
+priv fn Desk.check_key_attestation(d: Desk, session: str, text: str, is_in_proof: bool) -> Attested needs { Serving } fails { vein.Error, Refusal } {
+    let token = serum.Token.parse(text) catch { _ => fail bad_proof("The key attestation is no JWT.") }
+    if !KEY_ATTESTATION_TYPES.any({ one => is_type(token.typ(), one) }) { fail bad_proof("The key attestation has another 'typ'.") }
+    let signer = vein.signer_of(token, [.X509, .Did]) catch { e => fail bad_proof("Error verifying key attestation jwt. ${e.why()}") }
+    let cause = vein.Cause.KeyAttestation { session: session.clone(), jwt: text.clone(), payload: token.payload.clone() }
+    if (try vein.verify_jwt(d.tenant, token, signer, .Some(cause), .None, d.moment(), d.config.revocation)) is .Err(e) {
+        if e.is_ours() { fail e.clone() }
+        fail bad_proof("Error verifying key attestation jwt. ${e.why()}")
+    }
+    let payload = token.payload
+    if !is_current(payload, d.moment()) || (is_in_proof && !vein.has(payload, "exp")) { fail bad_proof("The key attestation has expired, or has no 'exp'.") }
+    if payload.get_view("iat").is_none() { fail bad_proof("The key attestation has no 'iat'.") }
+    let list: Vec<std.json.Value> = if payload.get_view("attested_keys") is .Some(own) { genome.elements(own) } else { [] }
+    if list.is_empty() || list.len() > MAX_BATCH { fail bad_proof("The key attestation must have 1 to $MAX_BATCH keys.") }
+    let keys: Vec<clot.Platelet> = []
+    for one in list { keys.push(read_jwk(one, "a key in the key attestation") catch { e => fail bad_proof(e.why()) }) }
+    let nonce = vein.optional_text(payload, "nonce") catch { e => fail bad_proof(e.why()) }
+    Attested { attestation: KeyAttestation { jwt: text.clone(), payload: payload.clone() }, keys, nonce, algorithm: token.seal().name() }
+}
+
+/// Fails unless the attestation has the levels that the configuration wants.
+priv fn check_levels(settings: std.json.Value, payload: std.json.Value, kind: str, configuration_id: str) fails { vein.Error, Refusal } {
+    let .Some(wanted) = settings.get_view("key_attestations_required") else { return }
+    for name in ["key_storage", "user_authentication"] {
+        let .Some(levels) = vein.optional_texts(wanted, name)? else { continue }
+        let attested = vein.optional_texts(payload, name) catch { e => fail bad_proof(e.why()) }
+        if !is_level_enough(levels, attested ?? []) {
+            fail bad_proof("Insufficient $name for key attestation. Proof type '$kind' for credential configuration '$configuration_id', expects one of $name values ${std.text.join(levels, ", ")}")
+        }
+    }
+}
+
+/// Fails unless the configuration allows to bind to such a key. Without binding methods, every key is right.
+priv fn check_method(configuration: std.json.Value, configuration_id: str, key: BoundKey) fails { vein.Error, Refusal } {
+    let .Some(methods) = vein.optional_texts(configuration, "cryptographic_binding_methods_supported")? else { return }
+    let (name, is_good) = match key {
+        .Jwk { .. } => ("jwk", methods.contains("jwk") || methods.contains("cose_key"))
+        .Did { did_url, .. } => {
+            let own = genome.parse_did(did_url) ?? fail bad_proof("The 'kid' of the proof is no DID URL.")
+            let method = "did:${own.method}"
+            (method.clone(), methods.contains("did") || methods.contains(method))
+        }
+    }
+    if !is_good { fail bad_proof("Binding method '$name' is not supported for credential configuration '$configuration_id'. Supported binding methods are ${std.text.join(methods, ", ")}") }
+}
+
+/// One proof of the type `jwt`.
+priv struct JwtProof { key: BoundKey, algorithm: str, nonce: Option<str>, attestation: Option<Attested> }
+
+priv fn Desk.check_jwt_proof(d: Desk, session: marrow.record.Record<OpenId4VcIssuanceSessionRecord>, text: str) -> JwtProof needs { Serving } fails { vein.Error, Refusal } {
+    let token = serum.Token.parse(text) catch { _ => fail bad_proof("The proof is no JWT.") }
+    if !is_type(token.typ(), PROOF_TYPE) { fail bad_proof("The proof has another 'typ' than '$PROOF_TYPE'.") }
+    if vein.has(token.header, "jwk") && vein.has(token.header, "kid") { fail bad_proof("Both 'jwk' and 'kid' are defined. Only one is allowed") }
+    let signer = vein.signer_of(token, [.Did, .Jwk]) catch { _ => fail bad_proof("Only 'jwk' and 'did' binding methods supported for jwt proof") }
+    let made = try vein.verify_jwt(d.tenant, token, signer, .None, .None, d.moment(), d.config.revocation)
+    let key = match move made {
+        .Ok(own) => own.clone()
+        .Err(e) => { if e.is_ours() { fail e.clone() }; fail bad_proof("Error verifying credential request proof jwt. ${e.why()}") }
+    }
+    let payload = token.payload
+    if !names_audience(payload, d.url) { fail bad_proof("The 'aud' of the proof is not this credential issuer.") }
+    if payload.get_view("iat").is_none() || !is_current(payload, d.moment()) { fail bad_proof("The proof has no 'iat', has expired, or is not valid yet.") }
+    // The key is what counts. A name that is there has to be right all the same.
+    let iss = vein.optional_text(payload, "iss") catch { e => fail bad_proof(e.why()) }
+    if iss is .Some(own) && session.body.clientId is .Some(client_id) && own != client_id { fail bad_proof("The 'iss' of the proof is not the client of the session.") }
+
+    let bound: BoundKey = if signer is .Did { did_url } { .Did { did_url: did_url.clone(), key: key.clone() } } else { .Jwk { key: key.clone() } }
+    let attestation: Option<Attested> = .None
+    let attached = vein.optional_text(token.header, "key_attestation") catch { e => fail bad_proof(e.why()) }
+    if attached is .Some(own) {
+        let checked = d.check_key_attestation(session.id, own, true)?
+        let thumbprint = key.thumbprint()
+        if !checked.keys.any({ one => one.thumbprint() == thumbprint }) { fail bad_proof("Credential request jwt proof is not signed with a key in the 'key_attestation' jwt payload 'attested_keys'") }
+        attestation = .Some(checked)
+    }
+    let nonce = vein.optional_text(payload, "nonce") catch { e => fail bad_proof(e.why()) }
+    JwtProof { key: bound, algorithm: token.seal().name(), nonce, attestation }
+}
+
+/// Uses up the nonce of a request.
+priv fn Desk.check_nonce(d: Desk, nonce: Option<str>, what: str) needs { sql.Db } fails { vein.Error, Refusal } {
+    let own = nonce ?? fail bad_proof("Missing nonce in $what in credential request")
+    if !d.spend(own, NONCE_TYPE)? { fail Refusal { error: vein.oauth("invalid_nonce", "Invalid nonce in credential request"), consequence: .Nonce } }
+}
+
+priv fn bad_algorithm(name: str, kind: str, configuration_id: str) -> Refusal { bad_proof("Proof signing alg value '$name' is not supported for proof type '$kind' in credential configuration '$configuration_id'") }
+
+/// Checks the proofs of a credential request (`verifyCredentialRequestProofs`).
+fn Desk.check_proofs(d: Desk, session: marrow.record.Record<OpenId4VcIssuanceSessionRecord>, request: std.json.Value, configuration_id: str, configuration: std.json.Value) -> HolderBinding needs { Serving } fails { vein.Error, Refusal } {
+    let given = read_proofs(request)?
+    let (kind, texts) = given ?? fail bad_proof("Missing required proof(s) in credential request")
+    if texts.is_empty() { fail bad_proof("Missing required proof(s) in credential request") }
+    if kind != "jwt" && kind != "attestation" { fail bad_proof("Proof type '${vein.excerpt(kind)}' is not supported") }
+    // Without settings, a proof with any algorithm that we know is right.
+    let any = vein.object_of([("proof_signing_alg_values_supported", genome.texts_value(vein.signature_algorithms()))])
+    let settings: std.json.Value = if configuration.get_view("proof_types_supported") is .Some(all) {
+        if all.get_view(kind) is .Some(own) { own.to_owned() } else { fail bad_proof("Proof type '$kind' is not supported for credential configuration '$configuration_id'") }
+    } else if kind == "jwt" { any } else { fail bad_proof("Proof type '$kind' is not supported for credential configuration '$configuration_id'") }
+    let algorithms = vein.optional_texts(settings, "proof_signing_alg_values_supported")? ?? []
+    let needs_attestation = vein.has(settings, "key_attestations_required")
+
+    if kind == "attestation" {
+        if texts.len() != 1 { fail bad_proof("Only a single proofs entry is supported for proof type 'attestation'") }
+        let own = d.check_key_attestation(session.id, texts[0], false)?
+        if !algorithms.contains(own.algorithm) { fail bad_algorithm(own.algorithm, kind, configuration_id) }
+        let keys: Vec<BoundKey> = [BoundKey.Jwk { key: one.clone() } for one in own.keys]
+        check_method(configuration, configuration_id, keys[0])?
+        check_levels(settings, own.attestation.payload, kind, configuration_id)?
+        d.check_nonce(own.nonce, "attestation proof")?
+        return HolderBinding { proof_type: .Attestation, keys, attestation: .Some(own.attestation) }
+    }
+
+    // Each proof costs a signature, and maybe a DID.
+    if texts.len() > (d.issuer.batchSize ?? 1) { fail bad_proof("The credential issuer allows ${d.issuer.batchSize ?? 1} proofs in one request.") }
+    let keys: Vec<BoundKey> = []
+    let first: Option<JwtProof> = .None
+    for text in texts {
+        let own = d.check_jwt_proof(session, text)?
+        if !algorithms.contains(own.algorithm) { fail bad_algorithm(own.algorithm, kind, configuration_id) }
+        check_method(configuration, configuration_id, own.key)?
+        if own.attestation.is_some() && (own.key is .Did { .. }) { fail bad_proof("Binding method 'did' is not supported when a key attestation is provided.") }
+        if needs_attestation && own.attestation.is_none() { fail bad_proof("Missing required key attestation. Key attestations are required for proof type 'jwt' in credential configuration '$configuration_id'") }
+        if own.attestation is .Some(attested) {
+            check_levels(settings, attested.attestation.payload, kind, configuration_id)?
+            if texts.len() > 1 { fail bad_proof("Only a single proofs entry is supported when jwt proof header contains 'key_attestation'") }
+            if attested.nonce.is_some() && attested.nonce != own.nonce { fail bad_proof("If a nonce is present in the key attestation, the nonce in the proof jwt must be equal to the nonce in the key attestation") }
+        }
+        if first is .Some(before) {
+            if (before.key is .Did { .. }) != (own.key is .Did { .. }) { fail bad_proof("All proofs must be signed using the same binding method. Found a mix of 'did' and 'jwk'") }
+            if before.algorithm != own.algorithm { fail bad_proof("All proofs must be signed using the same alg value. Found a mix of different 'alg' values.") }
+            if before.nonce != own.nonce { fail bad_proof("Not all nonce values in proofs are equal") }
+        } else {
+            d.check_nonce(own.nonce, "proof(s)")?
+            first = .Some(own.clone())
+        }
+        if own.attestation is .Some(attested) {
+            return HolderBinding { proof_type: .Jwt, keys: [BoundKey.Jwk { key: one.clone() } for one in attested.keys], attestation: .Some(attested.attestation.clone()) }
+        }
+        keys.push(own.key.clone())
+    }
+    HolderBinding { proof_type: .Jwt, keys }
+}
+
+priv fn is_same_key(a: clot.Platelet, b: clot.Platelet) -> bool { a.thumbprint() == b.thumbprint() }
+
+priv fn is_holder(holder: Option<serum.Holder>, key: BoundKey, is_required: bool) -> bool {
+    match holder {
+        .None => !is_required
+        .Some(.Did { did_url }) => if key is .Did { did_url: own, .. } { own == did_url } else { false }
+        .Some(.Jwk { key: own, .. }) => is_same_key(own, key.key())
+    }
+}
+
+/// Whether a credential is for a DID of the key. A key without a DID has its `did:jwk`.
+priv fn is_subject(subjects: [str], key: BoundKey, is_required: bool) -> bool {
+    let has_did = false
+    for one in subjects {
+        let .Some(own) = genome.parse_did(one) else { continue }
+        has_did = true
+        match key {
+            .Did { did_url, .. } => if genome.parse_did(did_url) is .Some(signer) && signer.did == own.did { return true }
+            .Jwk { key: jwk } => {
+                if own.method != "jwk" { continue }
+                let .Ok(text) = try std.enc.base64_decode_vec(own.id, .UrlNoPad) else { continue }
+                if (try clot.Jwk.from_json(text)) is .Ok(it) && is_same_key(it.key, jwk) { return true }
+            }
+        }
+    }
+    !has_did && !is_required
+}
+
+/// Whether a credential to be signed is bound to the key that the wallet proved.
+fn is_bound(draft: Draft, key: BoundKey, is_required: bool) -> bool {
+    match draft {
+        .SdJwtVc { holder, .. } => is_holder(holder, key, is_required)
+        .Mdoc { draft: own, .. } => is_same_key(own.device_key, key.key())
+        .W3c { credential, holder, .. } => if holder.is_some() { is_holder(holder, key, is_required) } else { is_subject(credential.subject_ids(), key, is_required) }
+    }
+}
+
+/// Signs what the application made. Whatever is wrong here is a mistake of the application, and not of the wallet
+/// (`getSignedCredentials`).
+fn Desk.sign_drafts(d: Desk, drafts: Vec<Draft>, binding: HolderBinding, configuration: std.json.Value) -> Vec<std.json.Value> needs { Serving } fails { vein.Error } {
+    if drafts.len() != binding.keys.len() {
+        fail server_fault("'Issuing' returned ${drafts.len()} credentials for ${binding.keys.len()} keys. Return one credential for each key of the binding")
+    }
+    let format = format_of(configuration)
+    let is_sd_jwt = format == "dc+sd-jwt" || (format == "vc+sd-jwt" && vein.has(configuration, "vct"))
+    let is_required = vein.has(configuration, "cryptographic_binding_methods_supported")
+    for at in 0..drafts.len() {
+        if !is_bound(drafts[at], binding.keys[at], is_required) { fail server_fault("credential $at of 'Issuing' is not bound to the key at the same place in the binding") }
+    }
+    let out: Vec<std.json.Value> = []
+    for one in drafts {
+        match one {
+            .SdJwtVc { payload, issuer, holder, frame } if is_sd_jwt => {
+                if genome.member_text(payload, "vct") != genome.member_text(configuration, "vct") { fail server_fault("the 'vct' of the credential is not the one of the credential configuration") }
+                let options = serum.SignOptions { payload: payload.clone(), issuer: issuer.clone(), holder: holder.clone(), frame: frame.clone(), typ: if format == "dc+sd-jwt" { .Dc } else { .Vc }, now_ms: d.now_ms }
+                let made = serum.sign(d.tenant, options) catch { e => fail vein.of_token(e) }
+                out.push(vein.text_value(made.sd_jwt.without_key_binding()))
+            }
+            .Mdoc { draft, key, chain } if format == "mso_mdoc" => {
+                if genome.member_text(configuration, "doctype") != .Some(draft.doc_type.clone()) { fail server_fault("the document type of the mdoc is not the one of the credential configuration") }
+                let made = capsid.Mdoc.issue(d.tenant, draft, key, chain, d.now_ms) catch { e => fail vein.of_mdoc(e) }
+                out.push(vein.text_value(made.to_base64url()))
+            }
+            .W3c { credential, verification_method, holder, frame } if !is_sd_jwt && format != "mso_mdoc" => {
+                check_types(credential.types(), configuration) catch { e => fail server_fault(e.why()) }
+                let claim_format: receptor.ClaimFormat = match format { "ldp_vc" => .LdpVc, "vc+sd-jwt" => .SdJwtW3cVc, _ => .JwtVc }
+                let options = tissue.SignCredentialOptions { credential: credential.clone(), format: claim_format, verification_method: verification_method.clone(), holder: holder.clone(), frame: frame.clone(), now_ms: d.now_ms }
+                let made = tissue.sign_credential(d.tenant, options) catch { e => fail vein.of_w3c(e) }
+                out.push(made.to_value())
+            }
+            _ => fail server_fault("'Issuing' returned a credential in another format than '$format'")
+        }
+    }
+    out
+}

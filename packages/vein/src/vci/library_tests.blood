@@ -1,0 +1,150 @@
+/// Requests that the wallet of `@openid4vc/openid4vci` 0.6.0 sent to an issuer of ours. `testdata/README.md` says how they
+/// were recorded, and that the library read every answer.
+namespace vein.vci
+
+const LIBRARY: str = "https://issuer.example/oid4vci/library"
+
+/// The key of RFC 7515, appendix A.3.
+priv const LIBRARY_KEY: str = "{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU\",\"y\":\"x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0\",\"d\":\"jpsQnnGQmL-YBIffH1136cspYG6-0iY7X1fCE9-E9LI\"}"
+
+/// As when they were recorded.
+fn library_config() -> Config {
+    let own = town_config()
+    own.deferral_interval_grace_period_in_seconds = 1
+    own
+}
+
+/// An issuer whose key for tokens is known, so that its old tokens can be read again.
+fn library_issuer(c: vein.vp.Cast) needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { vein.Error, std.json.Bad } {
+    let secret = clot.Thrombin.from_jwk(LIBRARY_KEY) catch { e => fail vein.Error.Crypto(e) }
+    defer secret.wipe()
+    let key = spleen.Keys.import(c.issuing, .None, secret, .Sign) catch { e => fail vein.Error.Key(e) }
+    let draft = issuer_draft()?
+    draft.dpop_signing_alg_values_supported = .Some(["ES256"])
+    let _ = create_issuer(c.issuing, library_config(), .Some("library"), .Existing(key), draft)?
+}
+
+/// The offers that the library took. Their codes are fixed.
+fn library_offers() -> Vec<(str, OfferDraft)> {
+    let out: Vec<(str, OfferDraft)> = []
+    for (label, version, ids) in [("v1", Version.V1, ["degree", "licence"]), ("draft 15", .Draft15, ["degree", "old-degree"]), ("one proof", .V1, ["degree", "licence"]), ("draft 11", .Draft11, ["old-degree", "licence"]), ("deferred", .V1, ["degree", "licence"]), ("presentation", .V1, ["degree", "old-degree"])] {
+        let draft = OfferDraft { configuration_ids: [one.clone() for one in ids], version, expiration_in_seconds: .Some(3_600) }
+        if label == "presentation" {
+            draft.authorization_code = .Some(AuthorizationCodeFlow { issuer_state: .Some("state-library"), requires_presentation: true })
+        } else {
+            draft.pre_authorized = .Some(PreAuthorizedFlow { code: .Some("code-${label.replace(" ", "-")}"), tx_code: if label == "v1" { .Some(TxCode {}) } else { .None } })
+            draft.generate_refresh_tokens = label == "v1"
+        }
+        if label == "deferred" { let _ = draft.issuance_metadata.insert("defer", vein.number_value(3_600)) }
+        out.push((label.clone(), draft))
+    }
+    out
+}
+
+/// The claims of a token of ours that was recorded.
+priv fn claims_in(text: str) -> std.json.Value { if (try serum.Token.parse(text)) is .Ok(token) { token.payload.clone() } else { .Null } }
+
+/// Every request that the library sent is answered as it was then. What the issuer made up in between, such as the names
+/// of subjects, is put back before each step.
+fn library_cases(c: vein.vp.Cast) needs { Stage } fails { vein.Error, std.json.Bad } {
+    let recorded = json((try std.sys.Fs.read_text("packages/vein/testdata/library-vci.json")).ok() ?? "")?
+    let config = library_config()
+    library_issuer(c)?
+    let issuer = need_issuer(c.issuing, "library")?.body
+    let sessions: std.Map<str, str> = std.Map.new()
+    let told = genome.elements(member(recorded, ["offers"]))
+    for (label, draft) in library_offers() {
+        let made = create_credential_offer(c.issuing, config, "library", draft)?
+        let _ = sessions.insert(label.clone(), made.session.id.clone())
+        let at = told.find_index({ one => vein.says(one, "label", label) }) ?? fail vein.refused("nobody recorded '$label'")
+        let tx_code = genome.member_text(told[at], "tx_code")
+        let _ = change_session(c.issuing, made.session.id, .None, |mut own: OpenId4VcIssuanceSessionRecord| -> bool { own.userPin = tx_code.clone(); true })?
+    }
+    let (count, credentials) = (0u64, 0u64)
+    for step in genome.elements(member(recorded, ["steps"])) {
+        let (label, url, body) = (genome.member_text(step, "flow") ?? "", genome.member_text(step, "url") ?? "", genome.member_text(step, "body") ?? "")
+        // Offers and metadata are the same for everybody.
+        if vein.says(step, "method", "GET") { continue }
+        let headers: Vec<(str, str)> = []
+        let given = member(step, ["headers"])
+        for name in genome.member_names(given) { headers.push((name.clone(), genome.member_text(given, name) ?? "")) }
+        let id = sessions.get(label) ?? fail vein.refused("nobody recorded '$label'")
+        let token = claims_in((genome.member_text(given, "authorization") ?? "").replace("DPoP ", ""))
+        let refresh = if body.contains("refresh_token=") { claims_in(value_in(vein.read_form(body)?, "refresh_token") ?? "") } else { std.json.Value.Null }
+        let note: Option<str> = if url.ends_with("/notification") { genome.member_text(json(body)?, "notification_id") } else { .None }
+        let _ = change_session(c.issuing, id, .None, |mut own: OpenId4VcIssuanceSessionRecord| -> bool {
+            let authorization = own.authorization.clone() ?? SessionAuthorization {}
+            if genome.member_text(token, "sub") is .Some(sub) { authorization.subject = .Some(sub) }
+            if genome.member_text(refresh, "jti") is .Some(jti) { authorization.refreshTokenId = .Some(jti) }
+            own.authorization = .Some(authorization)
+            if note is .Some(name) && !own.notifications.is_empty() { own.notifications[own.notifications.len() - 1].notificationId = name.clone() }
+            true
+        })?
+        let desk = Desk.new(c.issuing, config, issuer, member(step, ["now_ms"]).as_i64() ?? 0)
+        let place = place_of(config, url[LIBRARY.len()..].clone()) ?? fail vein.refused("there is nothing at $url")
+        let reply = desk.serve(place, call_to("POST", url, headers, std.bytes.of_str(body))) catch {
+            Denied { scheme, error, description, status } => Denied { scheme: scheme.clone(), error: error.clone(), description: description.clone(), status }.reply()
+            e => vein.Reply.fault(e.answer(), [])
+        }
+        std.test.assert_eq_str("$label: $url: ${reply.body}", "${reply.status}", "${member(step, ["status"]).as_i64() ?? 0}")
+        count += 1
+        if vein.has(body_of(reply), "credentials") || vein.has(body_of(reply), "credential") { credentials += 1 }
+    }
+    assert credentials == 8 && count > 30
+    for (label, _) in library_offers() {
+        let own = (find_session(c.issuing, sessions.get(label) ?? "")? ?? fail vein.refused("no session")).body
+        std.test.assert_eq_str(label, own.state.name(), if label == "presentation" { "AuthorizationInitiated" } else if label == "deferred" { "CredentialRequestReceived" } else { "Completed" })
+    }
+}
+
+test "requests that the library made" { provide { std.sys.Host } { on_sqlite("library")? } }
+
+/// The wallet takes a credential from each issuer that was made with the library.
+fn library_issuer_cases(c: vein.vp.Cast, offers: std.json.Value) needs { Stage } fails { vein.Error, std.json.Bad } {
+    // The credentials are bound to this key.
+    let secret = clot.Thrombin.from_jwk(LIBRARY_KEY) catch { e => fail vein.Error.Crypto(e) }
+    defer secret.wipe()
+    let key = spleen.Keys.import(c.holding, .None, secret, .Sign) catch { e => fail vein.Error.Key(e) }
+    for flow in ["v1", "draft-11", "pushed", "deferred"] {
+        let resolved = resolve_offer(c.holding, Wallet {}, genome.member_text(offers, flow) ?? "")?
+        let tokens = if flow == "pushed" {
+            let ask = AuthorizationAsk { client_id: "oath", redirect_uri: "https://wallet.example/back" }
+            let .Browser { url, code_verifier, dpop } = start(c.holding, Wallet {}, resolved, ask)? else { fail vein.refused("the user is not sent to a browser") }
+            std.test.assert_eq_str(flow, url, "https://library.example/pushed/authorize?request_uri=urn%3Aietf%3Aparams%3Aoauth%3Arequest_uri%3Alibrary&client_id=oath")
+            request_token(c.holding, Wallet {}, resolved, .Code { code: "code-pushed", client_id: "oath", code_verifier, redirect_uri: .Some("https://wallet.example/back") }, dpop, .None)?
+        } else {
+            request_token(c.holding, Wallet {}, resolved, .PreAuthorized { tx_code: if flow == "v1" { .Some("1234") } else { .None } }, .None, .None)?
+        }
+        assert tokens.dpop.is_some()
+        provide { Binding.Natural("", key) } {
+            let got = request_credentials(c.holding, Wallet {}, resolved, tokens, CredentialWish {})?
+            if flow == "deferred" {
+                assert got.credentials.is_empty() && got.deferred.len() == 1 && got.deferred[0].interval_s == .Some(5)
+                got = request_deferred(c.holding, Wallet {}, resolved.metadata, got.tokens, got.deferred[0])?
+            }
+            assert got.credentials.len() == 1 && got.deferred.is_empty()
+            let own = got.credentials[0]
+            std.test.assert_eq_str(flow, own.notification_id ?? "", "note-$flow")
+            let _ = notify(c.holding, Wallet {}, resolved.metadata, got.tokens, own.notification_id ?? "", .CredentialAccepted, .None)?
+            let id = own.store(c.holding)?
+            assert (marrow.record.find<serum.SdJwtVcRecord>(c.holding, id) catch { e => fail vein.Error.Database(e) }).is_some()
+        }
+    }
+}
+
+/// Everything that the library's issuer answered.
+fn recorded_issuer_cases(c: vein.vp.Cast) needs { Stage } fails { vein.Error, std.json.Bad } {
+    let recorded = json((try std.sys.Fs.read_text("packages/vein/testdata/library-issuer.json")).ok() ?? "")?
+    provide { Cannula.Pages(recorded_pages(recorded)) } { library_issuer_cases(c, member(recorded, ["offers"]))? }
+}
+
+fn recorded_pages(recorded: std.json.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for page in genome.elements(member(recorded, ["pages"])) {
+        let own = genome.elements(page)
+        if own.len() == 2 && own[0] is .Str { value: url } && own[1] is .Str { value: text } { out.push((url.clone(), text.clone())) }
+    }
+    out
+}
+
+test "an issuer that was made with the library" { provide { std.sys.Host } { on_sqlite("library issuer")? } }

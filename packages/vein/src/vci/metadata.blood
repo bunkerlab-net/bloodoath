@@ -1,0 +1,380 @@
+/// Metadata of issuers and their authorization server, in every version.
+namespace vein.vci
+
+/// The most credentials for one request. Each costs signatures on both sides.
+const MAX_BATCH: u64 = 100
+/// The most credential configurations of one issuer that a wallet reads.
+const MAX_CONFIGURATIONS: u64 = 1_000
+
+const PRE_AUTHORIZED: str = "urn:ietf:params:oauth:grant-type:pre-authorized_code"
+
+fn supported_ciphers() -> Vec<str> { [one.name() for one in vein.CIPHERS] }
+
+/// Which way a credential configuration is written, and what a wallet has to send.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Dialect { V1, Draft15, Draft14, Draft11 }
+
+/// Whether requests name a `credential_configuration_id`. Older ones name a `format`.
+fn Dialect.has_ids(d: Dialect) -> bool { d is .V1 | .Draft15 }
+
+fn format_of(configuration: std.json.Value) -> str { genome.member_text(configuration, "format") ?? "" }
+
+/// `credential_definition.type` of a configuration for W3C credentials.
+fn types_of(configuration: std.json.Value) -> Vec<str> {
+    if configuration.get_view("credential_definition") is .Some(own) && own.get_view("type") is .Some(list) && list.is_array() { return [one.as_str() ?? "" for one in genome.elements(list)] }
+    []
+}
+
+/// Whether a configuration has a format that both sides here know, with all that belongs to it.
+fn is_known(configuration: std.json.Value) -> bool {
+    let has_types = !types_of(configuration).is_empty() && !types_of(configuration).contains("")
+    match format_of(configuration) {
+        "dc+sd-jwt" => genome.member_text(configuration, "vct").is_some()
+        "vc+sd-jwt" => genome.member_text(configuration, "vct").is_some() != has_types
+        "mso_mdoc" => genome.member_text(configuration, "doctype").is_some()
+        "jwt_vc_json" => has_types
+        "jwt_vc_json-ld" | "ldp_vc" => if configuration.get_view("credential_definition") is .Some(own) && own.get_view("@context") is .Some(contexts) { has_types && contexts.is_array() } else { false }
+        _ => false
+    }
+}
+
+/// Fails unless these are configurations that can be issued here.
+fn check_configurations(all: std.json.Value) fails { vein.Error } {
+    if !all.is_object() { fail vein.malformed("the credential configurations must be an object") }
+    for id in genome.member_names(all) {
+        let .Some(own) = all.get_view(id) else { continue }
+        if !own.is_object() || !is_known(own) { fail vein.malformed("the credential configuration '${vein.excerpt(id)}' has an unknown format, or misses what belongs to its format") }
+        let _ = vein.optional_text(own, "scope")?
+        let _ = vein.optional_texts(own, "cryptographic_binding_methods_supported")?
+        if own.get_view("proof_types_supported") is .Some(proofs) {
+            for name in genome.member_names(proofs) {
+                let .Some(one) = proofs.get_view(name) else { continue }
+                if vein.optional_texts(one, "proof_signing_alg_values_supported")?.is_none() { fail vein.malformed("the proof type '${vein.excerpt(name)}' has no 'proof_signing_alg_values_supported'") }
+                if one.get_view("key_attestations_required") is .Some(levels) {
+                    let _ = vein.optional_texts(levels, "key_storage")?
+                    let _ = vein.optional_texts(levels, "user_authentication")?
+                }
+            }
+        }
+    }
+}
+
+fn issuer_url(config: Config, issuer_id: str) -> str { plasma.join_uri(config.base_url, [issuer_id.clone()]) }
+
+/// The address of an endpoint, as JSON.
+priv fn endpoint(url: str, path: str) -> std.json.Value { vein.text_value(plasma.join_uri(url, [path.clone()])) }
+
+/// The metadata of the issuer as in 1.0.
+fn issuer_metadata(config: Config, issuer: OpenId4VcIssuerRecord) -> std.json.Value {
+    let url = issuer_url(config, issuer.issuerId)
+    let out: Vec<(str, std.json.Value)> = [
+        ("credential_issuer", vein.text_value(url)), ("credential_endpoint", endpoint(url, config.paths.credential)),
+        ("deferred_credential_endpoint", endpoint(url, config.paths.deferred_credential)),
+    ]
+    if config.enable_notification_endpoint { out.push(("notification_endpoint", endpoint(url, config.paths.notification))) }
+    out.push(("credential_configurations_supported", issuer.credentialConfigurationsSupported.clone()))
+    let servers: Vec<str> = [one.issuer.clone() for one in issuer.authorizationServerConfigs if one.kind is .Direct]
+    if !servers.is_empty() {
+        // Ours is there too, for pre-authorized codes and chained servers.
+        servers.push(url.clone())
+        out.push(("authorization_servers", genome.texts_value(servers)))
+    }
+    if issuer.display is .Some(own) { out.push(("display", own.clone())) }
+    if issuer.issuerInfo is .Some(own) { out.push(("issuer_info", own.clone())) }
+    out.push(("nonce_endpoint", endpoint(url, config.paths.nonce)))
+    if issuer.batchSize is .Some(size) { out.push(("batch_credential_issuance", vein.object_of([("batch_size", vein.number_value(size.to_i64()))]))) }
+    if issuer.credentialRequestEncryption is .Some(own) {
+        let answers = issuer.credentialResponseEncryption.clone() ?? ResponseEncryption {}
+        out.push(("credential_response_encryption", vein.object_of([
+            ("alg_values_supported", genome.texts_value(["ECDH-ES"])), ("enc_values_supported", genome.texts_value(answers.encValuesSupported ?? supported_ciphers())),
+            ("encryption_required", genome.bool_value(answers.required)),
+        ])))
+        out.push(("credential_request_encryption", vein.object_of([
+            ("jwks", vein.object_of([("keys", genome.list_value([published(one) for one in own.keys]))])), ("enc_values_supported", genome.texts_value(supported_ciphers())),
+            ("encryption_required", genome.bool_value(own.required)),
+        ])))
+    }
+    vein.object_of(out)
+}
+
+/// A key to encrypt to, as everybody may see it. Its name is the thumbprint, and not the one in the key service.
+priv fn published(own: StoredKey) -> std.json.Value {
+    let out = own.publicJwk.clone()
+    if (try own.public()) is .Ok(key) { genome.put_member(mut out, "kid", vein.text_value(key.thumbprint())) }
+    genome.put_member(mut out, "use", vein.text_value("enc"))
+    genome.put_member(mut out, "alg", vein.text_value("ECDH-ES"))
+    out
+}
+
+/// What wallets may use for DPoP. `.None` if it isn't offered.
+fn dpop_algorithms(config: Config, issuer: OpenId4VcIssuerRecord) -> Option<Vec<str>> {
+    if issuer.dpopSigningAlgValuesSupported is .Some(own) { return .Some(own.clone()) }
+    if config.dpop_required { .Some(vein.signature_algorithms()) } else { .None }
+}
+
+/// The metadata of our own authorization server.
+fn server_metadata(config: Config, issuer: OpenId4VcIssuerRecord) -> std.json.Value {
+    let url = issuer_url(config, issuer.issuerId)
+    let out: Vec<(str, std.json.Value)> = [
+        ("issuer", vein.text_value(url)), ("token_endpoint", endpoint(url, config.paths.access_token)), ("pre-authorized_grant_anonymous_access_supported", genome.bool_value(true)),
+        ("jwks_uri", endpoint(url, config.paths.jwks)), ("grant_types_supported", genome.texts_value(["authorization_code", PRE_AUTHORIZED, "refresh_token"])),
+        ("authorization_challenge_endpoint", endpoint(url, config.paths.authorization_challenge)), ("authorization_endpoint", endpoint(url, config.paths.authorization)),
+        ("response_types_supported", genome.texts_value(["code"])),
+    ]
+    let methods: Vec<str> = []
+    if issuer.clientAttestationSigningAlgValuesSupported is .Some(names) {
+        if issuer.clientAttestationPopSigningAlgValuesSupported.is_some() { methods.push("attest_jwt_client_auth") }
+        methods.push("attest_jwt_client_auth_dpop")
+        out.push(("token_endpoint_auth_methods_supported", genome.texts_value(methods)))
+        out.push(("client_attestation_signing_alg_values_supported", genome.texts_value(names)))
+    }
+    if issuer.clientAttestationPopSigningAlgValuesSupported is .Some(names) { out.push(("client_attestation_pop_signing_alg_values_supported", genome.texts_value(names))) }
+    // Whoever offers this endpoint makes the challenge mandatory for clients.
+    if config.client_attestation_pop_challenge_required { out.push(("challenge_endpoint", endpoint(url, config.paths.client_attestation_challenge))) }
+    out.push(("pushed_authorization_request_endpoint", endpoint(url, config.paths.pushed_authorization_request)))
+    out.push(("require_pushed_authorization_requests", genome.bool_value(true)))
+    out.push(("code_challenge_methods_supported", genome.texts_value(["S256"])))
+    if dpop_algorithms(config, issuer) is .Some(names) { out.push(("dpop_signing_alg_values_supported", genome.texts_value(names))) }
+    out.push(("authorization_response_iss_parameter_supported", genome.bool_value(true)))
+    vein.object_of(out)
+}
+
+/// COSE algorithms by the names that older drafts have for them.
+priv fn jose_name(id: i64) -> Option<str> {
+    match id {
+        -19 | -8 => .Some("Ed25519"), -9 | -7 => .Some("ES256"), -51 | -35 => .Some("ES384"), -52 | -36 => .Some("ES512"), -47 => .Some("ES256K"),
+        -257 => .Some("RS256"), -258 => .Some("RS384"), -259 => .Some("RS512"), -37 => .Some("PS256"), -38 => .Some("PS384"), -39 => .Some("PS512"),
+        _ => .None
+    }
+}
+
+priv fn cose_id(name: str) -> Option<i64> {
+    match name {
+        "Ed25519" | "EdDSA" => .Some(-19), "ES256" => .Some(-9), "ES384" => .Some(-51), "ES512" => .Some(-52), "ES256K" => .Some(-47),
+        "RS256" => .Some(-257), "RS384" => .Some(-258), "RS512" => .Some(-259), "PS256" => .Some(-37), "PS384" => .Some(-38), "PS512" => .Some(-39),
+        _ => .None
+    }
+}
+
+/// Moves the address of the pictures in `display` from one name to another.
+priv fn rename_pictures(display: std.json.Value, from: str, to: str) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for one in genome.elements(display) {
+        let own = one.clone()
+        for part in ["logo", "background_image"] {
+            let .Some(picture) = one.get_view(part) else { continue }
+            let changed = picture.to_owned()
+            if picture.get_view(from) is .Some(uri) {
+                genome.remove_member(mut changed, from)
+                genome.put_member(mut changed, to, uri.to_owned())
+                genome.put_member(mut own, part, changed)
+            } else { genome.remove_member(mut own, part) }
+        }
+        out.push(own)
+    }
+    genome.list_value(move out)
+}
+
+/// One entry of `credentials_supported` of draft 11. `.None` if the draft can't say it.
+priv fn to_draft11(id: str, configuration: std.json.Value) -> Option<std.json.Value> {
+    let format = format_of(configuration)
+    let out: Vec<(str, std.json.Value)> = []
+    let display: Option<std.json.Value> = .None
+    if configuration.get_view("credential_metadata") is .Some(own) && own.get_view("display") is .Some(list) { display = .Some(list.to_owned()) }
+    for name in genome.member_names(configuration) {
+        let .Some(value) = configuration.get_view(name) else { continue }
+        match name {
+            "credential_metadata" | "claims" | "proof_types_supported" | "scope" | "id" => {}
+            "display" => if display.is_none() { display = .Some(value.to_owned()) }
+            "format" => out.push(("format", vein.text_value(if format == "dc+sd-jwt" { "vc+sd-jwt" } else { format })))
+            "credential_signing_alg_values_supported" => {
+                let names: Vec<str> = []
+                for one in genome.elements(value) {
+                    let told: Option<str> = if one.as_str() is .Some(text) { .Some(text) } else if one.as_i64() is .Some(n) { jose_name(n) } else { .None }
+                    if told is .Some(own) { names.push(own.clone()) }
+                }
+                out.push(("cryptographic_suites_supported", genome.texts_value(names)))
+            }
+            "credential_definition" => {
+                // The draft has these members directly in the entry, and another name for the types. An SD-JWT of the W3C
+                // data model is newer, and stays as it is.
+                if format == "vc+sd-jwt" { out.push((name.clone(), value.to_owned())); continue }
+                for part in genome.member_names(value) { if value.get_view(part) is .Some(own) { out.push((if part == "type" { "types" } else { part.clone() }, own.to_owned())) } }
+            }
+            _ => out.push((name.clone(), value.to_owned()))
+        }
+    }
+    if display is .Some(list) { if !list.is_array() { return .None }; out.push(("display", rename_pictures(list, "uri", "url"))) }
+    out.push(("id", vein.text_value(id)));
+    .Some(vein.object_of(out))
+}
+
+/// The metadata as it is published: that of 1.0, with the members of draft 11 besides (`getCredentialIssuerMetadataDraft11`).
+fn published_metadata(config: Config, issuer: OpenId4VcIssuerRecord) -> std.json.Value {
+    let out = issuer_metadata(config, issuer)
+    let server = server_metadata(config, issuer)
+    if out.get_view("authorization_servers") is .Some(list) && genome.elements(list).len() > 0 {
+        let first = genome.elements(list)[0].clone()
+        genome.put_member(mut out, "authorization_server", first)
+    }
+    let all: Vec<std.json.Value> = []
+    let own = issuer.credentialConfigurationsSupported
+    for id in genome.member_names(own) { if own.get_view(id) is .Some(one) && to_draft11(id, one) is .Some(old) { all.push(old.clone()) } }
+    genome.put_member(mut out, "credentials_supported", genome.list_value(move all))
+    // Old wallets look for these here.
+    for name in ["token_endpoint", "dpop_signing_alg_values_supported"] { if server.get_view(name) is .Some(value) { genome.put_member(mut out, name, value.to_owned()) } }
+    out
+}
+
+/// Claims of the drafts 11 to 14, an object, as the list that later versions have.
+priv fn list_claims(claims: std.json.Value, path: Vec<str>, mut out: Vec<std.json.Value>) {
+    // The object can be as deep as one JSON text, and that is limited.
+    if path.len() > 32 { return }
+    for name in genome.member_names(claims) {
+        let .Some(value) = claims.get_view(name) else { continue }
+        if !value.is_object() { continue }
+        let here = path.clone()
+        here.push(name.clone())
+        let is_leaf = vein.has(value, "mandatory") || vein.has(value, "value_type") || vein.has(value, "display")
+        let rest = value.to_owned()
+        if is_leaf {
+            let own: Vec<(str, std.json.Value)> = [("path", genome.texts_value(here))]
+            for part in ["mandatory", "display"] { if value.get_view(part) is .Some(it) { own.push((part.clone(), it.to_owned())) } }
+            out.push(vein.object_of(own))
+            for part in ["mandatory", "value_type", "display"] { genome.remove_member(mut rest, part) }
+        }
+        list_claims(rest, here, mut out)
+    }
+}
+
+/// An entry of `credentials_supported` as a configuration of 1.0.
+priv fn from_draft11(entry: std.json.Value) -> std.json.Value {
+    let format = format_of(entry)
+    let is_sd_jwt = format == "vc+sd-jwt" && vein.has(entry, "vct")
+    let out: Vec<(str, std.json.Value)> = []
+    let definition: Vec<(str, std.json.Value)> = []
+    let shown: Vec<(str, std.json.Value)> = []
+    let is_w3c = format == "ldp_vc" || format == "jwt_vc_json" || format == "jwt_vc_json-ld"
+    for name in genome.member_names(entry) {
+        let .Some(value) = entry.get_view(name) else { continue }
+        match name {
+            "id" => {}
+            "format" => out.push(("format", vein.text_value(if is_sd_jwt { "dc+sd-jwt" } else { format })))
+            "cryptographic_suites_supported" => {
+                let list: Vec<std.json.Value> = []
+                for one in genome.elements(value) {
+                    if format != "mso_mdoc" { list.push(one.clone()) } else if one.as_str() is .Some(text) && cose_id(text) is .Some(id) { list.push(vein.number_value(id)) }
+                }
+                out.push(("credential_signing_alg_values_supported", genome.list_value(move list)))
+            }
+            "claims" => {
+                let list: Vec<std.json.Value> = []
+                list_claims(value, [], mut list)
+                shown.push(("claims", genome.list_value(move list)))
+            }
+            "display" => shown.push(("display", rename_pictures(value, "url", "uri")))
+            "types" if is_w3c => definition.push(("type", value.to_owned()))
+            "@context" | "credentialSubject" if is_w3c => definition.push((name.clone(), value.to_owned()))
+            _ => out.push((name.clone(), value.to_owned()))
+        }
+    }
+    if is_w3c { out.push(("credential_definition", vein.object_of(definition))) }
+    if !shown.is_empty() { out.push(("credential_metadata", vein.object_of(shown))) }
+    vein.object_of(out)
+}
+
+/// Reads the metadata of an issuer in any version, and gives it as in 1.0 with the version that it was in.
+fn read_issuer_metadata(value: std.json.Value, credential_issuer: str, allows_http: bool) -> (std.json.Value, Dialect) fails { vein.Error } {
+    if !vein.says(value, "credential_issuer", credential_issuer) { fail vein.refused("The 'credential_issuer' in the well known credential issuer metadata does not match the provided credential issuer.") }
+    for name in ["credential_endpoint", "deferred_credential_endpoint", "notification_endpoint", "nonce_endpoint"] {
+        if vein.optional_text(value, name)? is .Some(url) { vein.check_url(url, allows_http, name)? } else if name == "credential_endpoint" { fail vein.malformed("'credential_endpoint' is missing") }
+    }
+    let _ = vein.optional_texts(value, "authorization_servers")?
+    if value.get_view("credential_configurations_supported") is .Some(all) {
+        if !all.is_object() { fail vein.malformed("'credential_configurations_supported' must be an object") }
+        let names = genome.member_names(all)
+        if names.len() > MAX_CONFIGURATIONS { fail vein.refused("the issuer has too many credential configurations") }
+        let (is_first, is_fifteenth) = (false, false)
+        for name in names {
+            let .Some(one) = all.get_view(name) else { continue }
+            let format = format_of(one)
+            if vein.has(one, "credential_metadata") { is_first = true }
+            if format == "mso_mdoc" && one.get_view("credential_signing_alg_values_supported") is .Some(list) && genome.elements(list).any({ it => it.as_i64().is_some() }) { is_first = true }
+            // Draft 15 can't be told for sure from the one before.
+            if format == "dc+sd-jwt" || (if one.get_view("claims") is .Some(claims) { claims.is_array() } else { false }) { is_fifteenth = true }
+            if one.get_view("proof_types_supported") is .Some(proofs) {
+                for proof in genome.member_names(proofs) { if proofs.get_view(proof) is .Some(own) && vein.has(own, "key_attestations_required") { is_fifteenth = true } }
+            }
+        }
+        return (value.clone(), if is_first { .V1 } else if is_fifteenth { .Draft15 } else { .Draft14 })
+    }
+    let .Some(list) = value.get_view("credentials_supported") else { fail vein.malformed("the metadata has no 'credential_configurations_supported'") }
+    let entries = genome.elements(list)
+    if entries.len() > MAX_CONFIGURATIONS { fail vein.refused("the issuer has too many credential configurations") }
+    let all: Vec<(str, std.json.Value)> = []
+    let seen: Set<str> = Set.new()
+    for one in entries { if genome.member_text(one, "id") is .Some(id) && seen.insert(id.clone()) { all.push((id, from_draft11(one))) } }
+    let out = value.clone()
+    genome.remove_member(mut out, "credentials_supported")
+    if genome.member_text(value, "authorization_server") is .Some(server) {
+        genome.remove_member(mut out, "authorization_server")
+        genome.put_member(mut out, "authorization_servers", genome.texts_value([server]))
+    }
+    genome.put_member(mut out, "credential_configurations_supported", vein.object_of(all));
+    (out, .Draft11)
+}
+
+/// The configurations with these ids, in the order of the ids. Unknown ids are left out.
+fn configurations_in(all: std.json.Value, ids: [str]) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    for id in ids { if all.get_view(id) is .Some(own) { out.push((id.clone(), own.to_owned())) } }
+    out
+}
+
+fn scopes_of(configurations: [(str, std.json.Value)]) -> Vec<str> {
+    let out: Vec<str> = []
+    for one in configurations { if genome.member_text(one.1, "scope") is .Some(scope) && !out.contains(scope) { out.push(scope) } }
+    out
+}
+
+/// Those whose scope is in the list.
+fn with_scopes(configurations: [(str, std.json.Value)], scopes: [str]) -> Vec<(str, std.json.Value)> {
+    [one.clone() for one in configurations if vein.lists(scopes, genome.member_text(one.1, "scope") ?? "")]
+}
+
+/// The scopes in a `scope` parameter that `configurations` have.
+fn requested_scopes(configurations: [(str, std.json.Value)], scope: str) -> Vec<str> {
+    let asked = scope.split(" ")
+    [one.clone() for one in scopes_of(configurations) if asked.contains(one)]
+}
+
+/// Whether two lists have the same texts in any order.
+priv fn is_same_set(a: [str], b: [str]) -> bool { a.len == b.len && a.all({ one => vein.lists(b, one) }) && b.all({ one => vein.lists(a, one) }) }
+
+priv fn texts_at(object: std.json.Value, name: str) -> Vec<str> { if object.get_view(name) is .Some(list) { [one.as_str() ?? "" for one in genome.elements(list)] } else { [] } }
+
+/// Whether a request by `format` of the drafts 11 to 14 is for this configuration.
+fn matches_format(configuration: std.json.Value, request: std.json.Value) -> bool {
+    let (own, asked) = (format_of(configuration), format_of(request))
+    // `dc+sd-jwt` is the newer name of `vc+sd-jwt`.
+    if own != asked && !(own == "dc+sd-jwt" && asked == "vc+sd-jwt") { return false }
+    let definition = if request.get_view("credential_definition") is .Some(it) { it.to_owned() } else { request.clone() }
+    // Draft 11 says `types`, and for `jwt_vc_json` it has them outside of the definition.
+    let types = texts_at(definition, if vein.has(definition, "type") { "type" } else { "types" })
+    match asked {
+        "vc+sd-jwt" => if genome.member_text(request, "vct") is .Some(vct) { genome.member_text(configuration, "vct") == .Some(vct) } else { !types.is_empty() && is_same_set(types, types_of(configuration)) }
+        "mso_mdoc" => genome.member_text(request, "doctype").is_some() && genome.member_text(request, "doctype") == genome.member_text(configuration, "doctype")
+        "jwt_vc_json" => !types.is_empty() && is_same_set(types, types_of(configuration))
+        "jwt_vc_json-ld" | "ldp_vc" => {
+            let contexts: Vec<str> = if configuration.get_view("credential_definition") is .Some(it) { texts_at(it, "@context") } else { [] }
+            !types.is_empty() && is_same_set(types, types_of(configuration)) && is_same_set(texts_at(definition, "@context"), contexts)
+        }
+        _ => false
+    }
+}
+
+/// Fails unless a W3C credential has every type of its configuration. More are allowed.
+fn check_types(types: [str], configuration: std.json.Value) fails { vein.Error } {
+    let wanted = types_of(configuration)
+    if wanted.is_empty() || !wanted.all({ one => vein.lists(types, one) }) { fail vein.refused("the credential does not have each type of the credential configuration") }
+}

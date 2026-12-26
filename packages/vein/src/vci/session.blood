@@ -1,0 +1,378 @@
+/// Issuance sessions. A session is one offer, or one request of a wallet that came without an offer.
+namespace vein.vci
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum IssuanceState {
+    OfferCreated, OfferUriRetrieved, AuthorizationInitiated, AuthorizationGranted, AccessTokenRequested, AccessTokenCreated, CredentialRequestReceived,
+    CredentialsPartiallyIssued, Completed, Error,
+}
+
+pub fn IssuanceState.name(s: IssuanceState) -> str {
+    match s {
+        .OfferCreated => "OfferCreated", .OfferUriRetrieved => "OfferUriRetrieved", .AuthorizationInitiated => "AuthorizationInitiated",
+        .AuthorizationGranted => "AuthorizationGranted", .AccessTokenRequested => "AccessTokenRequested", .AccessTokenCreated => "AccessTokenCreated",
+        .CredentialRequestReceived => "CredentialRequestReceived", .CredentialsPartiallyIssued => "CredentialsPartiallyIssued", .Completed => "Completed", .Error => "Error",
+    }
+}
+
+/// Whether nothing can change any more, except for notifications.
+pub fn IssuanceState.is_finished(s: IssuanceState) -> bool { s is .Completed | .Error }
+
+/// Before anybody has authorized anything.
+fn IssuanceState.is_offer(s: IssuanceState) -> bool { s is .OfferCreated | .OfferUriRetrieved }
+
+/// Whether a credential can be asked for. With another authorization server, that is right after the offer.
+fn IssuanceState.takes_requests(s: IssuanceState) -> bool { s is .OfferCreated | .OfferUriRetrieved | .AccessTokenCreated | .CredentialRequestReceived | .CredentialsPartiallyIssued }
+
+@derive(std.Json)
+pub struct SessionDpop {
+    pub required: bool,
+    /// The key that the wallet used first.
+    @std.Json(omit_empty: true) pub dpopJkt: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct SessionAttestation {
+    pub required: bool,
+    /// The key of the wallet instance that started the session. No other one can go on with it.
+    @std.Json(omit_empty: true) pub confirmationJwkThumbprint: Option<str> = .None,
+    /// The latest one that was right.
+    @std.Json(omit_empty: true) pub clientAttestationJwt: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct SessionPkce {
+    pub required: bool,
+    /// Always for `S256`.
+    @std.Json(omit_empty: true) pub codeChallenge: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct SessionAuthorization {
+    /// The hash of the authorization code. Credo stores the code itself.
+    @std.Json(omit_empty: true) pub codeHash: Option<str> = .None,
+    @std.Json(omit_empty: true) pub codeExpiresAt: Option<str> = .None,
+    @std.Json(omit_empty: true) pub issuerState: Option<str> = .None,
+    @std.Json(omit_empty: true) pub scopes: Option<Vec<str>> = .None,
+    /// Whom the access token is for. An older token of the same session has another one, and so stops working.
+    @std.Json(omit_empty: true) pub subject: Option<str> = .None,
+    /// The only refresh token that still works.
+    @std.Json(omit_empty: true) pub refreshTokenId: Option<str> = .None,
+    /// The redirect of the authorization request. A token request that names another one is refused.
+    @std.Json(omit_empty: true) pub redirectUri: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct SessionPresentation {
+    pub required: bool = true,
+    /// The hash of `auth_session`.
+    @std.Json(omit_empty: true) pub authSessionHash: Option<str> = .None,
+    @std.Json(omit_empty: true) pub openId4VcVerificationSessionId: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct ExternalDpop {
+    /// The text form of the reference to the key.
+    pub keyId: str,
+    @std.Json(omit_empty: true) pub nonce: Option<str> = .None,
+    /// Whether the key was made for this session, and goes with it.
+    pub keyGeneratedForSession: bool = false,
+}
+
+/// The way through another authorization server.
+@derive(std.Json)
+pub struct SessionChain {
+    pub externalAuthorizationServerUrl: str,
+    @std.Json(omit_empty: true) pub requestUriReferenceValue: Option<str> = .None,
+    @std.Json(omit_empty: true) pub requestUriExpiresAt: Option<str> = .None,
+    /// Of the wallet.
+    @std.Json(omit_empty: true) pub state: Option<str> = .None,
+    @std.Json(omit_empty: true) pub redirectUri: Option<str> = .None,
+    @std.Json(omit_empty: true) pub pkceCodeVerifier: Option<str> = .None,
+    @std.Json(omit_empty: true) pub externalAuthorizationRequestUrl: Option<str> = .None,
+    /// Ours, for the other server.
+    @std.Json(omit_empty: true) pub externalState: Option<str> = .None,
+    @std.Json(omit_empty: true) pub externalDpop: Option<ExternalDpop> = .None,
+    /// What the other server gave, with its tokens. An ID token in it was verified if `openid` was asked for.
+    @std.Json(omit_empty: true) pub externalAccessTokenResponse: Option<std.json.Value> = .None,
+}
+
+@derive(std.Json)
+pub struct StoredBoundKey { pub method: str, pub jwk: std.json.Value, @std.Json(omit_empty: true) pub didUrl: Option<str> = .None }
+
+@derive(std.Json)
+pub struct StoredAttestation { pub jwt: str, pub payload: std.json.Value }
+
+@derive(std.Json)
+pub struct StoredBinding { pub proofType: str, pub keys: Vec<StoredBoundKey>, @std.Json(omit_empty: true) pub keyAttestation: Option<StoredAttestation> = .None }
+
+fn StoredBinding.of(own: HolderBinding) -> StoredBinding fails { vein.Error } {
+    let keys: Vec<StoredBoundKey> = []
+    for one in own.keys {
+        keys.push(match one {
+            .Did { did_url, key } => StoredBoundKey { method: "did", jwk: jwk_value(key)?, didUrl: .Some(did_url.clone()) }
+            .Jwk { key } => StoredBoundKey { method: "jwk", jwk: jwk_value(key)? }
+        })
+    }
+    StoredBinding { proofType: own.proof_type.name(), keys, keyAttestation: if own.attestation is .Some(it) { .Some(StoredAttestation { jwt: it.jwt.clone(), payload: it.payload.clone() }) } else { .None } }
+}
+
+fn StoredBinding.read(own: StoredBinding) -> HolderBinding fails { vein.Error } {
+    let keys: Vec<BoundKey> = []
+    for one in own.keys {
+        let key = read_jwk(one.jwk, "the key of the session")?
+        keys.push(if one.didUrl is .Some(did_url) { BoundKey.Did { did_url: did_url.clone(), key } } else { BoundKey.Jwk { key } })
+    }
+    HolderBinding {
+        proof_type: if own.proofType == "attestation" { .Attestation } else { .Jwt }, keys,
+        attestation: if own.keyAttestation is .Some(it) { .Some(KeyAttestation { jwt: it.jwt.clone(), payload: it.payload.clone() }) } else { .None },
+    }
+}
+
+fn jwk_value(key: clot.Platelet) -> std.json.Value fails { vein.Error } { vein.read_json(clot.Jwk { key: key.clone() }.to_json(), "the key")? }
+
+fn read_jwk(value: std.json.Value, what: str) -> clot.Platelet fails { vein.Error } {
+    let own = clot.Jwk.from_json(value.encode()) catch { _ => fail vein.malformed("$what is no public key that can be used") }
+    own.key.clone()
+}
+
+/// Credentials that a wallet can fetch later.
+@derive(std.Json)
+pub struct Transaction {
+    pub transactionId: str,
+    pub credentialConfigurationId: str,
+    pub holderBinding: StoredBinding,
+    pub deferredUntil: str,
+}
+
+/// What a wallet said about the credentials of one response.
+@derive(std.Json, Eq)
+pub struct Notification {
+    pub notificationId: str,
+    pub credentialConfigurationId: str,
+    /// The first event that arrived. `.None` until then.
+    @std.Json(omit_empty: true) pub event: Option<str> = .None,
+    @std.Json(omit_empty: true) pub eventDescription: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct OpenId4VcIssuanceSessionRecord {
+    pub issuerId: str,
+    pub state: IssuanceState,
+    /// Set in the state `Error`. For the application, and not for the wallet.
+    @std.Json(omit_empty: true) pub errorMessage: Option<str> = .None,
+    /// A deferral can move it.
+    pub expiresAt: str,
+    pub openId4VciVersion: Version,
+    @std.Json(omit_empty: true) pub credentialOfferUri: Option<str> = .None,
+    pub credentialOfferId: str,
+    pub credentialOfferPayload: std.json.Value,
+    @std.Json(omit_empty: true) pub preAuthorizedCode: Option<str> = .None,
+    /// The transaction code (`tx_code`) that the user must type.
+    @std.Json(omit_empty: true) pub userPin: Option<str> = .None,
+    pub failedTxCodeAttempts: i64 = 0,
+    @std.Json(omit_empty: true) pub clientId: Option<str> = .None,
+    @std.Json(omit_empty: true) pub dpop: Option<SessionDpop> = .None,
+    @std.Json(omit_empty: true) pub walletAttestation: Option<SessionAttestation> = .None,
+    @std.Json(omit_empty: true) pub pkce: Option<SessionPkce> = .None,
+    @std.Json(omit_empty: true) pub authorization: Option<SessionAuthorization> = .None,
+    @std.Json(omit_empty: true) pub presentation: Option<SessionPresentation> = .None,
+    @std.Json(omit_empty: true) pub chainedIdentity: Option<SessionChain> = .None,
+    pub generateRefreshTokens: bool = false,
+    /// The configurations whose credentials were issued.
+    pub issuedCredentials: Vec<str> = [],
+    pub transactions: Vec<Transaction> = [],
+    pub notifications: Vec<Notification> = [],
+    /// Of the application, such as who gets the credential.
+    pub issuanceMetadata: std.Map<str, std.json.Value> = std.Map.new(),
+}
+
+/// The ids of the credential configurations in the offer.
+pub fn OpenId4VcIssuanceSessionRecord.offered(r: OpenId4VcIssuanceSessionRecord) -> Vec<str> {
+    if r.credentialOfferPayload.get_view("credential_configuration_ids") is .Some(all) { [one.as_str() ?? "" for one in genome.elements(all)] } else { [] }
+}
+
+/// A list in which a value may be missing.
+priv fn named(pairs: [(str, Option<str>)]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for one in pairs { if one.1 is .Some(value) { out.push((one.0.clone(), value.clone())) } }
+    out
+}
+
+impl marrow.record.Kept for OpenId4VcIssuanceSessionRecord {
+    fn kind() -> str { "OpenId4VcIssuanceSessionRecord" }
+    fn tags(x: Self) -> Vec<(str, str)> {
+        let out: Vec<(str, str)> = [("issuerId", x.issuerId.clone()), ("state", x.state.name())]
+        if x.credentialOfferUri is .Some(uri) { out.push(("credentialOfferUri", uri.clone())) }
+        if x.authorization is .Some(own) && own.subject is .Some(subject) { out.push(("authorizationSubject", subject.clone())) }
+        for one in x.notifications { out.push(("notificationIds", one.notificationId.clone())) }
+        out
+    }
+    /// Each of these finds a session, so no two sessions of a tenant can have the same.
+    fn uniques(x: Self) -> Vec<(str, str)> {
+        let pairs: Vec<(str, Option<str>)> = [("credentialOfferId", .Some(x.credentialOfferId.clone())), ("preAuthorizedCode", x.preAuthorizedCode.clone())]
+        if x.authorization is .Some(own) {
+            pairs.push(("issuerState", own.issuerState.clone()))
+            pairs.push(("authorizationCode", own.codeHash.clone()))
+        }
+        if x.presentation is .Some(own) { pairs.push(("presentationAuthSession", own.authSessionHash.clone())) }
+        if x.chainedIdentity is .Some(own) {
+            pairs.push(("chainedIdentityRequestUriReferenceValue", own.requestUriReferenceValue.clone()))
+            pairs.push(("chainedIdentityState", own.externalState.clone()))
+        }
+        named(pairs)
+    }
+}
+
+/// The topic of the event for each change of a session.
+///
+/// The body has `issuanceSession`, `previousState` and `state`. Credo puts the whole session into it. Here it has what
+/// says which one it is, because the codes and tokens of a session are nothing for a log of events.
+pub const SESSION_CHANGED: str = "OpenId4VcIssuer.IssuanceSessionStateChanged"
+/// The topic of the event for the first notification about a credential. The body has `issuanceSession` and `notification`.
+pub const NOTIFICATION_RECEIVED: str = "OpenId4VcIssuer.IssuanceSessionNotificationReceived"
+
+priv fn summary(own: marrow.record.Record<OpenId4VcIssuanceSessionRecord>) -> std.json.Value {
+    let out = vein.object_of([
+        ("id", vein.text_value(own.id)), ("issuerId", vein.text_value(own.body.issuerId)), ("state", vein.text_value(own.body.state.name())),
+        ("credentialOfferId", vein.text_value(own.body.credentialOfferId)), ("issuedCredentials", genome.texts_value(own.body.issuedCredentials)),
+    ])
+    if own.body.errorMessage is .Some(why) { genome.put_member(mut out, "errorMessage", vein.text_value(why)) }
+    out
+}
+
+fn announce(tenant: plasma.Tenant, own: marrow.record.Record<OpenId4VcIssuanceSessionRecord>, previous: Option<IssuanceState>, state: IssuanceState)
+    needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno }
+{
+    let body = vein.object_of([
+        ("issuanceSession", summary(own)), ("previousState", if previous is .Some(it) { vein.text_value(it.name()) } else { .Null }), ("state", vein.text_value(state.name())),
+    ])
+    marrow.event.emit(tenant, SESSION_CHANGED, own.id, body.encode())?
+}
+
+fn stored<T>(move made: Result<T, sql.Error>) -> T fails { vein.Error } { match move made { .Ok(own) => own, .Err(e) => fail vein.Error.Database(e) } }
+
+fn new_id() -> str needs { std.sys.Random } fails { vein.Error } { plasma.new_id() catch { std.os.Errno { .. } => fail vein.Error.Crypto(.NoEntropy) } }
+
+/// What a record keeps of a code, so that whoever reads the database can't use it.
+fn hash_of(code: str) -> str { vein.base64url(std.crypto.sha256(code)) }
+
+/// Whether a value from outside can be a code or an id at all.
+fn is_reference(text: str) -> bool {
+    let own: [u8] = text
+    own.len > 0 && own.len <= 1_024 && own.all({ b => b > 0x20 && b < 0x7f })
+}
+
+/// Stores a new session with its event.
+fn store_session(tenant: plasma.Tenant, record: OpenId4VcIssuanceSessionRecord) -> marrow.record.Record<OpenId4VcIssuanceSessionRecord>
+    needs { sql.Db, std.sys.Random } fails { vein.Error }
+{
+    let id = new_id()?
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> marrow.record.Record<OpenId4VcIssuanceSessionRecord> {
+            provide { sql.InTx(tx.id()) } {
+                let own = marrow.record.create(tenant, id, record.clone())?
+                announce(tenant, own, .None, record.state)?
+                own
+            }
+        })?
+    } catch {
+        std.os.Errno { .. } => fail vein.Error.Crypto(.NoEntropy)
+        sql.Error.UniqueViolation => fail vein.refused("another session has this pre-authorized code or issuer state already")
+        e => fail vein.Error.Database(e)
+    }
+}
+
+/// How often to start again if somebody else changes the session at the same time.
+priv const ATTEMPTS: u64 = 50
+
+/// Changes a session. `edit` gets the session as it is now, and returns whether it allows the change. It can run several
+/// times, so it must do nothing else. `.None` if it said no.
+///
+/// Of any number of requests that need the same state, on any replica, one gets its change through. A new state, or a
+/// newly issued credential, writes one event in the same transaction, and `through` one more for a state in between.
+fn change_session(tenant: plasma.Tenant, id: str, through: Option<IssuanceState>, edit: |mut OpenId4VcIssuanceSessionRecord| -> bool) -> Option<marrow.record.Record<OpenId4VcIssuanceSessionRecord>>
+    needs { sql.Db, std.sys.Random } fails { vein.Error }
+{
+    for _ in 0..ATTEMPTS {
+        let found = stored(try marrow.record.find<OpenId4VcIssuanceSessionRecord>(tenant, id))? ?? return .None
+        let (previous, issued) = (found.body.state, found.body.issuedCredentials.len())
+        if !edit(mut found.body) { return .None }
+        let is_news = found.body.state != previous || found.body.issuedCredentials.len() != issued
+        let made: Option<marrow.record.Record<OpenId4VcIssuanceSessionRecord>> = try {
+            .Some(save_session(tenant, found, previous, through, is_news)?)
+        } catch {
+            marrow.Conflict { .. } => .None
+            std.os.Errno { .. } => fail vein.Error.Crypto(.NoEntropy)
+            e => fail vein.Error.Database(e)
+        }
+        if made is .Some(own) { return .Some(own.clone()) }
+    }
+    fail vein.Error.Database(.Busy)
+}
+
+priv fn save_session(tenant: plasma.Tenant, record: marrow.record.Record<OpenId4VcIssuanceSessionRecord>, previous: IssuanceState, through: Option<IssuanceState>, is_news: bool) -> marrow.record.Record<OpenId4VcIssuanceSessionRecord>
+    needs { sql.Db, std.sys.Random } fails { sql.Error, marrow.Conflict, std.os.Errno }
+{
+    sql.tx_write(|mut tx: sql.Tx| -> marrow.record.Record<OpenId4VcIssuanceSessionRecord> {
+        provide { sql.InTx(tx.id()) } {
+            let own = record.clone()
+            marrow.record.save(tenant, mut own)?
+            if through is .Some(between) {
+                announce(tenant, own, .Some(previous), between)?
+                announce(tenant, own, .Some(between), own.body.state)?
+            } else if is_news { announce(tenant, own, .Some(previous), own.body.state)? }
+            own
+        }
+    })?
+}
+
+/// Ends a session with an error, unless it has ended already.
+fn end_session(tenant: plasma.Tenant, id: str, why: str) needs { sql.Db, std.sys.Random } fails { vein.Error } {
+    let _ = change_session(tenant, id, .None, |mut own: OpenId4VcIssuanceSessionRecord| -> bool {
+        if own.state.is_finished() { return false }
+        own.state = .Error
+        own.errorMessage = .Some(why.clone())
+        true
+    })?
+}
+
+pub fn find_session(tenant: plasma.Tenant, id: str) -> Option<marrow.record.Record<OpenId4VcIssuanceSessionRecord>> needs { sql.Db } fails { vein.Error } {
+    stored(try marrow.record.find<OpenId4VcIssuanceSessionRecord>(tenant, id))?
+}
+
+/// Sessions by the tags `issuerId`, `state`, `credentialOfferUri`, `authorizationSubject` and `notificationIds`.
+pub fn search_sessions(tenant: plasma.Tenant, query: marrow.record.Query, page: marrow.record.Page) -> Vec<marrow.record.Record<OpenId4VcIssuanceSessionRecord>> needs { sql.Db } fails { vein.Error } {
+    stored(try marrow.record.search<OpenId4VcIssuanceSessionRecord>(tenant, query, page))?
+}
+
+/// The errand that deletes a key that belonged to one session.
+const KEY_ERRAND: str = "vein.vci.key"
+
+/// Deletes a session, and the DPoP key that was made for its chained authorization server unless `keeps_key`. Returns
+/// whether there was one.
+pub fn delete_session(tenant: plasma.Tenant, id: str, keeps_key: bool) -> bool needs { sql.Db, std.sys.Random } fails { vein.Error } {
+    let .Some(own) = find_session(tenant, id)? else { return false }
+    let key: Option<str> = if own.body.chainedIdentity is .Some(chain) && chain.externalDpop is .Some(dpop) && dpop.keyGeneratedForSession && !keeps_key { .Some(dpop.keyId.clone()) } else { .None }
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> bool {
+            provide { sql.InTx(tx.id()) } {
+                if key is .Some(name) { let _ = marrow.outbox.put(tenant, KEY_ERRAND, name, 0)? }
+                marrow.record.delete<OpenId4VcIssuanceSessionRecord>(tenant, id)?
+            }
+        })?
+    } catch {
+        std.os.Errno { .. } => fail vein.Error.Crypto(.NoEntropy)
+        e => fail vein.Error.Database(e)
+    }
+}
+
+/// A session of one issuer by a value that only it has.
+fn session_by(tenant: plasma.Tenant, issuer_id: str, name: str, value: str) -> Option<marrow.record.Record<OpenId4VcIssuanceSessionRecord>> needs { sql.Db } fails { vein.Error } {
+    if !is_reference(value) { return .None }
+    let .Some(own) = stored(try marrow.record.find_unique<OpenId4VcIssuanceSessionRecord>(tenant, name, value))? else { return .None }
+    if own.body.issuerId == issuer_id { .Some(own) } else { .None }
+}
+
+/// Whether the time of a record has passed. Both texts have the same form, so their order is the order of the times.
+fn is_past(when: str, now_ms: i64) -> bool { plasma.iso_time(now_ms) > when }

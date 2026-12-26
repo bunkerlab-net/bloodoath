@@ -1,0 +1,368 @@
+/// The authorization code flow, DPoP, refresh tokens and wallet attestations, after Credo's `openid4vci-chained`,
+/// `openid4vci-wallet-initiated`, `openid4vc-presentation-during-issuance` and `openid4vc-wallet-key-attestation` tests.
+namespace vein.vci
+
+priv const BACK: str = "https://wallet.example/back"
+
+/// Another authorization server, as the pages that it answers with.
+struct Outside { pages: Vec<(str, str)>, key: (plasma.KeyRef, clot.Platelet), secret: str }
+
+fn token_by(c: vein.vp.Cast, key: (plasma.KeyRef, clot.Platelet), typ: str, claims: [(str, std.json.Value)]) -> str needs { spleen.Keys, sql.Db } fails { vein.Error } {
+    let now_s = vein.vp.clock()? / 1_000
+    let payload: Vec<(str, std.json.Value)> = [("iss", vein.text_value(OUTSIDE)), ("iat", vein.number_value(now_s)), ("exp", vein.number_value(now_s + 300))]
+    for one in claims { payload.push(one.clone()) }
+    let by = serum.Signatory.new(key.0, key.1) catch { e => fail vein.of_token(e) }
+    serum.sign_token(c.verifying, by, vein.object_of([("typ", vein.text_value(typ)), ("kid", vein.text_value("as-1")), ("alg", vein.text_value(by.seal.name()))]), vein.object_of(payload)) catch { e => fail vein.of_token(e) }
+}
+
+fn outside(c: vein.vp.Cast, token_type: str, scope: str, audience: str) -> Outside needs { spleen.Keys, sql.Db } fails { vein.Error } {
+    let key = vein.vp.new_key(c.verifying, .P256)?
+    let jwk = jwk_value(key.1)?
+    genome.put_member(mut jwk, "kid", vein.text_value("as-1"))
+    let id_token = token_by(c, key, "JWT", [("aud", vein.text_value(audience)), ("sub", vein.text_value("erika"))])?
+    let dpop = if token_type == "DPoP" { ",\"dpop_signing_alg_values_supported\":[\"ES256\"]" } else { "" }
+    let word = std.crypto.Secret.new(std.bytes.of_str("s3cret"))
+    defer word.wipe()
+    let own = spleen.Keys.keep(c.issuing, .None, word) catch { e => fail vein.Error.Key(e) }
+    Outside {
+        pages: [
+            ("$OUTSIDE/.well-known/oauth-authorization-server", "{\"issuer\":\"$OUTSIDE\",\"authorization_endpoint\":\"$OUTSIDE/login\",\"token_endpoint\":\"$OUTSIDE/token\",\"pushed_authorization_request_endpoint\":\"$OUTSIDE/par\",\"jwks_uri\":\"$OUTSIDE/jwks\",\"code_challenge_methods_supported\":[\"S256\"],\"authorization_response_iss_parameter_supported\":true$dpop}"),
+            ("$OUTSIDE/par", "{\"request_uri\":\"urn:x\",\"expires_in\":60}"),
+            ("$OUTSIDE/token", "{\"access_token\":\"upstream\",\"token_type\":\"$token_type\",\"scope\":\"$scope\",\"id_token\":\"$id_token\"}"),
+            ("$OUTSIDE/jwks", "{\"keys\":[${jwk.encode()}]}"),
+        ], key, secret: own.text(),
+    }
+}
+
+fn chained_to(o: Outside, mapping: [str], policy: DpopPolicy) -> AuthorizationServerConfig {
+    let map: std.Map<str, Vec<str>> = std.Map.new()
+    for one in mapping { let _ = map.insert(one.clone(), ["openid", "upstream-$one"]) }
+    AuthorizationServerConfig { kind: .Chained, issuer: OUTSIDE, clientId: .Some("faber"), clientSecretKey: .Some(o.secret.clone()), dpopPolicy: policy, scopesMapping: if mapping.len == 0 { .None } else { .Some(map) }, redirectUris: .Some([BACK]) }
+}
+
+fn draft_with(servers: Vec<AuthorizationServerConfig>) -> IssuerDraft fails { std.json.Bad } {
+    let draft = issuer_draft()?
+    draft.authorization_servers = servers.clone()
+    draft
+}
+
+fn by_code(server: Option<str>, shows: bool) -> OfferDraft { OfferDraft { configuration_ids: ["degree"], authorization_code: .Some(AuthorizationCodeFlow { authorization_server: server.clone(), requires_presentation: shows }), version: .V1 } }
+
+fn login(client_id: str) -> AuthorizationAsk { AuthorizationAsk { client_id: client_id.clone(), redirect_uri: BACK, state: .Some("s-1") } }
+
+fn location(reply: vein.Reply) -> str { for one in reply.headers { if one.0 == "Location" { return one.1.clone() } }; "" }
+
+fn parameter(url: str, name: str) -> str {
+    let at: Option<u64> = std.bytes.find_byte_opt(url, '?')
+    let start = at ?? return ""
+    let query = url[start + 1..].clone()
+    if (try vein.read_form(query)) is .Ok(given) { value_in(given, name) ?? "" } else { "" }
+}
+
+/// The browser: from the wallet's address over the other server back to the wallet. `answer` is what that server says.
+fn browse(c: vein.vp.Cast, url: str, answer: str) -> str needs { Stage } fails { vein.Error } {
+    let first = knock(town_config(), "GET", url, [], "")
+    std.test.assert_eq_str("the way to the other server", location(first), "$OUTSIDE/login?request_uri=urn%3Ax&client_id=faber")
+    let session = session_by(c.issuing, "faber", "chainedIdentityRequestUriReferenceValue", parameter(url, "request_uri").replace(REQUEST_URI, ""))? ?? fail vein.refused("no session for the browser")
+    let state = if session.body.chainedIdentity is .Some(own) { own.externalState.clone() ?? "" } else { "" }
+    location(knock(town_config(), "GET", "$ISSUER/redirect?state=$state&$answer", [], ""))
+}
+
+priv const GOOD: str = "code=abc&iss=https%3A%2F%2Fas.example"
+
+fn chained_cases(c: vein.vp.Cast, t: Town) needs { Stage } fails { vein.Error, std.json.Bad, sql.Error } {
+    let config = town_config()
+    for (token_type, policy, callback) in [("Bearer", DpopPolicy.Preferred, false), ("DPoP", DpopPolicy.Required, false), ("Bearer", DpopPolicy.Disallowed, true)] {
+        let label = "$token_type $policy"
+        let o = outside(c, token_type, "openid other", "faber")?
+        let world = t.clone()
+        world.pages = o.pages.clone()
+        provide { Cannula.Town(world) } {
+            let mapping: Vec<str> = if callback { [] } else { ["degree"] }
+            let _ = update_issuer(c.issuing, config, "faber", draft_with([chained_to(o, mapping, policy)])?)?
+            let draft = by_code(.Some(OUTSIDE), false)
+            if callback { let _ = draft.issuance_metadata.insert("callback", .Null) }
+            let made = offer(c, draft)?
+            let resolved = read(c, made)?
+            // The wallet sees one server, which is ours.
+            assert resolved.metadata.servers.len() == 1
+            let begun = start(c.holding, Wallet {}, resolved, login("wallet-1"))?
+            let .Browser { url, code_verifier, dpop } = begun else { fail vein.refused("the wallet has no address for the browser") }
+            assert url.starts_with("$ISSUER/authorize?request_uri=urn") && stands(c, made)? == "AuthorizationInitiated"
+            // openid4vc-concurrent-session-updates: the offer starts one authorization.
+            std.test.assert_eq_str("$label: a second start", error_of(try start(c.holding, Wallet {}, resolved, login("wallet-2"))), "invalid_request")
+            assert_fault("$label: another client", knock(config, "GET", url.replace("client_id=wallet-1", "client_id=wallet-2"), [], ""), "400 invalid_request")
+            let back = browse(c, url, GOOD)?
+            assert parameter(back, "state") == "s-1" && parameter(back, "iss") == ISSUER
+            let code = read_authorization_response(resolved, back, .Some("s-1"))?
+            std.test.assert_eq_str("$label: another state", why(try read_authorization_response(resolved, back, .Some("s-2"))), "the 'state' of the authorization response is another one")
+            // The user comes back twice.
+            let session = state_of(c, made)?
+            let chain = session.chainedIdentity.clone() ?? fail vein.refused("no chain")
+            assert_fault("$label: the redirect twice", knock(config, "GET", "$ISSUER/redirect?state=${chain.externalState ?? ""}&$GOOD", [], ""), "400 invalid_request")
+            assert genome.member_text(chain.externalAccessTokenResponse ?? .Null, "access_token") == .Some("upstream") && chain.pkceCodeVerifier.is_none()
+            assert chain.externalDpop.is_some() == (token_type == "DPoP")
+
+            let ask = TokenAsk.Code { code: code.clone(), client_id: "wallet-1", code_verifier: code_verifier.clone(), redirect_uri: .Some(BACK) }
+            let bad: Vec<(str, TokenAsk)> = [
+                ("another verifier", .Code { code: code.clone(), client_id: "wallet-1", code_verifier: .Some(std.text.repeat("a", 43)), redirect_uri: .Some(BACK) }),
+                ("no verifier", .Code { code: code.clone(), client_id: "wallet-1", code_verifier: .None, redirect_uri: .Some(BACK) }),
+                ("another client", .Code { code: code.clone(), client_id: "wallet-2", code_verifier: code_verifier.clone(), redirect_uri: .Some(BACK) }),
+                ("another redirect", .Code { code: code.clone(), client_id: "wallet-1", code_verifier: code_verifier.clone(), redirect_uri: .Some("https://evil.example") }),
+            ]
+            for one in bad { std.test.assert_eq_str("$label: ${one.0}", error_of(try request_token(c.holding, Wallet {}, resolved, one.1, dpop, .None)), "invalid_grant") }
+            let tokens = request_token(c.holding, Wallet {}, resolved, ask, dpop, .None)?
+            std.test.assert_eq_str("$label: the code twice", error_of(try request_token(c.holding, Wallet {}, resolved, ask, dpop, .None)), "invalid_grant")
+            assert request_credentials(c.holding, Wallet {}, resolved, tokens, CredentialWish {})?.credentials.len() == 1
+            // The key goes with its session.
+            if chain.externalDpop is .Some(used) {
+                let key = plasma.KeyRef.parse(used.keyId) ?? fail vein.refused("no key")
+                assert (try spleen.Keys.public(c.issuing, key)).is_ok()
+                assert delete_session(c.issuing, made.session.id, false)?
+                for _ in 0..5u64 { if marrow.outbox.take(vein.errands(), vein.ERRAND_TTL_MS)? is .Some(errand) { vein.work(errand)? } }
+                assert (try spleen.Keys.public(c.issuing, key)).is_err()
+            }
+        }
+    }
+}
+
+test "through another authorization server" { provide { std.sys.Host } { on_sqlite("chained")? } }
+
+fn chained_refusals(c: vein.vp.Cast, t: Town) needs { Stage } fails { vein.Error, std.json.Bad } {
+    let config = town_config()
+    let o = outside(c, "Bearer", "openid", "faber")?
+    let world = t.clone()
+    world.pages = o.pages.clone()
+    provide { Cannula.Town(world.clone()) } {
+        // The mapping of scopes.
+        let _ = update_issuer(c.issuing, config, "faber", draft_with([chained_to(o, ["other"], .Preferred)])?)?
+        vein.vp.assert_says("an incomplete mapping", why(try offer(c, by_code(.Some(OUTSIDE), false))), "does not have a scope mapping for 'degree'")
+        let _ = update_issuer(c.issuing, config, "faber", draft_with([chained_to(o, ["degree"], .Preferred)])?)?
+        let made = offer(c, by_code(.Some(OUTSIDE), false))?
+        let resolved = read(c, made)?
+        let _ = update_issuer(c.issuing, config, "faber", draft_with([chained_to(o, ["other"], .Preferred)])?)?
+        std.test.assert_eq_str("a mapping that is gone", error_of(try start(c.holding, Wallet {}, resolved, login("w"))), "server_error")
+        let _ = update_issuer(c.issuing, config, "faber", draft_with([chained_to(o, ["degree"], .Required)])?)?
+        std.test.assert_eq_str("DPoP that the server does not have", error_of(try start(c.holding, Wallet {}, resolved, login("w"))), "server_error")
+        assert stands(c, made)? == "OfferUriRetrieved"
+        let _ = update_issuer(c.issuing, config, "faber", draft_with([chained_to(o, ["degree"], .Preferred)])?)?
+
+        // A redirect that nobody registered, in the settings and by the application.
+        for back in ["https://evil.example/back", "$BACK/more", "javascript:alert(1)"] {
+            let ask = login("w")
+            ask.redirect_uri = back.clone()
+            std.test.assert_eq_str("a redirect to $back", error_of(try start(c.holding, Wallet {}, resolved, ask)), "invalid_request")
+        }
+        // Requests that the endpoint does not take.
+        let state = genome.member_text(resolved.grant("authorization_code") ?? .Null, "issuer_state") ?? ""
+        let good: Vec<(str, str)> = [("response_type", "code"), ("client_id", "w"), ("redirect_uri", BACK), ("scope", "degree"), ("issuer_state", state)]
+        let cases: Vec<(str, str, str, str)> = [
+            ("no scope", "scope", "", "invalid_scope"), ("another scope", "scope", "licence", "invalid_scope"), ("another response type", "response_type", "token", "invalid_request"), ("no client", "client_id", "", "invalid_request"),
+            ("no redirect", "redirect_uri", "", "invalid_request"), ("another state", "issuer_state", "x", "invalid_request"), ("a request in a JWT", "request", "a.b.c", "invalid_request"), ("a request in a request", "request_uri", "urn:x", "invalid_request"),
+            ("a plain challenge", "code_challenge", std.text.repeat("a", 43), "invalid_request"), ("a wrong key", "dpop_jkt", " ", "invalid_request"),
+        ]
+        for one in cases {
+            let fields: Vec<(str, str)> = [field.clone() for field in good if field.0 != one.1]
+            if !one.2.is_empty() { fields.push((one.1.clone(), one.2.clone())) }
+            assert_fault(one.0, post_form(config, "$ISSUER/par", fields, []), "400 ${one.3}")
+        }
+        let strict = town_config()
+        strict.pkce_required = true
+        strict.dpop_required = true
+        let without = post_form(strict, "$ISSUER/par", good, [])
+        vein.vp.assert_says("PKCE that is required", member_of(without, "error_description"), "code_challenge")
+        let half: Vec<(str, str)> = [one.clone() for one in good]
+        half.push(("code_challenge", std.text.repeat("a", 43)))
+        half.push(("code_challenge_method", "S256"))
+        assert_fault("DPoP that is required", post_form(strict, "$ISSUER/par", half, []), "400 invalid_dpop_proof")
+        // The key for DPoP can be another one than that of the attestation.
+        let attested: Vec<(str, str)> = [
+            ("OAuth-Client-Attestation", wallet_attestation(c, provider(c), "w", c.device.1, 3_600)?), ("OAuth-Client-Attestation-PoP", attestation_proof(c.holding, c.device.0, ISSUER, .None, vein.vp.clock()?)?),
+            ("DPoP", vein.create_dpop(c.holding, vein.vp.new_key(c.holding, .P256)?.0, vein.DpopRequest { method: "POST", url: "$ISSUER/par" }, vein.vp.clock()?)?),
+        ]
+        assert_fault("two keys", post_form(strict, "$ISSUER/par", half, attested), "201 ")
+        assert_fault("a request that nobody pushed", knock(config, "GET", "$ISSUER/authorize?client_id=w&request_uri=$REQUEST_URI", [], ""), "400 invalid_request")
+        assert_fault("a redirect without a state", knock(config, "GET", "$ISSUER/redirect?code=x", [], ""), "400 server_error")
+        assert_fault("a redirect with another state", knock(config, "GET", "$ISSUER/redirect?code=x&state=y", [], ""), "400 invalid_request")
+
+        // What the other server says goes on to the wallet, and so does a mistake.
+        let answers: Vec<(str, str, str)> = [
+            ("the user said no", "error=access_denied&error_description=No&iss=https%3A%2F%2Fas.example", "access_denied"), ("another server", "code=abc&iss=https%3A%2F%2Fevil.example", "invalid_request"),
+            ("no name of the server", "code=abc", "invalid_request"), ("nothing", "iss=https%3A%2F%2Fas.example", "server_error"),
+        ]
+        for one in answers {
+            let made = offer(c, by_code(.Some(OUTSIDE), false))?
+            let resolved = read(c, made)?
+            let .Browser { url, .. } = start(c.holding, Wallet {}, resolved, login("w"))? else { fail vein.refused("no address") }
+            let back = browse(c, url, one.1)?
+            std.test.assert_eq_str(one.0, parameter(back, "error"), one.2)
+            std.test.assert_eq_str(one.0, error_of(try read_authorization_response(resolved, back, .Some("s-1"))), one.2)
+        }
+    }
+    // An ID token for somebody else, and none at all.
+    for (what, page) in [("an ID token for another client", outside(c, "Bearer", "openid", "other")?.pages[2].1.clone()), ("no ID token", "{\"access_token\":\"x\",\"token_type\":\"Bearer\",\"scope\":\"openid\"}")] {
+        let other = world.clone()
+        other.pages[2] = ("$OUTSIDE/token", page.clone())
+        provide { Cannula.Town(other) } {
+            let made = offer(c, by_code(.Some(OUTSIDE), false))?
+            let .Browser { url, .. } = start(c.holding, Wallet {}, read(c, made)?, login("w"))? else { fail vein.refused("no address") }
+            let back = browse(c, url, GOOD)?
+            assert parameter(back, "code").is_empty() && !parameter(back, "error").is_empty()
+            std.test.assert_eq_str(what, stands(c, made)?, "AuthorizationInitiated")
+        }
+    }
+}
+
+test "what a chained authorization refuses" { provide { std.sys.Host } { on_sqlite("chained refusals")? } }
+
+/// A wallet comes without an offer.
+fn roaming_cases(c: vein.vp.Cast, t: Town) needs { Stage } fails { vein.Error, std.json.Bad, std.os.Errno, sql.Error } {
+    let config = town_config()
+    let o = outside(c, "Bearer", "openid", "faber")?
+    let world = t.clone()
+    world.pages = o.pages.clone()
+    provide { Cannula.Town(world) } {
+        let _ = update_issuer(c.issuing, config, "faber", draft_with([chained_to(o, ["degree"], .Preferred)])?)?
+        let metadata = resolve_issuer(c.holding, Wallet {}, ISSUER)?
+        let wish = metadata.wish(["degree"], .None)
+        std.test.assert_eq_str("a client that the application does not know", error_of(try start(c.holding, Wallet {}, wish, login("nobody"))), "access_denied")
+        let .Browser { url, code_verifier, dpop } = start(c.holding, Wallet {}, wish, login("roaming"))? else { fail vein.refused("no address") }
+        let code = read_authorization_response(wish, browse(c, url, GOOD)?, .None)?
+        let tokens = request_token(c.holding, Wallet {}, wish, .Code { code, client_id: "roaming", code_verifier, redirect_uri: .Some(BACK) }, dpop, .None)?
+        assert request_credentials(c.holding, Wallet {}, wish, tokens, CredentialWish {})?.credentials.len() == 1
+
+        // With a presentation. Only the endpoint for the challenge can do that.
+        let _ = vein.vp.keep_degree(c, VCT, vein.vp.by_did(c), "")?
+        assert (start(c.holding, Wallet {}, wish, login("roaming-shown"))?) is .Presentation { .. }
+        let fields: Vec<(str, str)> = [("response_type", "code"), ("client_id", "roaming-shown"), ("redirect_uri", BACK), ("scope", "degree")]
+        assert_fault("a presentation at /par", post_form(config, "$ISSUER/par", fields, []), "500 server_error")
+
+        // The access token of a server that the wallet knows already.
+        let direct = AuthorizationServerConfig { kind: .Direct, issuer: OUTSIDE }
+        let _ = update_issuer(c.issuing, config, "faber", draft_with([direct])?)?
+        let resolved = resolve_issuer(c.holding, Wallet {}, ISSUER)?.wish(["degree"], .Some(OUTSIDE))
+        assert resolved.metadata.servers.len() == 2
+        let claims: Vec<(str, std.json.Value)> = [("aud", vein.text_value(ISSUER)), ("sub", vein.text_value("erika")), ("scope", vein.text_value("degree")), ("client_id", vein.text_value("roaming"))]
+        let ticket = Tokens { access_token: token_by(c, o.key, "at+jwt", claims)?, authorization_server: OUTSIDE }
+        assert request_credentials(c.holding, Wallet {}, resolved, ticket, CredentialWish {})?.credentials.len() == 1
+        let cases: Vec<(str, str, str, str)> = [
+            ("a token for another issuer", "aud", "https://other.example", "invalid_token"), ("a token of another server", "iss", "https://evil.example", "invalid_token"),
+            ("a token without the scope", "scope", "licence", "insufficient_scope"), ("a client that nobody knows", "client_id", "nobody", "access_denied"),
+        ]
+        for one in cases {
+            let own = [it.clone() for it in claims if it.0 != one.1]
+            own.push((one.1.clone(), vein.text_value(one.2)))
+            let reply = post_json(config, "$ISSUER/credential", token_by(c, o.key, "at+jwt", own)?, request_for("degree", [proof_by(c, c.holder, ISSUER, nonce_of(config))?]))
+            vein.vp.assert_says(one.0, fault_of(reply), one.3)
+        }
+        let forged = vein.vp.new_key(c.verifying, .P256)?
+        assert_fault("a token by another key", post_json(config, "$ISSUER/credential", token_by(c, forged, "at+jwt", claims)?, request_for("degree", ["x"])), "401 Bearer error=\"invalid_token\"")
+        assert_fault("another kind of token", post_json(config, "$ISSUER/credential", token_by(c, o.key, "JWT", claims)?, request_for("degree", ["x"])), "401 Bearer error=\"invalid_token\"")
+        // A token that only its server understands (RFC 7662).
+        let known = AuthorizationServerConfig { kind: .Direct, issuer: OUTSIDE, clientId: .Some("faber"), clientSecretKey: .Some(o.secret.clone()) }
+        let _ = update_issuer(c.issuing, config, "faber", draft_with([known])?)?
+        let past = vein.vp.clock()? / 1_000 - 3_600
+        let told: Vec<(str, str, str)> = [
+            ("an opaque token", "{\"active\":true,\"aud\":\"$ISSUER\",\"sub\":\"erika\",\"scope\":\"degree\",\"client_id\":\"roaming\"}", "200 "),
+            ("an opaque token without 'aud'", "{\"active\":true,\"sub\":\"erika\",\"scope\":\"degree\",\"client_id\":\"roaming\"}", "200 "),
+            ("one that is not active", "{\"active\":false,\"aud\":\"$ISSUER\",\"sub\":\"erika\",\"scope\":\"degree\",\"client_id\":\"roaming\"}", "401 Bearer error=\"invalid_token\""),
+            ("one that has expired", "{\"active\":true,\"exp\":$past,\"sub\":\"erika\",\"scope\":\"degree\",\"client_id\":\"roaming\"}", "401 Bearer error=\"invalid_token\""),
+            ("one for somebody else", "{\"active\":true,\"aud\":\"https://other.example\",\"sub\":\"erika\",\"scope\":\"degree\",\"client_id\":\"roaming\"}", "401 Bearer error=\"invalid_token\""),
+        ]
+        for one in told {
+            let asked = t.clone()
+            asked.pages = o.pages.clone()
+            asked.pages[0] = (o.pages[0].0.clone(), o.pages[0].1.replace("\"jwks_uri\"", "\"introspection_endpoint\":\"$OUTSIDE/introspect\",\"jwks_uri\""))
+            asked.pages.push(("$OUTSIDE/introspect", one.1.clone()))
+            provide { Cannula.Town(asked) } { assert_fault(one.0, post_json(config, "$ISSUER/credential", "opaque", request_for("degree", [proof_by(c, c.holder, ISSUER, nonce_of(config))?])), one.2) }
+        }
+        // `allowDynamicIssuanceSessions` needs no application.
+        let open = town_config()
+        open.allow_dynamic_issuance_sessions = true
+        provide { Authorizing.Nothing() } {
+            let request = request_for("degree", [proof_by(c, c.holder, ISSUER, nonce_of(config))?])
+            assert_fault("nobody to ask", post_json(config, "$ISSUER/credential", ticket.access_token, request), "400 access_denied")
+            assert_fault("nobody has to be asked", post_json(open, "$ISSUER/credential", ticket.access_token, request), "200 ")
+        }
+
+        // An offer for that server, whose token names the session.
+        let made = offer(c, by_code(.Some(OUTSIDE), false))?
+        let own = claims.clone()
+        own.push(("issuer_state", vein.text_value(genome.member_text(read(c, made)?.grant("authorization_code") ?? .Null, "issuer_state") ?? "")))
+        assert request_credentials(c.holding, Wallet {}, read(c, made)?, Tokens { access_token: token_by(c, o.key, "at+jwt", own)?, authorization_server: OUTSIDE }, CredentialWish {})?.credentials.len() == 1
+        assert stands(c, made)? == "Completed"
+        // Somebody else with a good token can't take a session over.
+        let made = offer(c, by_code(.Some(OUTSIDE), false))?
+        let state = made.session.body.authorization.clone() ?? SessionAuthorization {}
+        let thieves: Vec<str> = []
+        for sub in ["erika", "mallory"] { thieves.push(token_by(c, o.key, "at+jwt", [("aud", vein.text_value(ISSUER)), ("sub", vein.text_value(sub)), ("scope", vein.text_value("degree")), ("issuer_state", vein.text_value(state.issuerState.clone() ?? ""))])?) }
+        assert_fault("the first subject", post_json(config, "$ISSUER/credential", thieves[0], request_for("degree", [proof_by(c, c.holder, ISSUER, "old")?])), "400 invalid_nonce")
+        assert_fault("the second subject", post_json(config, "$ISSUER/credential", thieves[1], request_for("degree", [proof_by(c, c.holder, ISSUER, nonce_of(config))?])), "400 credential_request_denied")
+        assert_fault("the first subject again", post_json(config, "$ISSUER/credential", thieves[0], request_for("degree", [proof_by(c, c.holder, ISSUER, nonce_of(config))?])), "200 ")
+        let (link, _) = create_stateless_offer(c.issuing, config, "faber", ["degree"], OUTSIDE, .None)?
+        assert resolve_offer(c.holding, Wallet {}, link)?.configurations().len() == 1
+        assert (try create_stateless_offer(c.issuing, config, "faber", ["degree"], ISSUER, .None)).is_err()
+    }
+}
+
+test "wallets that start by themselves" { provide { std.sys.Host } { on_sqlite("roaming")? } }
+
+/// A credential is issued, shown to get another one, and shown to a verifier: the whole chain.
+fn presentation_cases(c: vein.vp.Cast, t: Town) needs { Stage } fails { vein.Error, std.json.Bad } {
+    let config = town_config()
+    let got = take(c, read(c, offer(c, simple(["degree"], .V1))?)?, .None)?
+    let _ = got.credentials[0].store(c.holding)?
+    let shown = vein.vp.round(c, vein.vp.asking(c, "did", vein.vp.degree_query(VCT)) catch { _ => fail vein.refused("the query") })?
+    assert shown.dcql.is_some()
+
+    let made = offer(c, by_code(.None, true))?
+    let resolved = read(c, made)?
+    let .Presentation { authorization_request, auth_session, code_verifier, dpop } = start(c.holding, Wallet {}, resolved, login("w"))? else { fail vein.refused("no presentation was asked for") }
+    assert stands(c, made)? == "AuthorizationInitiated"
+    std.test.assert_eq_str("before the presentation", error_of(try finish_presentation(c.holding, Wallet {}, resolved, auth_session, .None, dpop, .None)), "invalid_session")
+    let asked = vein.vp.read_request(c, authorization_request)?
+    let sent = vein.vp.accept(c.holding, vein.vp.Wallet {}, asked.payload, .None, asked.matches.select()?)?
+    assert sent.is_ok && sent.presentation_during_issuance_session.is_some()
+    // Somebody who only saw `auth_session` did not present anything.
+    std.test.assert_eq_str("without the word of the verifier", error_of(try finish_presentation(c.holding, Wallet {}, resolved, auth_session, .None, dpop, .None)), "invalid_session")
+    std.test.assert_eq_str("with another word", error_of(try finish_presentation(c.holding, Wallet {}, resolved, auth_session, .Some("x"), dpop, .None)), "invalid_session")
+    std.test.assert_eq_str("with another session", error_of(try finish_presentation(c.holding, Wallet {}, resolved, "x", sent.presentation_during_issuance_session, dpop, .None)), "invalid_session")
+    let (code, dpop) = finish_presentation(c.holding, Wallet {}, resolved, auth_session, sent.presentation_during_issuance_session, dpop, .None)?
+    std.test.assert_eq_str("twice", error_of(try finish_presentation(c.holding, Wallet {}, resolved, auth_session, sent.presentation_during_issuance_session, dpop, .None)), "invalid_session")
+    let tokens = request_token(c.holding, Wallet {}, resolved, .Code { code, client_id: "w", code_verifier, redirect_uri: .None }, dpop, .None)?
+    assert request_credentials(c.holding, Wallet {}, resolved, tokens, CredentialWish {})?.credentials.len() == 1
+    assert stands(c, made)? == "Completed"
+
+    // A `code_verifier` without a challenge before it: the code could come from another request (RFC 9700).
+    let made = offer(c, by_code(.None, true))?
+    let state = (made.session.body.authorization.clone() ?? SessionAuthorization {}).issuerState ?? ""
+    // Its key for DPoP is another one than that of the attestation.
+    let attested: Vec<(str, str)> = [
+        ("OAuth-Client-Attestation", wallet_attestation(c, provider(c), "w", c.device.1, 3_600)?), ("OAuth-Client-Attestation-PoP", attestation_proof(c.holding, c.device.0, ISSUER, .None, vein.vp.clock()?)?),
+        ("DPoP", vein.create_dpop(c.holding, vein.vp.new_key(c.holding, .P256)?.0, vein.DpopRequest { method: "POST", url: "$ISSUER/challenge" }, vein.vp.clock()?)?),
+    ]
+    assert_fault("two keys", post_form(config, "$ISSUER/challenge", [("client_id", "w"), ("scope", "degree"), ("issuer_state", state.clone())], attested), "400 insufficient_authorization")
+    let made = offer(c, by_code(.None, true))?
+    let state = (made.session.body.authorization.clone() ?? SessionAuthorization {}).issuerState ?? ""
+    let reply = post_form(config, "$ISSUER/challenge", [("client_id", "w"), ("scope", "degree"), ("issuer_state", state)], [])
+    assert_fault("without PKCE", reply, "400 insufficient_authorization")
+    let asked = vein.vp.read_request(c, member_of(reply, "presentation"))?
+    let sent = vein.vp.accept(c.holding, vein.vp.Wallet {}, asked.payload, .None, asked.matches.select()?)?
+    let reply = post_form(config, "$ISSUER/challenge", [("auth_session", member_of(reply, "auth_session")), ("presentation_during_issuance_session", sent.presentation_during_issuance_session ?? "")], [])
+    let fields: Vec<(str, str)> = [("grant_type", "authorization_code"), ("code", member_of(reply, "authorization_code")), ("client_id", "w"), ("code_verifier", std.text.repeat("a", 43))]
+    let answer = post_form(config, "$ISSUER/token", fields, [])
+    assert_fault("a verifier that nobody expects", answer, "400 invalid_grant")
+    vein.vp.assert_says("a verifier that nobody expects", member_of(answer, "error_description"), "code_verifier")
+
+    // A presentation that the verifier refuses ends the issuance.
+    let made = offer(c, by_code(.None, true))?
+    let resolved = read(c, made)?
+    let .Presentation { authorization_request, auth_session, dpop, .. } = start(c.holding, Wallet {}, resolved, login("w"))? else { fail vein.refused("no presentation was asked for") }
+    let asked = vein.vp.read_request(c, authorization_request)?
+    let _ = vein.vp.decline(vein.vp.Wallet {}, .Request { payload: asked.payload.clone(), error: .None, description: .None })?
+    std.test.assert_eq_str("after a refusal", error_of(try finish_presentation(c.holding, Wallet {}, resolved, auth_session, .Some("x"), dpop, .None)), "invalid_session")
+    assert stands(c, made)? == "Error"
+    let _ = t
+}
+
+test "a presentation during issuance, and the whole chain" { provide { std.sys.Host } { on_sqlite("presentation")? } }

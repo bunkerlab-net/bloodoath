@@ -1,0 +1,47 @@
+/// Whole issuances between an issuer and a wallet, after Credo's `tests/openid4vci.e2e.test.ts`.
+namespace vein.vci
+
+/// The metadata as an issuer of draft 11 has it, which knows nothing newer.
+fn only_draft11(metadata: IssuerMetadata, published: std.json.Value) -> IssuerMetadata fails { vein.Error } {
+    let own = published.clone()
+    genome.remove_member(mut own, "credential_configurations_supported")
+    let (issuer, dialect) = read_issuer_metadata(own, metadata.url(), false)?
+    IssuerMetadata { issuer, servers: metadata.servers.clone(), dialect, is_signed: false }
+}
+
+fn format_cases(c: vein.vp.Cast) needs { Stage } fails { vein.Error, std.json.Bad } {
+    let kinds: Vec<(str, str)> = [("degree", "SdJwtVc"), ("old-degree", "SdJwtVc"), ("licence", "Mdoc"), ("jwt", "W3c"), ("jwt-ld", "W3c"), ("ldp", "W3c"), ("w3c", "W3cV2")]
+    for version in [Version.V1, Version.Draft15] {
+        let made = offer(c, simple([one.0.clone() for one in kinds], version))?
+        let resolved = read(c, made)?
+        assert resolved.metadata.dialect is .V1
+        assert state_of(c, made)?.state is .OfferUriRetrieved
+        let got = take(c, resolved, .None)?
+        assert got.credentials.len() == kinds.len() && got.deferred.is_empty()
+        for at in 0..kinds.len() {
+            std.test.assert_eq_str("${version.name()} ${kinds[at].0}", kind_of(got.credentials[at]), kinds[at].1)
+            assert got.credentials[at].notification_id.is_some()
+            let _ = got.credentials[at].store(c.holding)?
+        }
+        let own = state_of(c, made)?
+        assert own.state is .Completed && own.issuedCredentials.len() == kinds.len() && own.notifications.len() == kinds.len()
+    }
+
+    // Draft 11 has other names for almost everything, and no endpoint for nonces.
+    let published = published_metadata(town_config(), need_issuer(c.issuing, "faber")?.body)
+    for one in kinds {
+        let made = offer(c, simple([one.0.clone()], .Draft11))?
+        let resolved = read(c, made)?
+        resolved.metadata = only_draft11(resolved.metadata, published)?
+        genome.remove_member(mut resolved.metadata.issuer, "nonce_endpoint")
+        assert resolved.metadata.dialect is .Draft11
+        // The two older drafts can't say that an SD-JWT is a W3C credential.
+        let got = try take(c, resolved, .None)
+        std.test.assert_eq_str("draft 11 ${one.0}", why(got), "")
+        if got is .Ok(own) { std.test.assert_eq_str("draft 11 ${one.0}", kind_of(own.credentials[0]), one.1) }
+        assert state_of(c, made)?.state is .Completed
+    }
+}
+
+@tag("slow")
+test "every format in every version" { provide { std.sys.Host } { on_sqlite("formats")? } }

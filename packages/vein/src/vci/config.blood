@@ -1,0 +1,276 @@
+/// OpenID for Verifiable Credential Issuance: issuer, its authorization server, and wallet. Settings, and what the
+/// application decides.
+namespace vein.vci
+
+/// The version that a credential offer was made for.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Version { V1, Draft15, Draft11 }
+
+/// The name in Credo. `Draft11` stands for the drafts 11 to 14.
+pub fn Version.name(v: Version) -> str { match v { .V1 => "v1", .Draft15 => "v1.draft15", .Draft11 => "v1.draft11-14" } }
+
+/// Where the endpoints are below the address of an issuer.
+pub struct Paths {
+    pub nonce: str = "/nonce",
+    pub authorization_challenge: str = "/challenge",
+    pub client_attestation_challenge: str = "/client-attestation-challenge",
+    pub credential_offer: str = "/offers",
+    pub credential: str = "/credential",
+    pub deferred_credential: str = "/deferred-credential",
+    pub notification: str = "/notification",
+    pub access_token: str = "/token",
+    pub pushed_authorization_request: str = "/par",
+    pub authorization: str = "/authorize",
+    pub redirect: str = "/redirect",
+    pub jwks: str = "/jwks",
+}
+
+/// Settings of the issuer (`OpenId4VcIssuerModuleConfig`), with the defaults of Credo 0.7.5.
+pub struct Config {
+    /// Where the application serves issuers, such as `https://example.com/oid4vci`. Each one has its id below that.
+    pub base_url: str,
+    pub paths: Paths = Paths {},
+    pub c_nonce_expires_in_seconds: i64 = 60,
+    pub stateful_credential_offer_expiration_in_seconds: i64 = 180,
+    /// How long a session lives on after a deferred credential should have been ready.
+    pub deferral_interval_grace_period_in_seconds: i64 = 604_800,
+    pub authorization_code_expires_in_seconds: i64 = 60,
+    pub access_token_expires_in_seconds: i64 = 180,
+    pub refresh_token_expires_in_seconds: i64 = 7_776_000,
+    pub request_uri_expires_in_seconds: i64 = 60,
+    pub enable_notification_endpoint: bool = true,
+    /// Sessions can set their own value for this and the next two.
+    pub dpop_required: bool = false,
+    pub pkce_required: bool = false,
+    pub wallet_attestations_required: bool = false,
+    /// Wrong transaction codes before a session ends.
+    pub tx_code_max_attempts: i64 = 5,
+    /// Does not look at an attestation that nobody asked for. Otherwise a wrong one is always an error.
+    pub ignore_wallet_attestations_when_not_required: bool = false,
+    pub client_attestation_pop_challenge_required: bool = false,
+    /// Starts sessions for access tokens of other authorization servers without asking [[Authorizing]].
+    pub allow_dynamic_issuance_sessions: bool = false,
+    /// Reads the presentations that [[Authorizing.presentation]] asked for.
+    pub verifier: Option<vein.vp.Config> = .None,
+    /// Credo's `allowInsecureHttpUrls`, for development.
+    pub allows_http: bool = false,
+    /// For certificates of those who sign attestations.
+    pub revocation: serum.RevocationCheck = serum.RevocationCheck {},
+    /// How much the clocks of wallets may differ.
+    pub skew_s: i64 = capsid.SKEW_S,
+}
+
+/// A key that a wallet proved to have, or that a key attestation has.
+pub enum BoundKey {
+    Did { did_url: str, key: clot.Platelet },
+    Jwk { key: clot.Platelet },
+}
+
+pub fn BoundKey.key(b: BoundKey) -> clot.Platelet { match b { .Did { key, .. } => key.clone(), .Jwk { key } => key.clone() } }
+
+/// For `serum.SignOptions.holder` and others.
+pub fn BoundKey.holder(b: BoundKey) -> serum.Holder fails { vein.Error } {
+    match b {
+        .Did { did_url, .. } => serum.Holder.Did { did_url: did_url.clone() }
+        .Jwk { key } => serum.Holder.jwk(key) catch { e => fail vein.of_token(e) }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProofType { Jwt, Attestation }
+
+pub fn ProofType.name(p: ProofType) -> str { match p { .Jwt => "jwt", .Attestation => "attestation" } }
+
+/// A key attestation whose signer was checked.
+pub struct KeyAttestation { pub jwt: str, pub payload: std.json.Value }
+
+/// What new credentials must be bound to: one credential for each key, in this order.
+pub struct HolderBinding {
+    pub proof_type: ProofType,
+    pub keys: Vec<BoundKey>,
+    pub attestation: Option<KeyAttestation> = .None,
+}
+
+/// The access token of a request.
+pub struct Authorization { pub server: str, pub token: str, pub payload: std.json.Value }
+
+/// A wallet wants a credential. All of it is verified.
+pub struct CredentialAsk {
+    /// `issuanceMetadata` has what the application stored with the offer.
+    pub session: marrow.record.Record<OpenId4VcIssuanceSessionRecord>,
+    pub configuration_id: str,
+    pub configuration: std.json.Value,
+    pub request: std.json.Value,
+    pub binding: HolderBinding,
+    pub authorization: Authorization,
+    /// The presentation during issuance, if there was one.
+    pub verification: Option<vein.vp.Verified>,
+}
+
+/// A wallet asks whether a credential is ready.
+pub struct DeferredAsk {
+    pub session: marrow.record.Record<OpenId4VcIssuanceSessionRecord>,
+    pub transaction_id: str,
+    pub configuration_id: str,
+    pub configuration: std.json.Value,
+    pub binding: HolderBinding,
+    pub authorization: Authorization,
+}
+
+/// A credential to be signed.
+pub enum Draft {
+    /// For `dc+sd-jwt`, and for `vc+sd-jwt` with a `vct`.
+    SdJwtVc { payload: std.json.Value, issuer: serum.IssuerKey, holder: Option<serum.Holder>, frame: Option<std.json.Value> },
+    Mdoc { draft: capsid.Draft, key: plasma.KeyRef, chain: Vec<clot.Certificate> },
+    /// For `jwt_vc_json`, `jwt_vc_json-ld` and `ldp_vc` with version 1.1, and `vc+sd-jwt` with 2.0. `holder` and `frame`
+    /// are for 2.0 only.
+    W3c { credential: tissue.Credential, verification_method: str, holder: Option<serum.Holder>, frame: Option<std.json.Value> },
+}
+
+pub enum Decision {
+    /// One for each key of the binding.
+    Credentials(Vec<Draft>),
+    /// The wallet should ask again after this time.
+    Later { transaction_id: str, interval_s: i64 },
+}
+
+/// What to issue (`credentialRequestToCredentialMapper` and the one for deferred credentials).
+///
+/// Either can be asked for a request that is refused afterwards, such as one of two that arrive at the same time. So
+/// neither should do anything that must happen once.
+pub service Issuing {
+    fn issue(tenant: plasma.Tenant, ask: CredentialAsk) -> Decision fails { vein.Error }
+    fn issue_deferred(tenant: plasma.Tenant, ask: DeferredAsk) -> Decision fails { vein.Error }
+}
+
+/// For an application that issues nothing.
+pub layer Issuing.Nothing(): Issuing {
+    fn issue(_tenant: plasma.Tenant, _ask: CredentialAsk) -> Decision fails { vein.Error } { fail server_fault("no layer of 'Issuing' makes credentials") }
+    fn issue_deferred(_tenant: plasma.Tenant, _ask: DeferredAsk) -> Decision fails { vein.Error } { fail server_fault("no layer of 'Issuing' makes credentials") }
+}
+
+/// The request for a presentation, and the scopes that a right answer grants.
+pub struct PresentationAsk { pub request: vein.vp.CreatedRequest, pub scopes: Vec<str> }
+
+/// How to ask a chained authorization server.
+pub struct ChainParameters {
+    pub scopes: Vec<str>,
+    /// Where wallets may be sent afterwards. `.None` allows every address.
+    pub redirect_uris: Option<Vec<str>> = .None,
+    /// Further parameters, which replace others with the same name.
+    pub additional: Vec<(str, str)> = [],
+    pub dpop_policy: Option<DpopPolicy> = .None,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Flow {
+    /// Through another authorization server, which the wallet doesn't see.
+    Chained,
+    /// With a presentation during issuance.
+    Presentation,
+    /// The access token of another authorization server is there already.
+    External,
+}
+
+pub fn Flow.name(f: Flow) -> str { match f { .Chained => "chained", .Presentation => "presentation", .External => "external" } }
+
+/// A wallet starts by itself, without an offer.
+pub struct DynamicAsk {
+    pub issuer_id: str,
+    pub client_id: Option<str>,
+    pub scopes: Vec<str>,
+    pub configuration_ids: Vec<str>,
+    /// What the endpoint can do. The answer must be one of these.
+    pub flows: Vec<Flow>,
+    /// The claims of the access token, for `External`. They are verified.
+    pub access_token: Option<std.json.Value>,
+    /// Nobody has verified this yet.
+    pub client_attestation: Option<str>,
+}
+
+pub struct DynamicSession {
+    pub flow: Flow,
+    pub configuration_ids: Vec<str>,
+    /// For `Chained`.
+    pub authorization_server: Option<str> = .None,
+    pub client_id: Option<str> = .None,
+    pub issuance_metadata: std.Map<str, std.json.Value> = std.Map.new(),
+    pub expiration_in_seconds: Option<i64> = .None,
+    pub version: Version = .V1,
+    /// These are not for `External`, where the other server decides.
+    pub require_dpop: Option<bool> = .None,
+    pub require_wallet_attestation: Option<bool> = .None,
+    pub require_pkce: Option<bool> = .None,
+    pub generate_refresh_tokens: bool = false,
+}
+
+/// How a wallet gets its authorization.
+pub service Authorizing {
+    /// Makes the request for a presentation with `vein.vp.create_request` (`getVerificationSession`). The verifier must
+    /// belong to `tenant`.
+    fn presentation(tenant: plasma.Tenant, session: marrow.record.Record<OpenId4VcIssuanceSessionRecord>, configuration_ids: Vec<str>, scopes: Vec<str>) -> PresentationAsk fails { vein.Error }
+    /// `.None` uses the static settings of the server (`getChainedAuthorizationRequestParameters`).
+    fn chain(tenant: plasma.Tenant, session: marrow.record.Record<OpenId4VcIssuanceSessionRecord>, server: AuthorizationServerConfig, configuration_ids: Vec<str>) -> Option<ChainParameters> fails { vein.Error }
+    /// Whether to issue without an offer (`getDynamicIssuanceSession`). `.None` refuses.
+    fn begin(tenant: plasma.Tenant, ask: DynamicAsk) -> Option<DynamicSession> fails { vein.Error }
+}
+
+/// Only offers, without presentations during issuance.
+pub layer Authorizing.Nothing(): Authorizing {
+    fn presentation(_tenant: plasma.Tenant, _session: marrow.record.Record<OpenId4VcIssuanceSessionRecord>, _configuration_ids: Vec<str>, _scopes: Vec<str>) -> PresentationAsk fails { vein.Error } {
+        fail server_fault("no layer of 'Authorizing' makes requests for presentations")
+    }
+    fn chain(_tenant: plasma.Tenant, _session: marrow.record.Record<OpenId4VcIssuanceSessionRecord>, _server: AuthorizationServerConfig, _configuration_ids: Vec<str>) -> Option<ChainParameters> fails { vein.Error } { .None }
+    fn begin(_tenant: plasma.Tenant, _ask: DynamicAsk) -> Option<DynamicSession> fails { vein.Error } { .None }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Step { PushedAuthorizationRequest, AuthorizationChallengeRequest, AccessTokenRequest, CredentialRequest }
+
+/// A request that is right, before anything is changed or answered.
+pub struct VerifiedRequest {
+    pub step: Step,
+    pub session: marrow.record.Record<OpenId4VcIssuanceSessionRecord>,
+    pub parameters: std.json.Value,
+    /// The wallet attestation, if there was one that counts.
+    pub client_attestation: Option<KeyAttestation>,
+    /// The thumbprint of the wallet's DPoP key.
+    pub dpop_thumbprint: Option<str>,
+    /// For a credential request.
+    pub configuration_id: Option<str>,
+    pub binding: Option<HolderBinding>,
+}
+
+/// Why the application refuses a request.
+@derive(Eq, Show)
+pub struct Objection {
+    /// What the wallet gets.
+    pub answer: vein.OAuthFault,
+    /// Whether the session ends. Otherwise the wallet can try again.
+    pub ends_session: bool = false,
+}
+
+/// Further checks of the application (`verifiedRequestHandler`), such as whether an attestation was revoked. It can be
+/// asked about a request that loses against another one afterwards.
+pub service Approving {
+    fn approve(tenant: plasma.Tenant, request: VerifiedRequest) fails { Objection }
+}
+
+/// No further checks.
+pub layer Approving.Everything(): Approving {
+    fn approve(_tenant: plasma.Tenant, _request: VerifiedRequest) fails { Objection } {}
+}
+
+/// What the endpoints of the issuer need from the application.
+pub bundle Serving = {
+    Issuing, Authorizing, Approving, vein.Trusts, vein.vp.Vetting, cannula.Cannula, genome.Resolvers, serum.TypeMetadata, spleen.Keys, sql.Db,
+    std.sys.Clock, std.sys.Random, tissue.Contexts, tissue.Grafts,
+}
+
+/// A mistake of this side. The wallet sees only `server_error`.
+fn server_fault(why: str) -> vein.Error { .OAuth(vein.OAuthFault { error: "server_error", status: 500, detail: .Some(why.clone()) }) }
+
+/// An OAuth error with a reason that the wallet does not get.
+fn hidden(error: str, why: str) -> vein.Error { .OAuth(vein.OAuthFault { error: error.clone(), detail: .Some(why.clone()) }) }
+
+fn with_status(error: str, description: str, status: u16) -> vein.Error { .OAuth(vein.OAuthFault { error: error.clone(), description: .Some(description.clone()), status }) }

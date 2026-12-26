@@ -1,0 +1,40 @@
+/// Temporary: our wallet asks an issuer made with the real library, through files. See `testdata/README.md`.
+namespace vein.vci
+
+priv const FOLDER: str = "/tmp/vci-peer/bridge"
+
+/// Puts each request into a file, and waits for its answer.
+layer Cannula.Files(pages: Vec<(str, str)>): cannula.Cannula needs { cannula.Cannula, std.sys.Clock, std.sys.Fs } {
+    fn send(request: cannula.Request) -> cannula.Response fails { cannula.Fault } {
+        if page_in(pages, request.url) is .Some(page) { return page }
+        let count: u64 = 1
+        while (try std.sys.Fs.read_text("$FOLDER/request-$count.json")).ok().is_some() { count += 1 }
+        let headers: Vec<(str, std.json.Value)> = []
+        for name in ["Accept", "Authorization", "Content-Type", "DPoP"] { if request.headers.get(name) is .Some(value) { headers.push((std.text.ascii_lower_str(name), vein.text_value(value))) } }
+        let own = vein.object_of([
+            ("method", vein.text_value(if request.method == http.Method.Post { "POST" } else { "GET" })), ("url", vein.text_value(request.url)), ("headers", vein.object_of(headers)),
+            ("body", vein.text_value(std.text.from_utf8_lossy(request.body.view_of()))),
+        ])
+        let _ = try std.sys.write_text("$FOLDER/request-$count.json", own.encode())
+        for _ in 0..4_000 {
+            if (try std.sys.Fs.read_text("$FOLDER/answer-$count.json")).ok() is .Some(text) {
+                let made = (try std.json.Value.parse(text)).ok() ?? fail cannula.Fault.Dropped
+                return response_of(vein.Reply { status: (member(made, ["status"]).as_i64() ?? 0).to_u16(), headers: [("Content-Type", "application/json")], body: genome.member_text(made, "body") ?? "" })
+            }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        fail cannula.Fault.Dropped
+    }
+    fn open(request: cannula.Request) -> cannula.Socket fails { cannula.Fault } { cannula.Cannula.open(request)? }
+    fn transmit(mut socket: cannula.Socket, message: cannula.Message) fails { cannula.Fault } { cannula.Cannula.transmit(mut socket, message)? }
+    fn receive(mut socket: cannula.Socket, limit_ms: u64) -> Option<cannula.Incoming> fails { cannula.Fault } { cannula.Cannula.receive(mut socket, limit_ms)? }
+    fn close(move socket: cannula.Socket) { cannula.Cannula.close(move socket) }
+}
+
+fn issuer_bridge_cases(c: vein.vp.Cast) needs { Stage } fails { vein.Error, std.json.Bad } {
+    let recorded = json((try std.sys.Fs.read_text("$FOLDER/issuer.json")).ok() ?? "")?
+    provide { Cannula.Files(recorded_pages(recorded)) } { library_issuer_cases(c, member(recorded, ["offers"]))? }
+    let _ = try std.sys.write_text("$FOLDER/end", "")
+}
+
+test "bridge to an issuer of the library" { provide { std.sys.Host } { on_sqlite("issuer bridge")? } }

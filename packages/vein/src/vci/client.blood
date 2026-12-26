@@ -1,0 +1,241 @@
+/// Requests to authorization servers and issuers: of a wallet, and of an issuer that chains another server.
+namespace vein.vci
+
+/// How a client says who it is.
+pub enum ClientAuth {
+    /// For a pre-authorized code, or a session that the server knows already.
+    Anonymous,
+    /// Only the name (`none`).
+    Id(str),
+    /// `client_secret_basic` or `client_secret_post`, whichever the server has. `spleen.Keys.keep` gave the reference.
+    Secret { client_id: str, key: plasma.KeyRef },
+    /// `attest_jwt_client_auth`. `is_dpop_bound` is `attest_jwt_client_auth_dpop`, where one DPoP proof with the same key
+    /// takes the place of the proof of possession.
+    Attestation { attestation: WalletAttestation, is_dpop_bound: bool },
+}
+
+/// A statement of the wallet's provider about this instance of the wallet.
+pub struct WalletAttestation {
+    pub jwt: str,
+    /// Our key in its `cnf`.
+    pub key: plasma.KeyRef,
+}
+
+/// The key for DPoP, and what the server wants in the next proof. Use the same one from the first request to the last.
+@derive(std.Json)
+pub struct DpopKey {
+    /// The text form of the reference to the key.
+    pub key: str,
+    @std.Json(omit_empty: true) pub nonce: Option<str> = .None,
+}
+
+fn DpopKey.reference(k: DpopKey) -> plasma.KeyRef fails { vein.Error } { plasma.KeyRef.parse(k.key) ?? fail vein.malformed("the reference to the DPoP key") }
+
+/// An answer in JSON. The caller looks at the status.
+struct Exchanged { status: u16, body: std.json.Value, nonce: Option<str> }
+
+/// Fails with the error of the other side unless it said yes.
+fn Exchanged.check(e: Exchanged) -> std.json.Value fails { vein.Error } {
+    if e.status >= 200 && e.status < 300 { return e.body.clone() }
+    let error = genome.member_text(e.body, "error") ?? fail vein.Error.Unavailable { why: "the server answered with status ${e.status}" }
+    fail vein.Error.OAuth(vein.OAuthFault { error: vein.excerpt(error), description: if genome.member_text(e.body, "error_description") is .Some(text) { .Some(vein.excerpt(text)) } else { .None }, status: e.status })
+}
+
+fn config_auth(config: AuthorizationServerConfig) -> ClientAuth fails { vein.Error } {
+    let (.Some(client_id), .Some(secret)) = (config.clientId.clone(), config.clientSecretKey.clone()) else { return .Anonymous };
+    .Secret { client_id, key: plasma.KeyRef.parse(secret) ?? fail vein.malformed("the reference to the client secret") }
+}
+
+fn public_of(tenant: plasma.Tenant, key: plasma.KeyRef) -> clot.Platelet needs { spleen.Keys } fails { vein.Error } {
+    let public = spleen.Keys.public(tenant, key) catch { e => fail vein.Error.Key(e) }
+    public ?? fail vein.refused("a shared key can't sign for others")
+}
+
+/// Makes the proof that we have the key of an attestation.
+fn attestation_proof(tenant: plasma.Tenant, key: plasma.KeyRef, audience: str, challenge: Option<str>, now_ms: i64) -> str needs { spleen.Keys, std.sys.Random } fails { vein.Error } {
+    let public = public_of(tenant, key)?
+    let by = serum.Signatory.new(key, public) catch { e => fail vein.of_token(e) }
+    let payload: Vec<(str, std.json.Value)> = [
+        ("aud", vein.text_value(audience)), ("iat", vein.number_value(std.i64.div_floor(now_ms, 1_000))), ("jti", vein.text_value(vein.random_text(32)?)),
+    ]
+    if challenge is .Some(own) { payload.push(("challenge", vein.text_value(own))) }
+    let header = vein.object_of([("typ", vein.text_value(POP_TYPE)), ("alg", vein.text_value(by.seal.name()))])
+    serum.sign_token(tenant, by, header, vein.object_of(payload)) catch { e => fail vein.of_token(e) }
+}
+
+const ATTESTATION_TYPE: str = "oauth-client-attestation+jwt"
+const POP_TYPE: str = "oauth-client-attestation-pop+jwt"
+
+priv fn send(request: cannula.Request) -> cannula.Response needs { cannula.Cannula } fails { vein.Error } {
+    cannula.Cannula.send(request.clone().at_most(vein.MAX_DOCUMENT)) catch { e => fail vein.Error.Unavailable { why: "the server could not be reached (${e.name()})" } }
+}
+
+priv fn read_answer(answer: cannula.Response) -> std.json.Value fails { vein.Error } {
+    let kind = std.text.ascii_lower_str((answer.header("Content-Type") ?? "").split(";")[0].trim())
+    if answer.body.is_empty() || !(kind == "application/json" || kind.ends_with("+json")) {
+        if answer.is_ok() && !answer.body.is_empty() { fail vein.malformed("the answer of the server is not in JSON") }
+        return genome.empty_object()
+    }
+    let own = vein.read_json(answer.body, "the answer of the server")?
+    if !own.is_object() { fail vein.malformed("the answer of the server must be an object") }
+    own
+}
+
+priv fn put(move request: cannula.Request, name: str, value: str) -> cannula.Request fails { vein.Error } {
+    (move request).with_header(name, value) catch { _ => fail vein.refused("a value can't be sent in the header '$name'") }
+}
+
+/// The first way of a server that we can use with a secret (RFC 8414: `client_secret_basic` if it says nothing).
+priv fn secret_method(server: std.json.Value, url: str) -> str fails { vein.Error } {
+    let is_introspection = genome.member_text(server, "introspection_endpoint") == .Some(url.clone())
+    let own: Option<Vec<str>> = if is_introspection { vein.optional_texts(server, "introspection_endpoint_auth_methods_supported")? } else { .None }
+    let names = own ?? vein.optional_texts(server, "token_endpoint_auth_methods_supported")? ?? ["client_secret_basic"]
+    for one in names { if one == "client_secret_basic" || one == "client_secret_post" || one == "none" { return one.clone() } }
+    fail vein.unsupported("every way of client authentication that the authorization server has")
+}
+
+/// A new challenge for the proof of an attestation. `.None` if the server does not want one.
+priv fn fetch_challenge(server: std.json.Value, allows_http: bool) -> Option<str> needs { cannula.Cannula } fails { vein.Error } {
+    let .Some(url) = genome.member_text(server, "challenge_endpoint") else { return .None }
+    vein.check_url(url, allows_http, "challenge_endpoint")?
+    let answer = send(cannula.Request.post(url, "application/x-www-form-urlencoded", []) catch { _ => fail vein.refused("the request can't be made") })?
+    if !answer.is_ok() { fail vein.Error.Unavailable { why: "the server gave no challenge" } };
+    .Some(vein.required_text(read_answer(answer)?, "attestation_challenge")?)
+}
+
+/// Posts a form to an authorization server. If the server wants another nonce or challenge, it is asked once more.
+fn send_form(tenant: plasma.Tenant, server: std.json.Value, url: str, fields: Vec<(str, str)>, auth: ClientAuth, dpop: Option<DpopKey>, allows_http: bool, now_ms: i64) -> Exchanged
+    needs { cannula.Cannula, spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { vein.Error }
+{
+    vein.check_url(url, allows_http, "the address of the server")?
+    let nonce: Option<str> = if dpop is .Some(own) { own.nonce.clone() } else { .None }
+    let challenge: Option<str> = .None
+    let (has_nonce, has_challenge) = (false, false)
+    loop {
+        let body = fields.clone()
+        let more: Vec<(str, str)> = []
+        let proves_itself = false
+        match auth {
+            .Anonymous => {}
+            .Id(client_id) => if !body.any({ one => one.0 == "client_id" }) { body.push(("client_id", client_id.clone())) }
+            .Secret { client_id, key } => match secret_method(server, url)? {
+                "none" => body.push(("client_id", client_id.clone()))
+                method => {
+                    let secret = spleen.Keys.reveal(tenant, key) catch { e => fail vein.Error.Key(e) }
+                    defer secret.wipe()
+                    let text = std.text.from_utf8_slice(secret.expose_bytes()) catch { _ => fail vein.refused("the client secret is no text") }
+                    if method == "client_secret_post" {
+                        body.retain({ one => one.0 != "client_id" })
+                        body.push(("client_id", client_id.clone()))
+                        body.push(("client_secret", text.clone()))
+                    } else {
+                        // RFC 6749, section 2.3.1: both parts are encoded like a form.
+                        let pair = ""
+                        std.url.encode_form(mut pair, client_id)
+                        pair.push(":")
+                        std.url.encode_form(mut pair, text)
+                        more.push(("Authorization", "Basic ${std.enc.base64_str(pair, .Standard)}"))
+                    }
+                }
+            }
+            .Attestation { attestation, is_dpop_bound } => {
+                more.push(("OAuth-Client-Attestation", attestation.jwt.clone()))
+                if !has_challenge { challenge = fetch_challenge(server, allows_http)? }
+                if is_dpop_bound {
+                    proves_itself = true
+                    more.push(("DPoP", vein.create_dpop(tenant, attestation.key, vein.DpopRequest { method: "POST", url: url.clone(), nonce: challenge.clone() }, now_ms)?))
+                } else { more.push(("OAuth-Client-Attestation-PoP", attestation_proof(tenant, attestation.key, vein.required_text(server, "issuer")?, challenge, now_ms)?)) }
+            }
+        }
+        if dpop is .Some(own) && !proves_itself { more.push(("DPoP", vein.create_dpop(tenant, own.reference()?, vein.DpopRequest { method: "POST", url: url.clone(), nonce: nonce.clone() }, now_ms)?)) }
+        let request = cannula.Request.post(url, "application/x-www-form-urlencoded", std.bytes.of_str(vein.write_form(body))) catch { _ => fail vein.refused("the request can't be made") }
+        request = put(move request, "Accept", "application/json")?
+        for one in more { request = put(move request, one.0, one.1)? }
+        let answer = send(request)?
+        let content = read_answer(answer)?
+        let next = answer.header("DPoP-Nonce")
+        if !answer.is_ok() {
+            if vein.says(content, "error", "use_dpop_nonce") && dpop.is_some() && !has_nonce && next.is_some() { nonce = next; has_nonce = true; continue }
+            if vein.says(content, "error", "use_attestation_challenge") && !has_challenge && answer.header("OAuth-Client-Attestation-Challenge") is .Some(fresh) { challenge = .Some(fresh.clone()); has_challenge = true; continue }
+        }
+        return Exchanged { status: answer.status, body: content, nonce: first_of(next, nonce) }
+    }
+}
+
+/// Where the user goes to allow something, and the next DPoP nonce. The request is pushed if the server takes that
+/// (`createAuthorizationRequestUrl`).
+fn start_authorization(tenant: plasma.Tenant, server: std.json.Value, client_id: str, fields: Vec<(str, str)>, auth: ClientAuth, dpop: Option<DpopKey>, allows_http: bool, now_ms: i64) -> (str, Option<str>)
+    needs { cannula.Cannula, spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { vein.Error }
+{
+    let place = genome.member_text(server, "authorization_endpoint") ?? fail vein.unsupported("an authorization server without 'authorization_endpoint'")
+    vein.check_url(place, allows_http, "authorization_endpoint")?
+    if genome.member_text(server, "pushed_authorization_request_endpoint") is .Some(url) {
+        let made = send_form(tenant, server, url, fields, auth, dpop, allows_http, now_ms)?
+        let request_uri = vein.required_text(made.check()?, "request_uri")?
+        return (vein.with_query(place, [("request_uri", request_uri), ("client_id", client_id.clone())]), made.nonce.clone())
+    }
+    if server.get_view("require_pushed_authorization_requests") is .Some(.Bool { value: true }) { fail vein.malformed("the server requires pushed authorization requests and has no endpoint for them") }
+    let own = fields.clone()
+    if dpop is .Some(key) { own.push(("dpop_jkt", public_of(tenant, key.reference()?)?.thumbprint())) };
+    (vein.with_query(place, own), .None)
+}
+
+/// A new key for DPoP with one of these algorithms.
+fn new_dpop_key(tenant: plasma.Tenant, algorithms: [str]) -> DpopKey needs { spleen.Keys } fails { vein.Error } {
+    for name in algorithms {
+        let shape: spleen.KeyShape = match name { "ES256" => .P256, "EdDSA" | "Ed25519" => .Ed25519, "ES384" => .P384, "ES512" => .P521, "ES256K" => .Secp256k1, "RS256" | "PS256" => .Rsa2048, _ => continue }
+        let (key, _) = spleen.Keys.create(tenant, .None, shape, .Sign) catch { e => fail vein.Error.Key(e) }
+        return DpopKey { key: key.text() }
+    }
+    fail vein.unsupported("every algorithm that the server has for DPoP")
+}
+
+/// Checks an ID token (OpenID Connect Core, section 3.1.3.7).
+fn check_id_token(server: std.json.Value, client_id: str, text: str, moment: capsid.Moment, allows_http: bool) needs { cannula.Cannula } fails { vein.Error } {
+    let token = serum.Token.parse(text) catch { e => fail vein.of_token(e) }
+    let payload = token.payload
+    if genome.member_text(payload, "iss") != genome.member_text(server, "issuer") { fail vein.refused("Invalid 'iss' claim in id token jwt.") }
+    if !names_audience(payload, client_id) { fail vein.refused("Invalid 'aud' claim in id token jwt.") }
+    if genome.member_text(payload, "azp") is .Some(party) && party != client_id { fail vein.refused("Invalid 'azp' claim in id token jwt.") }
+    if payload.get_view("exp").is_none() || !is_current(payload, moment) { fail vein.refused("The id token has expired.") }
+    let jwks = vein.fetch_jwks(vein.required_text(server, "jwks_uri")?, allows_http)?
+    let key = key_in(jwks, token.jws.header.kid.clone()) ?? fail vein.refused("the server has no key for the id token")
+    token.check_signature(key) catch { e => fail vein.of_token(e) }
+}
+
+/// An answer of a protected endpoint, in whatever form.
+struct Fetched { status: u16, kind: str, body: str, nonce: Option<str> }
+
+/// Posts something with an access token. If the server wants another DPoP nonce, it is asked once more.
+fn send_authorized(tenant: plasma.Tenant, url: str, token: str, dpop: Option<DpopKey>, kind: str, body: str, allows_http: bool, now_ms: i64) -> Fetched
+    needs { cannula.Cannula, spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { vein.Error }
+{
+    vein.check_url(url, allows_http, "the address of the issuer")?
+    let nonce: Option<str> = if dpop is .Some(own) { own.nonce.clone() } else { .None }
+    let has_nonce = false
+    loop {
+        let request = cannula.Request.post(url, kind, std.bytes.of_str(body)) catch { _ => fail vein.refused("the request can't be made") }
+        request = put(move request, "Authorization", "${if dpop.is_some() { "DPoP" } else { "Bearer" }} $token")?
+        if dpop is .Some(own) {
+            request = put(move request, "DPoP", vein.create_dpop(tenant, own.reference()?, vein.DpopRequest { method: "POST", url: url.clone(), access_token: .Some(token.clone()), nonce: nonce.clone() }, now_ms)?)?
+        }
+        // Credentials with pictures are larger than other documents.
+        let answer = cannula.Cannula.send((move request).at_most(vein.MAX_BODY)) catch { e => fail vein.Error.Unavailable { why: "the issuer could not be reached (${e.name()})" } }
+        let next = answer.header("DPoP-Nonce")
+        if answer.status == 401 && dpop.is_some() && !has_nonce && next.is_some() && (answer.header("WWW-Authenticate") ?? "").contains("use_dpop_nonce") { nonce = next; has_nonce = true; continue }
+        return Fetched {
+            status: answer.status, kind: std.text.ascii_lower_str((answer.header("Content-Type") ?? "").split(";")[0].trim()),
+            body: answer.text() catch { _ => fail vein.malformed("the answer of the issuer is not UTF-8") }, nonce: first_of(next, nonce),
+        }
+    }
+}
+
+fn Fetched.is_ok(f: Fetched) -> bool { f.status >= 200 && f.status < 300 }
+
+/// The answer as JSON, or an empty object if it is none.
+fn Fetched.json(f: Fetched) -> std.json.Value fails { vein.Error } {
+    if f.kind != "application/json" || f.body.is_empty() { return genome.empty_object() }
+    let own = vein.read_json(f.body, "the answer of the issuer")?
+    if !own.is_object() { fail vein.malformed("the answer of the issuer must be an object") }
+    own
+}

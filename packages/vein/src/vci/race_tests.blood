@@ -1,0 +1,124 @@
+/// Several replicas get the same request at the same time.
+namespace vein.vci
+
+/// While one replica is about to answer, another one gets a request and is faster.
+layer Approving.Rival(call: vein.Call, step: Step): Approving needs { Serving } {
+    fn approve(_tenant: plasma.Tenant, request: VerifiedRequest) fails { Objection } {
+        if request.step != step { return }
+        let reply = answer(town_config(), call) ?? vein.Reply { status: 0 }
+        if reply.status != 200 { fail Objection { answer: vein.OAuthFault { error: "rival", description: .Some("${reply.status} ${reply.body}") } } }
+    }
+}
+
+/// How often a session said to have reached a state.
+fn announced(tenant: plasma.Tenant, session: str, state: str) -> u64 needs { sql.Db } fails { sql.Error } {
+    [1u64 for one in marrow.event.since(tenant, 0, 10_000)? if one.topic == SESSION_CHANGED && one.record_id == session && one.body.contains("\"state\":\"$state\"}")].len()
+}
+
+fn race_cases(c: vein.vp.Cast) needs { Stage } fails { vein.Error, std.json.Bad, sql.Error } {
+    let config = town_config()
+    let headers: Vec<(str, str)> = [("Content-Type", "application/x-www-form-urlencoded")]
+    let made = offer(c, simple(["degree", "old-degree"], .V1))?
+    let form = vein.write_form(code_fields(made, []))
+    let call = call_to("POST", "$ISSUER/token", headers, std.bytes.of_str(form))
+    provide { Approving.Rival(call.clone(), .AccessTokenRequest) } { assert_fault("two token requests", answer(config, call) ?? vein.Reply { status: 0 }, "400 invalid_grant") }
+    assert announced(c.issuing, made.session.id, "AccessTokenCreated")? == 1
+
+    // openid4vc-concurrent-session-updates: with 0.7.5 both replicas issue, and the later one forgets what the other did.
+    for (mine, theirs, wanted) in [("degree", "degree", "400 credential_request_denied"), ("degree", "old-degree", "200 ")] {
+        let made = offer(c, simple(["degree", "old-degree"], .V1))?
+        let token = admit(config, made)
+        let bearer: Vec<(str, str)> = [("Content-Type", "application/json"), ("Authorization", "Bearer $token")]
+        let requests: Vec<vein.Call> = []
+        for id in [mine.clone(), theirs.clone()] { requests.push(call_to("POST", "$ISSUER/credential", bearer, std.bytes.of_str(request_for(id, [proof_by(c, c.holder, ISSUER, nonce_of(config))?]).encode()))) }
+        provide { Approving.Rival(requests[1].clone(), .CredentialRequest) } { assert_fault("$mine against $theirs", answer(config, requests[0]) ?? vein.Reply { status: 0 }, wanted) }
+        let own = state_of(c, made)?
+        assert own.issuedCredentials.len() == (if mine == theirs { 1 } else { 2 }) && own.notifications.len() == own.issuedCredentials.len()
+        assert own.state is .Completed == (mine != theirs) && !(own.state is .Error)
+    }
+}
+
+test "two replicas get one request" { provide { std.sys.Host } { on_sqlite("races")? } }
+
+priv const REPLICAS: u64 = 8
+
+/// What one replica answers. Zero is a failure of the test.
+priv fn take_call(pool: sql.pg.Pool, school: School, call: vein.Call) -> u16 needs { spleen.Keys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    provide { sql.pg.Pooled(pool), cannula.Cannula.Canned([]) } {
+        provide { vein.Trusts.Unset(), vein.vp.Vetting.Nothing(), serum.TypeMetadata.Https(), tissue.Contexts.Bundled(), tissue.Grafts.Nothing(), genome.Resolvers.Builtin(genome.Config {}) } {
+            provide { Issuing.School(school), Authorizing.Nothing(), Approving.Everything() } { if answer(town_config(), call) is .Some(reply) { reply.status } else { 0 } }
+        }
+    }
+}
+
+/// Runs the calls on as many replicas, and counts the answers with each status.
+priv fn crowd(pool: sql.pg.Pool, school: School, calls: Vec<vein.Call>) -> (u64, u64) needs { std.tasks.Tasks, std.test.Asserts, spleen.Keys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let (taken, late) = (0u64, 0u64)
+    for status in std.tasks.run_workers(REPLICAS, |w: u64| -> u16 { take_call(pool, school, calls[w % calls.len()]) }) {
+        if status == 200 || status == 204 { taken += 1 } else if status == 400 { late += 1 } else { std.test.fail_msg("a replica answered $status") }
+    };
+    (taken, late)
+}
+
+test "many replicas get one request at the same moment" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            provide { vial.Keys.Memory() } {
+                provide { sql.pg.Pooled(pool), cannula.Cannula.Canned([]) } {
+                    let _ = marrow.migrate()?
+                    provide { vein.Trusts.Unset(), vein.vp.Vetting.Nothing(), serum.TypeMetadata.Https(), tissue.Contexts.Bundled(), tissue.Grafts.Nothing(), genome.Resolvers.Builtin(genome.Config {}) } {
+                        let c = vein.vp.cast()?
+                        let school = school_of(c)
+                        provide { Issuing.School(school.clone()), Authorizing.Nothing(), Approving.Everything() } {
+                            let config = town_config()
+                            let _ = create_issuer(c.issuing, config, .Some("faber"), .New(.Ed25519), issuer_draft()?)?
+                            let form: Vec<(str, str)> = [("Content-Type", "application/x-www-form-urlencoded")]
+
+                            // One code.
+                            let made = create_credential_offer(c.issuing, config, "faber", simple(["degree", "old-degree"], .V1))?
+                            let call = call_to("POST", "$ISSUER/token", form, std.bytes.of_str(vein.write_form(code_fields(made, []))))
+                            let (taken, late) = crowd(pool, school, [call])
+                            assert taken == 1 && late == REPLICAS - 1
+                            assert announced(c.issuing, made.session.id, "AccessTokenCreated")? == 1
+
+                            // Wrong transaction codes: all replicas count together.
+                            let draft = simple(["degree"], .V1)
+                            draft.pre_authorized = .Some(PreAuthorizedFlow { tx_code: .Some(TxCode { is_text: true, length: 20 }) })
+                            let made = create_credential_offer(c.issuing, config, "faber", draft)?
+                            let call = call_to("POST", "$ISSUER/token", form, std.bytes.of_str(vein.write_form(code_fields(made, [("tx_code", "x")]))))
+                            let (taken, late) = crowd(pool, school, [call])
+                            assert taken == 0 && late == REPLICAS
+                            let own = state_of(c, made)?
+                            assert own.failedTxCodeAttempts == 5 && own.state is .Error
+
+                            // One credential, asked for with a good nonce each time.
+                            let made = create_credential_offer(c.issuing, config, "faber", simple(["degree", "old-degree"], .V1))?
+                            let bearer: Vec<(str, str)> = [("Content-Type", "application/json"), ("Authorization", "Bearer ${admit(config, made)}")]
+                            let calls: Vec<vein.Call> = []
+                            for _ in 0..REPLICAS { calls.push(call_to("POST", "$ISSUER/credential", bearer, std.bytes.of_str(request_for("degree", [proof_by(c, c.holder, ISSUER, nonce_of(config))?]).encode()))) }
+                            let (taken, late) = crowd(pool, school, calls)
+                            assert taken == 1 && late == REPLICAS - 1
+                            let own = state_of(c, made)?
+                            assert own.issuedCredentials.len() == 1 && own.notifications.len() == 1 && own.state is .CredentialsPartiallyIssued
+
+                            // One nonce for the other credential.
+                            let call = call_to("POST", "$ISSUER/credential", bearer, std.bytes.of_str(request_for("old-degree", [proof_by(c, c.holder, ISSUER, nonce_of(config))?]).encode()))
+                            let (taken, late) = crowd(pool, school, [call])
+                            assert taken == 1 && late == REPLICAS - 1
+                            assert state_of(c, made)?.state is .Completed
+
+                            // One notification. All of them are right, and one is told to the application.
+                            let note = vein.object_of([("notification_id", vein.text_value(own.notifications[0].notificationId)), ("event", vein.text_value("credential_accepted"))])
+                            let (taken, _) = crowd(pool, school, [call_to("POST", "$ISSUER/notification", bearer, std.bytes.of_str(note.encode()))])
+                            assert taken == REPLICAS
+                            let told = [1u64 for one in marrow.event.since(c.issuing, 0, 10_000)? if one.topic == NOTIFICATION_RECEIVED]
+                            assert told.len() == 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

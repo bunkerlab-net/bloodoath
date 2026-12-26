@@ -1,0 +1,407 @@
+/// The authorization server up to the authorization code: `/par`, `/authorize`, `/redirect` and `/challenge`.
+///
+/// Our own server never asks a user anything. It sends the user to another server (a chained one), or asks the wallet for
+/// a presentation.
+namespace vein.vci
+
+/// An authorization request that is right.
+priv struct Checked {
+    session: marrow.record.Record<OpenId4VcIssuanceSessionRecord>,
+    scopes: Vec<str>,
+    configuration_ids: Vec<str>,
+    client: Option<Client>,
+    client_id: Option<str>,
+    dpop_thumbprint: Option<str>,
+    code_challenge: Option<str>,
+}
+
+/// Writes down who started the session. From here on, everything that the wallet used is required.
+priv fn Checked.write(c: Checked, mut own: OpenId4VcIssuanceSessionRecord) {
+    if c.dpop_thumbprint is .Some(jkt) { own.dpop = .Some(SessionDpop { required: true, dpopJkt: .Some(jkt.clone()) }) }
+    if c.client is .Some(client) {
+        own.walletAttestation = .Some(SessionAttestation { required: true, confirmationJwkThumbprint: .Some(client.thumbprint.clone()), clientAttestationJwt: .Some(client.jwt.clone()) })
+    }
+    if c.code_challenge is .Some(challenge) { own.pkce = .Some(SessionPkce { required: true, codeChallenge: .Some(challenge.clone()) }) }
+    own.clientId = c.client_id.clone()
+}
+
+/// The session as it is now can still start an authorization.
+priv fn can_start(own: OpenId4VcIssuanceSessionRecord, now_ms: i64) -> bool { own.state.is_offer() && !is_past(own.expiresAt, now_ms) }
+
+fn bad_state() -> vein.Error { vein.invalid_request("Invalid 'issuer_state' parameter") }
+
+/// The session of an authorization request: the one of the offer, or a new one if the application wants to issue without.
+priv fn Desk.session_for(d: Desk, call: vein.Call, parameters: std.json.Value, flows: Vec<Flow>) -> marrow.record.Record<OpenId4VcIssuanceSessionRecord> needs { Serving } fails { vein.Error } {
+    let scope = vein.optional_text(parameters, "scope")? ?? fail vein.oauth("invalid_scope", "Missing required 'scope' parameter")
+    if vein.optional_text(parameters, "issuer_state")? is .Some(state) {
+        let own = session_by(d.tenant, d.issuer.issuerId, "issuerState", state)? ?? fail bad_state()
+        if !can_start(own.body, d.now_ms) { fail bad_state() }
+        return own
+    }
+    let all = configurations_in(d.issuer.credentialConfigurationsSupported, genome.member_names(d.issuer.credentialConfigurationsSupported))
+    let scopes = requested_scopes(all, scope)
+    if scopes.is_empty() { fail vein.oauth("invalid_scope", "No requested 'scope' values match with the credential configurations supported by the issuer.") }
+    let ask = DynamicAsk {
+        issuer_id: d.issuer.issuerId.clone(), client_id: vein.optional_text(parameters, "client_id")?, configuration_ids: [one.0.clone() for one in with_scopes(all, scopes)], scopes, flows: flows.clone(),
+        access_token: .None, client_attestation: call.header("OAuth-Client-Attestation"),
+    }
+    d.begin(ask, .None)?
+}
+
+/// Starts a session without an offer, if the application wants that. `subject` is of an access token that exists.
+fn Desk.begin(d: Desk, ask: DynamicAsk, subject: Option<str>) -> marrow.record.Record<OpenId4VcIssuanceSessionRecord> needs { Serving } fails { vein.Error } {
+    let can_fall_back = d.config.allow_dynamic_issuance_sessions && ask.flows.contains(.External)
+    let own = Authorizing.begin(d.tenant, ask)? ?? if can_fall_back { DynamicSession { flow: .External, configuration_ids: ask.configuration_ids.clone() } } else {
+        fail hidden("access_denied", "the application issues nothing without an offer here")
+    }
+    if !ask.flows.contains(own.flow) { fail server_fault("'Authorizing.begin' returned the '${own.flow.name()}' flow, which this endpoint does not support") }
+    if own.configuration_ids.is_empty() { fail server_fault("a session needs a credential configuration") }
+    let known = genome.member_names(d.issuer.credentialConfigurationsSupported)
+    if !own.configuration_ids.all({ id => known.contains(id) }) { fail server_fault("'Authorizing.begin' returned a credential configuration that the issuer does not have") }
+    let lasts = own.expiration_in_seconds ?? d.config.stateful_credential_offer_expiration_in_seconds
+    let is_external = own.flow is .External
+    let record = OpenId4VcIssuanceSessionRecord {
+        issuerId: d.issuer.issuerId.clone(), state: if is_external { .CredentialRequestReceived } else { .OfferCreated }, expiresAt: d.later(lasts), openId4VciVersion: own.version,
+        credentialOfferId: new_id()?,
+        credentialOfferPayload: vein.object_of([("credential_issuer", vein.text_value(d.url)), ("credential_configuration_ids", genome.texts_value(own.configuration_ids))]),
+        clientId: first_of(own.client_id, ask.client_id),
+        // The access token gets this later, and so leads back to the session.
+        authorization: .Some(if is_external { SessionAuthorization { subject: subject.clone() } } else { SessionAuthorization { issuerState: .Some(vein.random_text(32)?) } }),
+        issuanceMetadata: own.issuance_metadata.clone(),
+    }
+    if !is_external {
+        if own.require_dpop is .Some(wanted) { record.dpop = .Some(SessionDpop { required: wanted }) }
+        if own.require_wallet_attestation is .Some(wanted) { record.walletAttestation = .Some(SessionAttestation { required: wanted }) }
+        if own.require_pkce is .Some(wanted) { record.pkce = .Some(SessionPkce { required: wanted }) }
+        record.generateRefreshTokens = own.generate_refresh_tokens
+    }
+    match own.flow {
+        .Chained => {
+            let server = d.issuer.chained(own.authorization_server ?? "") ?? fail server_fault("the issuer has no chained authorization server with this address")
+            record.chainedIdentity = .Some(SessionChain { externalAuthorizationServerUrl: server.issuer.clone() })
+        }
+        .Presentation => record.presentation = .Some(SessionPresentation {})
+        .External => if subject.is_none() { fail server_fault("the access token has no 'sub'") }
+    }
+    store_session(d.tenant, record)?
+}
+
+/// Whether the session wants something, or else the settings do.
+priv fn wanted(own: Option<bool>, general: bool) -> bool { own ?? general }
+
+/// Everything that both endpoints check.
+priv fn Desk.check_request(d: Desk, session: marrow.record.Record<OpenId4VcIssuanceSessionRecord>, call: vein.Call, path: str, parameters: std.json.Value, step: Step) -> Checked needs { Serving } fails { vein.Error } {
+    let own = session.body
+    let code_challenge = vein.optional_text(parameters, "code_challenge")?
+    if code_challenge is .Some(text) {
+        // RFC 7636: without a method it would be `plain`, which nobody needs any more.
+        if vein.optional_text(parameters, "code_challenge_method")? != .Some("S256") { fail vein.invalid_request("Unsupported 'code_challenge_method'. Only 'S256' is supported.") }
+        if text.len() != 43 { fail vein.invalid_request("The 'code_challenge' is no SHA-256 hash.") }
+    } else if wanted(if own.pkce is .Some(it) { .Some(it.required) } else { .None }, d.config.pkce_required) { fail vein.invalid_request("Missing required 'code_challenge' parameter.") }
+
+    let offered = configurations_in(d.issuer.credentialConfigurationsSupported, own.offered())
+    let scopes = requested_scopes(offered, vein.optional_text(parameters, "scope")? ?? "")
+    if scopes.is_empty() { fail vein.oauth("invalid_scope", "No requested 'scope' values match with offered credential configurations.") }
+
+    let dpop = d.check_dpop(call, path, false, .None)?
+    let thumbprint: Option<str> = if dpop is .Some(it) { .Some(it.thumbprint.clone()) } else { .None }
+    if vein.optional_text(parameters, "dpop_jkt")? is .Some(jkt) {
+        if !is_reference(jkt) { fail vein.invalid_request("The 'dpop_jkt' is no thumbprint.") }
+        if thumbprint.is_some() && thumbprint != .Some(jkt.clone()) { fail vein.oauth("invalid_dpop_proof", "DPoP jwk thumbprint does not match with 'dpop_jkt' provided in authorization request") }
+        thumbprint = .Some(jkt)
+    }
+    if thumbprint.is_none() && wanted(if own.dpop is .Some(it) { .Some(it.required) } else { .None }, d.config.dpop_required) {
+        fail vein.oauth("invalid_dpop_proof", "Missing required DPoP parameters in authorization request. Either DPoP header or 'dpop_jkt' is required.")
+    }
+    let asked_id = vein.optional_text(parameters, "client_id")?
+    let needs_client = wanted(if own.walletAttestation is .Some(it) { .Some(it.required) } else { .None }, d.config.wallet_attestations_required)
+    let client = d.check_client(session.id, call, ClientCheck { is_required: needs_client, asked_id: asked_id.clone(), thumbprint: if own.walletAttestation is .Some(it) { it.confirmationJwkThumbprint.clone() } else { .None } })?
+    d.check_challenge(client)?
+    d.approve(VerifiedRequest {
+        step, session: session.clone(), parameters: parameters.clone(), client_attestation: if client is .Some(it) { .Some(it.attestation()) } else { .None },
+        dpop_thumbprint: thumbprint.clone(), configuration_id: .None, binding: .None,
+    })?
+    Checked {
+        session: session.clone(), configuration_ids: [one.0.clone() for one in with_scopes(offered, scopes)], scopes, client_id: if client is .Some(it) { .Some(it.client_id.clone()) } else { asked_id }, client,
+        dpop_thumbprint: thumbprint, code_challenge,
+    }
+}
+
+/// The scopes of the chained server for the scopes here. Each needs an entry.
+fn chained_scopes(server: AuthorizationServerConfig, scopes: [str]) -> Vec<str> fails { vein.Error } {
+    let mapping = server.scopesMapping.clone() ?? fail vein.refused("Issuer does not have a static scope mapping for chained authorization server '${server.issuer}'.")
+    let out: Vec<str> = []
+    for one in scopes {
+        let found = mapping.get(one) ?? fail vein.refused("Issuer does not have a scope mapping for '${vein.excerpt(one)}' for chained authorization server '${server.issuer}'.")
+        for name in found { if !out.contains(name) { out.push(name.clone()) } }
+    }
+    out
+}
+
+/// The DPoP key for a chained server, for a new session. `.None` goes without.
+priv fn Desk.chain_dpop(d: Desk, server: AuthorizationServerConfig, metadata: std.json.Value, policy: DpopPolicy) -> Option<ExternalDpop> needs { spleen.Keys } fails { vein.Error } {
+    if policy is .Disallowed { return .None }
+    let .Some(offered) = vein.optional_texts(metadata, "dpop_signing_alg_values_supported")? else {
+        if policy is .Required { fail server_fault("Authorization server does not support DPoP.") }
+        return .None
+    }
+    let usable = if server.dpopSigningAlgValuesSupported is .Some(own) { [one.clone() for one in offered if own.contains(one)] } else { offered }
+    let .Some(name) = server.dpopKeyId else { return .Some(ExternalDpop { keyId: new_dpop_key(d.tenant, usable)?.key, keyGeneratedForSession: true }) }
+    let key = plasma.KeyRef.parse(name) ?? fail server_fault("the reference to the DPoP key")
+    if !public_of(d.tenant, key)?.seals().any({ seal => usable.contains(seal.name()) }) { fail server_fault("No supported dpop signature algorithms found in dpop_signing_alg_values_supported") };
+    .Some(ExternalDpop { keyId: name.clone() })
+}
+
+/// Starts the authorization at the chained server, and gives the `request_uri` for the wallet.
+priv fn Desk.push(d: Desk, checked: Checked, parameters: std.json.Value) -> std.json.Value needs { Serving } fails { vein.Error } {
+    let session = checked.session
+    let chain = session.body.chainedIdentity.clone() ?? fail vein.invalid_request("Unexpected redirect call for session.")
+    let redirect = vein.optional_text(parameters, "redirect_uri")? ?? fail vein.invalid_request("Missing required 'redirect_uri' parameter.")
+    vein.vp.check_redirect(redirect) catch { e => fail vein.invalid_request("Invalid 'redirect_uri' parameter.") }
+    let server = d.issuer.chained(chain.externalAuthorizationServerUrl) ?? fail server_fault("the issuer does not have the chained authorization server of the session any more")
+    let own = Authorizing.chain(d.tenant, session, server, checked.configuration_ids.clone())? ?? {
+        let scopes = chained_scopes(server, checked.scopes) catch { e => fail server_fault(e.why()) }
+        ChainParameters { scopes, redirect_uris: server.redirectUris.clone() }
+    }
+    if own.redirect_uris is .Some(allowed) && !allowed.contains(redirect) { fail vein.invalid_request("Invalid 'redirect_uri' parameter.") }
+    let metadata = server_document(server.issuer, d.config.allows_http) catch { e => fail server_fault(e.why()) }
+    let dpop = d.chain_dpop(server, metadata, own.dpop_policy ?? server.dpopPolicy)?
+    match try d.push_with(checked, parameters, redirect, server, metadata, own, dpop) {
+        .Ok(done) => done.clone()
+        .Err(e) => {
+            // Nobody would ever delete it.
+            if dpop is .Some(made) && made.keyGeneratedForSession { if plasma.KeyRef.parse(made.keyId) is .Some(key) { let _ = try spleen.Keys.delete(d.tenant, key) } }
+            fail e.clone()
+        }
+    }
+}
+
+priv fn Desk.push_with(d: Desk, checked: Checked, parameters: std.json.Value, redirect: str, server: AuthorizationServerConfig, metadata: std.json.Value, own: ChainParameters, dpop: Option<ExternalDpop>) -> std.json.Value
+    needs { Serving } fails { vein.Error }
+{
+    let state = vein.random_text(32)?
+    let client_id = server.clientId.clone() ?? ""
+    let fields: Vec<(str, str)> = [("response_type", "code"), ("client_id", client_id.clone()), ("redirect_uri", d.endpoint(d.config.paths.redirect)), ("scope", std.text.join(own.scopes, " ")), ("state", state.clone())]
+    let verifier: Option<str> = .None
+    if vein.optional_texts(metadata, "code_challenge_methods_supported")? is .Some(methods) {
+        let pkce = vein.create_pkce(.Some(methods))?
+        fields.push(("code_challenge", pkce.challenge.clone()))
+        fields.push(("code_challenge_method", pkce.method.name()))
+        verifier = .Some(pkce.verifier.clone())
+    }
+    for one in own.additional { fields.retain({ field => field.0 != one.0 }); fields.push(one.clone()) }
+    let key: Option<DpopKey> = if dpop is .Some(it) { .Some(DpopKey { key: it.keyId.clone() }) } else { .None }
+    let (url, nonce) = start_authorization(d.tenant, metadata, client_id, fields, config_auth(server)?, key, d.config.allows_http, d.now_ms) catch {
+        e => fail if e.is_ours() { e } else { server_fault("the chained authorization server refused the request: ${e.why()}") }
+    }
+    let reference = vein.random_text(32)?
+    let lasts = d.config.request_uri_expires_in_seconds
+    let chain = SessionChain {
+        externalAuthorizationServerUrl: server.issuer.clone(), requestUriReferenceValue: .Some(reference.clone()), requestUriExpiresAt: .Some(d.later(lasts)), state: vein.optional_text(parameters, "state")?,
+        redirectUri: .Some(redirect.clone()), pkceCodeVerifier: verifier, externalAuthorizationRequestUrl: .Some(url), externalState: .Some(state),
+        externalDpop: if dpop is .Some(it) { .Some(ExternalDpop { keyId: it.keyId.clone(), nonce, keyGeneratedForSession: it.keyGeneratedForSession }) } else { .None },
+    }
+    let made = change_session(d.tenant, checked.session.id, .None, |mut one: OpenId4VcIssuanceSessionRecord| -> bool {
+        if !can_start(one, d.now_ms) { return false }
+        checked.write(mut one)
+        let authorization = one.authorization.clone() ?? SessionAuthorization {}
+        authorization.scopes = .Some(checked.scopes.clone())
+        authorization.redirectUri = .Some(redirect.clone())
+        one.authorization = .Some(authorization)
+        one.chainedIdentity = .Some(chain.clone())
+        one.state = .AuthorizationInitiated
+        true
+    })?
+    if made.is_none() { fail bad_state() }
+    vein.object_of([("request_uri", vein.text_value("$REQUEST_URI$reference")), ("expires_in", vein.number_value(lasts))])
+}
+
+const REQUEST_URI: str = "urn:ietf:params:oauth:request_uri:"
+
+/// `POST /par` (RFC 9126).
+fn Desk.take_pushed_request(d: Desk, call: vein.Call) -> vein.Reply needs { Serving } fails { vein.Error } {
+    let parameters = call.parameters()?
+    if vein.has(parameters, "request_uri") { fail vein.invalid_request("The 'request_uri' parameter must not be provided in a pushed authorization request.") }
+    if vein.has(parameters, "request") { fail vein.invalid_request("Using JWT-secured authorization request is not supported.") }
+    if vein.optional_text(parameters, "response_type")? != .Some("code") { fail vein.invalid_request("The 'response_type' must be 'code'.") }
+    if vein.optional_text(parameters, "client_id")?.is_none() { fail vein.invalid_request("Missing required 'client_id' parameter.") }
+    let session = d.session_for(call, parameters, [.Chained])?
+    if session.body.chainedIdentity.is_none() { fail vein.invalid_request("Unexpected redirect call for session.") }
+    let checked = d.check_request(session, call, d.config.paths.pushed_authorization_request, parameters, .PushedAuthorizationRequest)?
+    vein.Reply.json(201, d.push(checked, parameters)?)
+}
+
+/// `GET /authorize`: sends the browser of the user on to the chained server.
+fn Desk.take_authorization(d: Desk, call: vein.Call) -> vein.Reply needs { sql.Db } fails { vein.Error } {
+    let given = vein.read_form(call.query)?
+    let uri = value_in(given, "request_uri") ?? fail vein.invalid_request("Missing required 'request_uri' parameter. Pushed authorization requests are required")
+    if !uri.starts_with(REQUEST_URI) { fail vein.invalid_request("The 'request_uri' must start with the prefix \"$REQUEST_URI\".") }
+    let bad = vein.invalid_request("The 'request_uri' parameter is invalid or has expired.")
+    let session = session_by(d.tenant, d.issuer.issuerId, "chainedIdentityRequestUriReferenceValue", uri[REQUEST_URI.len()..].clone())? ?? fail bad
+    let chain = session.body.chainedIdentity.clone() ?? fail bad
+    if !(session.body.state is .AuthorizationInitiated) || is_past(chain.requestUriExpiresAt ?? "", d.now_ms) || is_past(session.body.expiresAt, d.now_ms) { fail bad }
+    if value_in(given, "client_id") != session.body.clientId { fail vein.invalid_request("The 'client_id' parameter does not match the original value.") }
+    redirect_to(chain.externalAuthorizationRequestUrl ?? fail bad)
+}
+
+fn value_in(fields: [(str, str)], name: str) -> Option<str> {
+    for one in fields { if one.0 == name { return .Some(one.1.clone()) } }
+    .None
+}
+
+priv fn redirect_to(url: str) -> vein.Reply { vein.Reply { status: 302, headers: [("Location", url.clone()), ("Cache-Control", "no-store")] } }
+
+/// `GET /redirect`: the user comes back from the chained server, and goes on to the wallet with a code of ours.
+fn Desk.take_redirect(d: Desk, call: vein.Call) -> vein.Reply needs { Serving } fails { vein.Error } {
+    let given = vein.read_form(call.query)?
+    let state = value_in(given, "state") ?? fail with_status("server_error", "Missing required 'state' parameter", 400)
+    let bad = vein.invalid_request("Invalid 'state' parameter")
+    let session = session_by(d.tenant, d.issuer.issuerId, "chainedIdentityState", state)? ?? fail bad
+    if !(session.body.state is .AuthorizationInitiated) { fail bad }
+    let chain = session.body.chainedIdentity.clone() ?? fail bad
+    let target = chain.redirectUri.clone() ?? fail bad
+    let made = try d.finish_chain(session, chain, given)
+    let answer: Vec<(str, str)> = match move made {
+        .Ok(code) => [("iss", d.url.clone()), ("code", code.clone())]
+        .Err(.Finished) => fail bad
+        .Err(e) => {
+            let fault = e.answer()
+            let out: Vec<(str, str)> = [("error", fault.error.clone()), ("iss", d.url.clone())]
+            if fault.description is .Some(text) { out.push(("error_description", text.clone())) }
+            out
+        }
+    }
+    if chain.state is .Some(own) { answer.push(("state", own.clone())) }
+    redirect_to(vein.with_query(target, answer))
+}
+
+/// Exchanges the code of the chained server, and gives one of ours. Fails with `Finished` if another request was faster.
+priv fn Desk.finish_chain(d: Desk, session: marrow.record.Record<OpenId4VcIssuanceSessionRecord>, chain: SessionChain, given: [(str, str)]) -> str needs { Serving } fails { vein.Error } {
+    if is_past(session.body.expiresAt, d.now_ms) { fail vein.invalid_request("Session expired") }
+    let server = d.issuer.chained(chain.externalAuthorizationServerUrl) ?? fail server_fault("the issuer does not have the chained authorization server of the session any more")
+    let metadata = server_document(server.issuer, d.config.allows_http) catch { e => fail server_fault(e.why()) }
+    // RFC 9207: another server could have sent the user here.
+    let iss = value_in(given, "iss")
+    if iss.is_none() && (metadata.get_view("authorization_response_iss_parameter_supported") is .Some(.Bool { value: true })) { fail vein.invalid_request("The authorization response has no 'iss' parameter.") }
+    if iss is .Some(own) && own != server.issuer { fail vein.invalid_request("The 'iss' value in the authorization response does not match the authorization server.") }
+    if value_in(given, "error") is .Some(error) {
+        // The user said no, or the other server could not go on. What it says about that is for the wallet too.
+        fail vein.Error.OAuth(vein.OAuthFault { error: vein.excerpt(error), description: if value_in(given, "error_description") is .Some(text) { .Some(vein.excerpt(text)) } else { .None } })
+    }
+    let code = value_in(given, "code") ?? fail with_status("server_error", "Missing required 'error' or 'code' parameter", 400)
+    let fields: Vec<(str, str)> = [("grant_type", "authorization_code"), ("code", code), ("redirect_uri", d.endpoint(d.config.paths.redirect))]
+    if chain.pkceCodeVerifier is .Some(verifier) { fields.push(("code_verifier", verifier.clone())) }
+    let key: Option<DpopKey> = if chain.externalDpop is .Some(it) { .Some(DpopKey { key: it.keyId.clone(), nonce: it.nonce.clone() }) } else { .None }
+    let made = send_form(d.tenant, metadata, vein.required_text(metadata, "token_endpoint")?, fields, config_auth(server)?, key, d.config.allows_http, d.now_ms)?
+    let tokens = made.check() catch {
+        vein.Error.OAuth(fault) if fault.error == "invalid_grant" || fault.error == "access_denied" => fail hidden(fault.error, "the chained authorization server refused the code")
+        e => fail with_status("server_error", "Error processing authorization code", 400)
+    }
+    let kind = std.text.ascii_lower_str(genome.member_text(tokens, "token_type") ?? "")
+    if vein.required_text(tokens, "access_token")?.is_empty() || (kind == "dpop") != key.is_some() { fail server_fault("the token of the chained authorization server is of another type than was asked for") }
+    let scopes = (genome.member_text(tokens, "scope") ?? "").split(" ")
+    if genome.member_text(tokens, "id_token") is .Some(id_token) { check_id_token(metadata, server.clientId ?? "", id_token, d.moment(), d.config.allows_http)? } else if scopes.contains("openid") {
+        fail with_status("server_error", "Missing 'id_token' in access token response", 400)
+    }
+    let own_code = vein.random_text(32)?
+    let changed = change_session(d.tenant, session.id, .None, |mut one: OpenId4VcIssuanceSessionRecord| -> bool {
+        if !(one.state is .AuthorizationInitiated) { return false }
+        d.grant_code(mut one, own_code)
+        if one.chainedIdentity.clone() is .Some(own) {
+            let next = own.clone()
+            next.externalAccessTokenResponse = .Some(tokens.clone())
+            // Neither is of use any more.
+            next.pkceCodeVerifier = .None
+            if next.externalDpop.clone() is .Some(used) { next.externalDpop = .Some(ExternalDpop { keyId: used.keyId.clone(), nonce: made.nonce.clone(), keyGeneratedForSession: used.keyGeneratedForSession }) }
+            one.chainedIdentity = .Some(next)
+        }
+        true
+    })?
+    if changed.is_none() { fail vein.Error.Finished }
+    own_code
+}
+
+/// Gives a session its authorization code.
+priv fn Desk.grant_code(d: Desk, mut own: OpenId4VcIssuanceSessionRecord, code: str) {
+    let authorization = own.authorization.clone() ?? SessionAuthorization {}
+    authorization.codeHash = .Some(hash_of(code))
+    authorization.codeExpiresAt = .Some(d.later(d.config.authorization_code_expires_in_seconds))
+    own.authorization = .Some(authorization)
+    own.state = .AuthorizationGranted
+}
+
+/// `POST /challenge` (OAuth 2.0 for first-party applications). What the wallet has to do next is an error answer.
+fn Desk.take_challenge(d: Desk, call: vein.Call) -> vein.Reply needs { Serving } fails { vein.Error } {
+    let parameters = call.parameters()?
+    if vein.optional_text(parameters, "auth_session")? is .Some(auth_session) { return d.finish_presentation(call, parameters, auth_session)? }
+    let session = d.session_for(call, parameters, [.Chained, .Presentation])?
+    let checked = d.check_request(session, call, d.config.paths.authorization_challenge, parameters, .AuthorizationChallengeRequest)?
+    if session.body.chainedIdentity.is_some() {
+        if checked.client_id.is_none() { fail vein.oauth("invalid_client", "Missing required 'client_id' parameter in authorization request.") }
+        let pushed = d.push(checked, parameters)?
+        let more: Vec<(str, std.json.Value)> = []
+        for name in genome.member_names(pushed) { if pushed.get_view(name) is .Some(value) { more.push((name.clone(), value.to_owned())) } }
+        return vein.Reply.fault(vein.OAuthFault { error: "redirect_to_web", description: .Some("Authorization required before issuance") }, more)
+    }
+    if session.body.presentation.is_none() { fail bad_state() }
+
+    let own = Authorizing.presentation(d.tenant, session, checked.configuration_ids.clone(), checked.scopes.clone())?
+    if vein.vp.find_session(d.tenant, own.request.session.id)?.is_none() { fail server_fault("'Authorizing.presentation' made a request with a verifier of another tenant") }
+    let secret = own.request.session.body.presentationDuringIssuanceSession.clone() ?? vein.random_text(32)?
+    if own.request.session.body.presentationDuringIssuanceSession.is_none() {
+        // The verifier gives this to the wallet with its answer. So only who presented the credentials can go on here.
+        let _ = stored(try marrow.record.change<vein.vp.OpenId4VcVerificationSessionRecord>(d.tenant, own.request.session.id, |mut one: vein.vp.OpenId4VcVerificationSessionRecord| -> () { one.presentationDuringIssuanceSession = .Some(secret.clone()) }))?
+    }
+    let auth_session = vein.random_text(32)?
+    let made = change_session(d.tenant, session.id, .None, |mut one: OpenId4VcIssuanceSessionRecord| -> bool {
+        if !can_start(one, d.now_ms) { return false }
+        checked.write(mut one)
+        let authorization = one.authorization.clone() ?? SessionAuthorization {}
+        authorization.scopes = .Some(own.scopes.clone())
+        one.authorization = .Some(authorization)
+        one.presentation = .Some(SessionPresentation { authSessionHash: .Some(hash_of(auth_session)), openId4VcVerificationSessionId: .Some(own.request.session.id.clone()) })
+        one.state = .AuthorizationInitiated
+        true
+    })?
+    if made.is_none() { fail bad_state() }
+    vein.Reply.fault(vein.OAuthFault { error: "insufficient_authorization", description: .Some("Presentation required before issuance") }, [
+        ("auth_session", vein.text_value(auth_session)), ("presentation", vein.text_value(own.request.authorization_request)),
+    ])
+}
+
+/// The wallet has presented credentials, and wants the code.
+priv fn Desk.finish_presentation(d: Desk, call: vein.Call, parameters: std.json.Value, auth_session: str) -> vein.Reply needs { Serving } fails { vein.Error } {
+    let bad = vein.oauth("invalid_session", "Invalid 'auth_session'")
+    let session = session_by(d.tenant, d.issuer.issuerId, "presentationAuthSession", hash_of(auth_session))? ?? fail bad
+    let own = session.body
+    if !(own.state is .AuthorizationInitiated) || is_past(own.expiresAt, d.now_ms) { fail bad }
+    let presentation = own.presentation.clone() ?? fail bad
+    let id = presentation.openId4VcVerificationSessionId ?? fail bad
+    // Whatever the first request had is in the session.
+    let dpop = d.check_dpop(call, d.config.paths.authorization_challenge, if own.dpop is .Some(it) { it.required } else { false }, if own.dpop is .Some(it) { it.dpopJkt.clone() } else { .None })?
+    let known = own.walletAttestation.clone() ?? SessionAttestation { required: false }
+    let client = d.check_client(session.id, call, ClientCheck { is_required: known.required, client_id: own.clientId.clone(), thumbprint: known.confirmationJwkThumbprint.clone(), asked_id: vein.optional_text(parameters, "client_id")? })?
+    d.check_challenge(client)?
+
+    let .Some(asked) = vein.vp.find_session(d.tenant, id)? else {
+        end_session(d.tenant, session.id, "the verification session of the issuance session does not exist")?
+        fail bad
+    }
+    if asked.body.state is .Error { end_session(d.tenant, session.id, "the presentation during issuance was refused")? }
+    let secret = asked.body.presentationDuringIssuanceSession ?? fail bad
+    let given = vein.optional_text(parameters, "presentation_during_issuance_session")? ?? ""
+    if !(asked.body.state is .ResponseVerified) || !vein.is_same_secret(secret, given) { fail vein.oauth("invalid_session", "Invalid presentation for 'auth_session'") }
+
+    d.approve(VerifiedRequest {
+        step: .AuthorizationChallengeRequest, session: session.clone(), parameters: parameters.clone(), client_attestation: if client is .Some(it) { .Some(it.attestation()) } else { .None },
+        dpop_thumbprint: if dpop is .Some(it) { .Some(it.thumbprint.clone()) } else { .None }, configuration_id: .None, binding: .None,
+    })?
+    let code = vein.random_text(32)?
+    let made = change_session(d.tenant, session.id, .None, |mut one: OpenId4VcIssuanceSessionRecord| -> bool {
+        if !(one.state is .AuthorizationInitiated) { return false }
+        d.grant_code(mut one, code)
+        true
+    })?
+    if made.is_none() { fail bad }
+    vein.Reply.json(200, vein.object_of([("authorization_code", vein.text_value(code))]))
+}

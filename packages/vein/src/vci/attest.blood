@@ -1,0 +1,147 @@
+/// Wallet attestations and DPoP proofs in requests to the authorization server
+/// (draft-ietf-oauth-attestation-based-client-auth-09).
+namespace vein.vci
+
+/// A wallet that proved which instance it is.
+struct Client {
+    jwt: str,
+    payload: std.json.Value,
+    /// Of the key in `cnf`.
+    thumbprint: str,
+    /// `sub`.
+    client_id: str,
+    /// The challenge in its proof, which nobody has looked at yet.
+    challenge: Option<str>,
+}
+
+fn Client.attestation(c: Client) -> KeyAttestation { KeyAttestation { jwt: c.jwt.clone(), payload: c.payload.clone() } }
+
+/// What a request must have.
+struct ClientCheck {
+    is_required: bool,
+    /// Those of the session, once it has them.
+    client_id: Option<str> = .None,
+    thumbprint: Option<str> = .None,
+    /// `client_id` of the request itself.
+    asked_id: Option<str> = .None,
+    dpop: Option<vein.Dpop> = .None,
+    /// Whether the endpoint takes a DPoP proof in place of the proof of possession.
+    takes_dpop: bool = false,
+}
+
+priv fn bad_client(why: str) -> vein.Error { with_status("invalid_client", why, 401) }
+
+/// The wallet attestation of a request. `.None` if there is none and nobody wants one.
+///
+/// Its signer must be a DID or a certificate that [[vein.Trusts]] accepts. A key in the header would let every client
+/// attest itself.
+fn Desk.check_client(d: Desk, session: str, call: vein.Call, check: ClientCheck) -> Option<Client> needs { Serving } fails { vein.Error } {
+    if !check.is_required && d.config.ignore_wallet_attestations_when_not_required { return .None }
+    let (text, proof) = (call.header("OAuth-Client-Attestation"), call.header("OAuth-Client-Attestation-PoP"))
+    let .Some(jwt) = text else {
+        if !check.is_required && proof.is_none() { return .None }
+        fail vein.oauth("invalid_client", "Missing required client attestation parameters. Make sure to provide the 'OAuth-Client-Attestation' and 'OAuth-Client-Attestation-PoP' header values.")
+    }
+    let token = serum.Token.parse(jwt) catch { _ => fail bad_client("Error verifying client attestation. It is no JWT.") }
+    if !is_type(token.typ(), ATTESTATION_TYPE) { fail bad_client("Error verifying client attestation. It has another 'typ'.") }
+    check_algorithm(token, d.issuer.clientAttestationSigningAlgValuesSupported)?
+    let signer = vein.signer_of(token, [.X509, .Did]) catch { e => fail bad_client("Error verifying client attestation. ${e.why()}") }
+    let cause = vein.Cause.ClientAttestation { session: session.clone(), jwt: jwt.clone(), payload: token.payload.clone() }
+    if (try vein.verify_jwt(d.tenant, token, signer, .Some(cause), .None, d.moment(), d.config.revocation)) is .Err(e) {
+        if e.is_ours() { fail e.clone() }
+        fail bad_client("Error verifying client attestation. ${e.why()}")
+    }
+    if token.payload.get_view("exp").is_none() || !is_current(token.payload, d.moment()) { fail bad_client("Error verifying client attestation. It has expired, or is not valid yet.") }
+    let client_id = genome.member_text(token.payload, "sub") ?? fail bad_client("Error verifying client attestation. It has no 'sub'.")
+    let key = confirmed_key(token.payload) ?? fail bad_client("Error verifying client attestation. It has no 'cnf.jwk'.")
+    let thumbprint = key.thumbprint()
+
+    let challenge: Option<str> = .None
+    if proof is .Some(own) { challenge = d.check_possession(own, key, client_id)? } else {
+        if !check.takes_dpop { fail bad_client("The proof of possession of the client attestation is missing.") }
+        let .Some(dpop) = check.dpop else { fail vein.oauth("invalid_client", "Client attestation provided without an 'OAuth-Client-Attestation-PoP' header, but no valid DPoP proof is present.") }
+        if dpop.thumbprint != thumbprint { fail bad_client("The key of the DPoP proof is not the one in the client attestation.") }
+        challenge = genome.member_text(dpop.payload, "nonce")
+    }
+    if check.asked_id is .Some(asked) && asked != client_id { fail bad_client("The client_id in the request does not match the client id in the client attestation") }
+    if check.client_id is .Some(known) && known != client_id { fail bad_client("The client id in the client attestation does not match the client id for the authorization.") }
+    if check.thumbprint is .Some(known) && known != thumbprint { fail bad_client("The client attestation is for another key than the one that started the session.") };
+    .Some(Client { jwt, payload: token.payload.clone(), thumbprint, client_id, challenge })
+}
+
+fn check_algorithm(token: serum.Token, allowed: Option<Vec<str>>) fails { vein.Error } {
+    if allowed is .Some(names) && !names.contains(token.seal().name()) { fail bad_client("The algorithm of the client attestation is not supported.") }
+}
+
+/// The key in `cnf.jwk`.
+fn confirmed_key(payload: std.json.Value) -> Option<clot.Platelet> {
+    let .Some(cnf) = payload.get_view("cnf") else { return .None }
+    let .Some(jwk) = cnf.get_view("jwk") else { return .None }
+    if (try clot.Jwk.from_json(jwk.encode())) is .Ok(own) { .Some(own.key.clone()) } else { .None }
+}
+
+/// How old a proof of possession may be. It is remembered for as long.
+priv const PROOF_AGE_S: i64 = 300
+
+/// Checks the proof of possession, which works once, and returns the challenge in it.
+priv fn Desk.check_possession(d: Desk, text: str, key: clot.Platelet, client_id: str) -> Option<str> needs { sql.Db } fails { vein.Error } {
+    let token = serum.Token.parse(text) catch { _ => fail bad_client("The client attestation pop is no JWT.") }
+    if !is_type(token.typ(), POP_TYPE) { fail bad_client("The client attestation pop has another 'typ'.") }
+    check_algorithm(token, d.issuer.clientAttestationPopSigningAlgValuesSupported)?
+    token.check_signature(key) catch { _ => fail bad_client("The client attestation pop is not signed with the key of the client attestation.") }
+    let payload = token.payload
+    if !names_audience(payload, d.url) { fail bad_client("The client attestation pop is for another 'aud'.") }
+    // Only older drafts have `iss`.
+    if genome.member_text(payload, "iss") is .Some(iss) && iss != client_id { fail bad_client("The 'iss' of the client attestation pop is another client.") }
+    let skew = std.num.clamp(d.config.skew_s, 0, 3_600)
+    if !is_current(payload, d.moment()) { fail bad_client("The client attestation pop has expired, or is not valid yet.") }
+    // How long this proof could still pass. It is remembered for longer than that.
+    let lasts = PROOF_AGE_S
+    if payload.get_view("iat") is .Some(own) {
+        let made = own.as_i64() ?? fail bad_client("The 'iat' of the client attestation pop is no number.")
+        if made > d.seconds() + skew || made < d.seconds() - PROOF_AGE_S - skew { fail bad_client("The client attestation pop is too old, or from the future.") }
+    } else {
+        let .Some(exp) = payload.get_view("exp") else { fail bad_client("The client attestation pop has no 'iat'.") }
+        let ends = exp.as_i64() ?? fail bad_client("The 'exp' of the client attestation pop is no number.")
+        if ends > d.seconds() + PROOF_AGE_S + skew { fail bad_client("The client attestation pop has no 'iat', and is valid for too long.") }
+        lasts = std.num.max(ends - d.seconds(), 0)
+    }
+    let id = genome.member_text(payload, "jti") ?? ""
+    if id.is_empty() || id.len() > 512 { fail bad_client("The client attestation pop needs a 'jti' of at most 512 characters.") }
+    let is_new = stored(try marrow.once.put(d.tenant, "vein.vci.pop", "${key.thumbprint()} $id", "", (lasts + 2 * skew + 60) * 1_000))?
+    if !is_new { fail bad_client("The client attestation pop was used before.") }
+    first_of(genome.member_text(payload, "challenge"), genome.member_text(payload, "nonce"))
+}
+
+/// Whether the challenge of a proof is one of ours and new. `.None` if there is none.
+fn Desk.spend_challenge(d: Desk, client: Client) -> Option<bool> needs { sql.Db } fails { vein.Error } {
+    if client.challenge is .Some(text) { .Some(d.spend(text, CHALLENGE_TYPE)?) } else { .None }
+}
+
+/// For the endpoints before the token endpoint: a challenge must be right if there is one, or if the settings want one.
+fn Desk.check_challenge(d: Desk, client: Option<Client>) needs { sql.Db } fails { vein.Error } {
+    let .Some(own) = client else { return }
+    match d.spend_challenge(own)? {
+        .Some(true) => {}
+        .Some(false) => fail vein.oauth("invalid_client", "Invalid 'challenge' claim in client attestation pop jwt.")
+        .None => if d.config.client_attestation_pop_challenge_required { fail vein.oauth("invalid_client", "Missing required 'challenge' claim in client attestation pop jwt.") }
+    }
+}
+
+/// The DPoP proof of a request to the authorization server. `.None` if there is none and nobody wants one.
+fn Desk.check_dpop(d: Desk, call: vein.Call, path: str, is_required: bool, move thumbprint: Option<str>) -> Option<vein.Dpop> needs { sql.Db } fails { vein.Error } {
+    let .Some(proof) = call.header("DPoP") else {
+        if !is_required { return .None }
+        fail vein.oauth("invalid_dpop_proof", "Missing required DPoP proof")
+    }
+    let check = vein.DpopCheck { request: vein.DpopRequest { method: call.method.clone(), url: d.endpoint(path) }, thumbprint, algorithms: dpop_algorithms(d.config, d.issuer) };
+    .Some(vein.verify_dpop(d.tenant, proof, check, d.moment())?)
+}
+
+/// Asks the application about a request that is right. If it says no, the session may end with that.
+fn Desk.approve(d: Desk, request: VerifiedRequest) needs { Approving, sql.Db, std.sys.Random } fails { vein.Error } {
+    let made = try Approving.approve(d.tenant, request)
+    let .Err(no) = made else { return }
+    if no.ends_session { end_session(d.tenant, request.session.id, no.answer.description ?? no.answer.error)? }
+    fail vein.Error.OAuth(no.answer.clone())
+}

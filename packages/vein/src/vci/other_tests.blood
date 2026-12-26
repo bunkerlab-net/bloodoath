@@ -1,0 +1,69 @@
+/// Answers that issuers of others gave in 2024, with drafts of about version 11, after Credo's `openid4vci-holder.test.ts`.
+namespace vein.vci
+
+/// Gives what a page says, and 404 for everything else.
+layer Cannula.Others(pages: Vec<(str, str)>): cannula.Cannula needs { cannula.Cannula } {
+    fn send(request: cannula.Request) -> cannula.Response fails { cannula.Fault } { page_in(pages, request.url) ?? response_of(vein.Reply { status: 404 }) }
+    fn open(request: cannula.Request) -> cannula.Socket fails { cannula.Fault } { cannula.Cannula.open(request)? }
+    fn transmit(mut socket: cannula.Socket, message: cannula.Message) fails { cannula.Fault } { cannula.Cannula.transmit(mut socket, message)? }
+    fn receive(mut socket: cannula.Socket, limit_ms: u64) -> Option<cannula.Incoming> fails { cannula.Fault } { cannula.Cannula.receive(mut socket, limit_ms)? }
+    fn close(move socket: cannula.Socket) { cannula.Cannula.close(move socket) }
+}
+
+/// The key that the credentials are bound to. Its seed is in Credo's test, and its public half in the credential.
+priv const HOLDER_KEY: str = "{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"kc2tlphcZw1AIKykzM6pcci6QsKAocYzFL-5Fe36h6E\",\"d\":\"OTYyMTNjM2Q3ZmM4ZDRkNjc1NGM3YTBmZDk2OTU5OGU\"}"
+
+priv fn wish_for(resolved: ResolvedOffer, formats: Vec<str>) -> CredentialWish {
+    let ids: Vec<str> = [one.0.clone() for one in resolved.configurations() if formats.contains(genome.member_text(one.1, "format") ?? "")]
+    CredentialWish { configuration_ids: .Some(ids), algorithms: .Some(["EdDSA"]) }
+}
+
+fn other_cases(c: vein.vp.Cast) needs { Stage } fails { vein.Error, std.json.Bad } {
+    let recorded = json((try std.sys.Fs.read_text("packages/vein/testdata/other-issuers.json")).ok() ?? "")?
+    let secret = clot.Thrombin.from_jwk(HOLDER_KEY) catch { e => fail vein.Error.Crypto(e) }
+    defer secret.wipe()
+    let key = spleen.Keys.import(c.holding, .None, secret, .Sign) catch { e => fail vein.Error.Key(e) }
+    let did = genome.did_key_of(public_of(c.holding, key)?)
+    let name = did["did:key:".len()..].clone()
+    genome.import_did(c.holding, did, .None, [genome.DidDocumentKey { kms_key_id: key.text(), relative_id: "#$name" }], false) catch { _ => fail vein.refused("the DID could not be stored") }
+
+    let animo = member(recorded, ["animo"])
+    provide { Cannula.Others(recorded_pages(animo)) } { provide { genome.Resolvers.Builtin(genome.Config {}), Binding.Fixed(.Keys([key.clone()])) } {
+        let resolved = resolve_offer(c.holding, Wallet {}, genome.member_text(animo, "offer") ?? "")?
+        assert resolved.metadata.dialect is .Draft11
+        let tokens = request_token(c.holding, Wallet {}, resolved, .PreAuthorized { tx_code: .None }, .None, .None)?
+        let got = request_credentials(c.holding, Wallet {}, resolved, tokens, wish_for(resolved, ["dc+sd-jwt", "vc+sd-jwt"]))?
+        assert got.credentials.len() == 1
+        std.test.assert_eq_str("animo", kind_of(got.credentials[0]), "SdJwtVc")
+        let id = got.credentials[0].store(c.holding)?
+        assert (marrow.record.find<serum.SdJwtVcRecord>(c.holding, id) catch { e => fail vein.Error.Database(e) }).is_some()
+        let _ = notify(c.holding, Wallet {}, resolved.metadata, got.tokens, got.credentials[0].notification_id ?? "", .CredentialAccepted, .None)?
+    } }
+
+    // Credo pretends that this one is valid. It expired in January 2025.
+    let mattr = member(recorded, ["mattr"])
+    provide { Cannula.Others(recorded_pages(mattr)) } { provide { genome.Resolvers.Builtin(genome.Config {}), Binding.Fixed(.Dids(["$did#$name"])) } {
+        let resolved = resolve_offer(c.holding, Wallet {}, genome.member_text(mattr, "offer") ?? "")?
+        let tokens = request_token(c.holding, Wallet {}, resolved, .PreAuthorized { tx_code: .None }, .None, .None)?
+        vein.vp.assert_says("mattr", why(try request_credentials(c.holding, Wallet {}, resolved, tokens, wish_for(resolved, ["jwt_vc_json"]))), "expired")
+    } }
+
+    // Credo refuses this one too: 'nbf' and 'issuanceDate' are different.
+    let walt = member(recorded, ["walt"])
+    provide { Cannula.Others(recorded_pages(walt)) } { provide { genome.Resolvers.Builtin(genome.Config {}), Binding.Fixed(.Dids(["$did#$name"])) } {
+        for is_login in [false, true] {
+            let resolved = resolve_offer(c.holding, Wallet {}, genome.member_text(walt, if is_login { "login" } else { "offer" }) ?? "")?
+            let tokens = if is_login {
+                let ask = AuthorizationAsk { client_id: "test-client", redirect_uri: "https://example.com", scopes: .Some(["openid", "UniversityDegree"]) }
+                let .Browser { url, code_verifier, dpop } = start(c.holding, Wallet {}, resolved, ask)? else { fail vein.refused("the user is not sent to a browser") }
+                std.test.assert_eq_str("walt", url, "https://issuer.portal.walt.id/authorize?request_uri=urn%3Aietf%3Aparams%3Aoauth%3Arequest_uri%3A738f2ac2-18ac-4162-b0a8-5e0e6ba2270b&client_id=test-client")
+                request_token(c.holding, Wallet {}, resolved, .Code { code: genome.member_text(walt, "code") ?? "", client_id: "test-client", code_verifier, redirect_uri: .Some("https://example.com") }, dpop, .None)?
+            } else {
+                request_token(c.holding, Wallet {}, resolved, .PreAuthorized { tx_code: .None }, .None, .None)?
+            }
+            vein.vp.assert_says("walt", why(try request_credentials(c.holding, Wallet {}, resolved, tokens, wish_for(resolved, ["jwt_vc_json"]))), "issuanceDate")
+        }
+    } }
+}
+
+test "answers of other issuers" { provide { std.sys.Host } { on_sqlite("others")? } }

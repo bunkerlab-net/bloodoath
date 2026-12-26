@@ -1,0 +1,107 @@
+// Runs the wallet of @openid4vc/openid4vci 0.6.0 against an issuer of Oath, without a network: each request goes
+// through a file that bridge_tests.blood answers. Prints what was sent as JSON. See README.md.
+import {
+  type CallbackContext, type JwtSignerJwk, Oauth2Client, clientAuthenticationAnonymous, clientAuthenticationNone,
+} from '@openid4vc/oauth2'
+import { AuthorizationFlow, Openid4vciClient } from '@openid4vc/openid4vci'
+import { createHash, createPrivateKey, randomBytes, sign as signBytes } from 'node:crypto'
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { CompactEncrypt, base64url, compactDecrypt, importJWK } from 'jose'
+
+const folder = '/tmp/vci-peer/bridge'
+// The P-256 key of RFC 7515, appendix A.3.
+const d = 'jpsQnnGQmL-YBIffH1136cspYG6-0iY7X1fCE9-E9LI'
+const publicJwk = { kty: 'EC', crv: 'P-256', x: 'f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU', y: 'x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0' }
+const key = createPrivateKey({ key: { ...publicJwk, d }, format: 'jwk' })
+const signer: JwtSignerJwk = { method: 'jwk', alg: 'ES256', publicJwk }
+
+type Step = { flow: string; now_ms: number; method: string; url: string; headers: Record<string, string>; body: string; status: number }
+const steps: Step[] = []
+let flow = ''
+let count = 0
+
+const fetchOverFiles: NonNullable<CallbackContext['fetch']> = async (input, init) => {
+  count += 1
+  const headers: Record<string, string> = {}
+  new Headers(init?.headers as HeadersInit).forEach((value, name) => { headers[name] = value })
+  const request = { method: init?.method ?? 'GET', url: String(input), headers, body: init?.body ? String(init.body) : '' }
+  if (init?.body instanceof URLSearchParams && !headers['content-type']) headers['content-type'] = 'application/x-www-form-urlencoded'
+  const now_ms = Date.now()
+  writeFileSync(`${folder}/part`, JSON.stringify(request))
+  renameSync(`${folder}/part`, `${folder}/request-${count}.json`)
+  const answer = `${folder}/answer-${count}.json`
+  for (let tries = 0; !existsSync(answer); tries += 1) {
+    if (tries > 2000) throw new Error(`no answer to ${request.url}`)
+    await Bun.sleep(5)
+  }
+  await Bun.sleep(5)
+  const own = JSON.parse(readFileSync(answer, 'utf8')) as { status: number; headers: [string, string][]; body: string }
+  steps.push({ flow, now_ms, ...request, status: own.status })
+  return new Response(own.status === 204 ? null : own.body, { status: own.status, headers: own.headers })
+}
+
+const callbacks: Omit<CallbackContext, 'verifyJwt'> = {
+  fetch: fetchOverFiles,
+  hash: (data, alg) => createHash(alg.replace('-', '')).update(data).digest(),
+  generateRandom: (length) => randomBytes(length),
+  signJwt: async (_signer, { header, payload }) => {
+    const head = `${base64url.encode(JSON.stringify(header))}.${base64url.encode(JSON.stringify(payload))}`
+    return { jwt: `${head}.${base64url.encode(signBytes('sha256', Buffer.from(head), { key, dsaEncoding: 'ieee-p1363' }))}`, signerJwk: publicJwk }
+  },
+  encryptJwe: async (to, data) => {
+    if (to.method !== 'jwk') throw new Error('only a key is encrypted to here')
+    const own = new CompactEncrypt(new TextEncoder().encode(data)).setProtectedHeader({ alg: to.alg, enc: to.enc, kid: to.publicJwk.kid })
+    return { encryptionJwk: to.publicJwk, jwe: await own.encrypt(await importJWK(to.publicJwk, to.alg)) }
+  },
+  decryptJwe: async (jwe) => {
+    const plain = await compactDecrypt(jwe, await importJWK({ ...publicJwk, d }, 'ECDH-ES'))
+    return { decrypted: true, decryptionJwk: publicJwk, payload: new TextDecoder().decode(plain.plaintext) }
+  },
+  clientAuthentication: (options) => ('client_id' in options.body ? clientAuthenticationNone({ clientId: String(options.body.client_id) }) : clientAuthenticationAnonymous())(options),
+}
+const client = new Openid4vciClient({ callbacks })
+const oauth = new Oauth2Client({ callbacks })
+
+type Offer = { label: string; url: string; tx_code: string | null; shows: boolean }
+const offers = JSON.parse(readFileSync(`${folder}/offers.json`, 'utf8')) as Offer[]
+const summary: string[] = []
+for (const offer of offers) {
+  flow = offer.label
+  const credentialOffer = await client.resolveCredentialOffer(offer.url)
+  const issuerMetadata = await client.resolveIssuerMetadata(credentialOffer.credential_issuer)
+  if (offer.shows) {
+    const begun = await client.initiateAuthorization({ clientId: 'library', issuerMetadata, credentialOffer, scope: 'degree', redirectUri: 'https://wallet.example/back', pkceCodeVerifier: 'v'.repeat(43), dpop: { signer } })
+    if (begun.authorizationFlow !== AuthorizationFlow.PresentationDuringIssuance) throw new Error('no presentation')
+    summary.push(`${flow}: asked for a presentation`)
+    continue
+  }
+  const made = await client.retrievePreAuthorizedCodeAccessTokenFromOffer({ credentialOffer, issuerMetadata, txCode: offer.tx_code ?? undefined, dpop: { signer } })
+  let accessToken = made.accessTokenResponse.access_token
+  let dpop = made.dpop
+  if (made.accessTokenResponse.refresh_token) {
+    const next = await oauth.retrieveRefreshTokenAccessToken({ authorizationServerMetadata: issuerMetadata.authorizationServers[0], refreshToken: made.accessTokenResponse.refresh_token, dpop })
+    accessToken = next.accessTokenResponse.access_token
+    dpop = next.dpop
+  }
+  for (const credentialConfigurationId of credentialOffer.credential_configuration_ids) {
+    const { c_nonce } = await client.requestNonce({ issuerMetadata })
+    const { jwt } = await client.createCredentialRequestJwtProof({ credentialConfigurationId, issuerMetadata, signer, nonce: c_nonce })
+    const got = await client.retrieveCredentials({ issuerMetadata, accessToken, credentialConfigurationId, dpop, ...(offer.label === 'one proof' ? { proof: { proof_type: 'jwt' as const, jwt } } : { proofs: { jwt: [jwt] } }) })
+    const { credentialResponse } = got
+    if (credentialResponse.transaction_id) {
+      const later = await client.retrieveDeferredCredentials({ issuerMetadata, accessToken, transactionId: credentialResponse.transaction_id, dpop })
+      summary.push(`${flow}: ${credentialConfigurationId} is deferred for ${later.deferredCredentialResponse.interval} seconds`)
+      continue
+    }
+    const count = credentialResponse.credentials?.length ?? (credentialResponse.credential ? 1 : 0)
+    summary.push(`${flow}: ${credentialConfigurationId}, ${count} credential(s) as ${issuerMetadata.originalDraftVersion}`)
+    if (credentialResponse.notification_id) {
+      await client.sendNotification({ issuerMetadata, accessToken, dpop, notification: { notificationId: credentialResponse.notification_id, event: 'credential_accepted' } })
+    }
+  }
+}
+flow = 'end'
+await fetchOverFiles('https://issuer.example/end', { method: 'GET' })
+steps.pop()
+writeFileSync('/tmp/vci-peer/library-vci.json', JSON.stringify({ library: '@openid4vc/openid4vci 0.6.0', private_jwk: { ...publicJwk, d }, offers, steps }, null, 1))
+console.log(summary.join('\n'))

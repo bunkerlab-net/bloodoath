@@ -1,0 +1,202 @@
+/// One request to an issuer: the tokens that the issuer makes for itself, and access tokens.
+///
+/// Nonces, challenges and refresh tokens are JWTs of the issuer, as in Credo, so any replica can check them. Whether one
+/// was used before is in the database.
+namespace vein.vci
+
+/// An issuer that answers a request.
+struct Desk { tenant: plasma.Tenant, config: Config, issuer: OpenId4VcIssuerRecord, url: str, now_ms: i64 }
+
+fn Desk.new(tenant: plasma.Tenant, config: Config, issuer: OpenId4VcIssuerRecord, now_ms: i64) -> Desk {
+    Desk { tenant: tenant.clone(), config: config.clone(), url: issuer_url(config, issuer.issuerId), issuer: issuer.clone(), now_ms }
+}
+
+fn Desk.endpoint(d: Desk, path: str) -> str { plasma.join_uri(d.url, [path.clone()]) }
+
+fn Desk.moment(d: Desk) -> capsid.Moment { capsid.Moment { now_ms: d.now_ms, skew_s: d.config.skew_s } }
+
+fn Desk.seconds(d: Desk) -> i64 { std.i64.div_floor(d.now_ms, 1_000) }
+
+/// The time in so many seconds, for a record.
+fn Desk.later(d: Desk, seconds: i64) -> str { plasma.iso_time(d.now_ms + std.num.clamp(seconds, 0, MAX_SECONDS) * 1_000) }
+
+/// Ten years. No time of a setting may be longer.
+const MAX_SECONDS: i64 = 315_360_000
+
+const NONCE_TYPE: str = "credo+cnonce"
+const CHALLENGE_TYPE: str = "credo+attestation-challenge"
+const REFRESH_TYPE: str = "credo+refresh_token"
+
+/// Signs a JWT with the key for access tokens. `iss`, `iat`, `exp` and `jti` are added.
+fn Desk.mint(d: Desk, typ: str, claims: [(str, std.json.Value)], lasts_s: i64) -> str needs { spleen.Keys, std.sys.Random } fails { vein.Error } {
+    let public = d.issuer.accessTokenKey.public()?
+    let key = d.issuer.accessTokenKey.reference()?
+    let by = serum.Signatory.new(key, public) catch { e => fail vein.of_token(e) }
+    let payload: Vec<(str, std.json.Value)> = [
+        ("iss", vein.text_value(d.url)), ("iat", vein.number_value(d.seconds())), ("exp", vein.number_value(d.seconds() + std.num.clamp(lasts_s, 1, MAX_SECONDS))),
+        ("jti", vein.text_value(vein.random_text(16)?)),
+    ]
+    for one in claims { payload.push((one.0.clone(), one.1.clone())) }
+    let header = vein.object_of([("typ", vein.text_value(typ)), ("kid", vein.text_value(public.thumbprint())), ("alg", vein.text_value(by.seal.name()))])
+    serum.sign_token(d.tenant, by, header, vein.object_of(payload)) catch { e => fail vein.of_token(e) }
+}
+
+/// The claims of a JWT that [[Desk.mint]] made and that has not expired. `.None` for everything else. Our own clock made
+/// the times, so there is no tolerance.
+fn Desk.read_own(d: Desk, text: str, types: [str]) -> Option<std.json.Value> {
+    if text.len() > 16_384 { return .None }
+    let .Ok(token) = try serum.Token.parse(text) else { return .None }
+    if !vein.lists(types, token.typ() ?? "") { return .None }
+    let kid = token.jws.header.kid.clone() ?? return .None
+    for one in d.issuer.token_keys() {
+        let .Ok(key) = try one.public() else { continue }
+        if key.thumbprint() != kid { continue }
+        if (try token.check_signature(key)).is_err() || !vein.says(token.payload, "iss", d.url) { return .None }
+        let ends = (token.payload.get_view("exp") ?? return .None).as_i64() ?? return .None
+        if d.seconds() >= ends { return .None }
+        return .Some(token.payload.clone())
+    }
+    .None
+}
+
+fn Desk.new_nonce(d: Desk) -> str needs { spleen.Keys, std.sys.Random } fails { vein.Error } { d.mint(NONCE_TYPE, [], d.config.c_nonce_expires_in_seconds)? }
+
+fn Desk.new_challenge(d: Desk) -> str needs { spleen.Keys, std.sys.Random } fails { vein.Error } { d.mint(CHALLENGE_TYPE, [], d.config.c_nonce_expires_in_seconds)? }
+
+/// Whether this is a nonce or challenge of ours that nobody has used. It is used from now on. Of any number of requests
+/// that bring one at the same time, on any replica, one gets `true`.
+fn Desk.spend(d: Desk, text: str, typ: str) -> bool needs { sql.Db } fails { vein.Error } {
+    let .Some(claims) = d.read_own(text, [typ.clone()]) else { return false }
+    let id = genome.member_text(claims, "jti") ?? return false
+    stored(try marrow.once.put(d.tenant, "vein.vci.spent", "$typ $id", "", (std.num.clamp(d.config.c_nonce_expires_in_seconds, 1, MAX_SECONDS) + 60) * 1_000))?
+}
+
+/// Why somebody may not use a protected endpoint (RFC 6750). The answer is in a header, and has no body.
+struct Denied { scheme: str = "Bearer", error: Option<str> = .None, description: str = "", status: u16 = 401 }
+
+fn denied(scheme: str, error: str, description: str) -> Denied { Denied { scheme: scheme.clone(), error: .Some(error.clone()), description: description.clone() } }
+
+/// A text that may be in quotes in a header (RFC 6750, section 3). A part of it can come from a token.
+priv fn quotable(text: str) -> str {
+    let own: [u8] = text
+    let out = ""
+    for at in 0..own.len { out.push(if own[at] < 0x20 || own[at] > 0x7e || own[at] == '"' || own[at] == '\\' { "'" } else { text[at..at + 1] }) }
+    out
+}
+
+fn Denied.reply(d: Denied) -> vein.Reply {
+    let header = if d.error is .Some(error) {
+        let own = "${d.scheme} error=\"$error\""
+        if !d.description.is_empty() { own.push(", error_description=\"${quotable(d.description)}\"") }
+        own
+    } else { "DPoP, Bearer" }
+    vein.Reply { status: d.status, headers: [("WWW-Authenticate", header), ("Cache-Control", "no-store")] }
+}
+
+/// An access token that is right.
+struct Access { payload: std.json.Value, token: str, server: str, scheme: str, dpop: Option<str> }
+
+fn Access.authorization(a: Access) -> Authorization { Authorization { server: a.server.clone(), token: a.token.clone(), payload: a.payload.clone() } }
+
+/// The first of two texts that is there.
+fn first_of(a: Option<str>, b: Option<str>) -> Option<str> { if a.is_some() { a.clone() } else { b.clone() } }
+
+/// Whether a claim that can be a text or a list has this text.
+fn names_audience(payload: std.json.Value, wanted: str) -> bool {
+    let .Some(own) = payload.get_view("aud") else { return false }
+    if own.as_str() is .Some(text) { return text == wanted }
+    for one in genome.elements(own) { if one.as_str() is .Some(text) && text == wanted { return true } }
+    false
+}
+
+/// Checks the access token of a request to one of our endpoints, and its DPoP proof (`verifyResourceRequest`).
+fn Desk.check_access(d: Desk, call: vein.Call, path: str) -> Access needs { cannula.Cannula, spleen.Keys, sql.Db, std.sys.Random, genome.Resolvers, std.sys.Clock } fails { vein.Error, Denied } {
+    let header = call.header("Authorization") ?? fail Denied {}
+    let at: Option<u64> = std.bytes.find_byte_opt(header, ' ')
+    let end = at ?? fail Denied {}
+    let scheme: str = match std.text.ascii_lower_str(header[0..end].clone()) { "bearer" => "Bearer", "dpop" => "DPoP", _ => fail Denied {} }
+    let text = header[end + 1..].trim().clone()
+    if text.is_empty() || text.len() > 65_536 { fail denied(scheme, "invalid_token", "Token is not valid") }
+
+    let (payload, server, algorithms) = d.read_access_token(text, scheme)?
+    let bound: Option<str> = if payload.get_view("cnf") is .Some(cnf) { genome.member_text(cnf, "jkt") } else { .None }
+    if scheme != "DPoP" && bound.is_none() && !vein.says(payload, "token_type", "DPoP") { return Access { payload, token: text, server, scheme, dpop: .None } }
+    let proof = call.header("DPoP") ?? fail denied(scheme, "invalid_dpop_proof", "Request is missing required 'DPoP' header.")
+    let thumbprint = bound ?? fail denied(scheme, "invalid_token", "Token payload is missing required 'cnf.jkt' value for DPoP verification.")
+    let check = vein.DpopCheck { request: vein.DpopRequest { method: call.method.clone(), url: d.endpoint(path), access_token: .Some(text.clone()) }, thumbprint: .Some(thumbprint), algorithms }
+    let own = vein.verify_dpop(d.tenant, proof, check, d.moment()) catch {
+        vein.Error.OAuth(fault) if fault.status < 500 => fail denied(scheme, "invalid_dpop_proof", fault.description ?? "")
+        e => fail e
+    }
+    Access { payload, token: text, server, scheme, dpop: .Some(own.thumbprint) }
+}
+
+/// The claims of an access token, who issued it, and what this server allows for DPoP.
+priv fn Desk.read_access_token(d: Desk, text: str, scheme: str) -> (std.json.Value, str, Option<Vec<str>>) needs { cannula.Cannula, spleen.Keys, sql.Db, std.sys.Random, genome.Resolvers, std.sys.Clock } fails { vein.Error, Denied } {
+    let read = try serum.Token.parse(text)
+    let direct: Vec<AuthorizationServerConfig> = [one.clone() for one in d.issuer.authorizationServerConfigs if one.kind is .Direct]
+    if read is .Ok(token) && is_type(token.typ(), "at+jwt") {
+        let bad = denied(scheme, "invalid_token", "Token is not valid")
+        let iss = genome.member_text(token.payload, "iss") ?? ""
+        if iss == d.url {
+            let own = d.read_own(text, ["at+jwt"]) ?? fail bad
+            if !names_audience(own, d.url) { fail bad }
+            return (own, iss, d.issuer.dpopSigningAlgValuesSupported.clone())
+        }
+        let config = (direct.find({ one => one.issuer == iss })) ?? fail bad
+        let metadata = server_document(config.issuer, d.config.allows_http)?
+        let jwks = vein.fetch_jwks(vein.required_text(metadata, "jwks_uri")?, d.config.allows_http)?
+        let key = key_in(jwks, token.jws.header.kid.clone()) ?? fail bad
+        if (try token.check_signature(key)).is_err() || !names_audience(token.payload, d.url) { fail bad }
+        // Without an end, a stolen token would work for ever.
+        if !is_current(token.payload, d.moment()) || token.payload.get_view("exp").is_none() { fail bad }
+        return (token.payload.clone(), iss, vein.optional_texts(metadata, "dpop_signing_alg_values_supported")?)
+    }
+    // Another kind of token, which only its server understands.
+    for config in direct {
+        let metadata = server_document(config.issuer, d.config.allows_http)?
+        let url = genome.member_text(metadata, "introspection_endpoint") ?? continue
+        let made = try send_form(d.tenant, metadata, url, [("token", text.clone()), ("token_type_hint", scheme.clone())], config_auth(config)?, .None, d.config.allows_http, d.now_ms)
+        let .Ok(answer) = made else { continue }
+        if answer.status != 200 || !(answer.body.get_view("active") is .Some(.Bool { value: true })) || !is_current(answer.body, d.moment()) { continue }
+        // `aud` is optional here (RFC 7662). If it is there, the token has to be for us.
+        if vein.has(answer.body, "aud") && !names_audience(answer.body, d.url) { continue }
+        return (answer.body.clone(), config.issuer.clone(), vein.optional_texts(metadata, "dpop_signing_alg_values_supported")?)
+    }
+    fail denied(scheme, "invalid_token", "Token is not valid")
+}
+
+/// The metadata of an authorization server that an administrator named.
+fn server_document(issuer: str, allows_http: bool) -> std.json.Value needs { cannula.Cannula } fails { vein.Error } {
+    vein.fetch_authorization_server_metadata(issuer, allows_http)? ?? fail vein.Error.Unavailable { why: "Authorization server metadata not found for issuer '${vein.excerpt(issuer)}'" }
+}
+
+/// Media types in `typ` have no case, and may have `application/` before them (RFC 7515, section 4.1.9).
+fn is_type(typ: Option<str>, wanted: str) -> bool {
+    let own = std.text.ascii_lower_str(typ ?? "")
+    own == wanted || own == "application/$wanted"
+}
+
+/// The key of a set for signatures: the one with this name, or the only one.
+fn key_in(jwks: std.json.Value, kid: Option<str>) -> Option<clot.Platelet> {
+    let .Some(list) = jwks.get_view("keys") else { return .None }
+    let found: Vec<clot.Platelet> = []
+    let count: u64 = 0
+    for one in genome.elements(list) {
+        count += 1
+        if count > 64 { break }
+        if kid.is_some() && genome.member_text(one, "kid") != kid { continue }
+        if vein.says(one, "use", "enc") { continue }
+        if (try clot.Jwk.from_json(one.encode())) is .Ok(own) && !own.key.seals().is_empty() { found.push(own.key.clone()) }
+    }
+    if found.len() == 1 { .Some(found[0].clone()) } else { .None }
+}
+
+/// Whether `nbf` and `exp` allow a token now. Something else than a number there is no.
+fn is_current(payload: std.json.Value, moment: capsid.Moment) -> bool {
+    let now_s = std.i64.div_floor(moment.now_ms, 1_000)
+    let skew = std.num.clamp(moment.skew_s, 0, 3_600)
+    if payload.get_view("exp") is .Some(own) { if own.as_i64() is .Some(ends) { if now_s >= std.num.clamp(ends, 0, 1 << 52) + skew { return false } } else { return false } }
+    if payload.get_view("nbf") is .Some(own) { if own.as_i64() is .Some(starts) { if now_s + skew < starts { return false } } else { return false } }
+    true
+}

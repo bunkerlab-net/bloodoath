@@ -21,6 +21,8 @@ pub struct Reply {
     pub status: u16,
     pub headers: Vec<(str, str)> = [],
     pub body: str = "",
+    /// Why something failed, for the log of the application. The other side must not get it.
+    pub detail: Option<str> = .None,
 }
 
 /// The first header with this name, in any case.
@@ -40,7 +42,9 @@ pub fn Reply.fault(fault: OAuthFault, more: [(str, std.json.Value)]) -> Reply {
     let members: Vec<(str, std.json.Value)> = [("error", text_value(fault.error))]
     if fault.description is .Some(text) { members.push(("error_description", text_value(text))) }
     for one in more { members.push((one.0.clone(), one.1.clone())) }
-    Reply.json(fault.status, object_of(members))
+    let own = Reply.json(fault.status, object_of(members))
+    own.detail = fault.detail.clone()
+    own
 }
 
 /// More fields than any request of these protocols has.
