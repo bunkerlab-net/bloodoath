@@ -1,0 +1,40 @@
+/// Temporary: writes ours for the real library to read.
+namespace vein.vp
+
+test "export for the library" {
+    provide { std.sys.Host } {
+        let library = std.json.decode<std.json.Value>(std.sys.Fs.read_text("packages/vein/testdata/library.json")?)?
+        provide { sql.sqlite.Open(vial.sqlite(schema())?, trusted: true), vial.Keys.Memory(), cannula.Cannula.Canned([]) } {
+            provide { genome.Resolvers.Builtin(genome.Config {}) } {
+                let c = cast()?
+                let _ = create_verifier(c.verifying, .Some("acme"), .Some(json("{\"client_name\":\"Acme\"}")?))?
+                let requests: Vec<std.json.Value> = []
+                for version in [Version.V1, Version.Draft24, Version.Draft21] {
+                    for signer in ["", "did", "san", "hash"] {
+                        for mode in [ResponseMode.DirectPost, ResponseMode.DirectPostJwt, ResponseMode.DcApi, ResponseMode.DcApiJwt] {
+                            let is_page = mode is .DcApi | .DcApiJwt
+                            if version is .Draft21 && (signer == "hash" || is_page) || version is .Draft24 && signer == "hash" && is_page { continue }
+                            let ask = if version is .V1 { asking(c, signer, degree_query(VCT))? } else { exchanging(c, signer, degree_definition(VCT), version)? }
+                            ask.response_mode = mode
+                            if is_page && !signer.is_empty() { ask.expected_origins = .Some(["https://shop.example"]) }
+                            let made = create_request(c.verifying, config(), "acme", ask)?
+                            let public = if signer == "did" { c.verifier.public.clone() } else { c.verifier_key.1.clone() }
+                            requests.push(vein.object_of([
+                                ("label", vein.text_value("${version.name()} '$signer' ${mode.name()}")), ("page", genome.bool_value(is_page)), ("url", vein.text_value(made.authorization_request)), ("object", made.request_object),
+                                ("jwt", if made.session.body.authorizationRequestJwt is .Some(jwt) { vein.text_value(jwt) } else { .Null }),
+                                ("public", json(clot.Jwk { key: public }.to_json())?),
+                            ]))
+                        }
+                    }
+                }
+                let responses: Vec<std.json.Value> = []
+                for one in genome.elements(member_at(library, ["responses"])) {
+                    let request = member_at(one, ["request"])
+                    let plain = member_at(one, ["plain"])
+                    responses.push(vein.object_of([("request", request.clone()), ("plain", plain.clone()), ("response", encrypt_response(request, recipient_of(request)?, plain, "mdoc-nonce")?)]))
+                }
+                std.sys.write_text("/tmp/vein-peer/ours.json", vein.object_of([("requests", genome.list_value(requests)), ("responses", genome.list_value(responses))]).encode())?
+            }
+        }
+    }
+}

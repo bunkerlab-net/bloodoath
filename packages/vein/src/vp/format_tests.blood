@@ -1,0 +1,160 @@
+/// Every format, transaction data, and the Digital Credentials API, after the rest of Credo's end-to-end tests.
+namespace vein.vp
+
+const MDL_QUERY: str = "{\"credentials\":[{\"id\":\"mdl\",\"format\":\"mso_mdoc\",\"meta\":{\"doctype_value\":\"org.iso.18013.5.1.mDL\"},\"claims\":[{\"path\":[\"org.iso.18013.5.1\",\"family_name\"]}]}]}"
+
+/// The degree and the licence in one query.
+fn both_query() -> str { "{\"credentials\":[{\"id\":\"degree\",\"format\":\"dc+sd-jwt\",\"meta\":{\"vct_values\":[\"$VCT\"]},\"claims\":[{\"path\":[\"university\"]}]},{\"id\":\"mdl\",\"format\":\"mso_mdoc\",\"meta\":{\"doctype_value\":\"$MDL\"},\"claims\":[{\"path\":[\"$SPACE\",\"family_name\"]}]}]}" }
+
+fn both_definition() -> str {
+    "{\"id\":\"d-2\",\"input_descriptors\":[{\"id\":\"degree\",\"format\":{\"vc+sd-jwt\":{\"sd-jwt_alg_values\":[\"EdDSA\"]}},\"constraints\":{\"limit_disclosure\":\"required\",\"fields\":[{\"path\":[\"$$.vct\"],\"filter\":{\"type\":\"string\",\"const\":\"$VCT\"}},{\"path\":[\"$$.university\"]}]}},{\"id\":\"$MDL\",\"format\":{\"mso_mdoc\":{\"alg\":[\"ES256\"]}},\"constraints\":{\"limit_disclosure\":\"required\",\"fields\":[{\"path\":[\"$$['$SPACE']['family_name']\"],\"intent_to_retain\":false}]}}]}"
+}
+
+/// The claims of all presentations of an answer, as one text.
+fn all_claims(own: Verified) -> str {
+    let out = ""
+    if own.dcql is .Some(it) { for one in it.presentations { for shown in one.1 { for credential in shown.credentials { out.push(credential.claims.encode()) } } } }
+    if own.presentation_exchange is .Some(it) { for shown in it.presentations { for credential in shown.credentials { out.push(credential.claims.encode()) } } }
+    out
+}
+
+/// A query for a credential of W3C. `kinds` and `path` are JSON.
+fn w3c_query(format: str, kinds: str, path: str) -> str { "{\"credentials\":[{\"id\":\"w\",\"format\":\"$format\",\"meta\":{\"type_values\":[[$kinds]]},\"claims\":[{\"path\":$path}]}]}" }
+
+fn format_cases(c: Cast, mode: ResponseMode) needs { Stage } fails { vein.Error, std.json.Bad, std.os.Errno, sql.Error } {
+    let _ = keep_degree(c, VCT, by_did(c), "")?
+    let _ = keep_licence(c)?
+    let _ = keep_w3c(c, .JwtVc, "UniversityDegreeCredential")?
+    let _ = keep_w3c(c, .LdpVc, "UniversityDegreeCredential")?
+    let _ = keep_w3c(c, .SdJwtW3cVc, "ExampleCredential")?
+    let _ = keep_w3c(c, .DiVc, "ExampleCredential")?
+    let old = "[\"credentialSubject\",\"degree\",\"name\"]"
+    let queries: Vec<(str, str, str)> = [
+        ("mdoc", MDL_QUERY.clone(), "Doe"), ("mdoc and SD-JWT VC", both_query(), "Doe"),
+        ("jwt_vc_json", w3c_query("jwt_vc_json", "\"UniversityDegreeCredential\"", old), "Bachelor of Science"),
+        ("ldp_vc", w3c_query("ldp_vc", "\"https://example.org/examples#UniversityDegreeCredential\"", old), "Bachelor of Science"),
+        ("ldp_vc of version 2.0", w3c_query("ldp_vc", "\"https://example.org/examples#ExampleCredential\"", "[\"credentialSubject\",\"name\"]"), "Jane Doe"),
+        ("vc+sd-jwt of version 2.0", w3c_query("vc+sd-jwt", "\"ExampleCredential\"", "[\"credentialSubject\",\"name\"]"), "Jane Doe"),
+    ]
+    for one in queries {
+        let ask = asking(c, "san", one.1)?
+        ask.response_mode = mode
+        let made = try round(c, ask)
+        let label = "${one.0} with ${mode.name()}"
+        std.test.assert_eq_str(label, why(made), "")
+        if made is .Ok(own) { assert_says(label, all_claims(own), one.2); if all_claims(own).contains("Erika") { std.test.fail_msg("$label: it discloses too much") } }
+    }
+}
+
+/// Drafts sign what is in the header of the encrypted answer.
+fn old_format_cases(c: Cast) needs { Stage } fails { vein.Error, std.json.Bad, std.os.Errno, sql.Error } {
+    let _ = keep_degree(c, VCT, by_did(c), "")?
+    let _ = keep_licence(c)?
+    let _ = keep_w3c(c, .JwtVc, "UniversityDegreeCredential")?
+    for (draft, label) in [
+        (asking(c, "san", both_query())?, "DCQL"), (exchanging(c, "san", both_definition(), .Draft24)?, "exchange in draft 24"), (exchanging(c, "san", both_definition(), .Draft21)?, "exchange in draft 21"),
+        // Credo's wallet takes this one for 1.0, and its verifier refuses the answer.
+        (exchanging(c, "did", both_definition(), .Draft24)?, "exchange in draft 24 by DID"),
+    ] {
+        let ask = draft.clone()
+        if ask.dcql.is_some() { ask.version = .Draft24 }
+        assert_says("$label without encryption", why(try create_request(c.verifying, config(), "acme", ask)), "direct_post.jwt")
+        ask.response_mode = .DirectPostJwt
+        let made = try round(c, ask)
+        std.test.assert_eq_str(label, why(made), "")
+        if made is .Ok(own) { assert_says(label, all_claims(own), "Doe"); assert_says(label, all_claims(own), "innsbruck") }
+    }
+    // Presentation Exchange over credentials of W3C.
+    let definition = "{\"id\":\"d\",\"input_descriptors\":[{\"id\":\"w\",\"format\":{\"jwt_vc\":{\"alg\":[\"EdDSA\"]}},\"constraints\":{\"fields\":[{\"path\":[\"$$.vc.type.*\",\"$$.type.*\"],\"filter\":{\"type\":\"string\",\"pattern\":\"UniversityDegree\"}}]}}]}"
+    for version in [Version.Draft24, Version.Draft21] { std.test.assert_eq_str("jwt_vc in ${version.name()}", why(try round(c, exchanging(c, "did", definition, version)?)), "") }
+}
+
+test "every format" { provide { std.sys.Host } { on_sqlite("formats")? } }
+
+test "every format, with encrypted answers" { provide { std.sys.Host } { on_sqlite("formats, encrypted")? } }
+
+test "formats in drafts" { provide { std.sys.Host } { on_sqlite("old formats")? } }
+
+/// An entry of transaction data for some queries.
+fn payment(ids: str) -> std.json.Value fails { std.json.Bad } { json("{\"type\":\"payment\",\"credential_ids\":$ids,\"transaction_data_hashes_alg\":[\"sha-256\"],\"amount\":\"10 EUR\"}")? }
+
+fn transaction_cases(c: Cast) needs { Stage } fails { vein.Error, std.json.Bad, std.os.Errno, sql.Error } {
+    let _ = keep_degree(c, VCT, by_did(c), "")?
+    let _ = keep_licence(c)?
+    for version in [Version.V1, Version.Draft24] {
+        for with_definition in [false, true] {
+            if version is .V1 && with_definition { continue }
+            let ask = if with_definition { exchanging(c, "did", degree_definition(VCT), version)? } else { asking(c, "did", degree_query(VCT))? }
+            ask.version = version
+            ask.transaction_data = [payment("[\"degree\"]")?, payment("[\"degree\"]")?]
+            let own = round(c, ask)?
+            let signed = own.transaction_data ?? []
+            assert signed.len() == 2 && signed[0].credential_id == "degree" && signed[1].entry.index == 1
+            // The hash is of the text as it was sent.
+            assert signed[0].presentations.len() == 1 && signed[0].presentations[0].hash == vein.base64url(std.crypto.sha256(signed[0].entry.encoded))
+        }
+    }
+    let ask = asking(c, "did", both_query())?
+    // openid4vc-transaction-data-credential-ids: 0.7.5 makes a request that nobody can answer.
+    ask.transaction_data = [payment("[\"nobody\"]")?]
+    assert_says("an unknown query", why(try create_request(c.verifying, config(), "acme", ask)), "not present in the query")
+    // quiet-owls-reject: the wallet says so too, with the error that the specification has for it.
+    ask.transaction_data = [payment("[\"degree\",\"mdl\"]")?]
+    let (made, own) = asked_by(c, ask)?
+    let theirs = with(made.session.body.request_payload()?, "transaction_data", genome.texts_value([vein.base64url(payment("[\"nobody\"]")?.encode())]))
+    let refused = try read_request(c, forged(c.verifying, .Did { did_url: c.verifier.kid.clone() }, REQUEST_TYPE, theirs)?)
+    if refused is .Err(.OAuth(fault)) { assert fault.error == "invalid_transaction_data" } else { std.test.fail_msg("an unknown query was accepted") }
+    // Only the SD-JWT VC can sign.
+    let chosen = own.matches.select()?
+    assert chosen.transaction_data == ["degree"]
+    chosen.transaction_data = ["mdl"]
+    assert_says("an mdoc that should sign", why(try accept(c.holding, Wallet {}, own.payload, .None, chosen)), "SD-JWT VC")
+    // An answer that signs nothing, and one that signs something else.
+    let silent = unsent(c, without(own.payload, "transaction_data"), Selection { picks: own.matches.select()?.picks })?
+    assert_refused("nothing signed", c, made, post(target(own), silent), "does not have a matching hash")?
+    let (made, own) = asked_by(c, ask)?
+    let other = with(own.payload, "transaction_data", genome.texts_value([vein.base64url(with(payment("[\"degree\"]")?, "amount", vein.text_value("1 EUR")).encode())]))
+    assert_refused("another amount", c, made, post(target(own), unsent(c, other, own.matches.select()?)?), "does not have a matching hash")?
+}
+
+test "transaction data" { provide { std.sys.Host } { on_sqlite("transactions")? } }
+
+fn page_cases(c: Cast) needs { Stage } fails { vein.Error, std.json.Bad, std.os.Errno, sql.Error } {
+    let page = "https://shop.example"
+    let _ = keep_degree(c, VCT, by_did(c), "")?
+    let _ = keep_licence(c)?
+    for version in [Version.V1, Version.Draft24] {
+        for (signer, mode) in [("", ResponseMode.DcApi), ("san", ResponseMode.DcApiJwt), ("", ResponseMode.DcApiJwt), ("did", ResponseMode.DcApi)] {
+            let label = "${version.name()} by '$signer' with ${mode.name()}"
+            let ask = asking(c, signer, both_query())?
+            ask.version = version
+            ask.response_mode = mode
+            ask.transaction_data = [payment("[\"degree\"]")?]
+            if !signer.is_empty() { ask.expected_origins = .Some([page.clone()]) }
+            let made = create_request(c.verifying, config(), "acme", ask)?
+            assert vein.has(made.request_object, "request") == !signer.is_empty()
+            let own = read_from_page(c, made.request_object, page)?
+            let sent = accept(c.holding, Wallet {}, own.payload, .Some(page.clone()), own.matches.select()?)?
+            assert vein.has(sent.response, "response") == (mode is .DcApiJwt)
+            let checked = try verify_response(c.verifying, config(), made.session.id, sent.response, .Some(page.clone()))
+            std.test.assert_eq_str(label, why(checked), "")
+            if checked is .Ok(good) { assert_says(label, all_claims(good), "Doe"); assert (good.transaction_data ?? []).len() == 1 }
+        }
+    }
+}
+
+test "the Digital Credentials API" { provide { std.sys.Host } { on_sqlite("pages")? } }
+
+/// The example of an encrypted response in OpenID4VP 1.0, section 8.3, with its key and the keys of its request.
+test "the encrypted response of OpenID4VP 1.0, section 8.3" {
+    let request = json("{\"client_metadata\":{\"jwks\":{\"keys\":[{\"kty\":\"EC\",\"kid\":\"ac\",\"use\":\"enc\",\"crv\":\"P-256\",\"alg\":\"ECDH-ES\",\"x\":\"YO4epjifD-KWeq1sL2tNmm36BhXnkJ0He-WqMYrp9Fk\",\"y\":\"Hekpm0zfK7C-YccH5iBjcIXgf6YdUvNUac_0At55Okk\"},{\"kty\":\"OKP\",\"kid\":\"jc\",\"use\":\"enc\",\"crv\":\"X25519\",\"alg\":\"ECDH-ES\",\"x\":\"WPX7wnwq10hFNK9aDSyG1QlLswE_CJY14LdhcFUIVVc\"},{\"kty\":\"OKP\",\"kid\":\"bc\",\"use\":\"enc\",\"crv\":\"X448\",\"alg\":\"ECDH-ES\",\"x\":\"pK5IRpLlX-8XcsRYWHejpzkfsHoDOmAYuBzAC7aTpewWOw_QFHSa64t9p2kuommI8JQQLohS2AIA\"}]}}}")?
+    let text = "eyJhbGciOiJFQ0RILUVTIiwiZW5jIjoiQTEyOEdDTSIsImtpZCI6ImFjIiwiZXBrIjp7Imt0eSI6IkVDIiwieCI6Im5ubVZwbTNWM2piaGNhZlFhUkJrU1ZOSGx3Wkh3dC05ck9wSnVmeVlJdWsiLCJ5IjoicjRmakRxd0p5czlxVU9QLV9iM21SNVNaRy0tQ3dPMm1pYzVWU05UWU45ZyIsImNydiI6IlAtMjU2In19..uAYcHRUSSn2X0WPX.yVzlGSYG4qbg0bq18JcUiDRw56yVnbKR8E7S7YlEtzT00RqE3Pw5oTpUG3hdLN4taHZ9gC1kwak8JOnJgQ.1wR024_3-qtAlx1oFIUpQQ"
+    provide { std.sys.Host } { provide { vial.Keys.Memory() } {
+        let secret = clot.Thrombin.from_jwk("{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"YO4epjifD-KWeq1sL2tNmm36BhXnkJ0He-WqMYrp9Fk\",\"y\":\"Hekpm0zfK7C-YccH5iBjcIXgf6YdUvNUac_0At55Okk\",\"d\":\"Et-3ce0omz8_TuZ96Df9lp0GAaaDoUnDe6X-CRO7Aww\"}")?
+        defer secret.wipe()
+        let key = spleen.Keys.import(plasma.Tenant.root(), .None, secret, .Agree)?
+        let session = OpenId4VcVerificationSessionRecord { verifierId: "v", state: .RequestCreated, authorizationRequestId: "r", openId4VpVersion: .V1, expiresAt: "", responseEncryptionKey: .Some(key.text()) }
+        let (plain, party_u) = open_response(plasma.Tenant.root(), session, request, text)?
+        assert plain == json("{\"vp_token\":{\"example_credential_id\":[\"eyJhb...YMetA\"]}}")? && party_u.is_empty()
+    } }
+}

@@ -1,0 +1,116 @@
+/// PKCE (RFC 7636) and DPoP (RFC 9449).
+namespace vein
+
+@derive(Copy, Eq, Show)
+pub enum ChallengeMethod { S256, Plain }
+
+pub fn ChallengeMethod.name(m: ChallengeMethod) -> str { match m { .S256 => "S256", .Plain => "plain" } }
+
+pub fn ChallengeMethod.parse(name: str) -> Option<ChallengeMethod> {
+    match name { "S256" => .Some(.S256), "plain" => .Some(.Plain), _ => .None }
+}
+
+/// What a client keeps, and what it sends first.
+pub struct Pkce { pub verifier: str, pub challenge: str, pub method: ChallengeMethod }
+
+/// Makes a code verifier. `allowed` is what the server offers in `code_challenge_methods_supported`.
+pub fn create_pkce(allowed: Option<Vec<str>>) -> Pkce needs { std.sys.Random } fails { Error } {
+    let method: ChallengeMethod = if allowed is .Some(names) {
+        if names.contains("S256") { .S256 } else if names.contains("plain") { .Plain } else { fail unsupported("every challenge method of the server") }
+    } else { .S256 }
+    let verifier = random_text(64)?
+    Pkce { challenge: challenge_of(verifier, method), verifier, method }
+}
+
+priv fn challenge_of(verifier: str, method: ChallengeMethod) -> str { if method is .S256 { base64url(std.crypto.sha256(verifier)) } else { verifier.clone() } }
+
+/// Fails unless `verifier` belongs to the challenge that came with the authorization request.
+pub fn verify_pkce(verifier: str, challenge: str, method: ChallengeMethod) fails { Error } {
+    let own: [u8] = verifier
+    let is_good = own.len >= 43 && own.len <= 128 && own.all({ b => b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '-' || b == '_' || b == '.' || b == '~' })
+    if !is_good { fail oauth("invalid_grant", "The 'code_verifier' does not have the right form.") }
+    if !is_same_secret(challenge_of(verifier, method), challenge) { fail oauth("invalid_grant", "The 'code_verifier' does not match the 'code_challenge'.") }
+}
+
+/// An address without query and fragment, as `htu` has it.
+priv fn target_of(url: str) -> str fails { Error } {
+    let parsed = std.url.parse(url) catch { _ => fail malformed("'htu' is no URL") }
+    if !parsed.userinfo.is_empty() { fail refused("'htu' may not have a user name") }
+    let path = if parsed.path.is_empty() { "/" } else { parsed.path.clone() }
+    "${parsed.origin()}$path"
+}
+
+/// The request that a proof is for.
+pub struct DpopRequest {
+    pub method: str,
+    pub url: str,
+    /// The access token that goes with it.
+    pub access_token: Option<str> = .None,
+    /// The nonce that the server wants.
+    pub nonce: Option<str> = .None,
+}
+
+/// Makes the value of the header `DPoP`. `key` is one of ours for signatures.
+pub fn create_dpop(tenant: plasma.Tenant, key: plasma.KeyRef, request: DpopRequest, now_ms: i64) -> str
+    needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { Error }
+{
+    let payload: Vec<(str, std.json.Value)> = [
+        ("htu", text_value(target_of(request.url)?)), ("iat", number_value(std.i64.div_floor(now_ms, 1_000))),
+        ("htm", text_value(request.method)), ("jti", text_value(random_text(32)?)),
+    ]
+    if request.access_token is .Some(token) { payload.push(("ath", text_value(base64url(std.crypto.sha256(token))))) }
+    if request.nonce is .Some(nonce) { payload.push(("nonce", text_value(nonce))) }
+    sign_jwt(tenant, .Jwk { key: key.clone() }, "dpop+jwt", object_of(payload))?
+}
+
+/// What a server wants of a proof.
+pub struct DpopCheck {
+    pub request: DpopRequest,
+    /// The thumbprint of the key that the access token is bound to (`cnf.jkt`).
+    pub thumbprint: Option<str> = .None,
+    /// `.None` accepts every algorithm for signatures.
+    pub algorithms: Option<Vec<str>> = .None,
+    /// The most seconds since the proof was made. It is remembered for as long.
+    pub max_age_s: i64 = 300,
+}
+
+/// A proof that is right. No other request can use it any more.
+pub struct Dpop { pub key: clot.Platelet, pub thumbprint: str, pub payload: std.json.Value }
+
+priv fn bad_proof(why: str) -> Error { oauth("invalid_dpop_proof", why) }
+
+/// Checks a proof, and that it was not used before. Two replicas that get one proof at the same time accept it once.
+pub fn verify_dpop(tenant: plasma.Tenant, proof: str, check: DpopCheck, moment: capsid.Moment) -> Dpop needs { sql.Db } fails { Error } {
+    let token = serum.Token.parse(proof) catch { _ => fail bad_proof("The DPoP proof is damaged.") }
+    let payload = token.payload
+    if token.typ() != .Some("dpop+jwt") { fail bad_proof("The 'typ' of a DPoP proof must be 'dpop+jwt'.") }
+    let own = token.jws.header.jwk ?? fail bad_proof("The DPoP proof has no 'jwk'.")
+    if token.seal().is_symmetric() { fail bad_proof("The DPoP proof has a symmetric algorithm.") }
+    if check.algorithms is .Some(names) && !names.contains(token.seal().name()) { fail bad_proof("The algorithm of the DPoP proof is not allowed.") }
+    // A proof without the right nonce is not wrong: the client has to try again with the one that it gets now.
+    if check.request.nonce is .Some(nonce) { if !says(payload, "nonce", nonce) { fail oauth("use_dpop_nonce", "The DPoP proof must have the nonce of the server.") } }
+    if !says(payload, "htm", check.request.method) { fail bad_proof("The DPoP proof is for another method.") }
+    let target = target_of(genome.member_text(payload, "htu") ?? "") catch { _ => fail bad_proof("The 'htu' of the DPoP proof is no URL.") }
+    if target != target_of(check.request.url)? { fail bad_proof("The DPoP proof is for another address.") }
+
+    let issued = (payload.get_view("iat") ?? fail bad_proof("The DPoP proof has no 'iat'.")).as_i64() ?? fail bad_proof("The 'iat' of the DPoP proof is no whole number.")
+    let now_s = std.i64.div_floor(moment.now_ms, 1_000)
+    let most = std.num.clamp(check.max_age_s, 1, 86_400)
+    let skew = std.num.clamp(moment.skew_s, 0, 3_600)
+    if issued > now_s + skew { fail bad_proof("The DPoP proof is from the future.") }
+    if issued < now_s - most - skew { fail bad_proof("The DPoP proof is too old.") }
+
+    if check.request.access_token is .Some(access) {
+        if genome.member_text(payload, "ath") != .Some(base64url(std.crypto.sha256(access))) { fail bad_proof("The DPoP proof is for another access token.") }
+    }
+    let thumbprint = own.key.thumbprint()
+    if check.thumbprint is .Some(wanted) && wanted != thumbprint { fail bad_proof("The DPoP proof is signed with another key.") }
+    token.check_signature(own.key) catch { _ => fail bad_proof("The signature of the DPoP proof is wrong.") }
+
+    // Last, so that nobody can fill the table, or use up the proof of somebody else, with proofs that are wrong.
+    let id = genome.member_text(payload, "jti") ?? ""
+    if id.is_empty() || id.len() > 512 { fail bad_proof("The DPoP proof needs a 'jti' of at most 512 characters.") }
+    let is_new = marrow.once.put(tenant, "vein.dpop", "$thumbprint $id", "", (most + 2 * skew + 60) * 1_000) catch { e => fail Error.Database(e) }
+    if !is_new { fail bad_proof("The DPoP proof was used before.") }
+    Dpop { key: own.key.clone(), thumbprint, payload: payload.clone() }
+}

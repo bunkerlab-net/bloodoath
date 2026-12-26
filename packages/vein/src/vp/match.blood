@@ -1,0 +1,298 @@
+/// Which stored credentials fit a request, and which to take without asking.
+namespace vein.vp
+
+/// Which record a credential is in.
+@derive(Copy, Eq, Show)
+pub enum Shelf { SdJwtVc, Mdoc, W3c, W3cV2 }
+
+pub struct DcqlMatch { pub query: receptor.dcql.Query, pub result: receptor.dcql.QueryResult }
+
+pub struct ExchangeMatch {
+    pub definition: receptor.pex.Definition,
+    pub result: receptor.pex.CredentialsForRequest,
+}
+
+/// An entry of transaction data, with the queries of `credential_ids` that a stored credential can answer.
+pub struct TransactionMatch { pub entry: TransactionEntry, pub matched_credential_ids: Vec<str> }
+
+/// The stored credentials that fit a request. The ids in the results are those of the records.
+pub struct Matches {
+    /// Exactly one of the two is there.
+    pub dcql: Option<DcqlMatch>,
+    pub presentation_exchange: Option<ExchangeMatch>,
+    /// `.None` if the request has none.
+    pub transaction_data: Option<Vec<TransactionMatch>>,
+    credentials: Vec<receptor.Credential>,
+    shelves: Vec<Shelf>,
+}
+
+/// A credential to show, which the user has seen or [[Matches.select]] has chosen.
+pub struct Pick {
+    /// The credential query or the input descriptor that it answers.
+    pub query_id: str,
+    /// The id of the record.
+    pub record: str,
+    pub shelf: Shelf,
+    /// SD-JWT: the claims to disclose, with everything below them.
+    pub paths: Option<Vec<Vec<receptor.Step>>> = .None,
+    /// mdoc: an object of namespaces, each an object of the elements to disclose.
+    pub elements: Option<std.json.Value> = .None,
+}
+
+/// What to answer.
+pub struct Selection {
+    pub picks: Vec<Pick>,
+    /// For each entry of the transaction data, in order, the query whose credential signs it.
+    pub transaction_data: Vec<str> = [],
+}
+
+/// Whether any credential query wants one of these formats.
+priv fn wants(query: receptor.dcql.Query, formats: [receptor.dcql.QueryFormat]) -> bool { query.credentials.any({ one => formats.any({ format => format == one.format }) }) }
+
+/// Records of a kind that have one of these tags, or all of them if there are no tags.
+priv fn tagged(tags: [(str, str)]) -> marrow.record.Query { if tags.len == 0 { .Every } else { .Any([marrow.record.Query.tag(one.0, one.1) for one in tags]) } }
+
+/// Collects descriptions of stored credentials. A record that can't be read is left out, so that one damaged credential
+/// does not lock the wallet.
+priv struct Stock { limit: u64, credentials: Vec<receptor.Credential>, shelves: Vec<Shelf> }
+
+priv fn Stock.add(mut s: Stock, shelf: Shelf, own: receptor.Credential) {
+    s.credentials.push(own.clone())
+    s.shelves.push(shelf)
+}
+
+priv fn Stock.page(s: Stock) -> marrow.record.Page { marrow.record.Page { limit: .Some(s.limit - std.num.min(s.credentials.len(), s.limit) + 1) } }
+
+priv fn add_sd_jwts(tenant: plasma.Tenant, wallet: Wallet, tags: [(str, str)], mut stock: Stock) needs { sql.Db } fails { vein.Error } {
+    for one in stored(try marrow.record.search<serum.SdJwtVcRecord>(tenant, tagged(tags), stock.page()))? {
+        if !one.body.can_use(wallet.mode) { continue }
+        if (try one.body.describe(one.id)) is .Ok(own) { stock.add(.SdJwtVc, own) }
+    }
+}
+
+priv fn add_mdocs(tenant: plasma.Tenant, wallet: Wallet, tags: [(str, str)], mut stock: Stock) needs { sql.Db } fails { vein.Error } {
+    for one in stored(try marrow.record.search<capsid.MdocRecord>(tenant, tagged(tags), stock.page()))? {
+        if !one.body.can_use(wallet.mode) { continue }
+        let first = try one.body.first()
+        if first is .Ok(mdoc) { if (try describe_mdoc(mdoc, one.id)) is .Ok(own) { stock.add(.Mdoc, own) } }
+    }
+}
+
+priv fn add_w3c(tenant: plasma.Tenant, wallet: Wallet, tags: [(str, str)], mut stock: Stock) needs { sql.Db } fails { vein.Error } {
+    for one in stored(try marrow.record.search<tissue.W3cCredentialRecord>(tenant, tagged(tags), stock.page()))? {
+        if !tissue.Folder.can_use(one.body, wallet.mode) { continue }
+        if (try tissue.describe<tissue.W3cCredentialRecord>(one.body, one.id)) is .Ok(own) { stock.add(.W3c, own) }
+    }
+}
+
+priv fn add_w3c_v2(tenant: plasma.Tenant, wallet: Wallet, tags: [(str, str)], mut stock: Stock) needs { sql.Db } fails { vein.Error } {
+    for one in stored(try marrow.record.search<tissue.W3cV2CredentialRecord>(tenant, tagged(tags), stock.page()))? {
+        if !tissue.Folder.can_use(one.body, wallet.mode) { continue }
+        if (try tissue.describe<tissue.W3cV2CredentialRecord>(one.body, one.id)) is .Ok(own) { stock.add(.W3cV2, own) }
+    }
+}
+
+/// Finds the stored credentials for the parameters of a request that [[resolve]] has checked. An application that kept
+/// the parameters while the user decided calls this again, because the wallet can have changed.
+pub fn find_matches(tenant: plasma.Tenant, wallet: Wallet, payload: std.json.Value) -> Matches needs { sql.Db } fails { vein.Error } {
+    let stock = Stock { limit: wallet.limits.credentials, credentials: [], shelves: [] }
+    let entries = read_transactions(payload)?
+    let ids = query_ids(payload)
+    if payload.get_view("dcql_query") is .Some(asked) {
+        if entries is .Some(own) { check_transaction_ids(own, ids, "dcql query")? }
+        check_formats(asked)?
+        let query = receptor.dcql.parse(asked, wallet.limits) catch { e => fail vein.Error.OAuth(vein.OAuthFault { error: "invalid_request", description: .Some("Invalid dcql query."), detail: .Some("Invalid dcql query. ${vein.of_query(e).why()}") }) }
+        gather(tenant, wallet, query, mut stock)?
+        let result = receptor.dcql.match_credentials(query, stock.credentials, wallet.limits) catch { e => fail vein.of_query(e) }
+        let transaction_data = link(entries, { id => if result.match_of(id) is .Some(own) { own.success } else { false } })
+        return Matches { dcql: .Some(DcqlMatch { query, result }), presentation_exchange: .None, transaction_data, credentials: stock.credentials, shelves: stock.shelves }
+    }
+    let .Some(asked) = payload.get_view("presentation_definition") else { fail vein.invalid_request("The request has no query.") }
+    if entries is .Some(own) { check_transaction_ids(own, ids, "presentation definition")? }
+    let made = try {
+        let own = receptor.pex.parse(asked, wallet.limits)?
+        own.validate()?
+        own
+    }
+    let definition = match move made { .Ok(own) => own, .Err(e) => fail vein.Error.OAuth(vein.OAuthFault { error: "invalid_request", description: .Some("Invalid presentation definition."), detail: .Some("Invalid presentation definition. ${vein.of_query(e).why()}") }) }
+    add_sd_jwts(tenant, wallet, [], mut stock)?
+    add_mdocs(tenant, wallet, [], mut stock)?
+    add_w3c(tenant, wallet, [], mut stock)?
+    let result = receptor.pex.match_credentials(definition, stock.credentials, wallet.limits) catch { e => fail vein.of_query(e) }
+    let answered: Vec<str> = []
+    for requirement in result.requirements { for entry in requirement.submission_entry { if !entry.verifiable_credentials.is_empty() { answered.push(entry.input_descriptor_id.clone()) } } }
+    let transaction_data = link(entries, { id => answered.contains(id) })
+    Matches { dcql: .None, presentation_exchange: .Some(ExchangeMatch { definition, result }), transaction_data, credentials: stock.credentials, shelves: stock.shelves }
+}
+
+/// `vp_formats_not_supported` if the wallet has none of the formats (1.0, section 8.5). A query for some of them is
+/// handled as usual.
+priv fn check_formats(asked: std.json.Value) fails { vein.Error } {
+    let .Some(all) = asked.get_view("credentials") else { return }
+    let formats: Vec<str> = []
+    for one in genome.elements(all) { if genome.member_text(one, "format") is .Some(format) { formats.push(format) } }
+    let own = ["dc+sd-jwt", "vc+sd-jwt", "mso_mdoc", "jwt_vc_json", "ldp_vc"]
+    if !formats.is_empty() && !formats.any({ one => vein.lists(own, one) }) { fail vein.oauth("vp_formats_not_supported", "None of the requested formats are supported.") }
+}
+
+priv fn link(entries: Option<Vec<TransactionEntry>>, is_answered: |str| -> bool) -> Option<Vec<TransactionMatch>> {
+    let .Some(all) = entries else { return .None }
+    let out: Vec<TransactionMatch> = []
+    for one in all {
+        let ids: Vec<str> = []
+        for id in one.credential_ids { if is_answered(id) { ids.push(id.clone()) } }
+        out.push(TransactionMatch { entry: one.clone(), matched_credential_ids: ids })
+    }
+    .Some(out)
+}
+
+/// The records that a DCQL query could be about, found by their tags.
+priv fn gather(tenant: plasma.Tenant, wallet: Wallet, query: receptor.dcql.Query, mut stock: Stock) needs { sql.Db } fails { vein.Error } {
+    let types: Vec<(str, str)> = []
+    let documents: Vec<(str, str)> = []
+    let (takes_any_type, takes_any_document, takes_sd_jwt, takes_w3c_sd_jwt) = (false, false, false, false)
+    for one in query.credentials {
+        match one.meta {
+            .SdJwt { vct_values } => {
+                takes_sd_jwt = true
+                if vct_values is .Some(all) { for own in all { types.push(("vct", own.clone())); types.push(("extendedVctValues", own.clone())) } } else { takes_any_type = true }
+            }
+            .Mdoc { doctype_value } => if doctype_value is .Some(own) { documents.push(("docType", own.clone())) } else { takes_any_document = true }
+            .W3c { .. } => if one.format is .VcSdJwt { takes_w3c_sd_jwt = true }
+        }
+    }
+    // Without a type in one of the queries, any credential could be the one.
+    if takes_any_type { types.clear() }
+    if takes_any_document { documents.clear() }
+    if takes_sd_jwt { add_sd_jwts(tenant, wallet, types, mut stock)? }
+    if wants(query, [.MsoMdoc]) { add_mdocs(tenant, wallet, documents, mut stock)? }
+    let formats: Vec<(str, str)> = []
+    if wants(query, [.JwtVcJson]) { formats.push(("claimFormat", "jwt_vc")) }
+    if wants(query, [.LdpVc]) { formats.push(("claimFormat", "ldp_vc")) }
+    if !formats.is_empty() { add_w3c(tenant, wallet, formats, mut stock)? }
+    let newer: Vec<(str, str)> = []
+    if takes_w3c_sd_jwt { newer.push(("claimFormat", "vc+sd-jwt")) }
+    if wants(query, [.LdpVc]) { newer.push(("claimFormat", "di_vc")) }
+    if !newer.is_empty() { add_w3c_v2(tenant, wallet, newer, mut stock)? }
+}
+
+/// Whether the wallet has what is needed.
+pub fn Matches.can_be_satisfied(m: Matches) -> bool {
+    if m.dcql is .Some(own) { return own.result.can_be_satisfied }
+    if m.presentation_exchange is .Some(own) { own.result.are_requirements_satisfied } else { false }
+}
+
+/// Takes the first credential that fits each query (`selectCredentialsForRequest`), and for each entry of the
+/// transaction data the first of them that may sign it. Fails if something is missing. An application that shows the
+/// choice to the user builds the [[Selection]] itself, with [[Matches.pick]].
+pub fn Matches.select(m: Matches) -> Selection fails { vein.Error } {
+    let picks: Vec<Pick> = []
+    if m.dcql is .Some(own) {
+        for one in receptor.dcql.select_credentials(own.result, m.credentials, []) catch { e => fail vein.of_query(e) } { picks.push(m.pick(one.query_id, one.record)?) }
+    }
+    if m.presentation_exchange is .Some(own) {
+        for one in receptor.pex.select_credentials(own.result) catch { e => fail vein.of_query(e) } {
+            for credential in one.credentials { picks.push(m.pick(one.input_descriptor_id, credential.record)?) }
+        }
+    }
+    let signers: Vec<str> = []
+    for one in m.transaction_data ?? [] {
+        let at = one.matched_credential_ids.find_index({ id => picks.any({ pick => pick.query_id == id && pick.shelf is .SdJwtVc }) })
+        signers.push(one.matched_credential_ids[at ?? fail vein.refused("no chosen credential can sign transaction data entry ${one.entry.index}")].clone())
+    }
+    Selection { picks, transaction_data: signers }
+}
+
+/// A stored credential as the answer to a query. It discloses what the query asks for and nothing more. Fails if the
+/// credential does not fit.
+pub fn Matches.pick(m: Matches, query_id: str, record: str) -> Pick fails { vein.Error } {
+    let unfit = vein.refused("the credential does not fit '${vein.excerpt(query_id)}'")
+    let at = m.credentials.find_index({ one => one.id == record }) ?? fail unfit
+    let own = m.credentials[at]
+    let shelf = m.shelves[at]
+    let out = Pick { query_id: query_id.clone(), record: record.clone(), shelf }
+    if m.dcql is .Some(asked) {
+        let found = asked.result.match_of(query_id) ?? fail unfit
+        let place = found.valid_credentials.find_index({ one => one.record == record }) ?? fail unfit
+        let sets = found.valid_credentials[place].claims.valid_claim_sets
+        if shelf is .Mdoc { out.elements = .Some(if sets.is_empty() { genome.empty_object() } else { sets[0].output.clone() }) }
+        if shelf is .SdJwtVc | .W3cV2 { out.paths = .Some(if sets.is_empty() { [] } else { sets[0].disclosed_paths.clone() ?? [] }) }
+        return out
+    }
+    let .Some(asked) = m.presentation_exchange else { fail unfit }
+    for requirement in asked.result.requirements {
+        for entry in requirement.submission_entry {
+            if entry.input_descriptor_id != query_id { continue }
+            for one in entry.verifiable_credentials {
+                if one.record != record { continue }
+                if one.disclosed_payload is .Some(shown) {
+                    if shelf is .Mdoc { out.elements = .Some(shown.clone()) }
+                    if shelf is .SdJwtVc { out.paths = .Some(paths_in(shown, own.claims)) }
+                }
+                return out
+            }
+        }
+    }
+    fail unfit
+}
+
+/// The paths of claims that make `shown`, which is a part of `claims`. Presentation Exchange gives only the claims, and
+/// positions in lists have moved in them.
+fn paths_in(shown: std.json.Value, claims: std.json.Value) -> Vec<Vec<receptor.Step>> {
+    let out: Vec<Vec<receptor.Step>> = []
+    for name in genome.member_names(shown) {
+        if shown.get_view(name) is .Some(part) && claims.get_view(name) is .Some(whole) { push_paths(part, whole, [receptor.Step.Key { name: name.clone() }], mut out) }
+    }
+    out
+}
+
+/// The depth is that of the credential, which its reader bounds.
+priv fn push_paths(part: std.json.Value, whole: std.json.Value, path: Vec<receptor.Step>, mut out: Vec<Vec<receptor.Step>>) {
+    if part.is_object() && whole.is_object() && part.encode() != whole.encode() {
+        for name in genome.member_names(part) {
+            if part.get_view(name) is .Some(below) && whole.get_view(name) is .Some(own) {
+                let next = path.clone()
+                next.push(receptor.Step.Key { name: name.clone() })
+                push_paths(below, own, next, mut out)
+            }
+        }
+        return
+    }
+    if part.is_array() && whole.is_array() && part.encode() != whole.encode() {
+        let (some, all) = (genome.elements(part), genome.elements(whole))
+        let from: u64 = 0
+        for one in some {
+            let at = from
+            while at < all.len() && !is_part(one, all[at]) { at += 1 }
+            if at >= all.len() { return }
+            let next = path.clone()
+            next.push(receptor.Step.Index { at })
+            push_paths(one, all[at], next, mut out)
+            from = at + 1
+        }
+        return
+    }
+    out.push(path.clone())
+}
+
+/// Whether `part` is `whole` with some claims left out.
+priv fn is_part(part: std.json.Value, whole: std.json.Value) -> bool {
+    if part.is_object() && whole.is_object() {
+        for name in genome.member_names(part) {
+            let is_good = if part.get_view(name) is .Some(below) && whole.get_view(name) is .Some(own) { is_part(below, own) } else { false }
+            if !is_good { return false }
+        }
+        return true
+    }
+    if part.is_array() && whole.is_array() {
+        let (some, all) = (genome.elements(part), genome.elements(whole))
+        let from: u64 = 0
+        for one in some {
+            while from < all.len() && !is_part(one, all[from]) { from += 1 }
+            if from >= all.len() { return false }
+            from += 1
+        }
+        return true
+    }
+    part.encode() == whole.encode()
+}

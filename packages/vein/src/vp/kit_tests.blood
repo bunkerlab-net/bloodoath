@@ -1,0 +1,254 @@
+/// What the tests of OpenID4VP share: an issuer, a wallet and a verifier in a tenant each, and a way for the wallet to
+/// reach the verifier's routes without a network.
+namespace vein.vp
+
+const BASE: str = "https://verifier.example/oid4vp"
+const VCT: str = "https://issuer.example/degree"
+const MDL: str = "org.iso.18013.5.1.mDL"
+const SPACE: str = "org.iso.18013.5.1"
+const DAY_S: i64 = 86_400
+
+fn config() -> Config { Config { base_url: BASE } }
+
+fn json(text: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(text)? }
+
+/// The migrations, for `vial.sqlite`.
+fn schema() -> Vec<str> { [m.up.clone() for m in marrow.migrations()] }
+
+fn clock() -> i64 needs { sql.Db } fails { vein.Error } { marrow.database_time() catch { e => fail vein.Error.Database(e) } }
+
+/// Somebody with a key and a `did:key`.
+struct Party { did: str, kid: str, key: plasma.KeyRef, public: clot.Platelet }
+
+fn new_key(tenant: plasma.Tenant, shape: spleen.KeyShape) -> (plasma.KeyRef, clot.Platelet) needs { spleen.Keys } fails { vein.Error } {
+    let (key, public) = spleen.Keys.create(tenant, .None, shape, .Sign) catch { e => fail vein.Error.Key(e) }
+    (key, public ?? fail vein.refused("the key has no public half"))
+}
+
+fn person(tenant: plasma.Tenant, shape: spleen.KeyShape) -> Party needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { vein.Error } {
+    let (key, public) = new_key(tenant, shape)?
+    let did = genome.did_key_of(public)
+    let name = did["did:key:".len()..].clone()
+    let keys: Vec<genome.DidDocumentKey> = [genome.DidDocumentKey { kms_key_id: key.text(), relative_id: "#$name" }]
+    let done = try {
+        genome.import_did(tenant, did, .None, keys, false)?
+        true
+    } catch { _ => false }
+    if !done { fail vein.refused("the DID could not be stored") }
+    Party { kid: "$did#$name", did, key, public }
+}
+
+/// A certificate for `key`, signed by `by`.
+fn certify(tenant: plasma.Tenant, subject: str, key: clot.Platelet, issuer: str, by: (plasma.KeyRef, clot.Platelet), days: (i64, i64), is_authority: bool, dns: [str]) -> clot.Certificate
+    needs { spleen.Keys, sql.Db, std.sys.Random } fails { vein.Error }
+{
+    let now_s = clock()? / 1_000
+    try {
+        let extensions: Vec<clot.Extension> = if is_authority { [clot.Extension.authority(.None, true), clot.Extension.key_usage([.KeyCertSign, .CrlSign], true)] } else { [clot.Extension.key_usage([.DigitalSignature], true)] }
+        extensions.push(clot.Extension.authority_key_id(by.1))
+        if dns.len > 0 { extensions.push(clot.Extension.subject_alt_names([clot.GeneralName.Dns(one.clone()) for one in dns], false)?) }
+        let draft = clot.CertificateDraft {
+            subject: clot.name_from_text(subject)?, issuer: clot.name_from_text(issuer)?, key: key.clone(), serial: clot.random_serial()?,
+            not_before: now_s + days.0 * DAY_S, not_after: now_s + days.1 * DAY_S, extensions,
+        }
+        let seal = by.1.seals()[0]
+        clot.Certificate.build(draft, by.1, seal) { message => spleen.Keys.sign(tenant, by.0, seal, message)? }?
+    } catch {
+        spleen.Fault.NotFound => fail vein.Error.Key(.NotFound)
+        clot.Error.BadCredential { why } => fail vein.refused(why)
+        _ => fail vein.refused("the certificate could not be made")
+    }
+}
+
+struct Cast {
+    issuing: plasma.Tenant,
+    holding: plasma.Tenant,
+    verifying: plasma.Tenant,
+    issuer: Party,
+    holder: Party,
+    verifier: Party,
+    /// The authority of the issuer and of the verifier.
+    root: clot.Certificate,
+    root_key: (plasma.KeyRef, clot.Platelet),
+    issuer_chain: Vec<clot.Certificate>,
+    issuer_key: plasma.KeyRef,
+    verifier_chain: Vec<clot.Certificate>,
+    verifier_key: (plasma.KeyRef, clot.Platelet),
+    /// The key of the wallet's mdoc.
+    device: (plasma.KeyRef, clot.Platelet),
+}
+
+fn cast() -> Cast needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { vein.Error, std.os.Errno } {
+    let (issuing, holding, verifying) = (plasma.Tenant.random()?, plasma.Tenant.random()?, plasma.Tenant.random()?)
+    let root_key = new_key(issuing, .P256)?
+    let issuer_key = new_key(issuing, .P256)?
+    let verifier_key = new_key(verifying, .P256)?
+    let name = "C=DE,CN=Root"
+    Cast {
+        root: certify(issuing, name, root_key.1, name, root_key, (-10, 1_000), true, [])?,
+        issuer_chain: [certify(issuing, "C=DE,ST=Hessen,CN=Issuer", issuer_key.1, name, root_key, (-5, 500), false, ["issuer.example"])?],
+        verifier_chain: [certify(issuing, "C=DE,CN=Verifier", verifier_key.1, name, root_key, (-5, 500), false, ["verifier.example"])?],
+        issuer: person(issuing, .Ed25519)?, holder: person(holding, .Ed25519)?, verifier: person(verifying, .Ed25519)?,
+        device: new_key(holding, .P256)?, issuer_key: issuer_key.0, verifier_key, root_key, issuing, holding, verifying,
+    }
+}
+
+/// An SD-JWT VC about a degree, in the wallet. `more` are further members of its payload.
+fn keep_degree(c: Cast, vct: str, by: serum.IssuerKey, more: str) -> str needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { vein.Error, std.json.Bad, std.os.Errno, sql.Error } {
+    let payload = json("{\"vct\":\"$vct\",\"university\":\"innsbruck\",\"degree\":\"bachelor\",\"name\":\"John Doe\"$more}")?
+    let frame = json("{\"_sd\":[\"university\",\"name\"]}")?
+    let now_ms = clock()?
+    let made = serum.sign(c.issuing, serum.SignOptions { payload, issuer: by.clone(), holder: .Some(.Did { did_url: c.holder.kid.clone() }), frame: .Some(frame), now_ms }) catch { e => fail vein.of_token(e) }
+    let record = serum.SdJwtVcRecord.new([(made, .Some(c.holder.key.clone()))], .None) catch { e => fail vein.of_token(e) }
+    marrow.record.create(c.holding, plasma.new_id()?, record)?.id
+}
+
+fn by_did(c: Cast) -> serum.IssuerKey { .Did { did_url: c.issuer.kid.clone() } }
+
+fn by_certificate(c: Cast) -> serum.IssuerKey { .X5c { chain: c.issuer_chain.clone(), key: c.issuer_key.clone(), iss: .None } }
+
+/// A driving licence in the wallet.
+fn keep_licence(c: Cast) -> str needs { spleen.Keys, sql.Db, std.sys.Random } fails { vein.Error, std.os.Errno, sql.Error } { keep_document(c, MDL, c.issuer_key, c.issuer_chain)? }
+
+/// An mdoc of any type in the wallet, by the owner of the certificates.
+fn keep_document(c: Cast, doc_type: str, key: plasma.KeyRef, chain: [clot.Certificate]) -> str needs { spleen.Keys, sql.Db, std.sys.Random } fails { vein.Error, std.os.Errno, sql.Error } {
+    let now_ms = clock()?
+    let items: Vec<(str, cbor.Value)> = [("family_name", cbor.Value.Text { v: "Doe" }), ("given_name", cbor.Value.Text { v: "Erika" }), ("resident_city", cbor.Value.Text { v: "Köln" })]
+    let draft = capsid.Draft {
+        doc_type: doc_type.clone(), spaces: [capsid.Elements { space: SPACE, items }], device_key: c.device.1.clone(), valid_until: now_ms + 30 * DAY_S * 1_000,
+        signed: .Some(now_ms - 60_000), valid_from: .Some(now_ms - 60_000),
+    }
+    let made = capsid.Mdoc.issue(c.issuing, draft, key, chain, now_ms) catch { e => fail vein.of_mdoc(e) }
+    let record = capsid.MdocRecord.new([(made, c.device.0.clone())]) catch { e => fail vein.of_mdoc(e) }
+    marrow.record.create(c.holding, plasma.new_id()?, record)?.id
+}
+
+/// A W3C credential in the wallet, of version 1.1 or 2.0 as the format wants.
+fn keep_w3c(c: Cast, format: receptor.ClaimFormat, kind: str) -> str needs { tissue.Contexts, spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { vein.Error, std.os.Errno, sql.Error } {
+    let now_ms = clock()?
+    let (from, to) = (plasma.iso_time(now_ms - 86_400_000), plasma.iso_time(now_ms + 86_400_000))
+    let is_old = format is .JwtVc | .LdpVc
+    let text = if is_old {
+        "{\"@context\":[\"https://www.w3.org/2018/credentials/v1\",{\"@vocab\":\"https://example.org/examples#\"}],\"type\":[\"VerifiableCredential\",\"$kind\"],\"issuer\":\"${c.issuer.did}\",\"issuanceDate\":\"$from\",\"expirationDate\":\"$to\",\"credentialSubject\":{\"id\":\"${c.holder.did}\",\"degree\":{\"type\":\"BachelorDegree\",\"name\":\"Bachelor of Science\"}}}"
+    } else {
+        "{\"@context\":[\"https://www.w3.org/ns/credentials/v2\",{\"@vocab\":\"https://example.org/examples#\"}],\"type\":[\"VerifiableCredential\",\"$kind\"],\"issuer\":{\"id\":\"${c.issuer.did}\"},\"validFrom\":\"$from\",\"validUntil\":\"$to\",\"credentialSubject\":{\"id\":\"${c.holder.did}\",\"name\":\"Jane Doe\",\"degree\":\"bachelor\"}}"
+    }
+    let holder: Option<serum.Holder> = if is_old { .None } else if format is .DiVc { .None } else { .Some(.Did { did_url: c.holder.kid.clone() }) }
+    let credential = tissue.Credential.parse(text) catch { e => fail vein.of_w3c(e) }
+    let made = tissue.sign_credential(c.issuing, tissue.SignCredentialOptions { credential, format, verification_method: c.issuer.kid.clone(), holder, now_ms }) catch { e => fail vein.of_w3c(e) }
+    try {
+        let id = plasma.new_id()?
+        if is_old { let _ = marrow.record.create(c.holding, id, tissue.W3cCredentialRecord.new([made])?)? } else { let _ = marrow.record.create(c.holding, id, tissue.W3cV2CredentialRecord.new([made])?)? }
+        id
+    } catch {
+        std.os.Errno { .. } => fail vein.Error.Crypto(.NoEntropy)
+        sql.Error.NotFound => fail vein.Error.Database(.NotFound)
+        tissue.Error.Database(e) => fail vein.Error.Database(e)
+        _ => fail vein.refused("the ${format.name()} could not be made")
+    }
+}
+
+/// The verifier's server, which has its own connection to the database.
+priv fn serve(pem: str, file: str, call: vein.Call) -> Option<vein.Reply>
+    needs { cannula.Cannula, serum.TypeMetadata, spleen.Keys, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { sql.Error, clot.Error }
+{
+    let roots: Vec<clot.Certificate> = [clot.Certificate.from_pem(pem)?]
+    provide { sql.sqlite.Open(file, trusted: true) } {
+        provide { vein.Trusts.Certificates(roots), Vetting.Nothing(), tissue.Contexts.Bundled(), tissue.Grafts.Nothing(), genome.Resolvers.Builtin(genome.Config {}) } { answer(config(), call) }
+    }
+}
+
+/// Carries requests of the wallet to the verifier's routes, whose trusted root is `pem`. Other addresses have nothing.
+layer Cannula.Loop(pem: str, file: str): cannula.Cannula needs { cannula.Cannula, serum.TypeMetadata, spleen.Keys, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    fn send(request: cannula.Request) -> cannula.Response fails { cannula.Fault } {
+        let call = call_of(request.method == http.Method.Post, request.url, request.headers.get("Content-Type"), request.body)
+        let served = serve(pem, file, call) catch { _ => fail cannula.Fault.Dropped }
+        let made = served ?? fail cannula.Fault.NoAddress { host: "nobody" }
+        cannula.Response { status: made.status, headers: http.ClientHeaders.new(), body: std.bytes.of_str(made.body) }
+    }
+    fn open(request: cannula.Request) -> cannula.Socket fails { cannula.Fault } { cannula.Cannula.open(request)? }
+    fn transmit(mut socket: cannula.Socket, message: cannula.Message) fails { cannula.Fault } { cannula.Cannula.transmit(mut socket, message)? }
+    fn receive(mut socket: cannula.Socket, limit_ms: u64) -> Option<cannula.Incoming> fails { cannula.Fault } { cannula.Cannula.receive(mut socket, limit_ms)? }
+    fn close(move socket: cannula.Socket) { cannula.Cannula.close(move socket) }
+}
+
+/// A request to an address of the verifier.
+fn call_of(is_post: bool, url: str, kind: Option<str>, body: [u8]) -> vein.Call {
+    let rest = if url.starts_with("https://verifier.example") { url["https://verifier.example".len()..].clone() } else { "/elsewhere" }
+    let at: Option<u64> = std.bytes.find_byte_opt(rest, '?')
+    let end = at ?? rest.len()
+    let headers: Vec<(str, str)> = if kind is .Some(own) { [("content-type", own.clone())] } else { [] }
+    let path = rest[0..end].clone()
+    let query = if at.is_some() { rest[end + 1..].clone() } else { "" }
+    vein.Call { method: if is_post { "POST" } else { "GET" }, path, query, headers, body: body.to_vec() }
+}
+
+/// Posts an answer to the address in a request, as any wallet or attacker could.
+fn post(uri: str, response: std.json.Value) -> vein.Reply needs { Verifying } {
+    let body = vein.write_form(vein.fields_of(response))
+    answer(config(), call_of(true, uri, .Some("application/x-www-form-urlencoded"), std.bytes.of_str(body))) ?? vein.Reply { status: 0 }
+}
+
+/// Which name the verifier uses, for [[draft_of]].
+fn signer_named(c: Cast, name: str) -> RequestSigner {
+    match name {
+        "did" => .Did { did_url: c.verifier.kid.clone() }
+        "san" => .X509 { chain: c.verifier_chain.clone(), key: c.verifier_key.0.clone(), name: .SanDns }
+        "hash" => .X509 { chain: c.verifier_chain.clone(), key: c.verifier_key.0.clone(), name: .Hash }
+        _ => .Nobody
+    }
+}
+
+/// A query for the degree by DCQL.
+fn degree_query(vct: str) -> str { "{\"credentials\":[{\"id\":\"degree\",\"format\":\"dc+sd-jwt\",\"meta\":{\"vct_values\":[\"$vct\"]},\"claims\":[{\"path\":[\"university\"]}]}]}" }
+
+/// The same by Presentation Exchange.
+fn degree_definition(vct: str) -> str {
+    "{\"id\":\"d-1\",\"input_descriptors\":[{\"id\":\"degree\",\"format\":{\"vc+sd-jwt\":{\"sd-jwt_alg_values\":[\"EdDSA\",\"ES256\"]}},\"constraints\":{\"limit_disclosure\":\"required\",\"fields\":[{\"path\":[\"$$.vct\"],\"filter\":{\"type\":\"string\",\"const\":\"$vct\"}},{\"path\":[\"$$.university\"]}]}}]}"
+}
+
+fn asking(c: Cast, signer: str, query: str) -> RequestDraft fails { std.json.Bad } { RequestDraft { signer: signer_named(c, signer), dcql: .Some(json(query)?), response_mode: .DirectPost } }
+
+fn exchanging(c: Cast, signer: str, definition: str, version: Version) -> RequestDraft fails { std.json.Bad } {
+    RequestDraft { signer: signer_named(c, signer), presentation_exchange: .Some(json(definition)?), version, response_mode: .DirectPost }
+}
+
+/// Why something failed, or nothing.
+fn why<T>(made: Result<T, vein.Error>) -> str { if made is .Err(e) { e.why() } else { "" } }
+
+/// Fails unless `text` says why, so that a test doesn't pass for another reason.
+fn assert_says(what: str, text: str, part: str) needs { std.test.Asserts } {
+    if text.is_empty() || !text.contains(part) { std.test.assert_eq_str(what, text, "..$part..") }
+}
+
+/// Reads a request in a wallet. Both kinds of failures become one.
+fn read_as(tenant: plasma.Tenant, source: Source, options: ResolveOptions, now_ms: i64) -> Resolved needs { Holding } fails { vein.Error } {
+    resolve_at(tenant, Wallet {}, source, options, now_ms) catch {
+        RequestFault { error, .. } => fail error
+        e => fail e
+    }
+}
+
+fn read_request(c: Cast, text: str) -> Resolved needs { Holding } fails { vein.Error } { read_as(c.holding, .Text(text.clone()), ResolveOptions {}, clock()?)? }
+
+/// Reads a request at another time.
+fn read_late(c: Cast, text: str, now_ms: i64) -> Resolved needs { Holding } fails { vein.Error } { read_as(c.holding, .Text(text.clone()), ResolveOptions {}, now_ms)? }
+
+/// Reads a request over the Digital Credentials API.
+fn read_from_page(c: Cast, own: std.json.Value, origin: str) -> Resolved needs { Holding } fails { vein.Error } {
+    read_as(c.holding, .Parameters(own.clone()), ResolveOptions { origin: .Some(origin.clone()) }, clock()?)?
+}
+
+/// A whole presentation: the verifier asks, the wallet chooses by itself and answers, and the verifier checks.
+fn round(c: Cast, draft: RequestDraft) -> Verified needs { Verifying, std.test.Asserts } fails { vein.Error } {
+    let made = create_request(c.verifying, config(), "acme", draft)?
+    let own = read_request(c, made.authorization_request)?
+    if !own.matches.can_be_satisfied() { fail vein.refused("the wallet has nothing that fits") }
+    let sent = accept(c.holding, Wallet {}, own.payload, .None, own.matches.select()?)?
+    if !sent.is_ok {
+        let ended = find_session(c.verifying, made.session.id)?
+        fail vein.refused("the verifier says no: ${if ended is .Some(it) { it.body.errorMessage ?? "" } else { "" }}")
+    }
+    // The key of an encrypted answer is gone as soon as the errand has run.
+    verified_response(c.verifying, config(), made.session.id)?
+}

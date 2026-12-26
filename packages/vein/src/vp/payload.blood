@@ -1,0 +1,95 @@
+/// The parameters of a request for a presentation, as a wallet reads them and as a verifier writes them.
+namespace vein.vp
+
+/// Members that can be a JSON text when a request comes as the query of an address.
+priv const NESTED: [str; 6] = ["presentation_definition", "client_metadata", "dcql_query", "transaction_data", "verifier_attestations", "verifier_info"]
+
+/// Reads the members that are JSON in a text. `is_query` is for a request that came as a query. A few old verifiers
+/// also write the two kinds of queries like that in an object.
+fn unfold(payload: std.json.Value, is_query: bool) -> std.json.Value fails { vein.Error } {
+    let own = payload.clone()
+    for i in 0..NESTED.len {
+        let name = NESTED[i]
+        if !is_query && i != 0 && i != 2 { continue }
+        if payload.get_view(name) is .Some(.Str { value }) { genome.put_member(mut own, name, vein.read_json(value, name)?) }
+    }
+    own
+}
+
+/// The form of a request, whatever it asks for (`zOpenid4vpAuthorizationRequest`).
+fn check_form(payload: std.json.Value) fails { vein.Error } {
+    if !payload.is_object() { fail vein.malformed("the authorization request must be an object") }
+    if vein.required_text(payload, "response_type")? != "vp_token" { fail vein.invalid_request("The 'response_type' must be 'vp_token'.") }
+    let nonce = vein.required_text(payload, "nonce")?
+    if nonce.is_empty() || nonce.len() > 4_096 { fail vein.malformed("'nonce' must have 1 to 4096 characters") }
+    for name in ["client_id", "client_id_scheme", "response_mode", "response_uri", "redirect_uri", "state", "scope", "wallet_nonce", "client_metadata_uri", "presentation_definition_uri"] { let _ = vein.optional_text(payload, name)? }
+    for name in ["presentation_definition", "dcql_query", "client_metadata"] {
+        if payload.get_view(name) is .Some(own) { if !own.is_object() { fail vein.malformed("'$name' must be an object") } }
+    }
+    for name in ["verifier_info", "verifier_attestations"] { if payload.get_view(name) is .Some(own) { check_verifier_info(own)? } }
+    let _ = vein.optional_texts(payload, "transaction_data")?
+    let _ = vein.optional_texts(payload, "expected_origins")?
+}
+
+/// The form of `verifier_info`, and the credential queries that it names.
+fn check_verifier_info(own: std.json.Value) -> Vec<str> fails { vein.Error } {
+    if !own.is_array() { fail vein.malformed("'verifier_info' must be an array") }
+    let ids: Vec<str> = []
+    for one in genome.elements(own) {
+        let _ = vein.required_text(one, "format")?
+        let data = (one.get_view("data") ?? fail vein.malformed("an entry of 'verifier_info' has no 'data'"))
+        if !data.is_object() && !data.is_str() { fail vein.malformed("the 'data' in 'verifier_info' must be an object or a string") }
+        for id in vein.optional_texts(one, "credential_ids")? ?? [] { ids.push(id.clone()) }
+    }
+    ids
+}
+
+/// How a wallet got a request, and what it must therefore say.
+struct Setting {
+    is_signed: bool,
+    /// The website, for the Digital Credentials API.
+    origin: Option<str>,
+    allows_http: bool,
+    /// What the wallet sent along when it asked for the request.
+    wallet_nonce: Option<str>,
+}
+
+/// The rules for the parameters together (`validateOpenid4vpAuthorizationRequestPayload` and `..DcApiPayload`).
+fn check_rules(payload: std.json.Value, setting: Setting) fails { vein.Error } {
+    let mode = genome.member_text(payload, "response_mode") ?? ""
+    let queries = [1u64 for name in ["presentation_definition_uri", "presentation_definition", "dcql_query", "scope"] if vein.has(payload, name)].len()
+    if vein.has(payload, "presentation_definition_uri") { fail vein.invalid_request("Cannot fetch presentation definition from URI. Not supported.") }
+    if vein.has(payload, "scope") { fail vein.oauth("invalid_scope", "A 'scope' that stands for a query is not supported.") }
+    if queries != 1 { fail vein.invalid_request("Exactly one of the following parameters MUST be present in the authorization request: dcql_query, presentation_definition, presentation_definition_uri, or a scope value representing a Presentation Definition.") }
+
+    if is_dc_api(mode) {
+        let origin = setting.origin ?? fail vein.invalid_request("Authorization request uses response mode ${vein.excerpt(mode)}, but expected to use a response mode in the direct_post category.")
+        let expected = vein.optional_texts(payload, "expected_origins")?
+        if setting.is_signed && expected.is_none() { fail vein.invalid_request("The 'expected_origins' parameter MUST be present when using the dc_api response mode in combination with jar.") }
+        if expected is .Some(all) { if !all.contains(origin) { fail vein.invalid_request("The 'expected_origins' parameter MUST include the origin of the authorization request.") } }
+        return
+    }
+    if setting.origin.is_some() { fail vein.invalid_request("Authorization request uses response mode ${vein.excerpt(mode)}, but expected to use a response mode in the dc_api category.") }
+    if mode != "direct_post" && mode != "direct_post.jwt" { fail vein.invalid_request("The 'response_mode' parameter MUST be 'direct_post' or 'direct_post.jwt'. Current: ${vein.excerpt(mode)}") }
+    let uri = genome.member_text(payload, "response_uri") ?? fail vein.invalid_request("Missing required 'response_uri' in openid4vp authorization request.")
+    // Two addresses would let a verifier prove that one is its own and get the answer at the other.
+    if vein.has(payload, "redirect_uri") { fail vein.invalid_request("The 'redirect_uri' parameter MUST NOT be present when the response mode is '$mode'.") }
+    vein.check_url(uri, setting.allows_http, "response_uri")?
+    match (setting.wallet_nonce, vein.optional_text(payload, "wallet_nonce")?) {
+        (.Some(sent), .Some(got)) => if sent != got { fail vein.invalid_request("The \"wallet_nonce\" parameter MUST match the one that the wallet sent.") }
+        (.Some(_), .None) => fail vein.invalid_request("The \"wallet_nonce\" parameter MUST be present in the authorization request when the wallet sent one.")
+        (.None, .Some(_)) => fail vein.invalid_request("The request has a \"wallet_nonce\" that this wallet did not send.")
+        (.None, .None) => {}
+    }
+}
+
+/// The names of the queries: credential queries of DCQL, or input descriptors.
+fn query_ids(payload: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for place in [("dcql_query", "credentials"), ("presentation_definition", "input_descriptors")] {
+        let .Some(query) = payload.get_view(place.0) else { continue }
+        let .Some(all) = query.get_view(place.1) else { continue }
+        for one in genome.elements(all) { if genome.member_text(one, "id") is .Some(id) { out.push(id) } }
+    }
+    out
+}

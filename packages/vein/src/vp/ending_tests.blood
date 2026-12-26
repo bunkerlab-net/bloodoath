@@ -1,0 +1,197 @@
+/// How sessions end: refusals of the wallet, redirects, checks of the application, events, and answers that arrive at
+/// the same time.
+namespace vein.vp
+
+fn has_code(uri: Option<str>) -> bool { (uri ?? "").starts_with("https://shop.example/done?response_code=") }
+
+fn ending_cases(c: Cast) needs { Stage } fails { vein.Error, std.json.Bad, std.os.Errno, sql.Error } {
+    let _ = keep_degree(c, VCT, by_did(c), "")?
+    for mode in [ResponseMode.DirectPost, ResponseMode.DirectPostJwt] {
+        let ask = asking(c, "did", degree_query(VCT))?
+        ask.response_mode = mode
+        ask.redirect_uri = .Some("https://shop.example/done")
+        ask.adds_response_code = true
+        ask.metadata.insert("app", vein.text_value("x"))
+        ask.presentation_during_issuance_session = .Some("during-1")
+
+        // openid4vp-decline-authorization-request
+        let (made, own) = asked_by(c, ask)?
+        let said = decline(Wallet {}, .Request { payload: own.payload.clone(), error: .None, description: .Some("no thanks") })?
+        assert said.is_ok && has_code(said.redirect_uri) && vein.has(said.response, "response") == (mode is .DirectPostJwt)
+        std.test.assert_eq_str("declined", state_of(c, made)?.errorMessage ?? "", "access_denied: no thanks")
+        // Too late to change one's mind.
+        let late = accept(c.holding, Wallet {}, own.payload, .None, own.matches.select()?)?
+        assert !late.is_ok && late.redirect_uri.is_none()
+
+        // openid4vp-redirect-uri-live-session: only the answer that ends a session gets the redirect.
+        let (made, own) = asked_by(c, ask)?
+        let sent = accept(c.holding, Wallet {}, own.payload, .None, own.matches.select()?)?
+        assert sent.is_ok && has_code(sent.redirect_uri) && sent.presentation_during_issuance_session == .Some("during-1")
+        let again = post(target(own), sent.response)
+        assert again.status == 400 && !again.body.contains("redirect_uri")
+        // The code works once, and for this tenant.
+        let uri = sent.redirect_uri ?? ""
+        let code = uri["https://shop.example/done?response_code=".len()..].clone()
+        assert redeem_response_code(c.issuing, code)?.is_none()
+        assert (redeem_response_code(c.verifying, code)? ?? fail vein.refused("no session")).id == made.session.id
+        assert redeem_response_code(c.verifying, code)?.is_none()
+        let ended = state_of(c, made)?
+        assert (ended.metadata.get("app") ?? .Null).as_str() == .Some("x") && ended.rawInvalidAuthorizationResponsePayload.is_none()
+
+        // openid4vp-store-response-on-failed-verification: what was refused is kept, decrypted, and apart.
+        let (made, own) = asked_by(c, ask)?
+        let chosen = own.matches.select()?
+        chosen.picks[0].paths = .Some([])
+        let refused = accept(c.holding, Wallet {}, own.payload, .None, chosen)?
+        assert !refused.is_ok && has_code(refused.redirect_uri)
+        let ended = state_of(c, made)?
+        assert ended.authorizationResponsePayload.is_none() && vein.has(ended.rawInvalidAuthorizationResponsePayload ?? .Null, "vp_token")
+    }
+
+    // openid4vp-authorization-error-response: a request that the wallet can't answer, with and without a known verifier.
+    let ask = asking(c, "did", degree_query(VCT))?
+    ask.redirect_uri = .Some("https://shop.example/done")
+    for is_known in [true, false] {
+        let made = create_request(c.verifying, config(), "acme", ask)?
+        let whole = made.session.body.request_payload()?
+        // The second one has no signature, so its name is only a claim.
+        let wrong = with(whole, "transaction_data", genome.texts_value(["!"]))
+        let text = if is_known { forged(c.verifying, .Did { did_url: c.verifier.kid.clone() }, REQUEST_TYPE, wrong)? } else { vein.with_query("openid4vp://", vein.fields_of(whole)) }
+        let outcome = try_decline(c, text)?
+        assert outcome.is_ok && outcome.redirect_uri.is_some() == is_known
+        let ended = state_of(c, made)?
+        assert_says("told by the wallet", ended.errorMessage ?? "", if is_known { "invalid_transaction_data" } else { "invalid_request" })
+    }
+
+    // verifier-verified-authorization-response-handler
+    let (made, own) = asked_by(c, ask)?
+    let response = unsent(c, own.payload, own.matches.select()?)?
+    provide { Vetting.No() } {
+        let reply = post(target(own), response)
+        assert reply.status == 403 && reply.body.contains("access_denied") && !reply.body.contains("on the list")
+    }
+    let ended = state_of(c, made)?
+    assert ended.state is .Error && ended.errorMessage == .Some("not on the list") && ended.authorizationResponsePayload.is_none()
+
+    // openid4vp-verified-event-response, and one event for each state.
+    let from = clock()? - 1_000
+    let before = marrow.event.since(c.verifying, 0, 10_000)?.len()
+    let made = round(c, ask)?
+    let events = [one.clone() for one in marrow.event.since(c.verifying, from, 10_000)? if one.record_id == made.session.id]
+    assert events.len() == 3 && before > 0
+    let states = [genome.member_text(json(one.body)?, "state") ?? "" for one in events]
+    assert states.contains("RequestCreated") && states.contains("RequestUriRetrieved") && states.contains("ResponseVerified")
+    for one in events { assert one.topic == SESSION_CHANGED && (vein.has(json(one.body)?, "verifiedAuthorizationResponse") == one.body.contains("\"state\":\"ResponseVerified\",\"verifiedAuth")) }
+
+    // Deleting.
+    let (made, _) = asked_by(c, ask)?
+    assert delete_session(c.verifying, made.session.id)? && !delete_session(c.verifying, made.session.id)?
+    assert delete_verifier(c.verifying, "acme")?
+    assert why(try create_verifier(c.holding, .Some("acme"), .None)).is_empty()
+}
+
+/// Reads a request that the wallet must refuse, and tells the verifier.
+priv fn try_decline(c: Cast, text: str) -> Answered needs { Stage } fails { vein.Error } {
+    let fault: Option<RequestFault> = try {
+        let _ = resolve(c.holding, Wallet {}, .Text(text.clone()), ResolveOptions {})?
+        .None
+    } catch {
+        RequestFault { error, payload, is_client_authenticated } => .Some(RequestFault { error, payload, is_client_authenticated })
+        e => fail e
+    }
+    decline(Wallet {}, .Fault(fault ?? fail vein.refused("the request was accepted")))?
+}
+
+/// Says no to every answer.
+layer Vetting.No(): Vetting {
+    fn vet(_tenant: plasma.Tenant, _verified: Verified) fails { Rejection } {
+        fail Rejection { why: "not on the list", answer: .Some(vein.OAuthFault { error: "access_denied", status: 403 }) }
+    }
+}
+
+test "how sessions end" { provide { std.sys.Host } { on_sqlite("endings")? } }
+
+/// While one replica checks an answer, another one gets the same answer and is faster.
+layer Vetting.Rival(response: std.json.Value): Vetting needs { Vetting, vein.Trusts, cannula.Cannula, genome.Resolvers, serum.TypeMetadata, spleen.Keys, sql.Db, std.sys.Clock, std.sys.Random, tissue.Contexts, tissue.Grafts } {
+    fn vet(tenant: plasma.Tenant, verified: Verified) fails { Rejection } {
+        let made = try verify_response(tenant, config(), verified.session.id, response, .None)
+        if made is .Err(e) { fail Rejection { why: "the rival failed: ${e.why()}" } }
+    }
+}
+
+fn race_cases(c: Cast) needs { Stage } fails { vein.Error, std.json.Bad, std.os.Errno, sql.Error } {
+    let _ = keep_degree(c, VCT, by_did(c), "")?
+    let ask = asking(c, "did", degree_query(VCT))?
+    let (made, own) = asked_by(c, ask)?
+    let response = unsent(c, own.payload, own.matches.select()?)?
+    provide { Vetting.Rival(response.clone()) } {
+        let second = try verify_response(c.verifying, config(), made.session.id, response, .None)
+        if !(second is .Err(.Finished)) { std.test.fail_msg("both replicas took the answer: ${why(second)}") }
+    }
+    assert state_of(c, made)?.state is .ResponseVerified
+    // One of the two told the application.
+    let ends = [1u64 for one in marrow.event.since(c.verifying, 0, 10_000)? if one.record_id == made.session.id && one.body.contains("\"state\":\"ResponseVerified\",\"verifiedAuth")]
+    assert ends.len() == 1
+
+    // openid4vc-concurrent-session-updates: a wallet that fetches the request while another one answers can't open the
+    // session again.
+    let (made, own) = asked_by(c, ask)?
+    assert post(target(own), unsent(c, own.payload, own.matches.select()?)?).status == 200
+    let late = try move_session(c.verifying, made.session.id, Change { state: .RequestUriRetrieved })
+    assert late is .Err(.Finished)
+    assert state_of(c, made)?.state is .ResponseVerified && state_of(c, made)?.authorizationResponsePayload.is_some()
+}
+
+test "two replicas get one answer" { provide { std.sys.Host } { on_sqlite("races")? } }
+
+priv const REPLICAS: u64 = 8
+
+/// What one replica answers. Zero is a failure of the test.
+priv fn receive(pool: sql.pg.Pool, call: vein.Call) -> u16 needs { spleen.Keys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    provide { sql.pg.Pooled(pool), cannula.Cannula.Canned([]) } {
+        provide { vein.Trusts.Unset(), Vetting.Nothing(), serum.TypeMetadata.Https(), tissue.Contexts.Bundled(), tissue.Grafts.Nothing(), genome.Resolvers.Builtin(genome.Config {}) } {
+            if answer(config(), call) is .Some(reply) { reply.status } else { 0 }
+        }
+    }
+}
+
+test "many replicas get one answer at the same moment" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            provide { vial.Keys.Memory() } {
+                for mode in [ResponseMode.DirectPost, ResponseMode.DirectPostJwt] {
+                    let call = vein.Call { method: "", path: "" }
+                    let ids = ("", plasma.Tenant.root())
+                    provide { sql.pg.Pooled(pool), cannula.Cannula.Canned([]) } {
+                        let _ = marrow.migrate()?
+                        provide { vein.Trusts.Unset(), Vetting.Nothing(), serum.TypeMetadata.Https(), tissue.Contexts.Bundled(), tissue.Grafts.Nothing(), genome.Resolvers.Builtin(genome.Config {}) } {
+                            let c = cast()?
+                            let name = "acme-${c.verifying.id()}"
+                            let _ = create_verifier(c.verifying, .Some(name.clone()), .None)?
+                            let _ = keep_degree(c, VCT, by_did(c), "")?
+                            let ask = asking(c, "", degree_query(VCT))?
+                            ask.response_mode = mode
+                            let made = create_request(c.verifying, config(), name, ask)?
+                            let own = read_request(c, made.authorization_request)?
+                            let response = unsent(c, own.payload, own.matches.select()?)?
+                            call = call_of(true, target(own), .Some("application/x-www-form-urlencoded"), std.bytes.of_str(vein.write_form(vein.fields_of(response))))
+                            ids = (made.session.id.clone(), c.verifying.clone())
+                        }
+                    }
+                    let (taken, late) = (0u64, 0u64)
+                    for status in std.tasks.run_workers(REPLICAS, |_w: u64| -> u16 { receive(pool, call) }) {
+                        if status == 200 { taken += 1 } else if status == 400 { late += 1 } else { std.test.fail_msg("a replica answered $status") }
+                    }
+                    assert taken == 1 && late == REPLICAS - 1
+                    provide { sql.pg.Pooled(pool) } {
+                        let ends = [1u64 for one in marrow.event.since(ids.1, 0, 1_000)? if one.record_id == ids.0 && one.body.contains("\"state\":\"ResponseVerified\",\"verifiedAuth")]
+                        assert ends.len() == 1
+                        assert (find_session(ids.1, ids.0)? ?? fail vein.refused("no session")).body.state is .ResponseVerified
+                    }
+                }
+            }
+        }
+    }
+}

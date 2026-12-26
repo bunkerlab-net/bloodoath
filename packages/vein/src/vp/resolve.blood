@@ -1,0 +1,205 @@
+/// Reading a request in a wallet (`resolveOpenId4VpAuthorizationRequest`).
+namespace vein.vp
+
+/// What a wallet needs from the application.
+pub bundle Holding = { vein.Trusts, cannula.Cannula, genome.Resolvers, spleen.Keys, sql.Db, std.sys.Clock, std.sys.Random, tissue.Contexts }
+
+/// Settings of the wallet.
+pub struct Wallet {
+    /// Credo's `allowInsecureHttpUrls`, for development.
+    pub allows_http: bool = false,
+    pub revocation: serum.RevocationCheck = serum.RevocationCheck {},
+    pub limits: receptor.Limits = receptor.Limits {},
+    pub skew_s: i64 = capsid.SKEW_S,
+    /// Which copy of a credential to show. Credentials without such a copy are not offered.
+    pub mode: capsid.UseMode = .NewOrFirst,
+}
+
+/// How a request reached the wallet.
+pub enum Source {
+    /// An address such as `openid4vp://?..`, or a request object on its own.
+    Text(str),
+    /// The parameters, as the Digital Credentials API hands them over.
+    Parameters(std.json.Value),
+}
+
+pub struct ResolveOptions {
+    /// The website that asks, for the Digital Credentials API. It must come from the browser.
+    pub origin: Option<str> = .None,
+    /// The certificates that a verifier must lead to, instead of those of [[vein.Trusts]].
+    pub trusted: Option<Vec<clot.Certificate>> = .None,
+}
+
+/// A request that the wallet refuses, once it knows the parameters. Hand it to [[decline]] to tell the verifier.
+pub struct RequestFault {
+    pub error: vein.Error,
+    pub payload: std.json.Value,
+    /// Whether the verifier is who it says. If not, the address for answers can belong to anybody, and a redirect that
+    /// comes from there must not be opened.
+    pub is_client_authenticated: bool,
+}
+
+/// The signature of a request.
+pub struct SignedRequest { pub signer: vein.Signer, pub jwt: str }
+
+/// A request that the wallet can answer.
+pub struct Resolved {
+    /// The parameters. An application can store them until the user has decided, and hand them to [[accept]]. They must
+    /// come from here: [[accept]] does not check who asks.
+    pub payload: std.json.Value,
+    pub client: Client,
+    /// `.None` for a request that nobody signed.
+    pub signed: Option<SignedRequest>,
+    pub version: Version,
+    pub origin: Option<str>,
+    pub matches: Matches,
+}
+
+/// The parameters in what the wallet got.
+priv fn read_source(source: Source) -> std.json.Value fails { vein.Error } {
+    match source {
+        .Parameters(own) => {
+            if !own.is_object() { fail vein.malformed("the authorization request must be an object") }
+            unfold(own, false)?
+        }
+        .Text(text) => {
+            if text.len() > vein.MAX_DOCUMENT { fail vein.malformed("the authorization request is too long") }
+            // A request object has no colon.
+            if !text.contains(":") {
+                let token = serum.Token.parse(text) catch { e => fail vein.of_token(e) }
+                return vein.object_of([("client_id", vein.text_value(vein.required_text(token.payload, "client_id")?)), ("request", vein.text_value(text))])
+            }
+            let at = std.bytes.find_byte_opt(text, '?') ?? fail vein.malformed("the authorization request has no parameters")
+            let end = std.bytes.find_byte_opt(text, '#') ?? text.len()
+            if end <= at { fail vein.malformed("the authorization request has no parameters") }
+            let own = std.json.object()
+            for one in vein.read_form(text[at + 1..end])? { own.push(one.0, vein.text_value(one.1)) }
+            unfold(own.finish(), true)?
+        }
+    }
+}
+
+/// What the wallet says about itself when it fetches a request with `POST` (`wallet_metadata`).
+priv fn wallet_metadata() -> std.json.Value {
+    let algorithms = genome.texts_value(vein.signature_algorithms())
+    let cose = mdoc_algorithms()
+    let both = vein.object_of([("sd-jwt_alg_values", algorithms.clone()), ("kb-jwt_alg_values", algorithms.clone())])
+    vein.object_of([
+        ("vp_formats_supported", vein.object_of([
+            ("dc+sd-jwt", both), ("vc+sd-jwt", vein.object_of([("alg_values", algorithms.clone())])), ("jwt_vc_json", vein.object_of([("alg_values", algorithms.clone())])),
+            ("ldp_vc", vein.object_of([("proof_type_values", genome.texts_value(["Ed25519Signature2018", "Ed25519Signature2020"]))])),
+            ("mso_mdoc", vein.object_of([("issuerauth_alg_values", cose.clone()), ("deviceauth_alg_values", cose)])),
+        ])),
+        ("client_id_prefixes_supported", genome.texts_value(["x509_san_dns", "x509_hash", "decentralized_identifier", "redirect_uri"])),
+        ("request_object_signing_alg_values_supported", algorithms),
+        ("authorization_encryption_alg_values_supported", genome.texts_value(["ECDH-ES"])),
+        ("authorization_encryption_enc_values_supported", genome.texts_value(["A128GCM", "A256GCM", "A128CBC-HS256"])),
+    ])
+}
+
+/// Fetches a request object (`fetchJarRequestObject`). `nonce` is for a `POST`.
+priv fn fetch_request(uri: str, nonce: Option<str>, allows_http: bool) -> str needs { cannula.Cannula } fails { vein.Error } {
+    let trouble = "Fetching request_object from request_uri failed"
+    vein.check_url(uri, allows_http, "request_uri") catch { e => fail vein.oauth("invalid_request_uri", e.why()) }
+    let made = try {
+        let request = if nonce is .Some(own) {
+            let body = vein.write_form([("wallet_metadata", wallet_metadata().encode()), ("wallet_nonce", own.clone())])
+            cannula.Request.post(uri, "application/x-www-form-urlencoded", std.bytes.of_str(body))?
+        } else { cannula.Request.get(uri) }
+        request.at_most(vein.MAX_DOCUMENT).with_header("Accept", "application/oauth-authz-req+jwt, application/jwt;q=0.9, text/plain")?
+    }
+    let .Ok(request) = move made else { fail vein.oauth("invalid_request_uri", trouble) }
+    let answer = cannula.Cannula.send(request) catch { e => fail vein.oauth("invalid_request_uri", "$trouble (${e.name()})") }
+    if !answer.is_ok() { fail vein.oauth("invalid_request_uri", "$trouble with status code '${answer.status}'.") }
+    let text = answer.text() catch { _ => fail vein.oauth("invalid_request_object", "The request object is not UTF-8.") }
+    text.trim().clone()
+}
+
+/// The request in a request object, and who signed it (`verifyJarRequest`).
+priv fn open_request(tenant: plasma.Tenant, given: std.json.Value, wallet: Wallet, options: ResolveOptions, now_ms: i64) -> (std.json.Value, SignedRequest, Option<str>) needs { Holding } fails { vein.Error } {
+    let by_value = vein.optional_text(given, "request")?
+    let by_name = vein.optional_text(given, "request_uri")?
+    if by_value.is_some() && by_name.is_some() { fail vein.oauth("invalid_request_object", "request and request_uri cannot both be present in a JAR request") }
+    let wallet_nonce: Option<str> = .None
+    let text = if by_value is .Some(own) { own.clone() } else {
+        let uri = by_name ?? fail vein.oauth("invalid_request_object", "request or request_uri must be present")
+        if options.origin.is_some() { fail vein.oauth("invalid_request_object", "request_uri is not allowed") }
+        match std.text.ascii_lower_str(vein.optional_text(given, "request_uri_method")? ?? "get") {
+            "get" => {}
+            "post" => wallet_nonce = .Some(vein.random_text(32)?)
+            _ => fail vein.oauth("invalid_request_uri_method", "Invalid request_uri_method. Must be 'get' or 'post'.")
+        }
+        fetch_request(uri, wallet_nonce, wallet.allows_http)?
+    }
+    // The wallet publishes no key for this, so nobody can have encrypted a request to it.
+    if text.split(".").len() == 5 { fail vein.oauth("invalid_request_object", "Failed to decrypt jar request object.") }
+    let token = serum.Token.parse(text) catch { e => fail vein.oauth("invalid_request_object", "JAR request object is not a valid JWT: ${vein.of_token(e).why()}") }
+    let payload = unfold(token.payload, false)?
+    let client_id = vein.optional_text(payload, "client_id")? ?? fail vein.oauth("invalid_request_object", "Jar Request Object is missing the required \"client_id\" field.")
+    // The signature says who may use the name inside. The name outside is what the wallet showed or logged so far.
+    if options.origin.is_none() && vein.optional_text(given, "client_id")? != .Some(client_id) { fail vein.invalid_request("client_id does not match the request object client_id.") }
+    if vein.optional_text(given, "client_id_scheme")? is .Some(scheme) && vein.optional_text(payload, "client_id_scheme")? != .Some(scheme) { fail vein.invalid_request("client_id_scheme does not match the request object client_id_scheme.") }
+
+    let client = client_of(payload, options.origin, 100)?
+    let methods: Vec<vein.Method> = match client.prefix {
+        .DecentralizedIdentifier => [.Did]
+        .X509SanDns | .X509Hash | .X509SanUri => [.X509]
+        .RedirectUri | .Origin => fail vein.invalid_request("Using client identifier prefix \"${client.prefix.name()}\" the request MUST NOT be signed.")
+        _ => fail vein.invalid_request("Client id prefix '${client.prefix.name()}' is not supported")
+    }
+    let signer = vein.signer_of(token, methods) catch { e => fail vein.oauth("invalid_request_object", e.why()) }
+    let moment = capsid.Moment { now_ms, skew_s: wallet.skew_s }
+    let cause: vein.Cause = .AuthorizationRequest { jwt: text.clone(), payload: payload.clone() }
+    let _ = vein.verify_jwt(tenant, token, signer, .Some(cause), options.trusted, moment, wallet.revocation) catch {
+        e => if e.is_ours() { fail e } else { fail vein.oauth("invalid_request_object", "Error during verification of jwt. ${e.why()}") }
+    }
+    let late = serum.time_fault(token.payload, moment) catch { e => fail vein.of_token(e) }
+    if late.is_some() { fail vein.oauth("invalid_request_object", "Error during verification of jwt. It is not valid at this time.") }
+    if version_of(payload)? >= 24 && token.typ() != .Some(REQUEST_TYPE) { fail vein.oauth("invalid_request_object", "Invalid Jar Request Object typ header. Expected \"$REQUEST_TYPE\".") };
+    (payload, SignedRequest { signer, jwt: text }, wallet_nonce)
+}
+
+/// Reads a request, checks who asks, and finds the credentials that could answer it.
+///
+/// It fails with [[RequestFault]] once the parameters are known, so that the wallet can tell the verifier.
+pub fn resolve(tenant: plasma.Tenant, wallet: Wallet, source: Source, options: ResolveOptions) -> Resolved needs { Holding } fails { vein.Error, RequestFault } {
+    let now_ms = marrow.database_time() catch { e => fail vein.Error.Database(e) }
+    resolve_at(tenant, wallet, source, options, now_ms)?
+}
+
+fn resolve_at(tenant: plasma.Tenant, wallet: Wallet, source: Source, options: ResolveOptions, now_ms: i64) -> Resolved needs { Holding } fails { vein.Error, RequestFault } {
+    let given = read_source(source)?
+    let signed: Option<SignedRequest> = .None
+    let wallet_nonce: Option<str> = .None
+    let payload = given.clone()
+    if vein.has(given, "request") || vein.has(given, "request_uri") {
+        let (own, proof, nonce) = open_request(tenant, given, wallet, options, now_ms)?
+        payload = own
+        signed = .Some(proof)
+        wallet_nonce = nonce
+    } else if options.origin.is_some() {
+        // The website is the name of whoever asks without a signature, whatever the request says.
+        genome.remove_member(mut payload, "client_id")
+    }
+    let setting = Setting { is_signed: signed.is_some(), origin: options.origin.clone(), allows_http: wallet.allows_http, wallet_nonce }
+    let signer: Option<vein.Signer> = if signed is .Some(own) { .Some(own.signer.clone()) } else { .None }
+    let known = try identify(payload, setting, signer)
+    let (version, client) = match move known { .Ok(own) => own, .Err(e) => fail RequestFault { error: e, payload, is_client_authenticated: false } }
+    let made = try {
+        check_rules(payload, setting)?
+        find_matches(tenant, wallet, payload)?
+    }
+    match move made {
+        .Ok(matches) => Resolved { payload, client, signed, version, origin: options.origin.clone(), matches }
+        .Err(e) => if e.is_ours() { fail e } else { fail RequestFault { error: e, payload, is_client_authenticated: true } }
+    }
+}
+
+/// Who asks, once it is proven.
+priv fn identify(payload: std.json.Value, setting: Setting, signer: Option<vein.Signer>) -> (Version, Client) fails { vein.Error } {
+    check_form(payload)?
+    let version = answer_version(payload)?
+    let client = client_of(payload, setting.origin, version_of(payload)?)?
+    check_client(client, payload, signer)?;
+    (version, client)
+}

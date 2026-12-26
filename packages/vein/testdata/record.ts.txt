@@ -1,0 +1,131 @@
+// Records what @openid4vc/openid4vp 0.6.0 makes and how it reads requests. Run with:
+//   bun install && bun record.ts > library.json
+import {
+  type CreateOpenid4vpAuthorizationRequestOptions,
+  type CreateOpenid4vpAuthorizationResponseOptions,
+  createOpenid4vpAuthorizationRequest,
+  createOpenid4vpAuthorizationResponse,
+  getOpenid4vpClientId,
+  parseAuthorizationRequestVersion,
+} from '@openid4vc/openid4vp'
+import { createHash, createPrivateKey, sign as signBytes } from 'node:crypto'
+import { CompactEncrypt, base64url, importJWK } from 'jose'
+
+type Payload = Record<string, unknown>
+type RequestCallbacks = CreateOpenid4vpAuthorizationRequestOptions['callbacks']
+type ResponseCallbacks = CreateOpenid4vpAuthorizationResponseOptions['callbacks']
+
+// The library takes the time of a signed request from the clock, whatever `now` says.
+const now = new Date()
+
+// The P-256 key of RFC 7515, appendix A.3.
+const d = 'jpsQnnGQmL-YBIffH1136cspYG6-0iY7X1fCE9-E9LI'
+const publicJwk = { kty: 'EC', crv: 'P-256', x: 'f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU', y: 'x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0' }
+const key = createPrivateKey({ key: { ...publicJwk, d }, format: 'jwk' })
+
+const alphabet = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
+function base58(bytes: Uint8Array): string {
+  let n = 0n
+  for (const b of bytes) n = n * 256n + BigInt(b)
+  let out = ''
+  while (n > 0n) {
+    out = alphabet[Number(n % 58n)] + out
+    n /= 58n
+  }
+  return out
+}
+const x = base64url.decode(publicJwk.x)
+const y = base64url.decode(publicJwk.y)
+const name = `z${base58(new Uint8Array([0x80, 0x24, 2 + (y[31] & 1), ...x]))}`
+const did = `did:key:${name}`
+
+const signJwt: RequestCallbacks['signJwt'] = async (_signer, { header, payload }) => {
+  const head = `${base64url.encode(JSON.stringify(header))}.${base64url.encode(JSON.stringify(payload))}`
+  const signature = signBytes('sha256', Buffer.from(head), { key, dsaEncoding: 'ieee-p1363' })
+  return { jwt: `${head}.${base64url.encode(signature)}`, signerJwk: publicJwk }
+}
+const encryptJwe: RequestCallbacks['encryptJwe'] = async (to, data) => {
+  if (to.method !== 'jwk') throw new Error('only a key is encrypted to here')
+  const own = new CompactEncrypt(new TextEncoder().encode(data))
+    .setProtectedHeader({ alg: to.alg, enc: to.enc, kid: to.publicJwk.kid })
+    .setKeyManagementParameters({ apu: to.apu ? base64url.decode(to.apu) : undefined, apv: to.apv ? base64url.decode(to.apv) : undefined })
+  return { encryptionJwk: to.publicJwk, jwe: await own.encrypt(await importJWK(to.publicJwk, to.alg)) }
+}
+const requestCallbacks: RequestCallbacks = { signJwt, encryptJwe }
+const responseCallbacks: ResponseCallbacks = { signJwt, encryptJwe }
+
+const encryption = { ...publicJwk, kid: 'enc-1', use: 'enc', alg: 'ECDH-ES' }
+const vct = 'https://issuer.example/degree'
+const dcql_query = { credentials: [{ id: 'degree', format: 'dc+sd-jwt', meta: { vct_values: [vct] }, claims: [{ path: ['university'] }] }] }
+const presentation_definition = { id: 'd-1', input_descriptors: [{ id: 'degree', constraints: { fields: [{ path: ['$.vct'], filter: { type: 'string', const: vct } }] } }] }
+const common = { response_type: 'vp_token', nonce: 'n-0S6_WzA2Mj', state: 'af0ifjsldkj', response_uri: 'https://verifier.example/post' } as const
+
+const requests: Payload[] = []
+async function request(label: string, payload: CreateOpenid4vpAuthorizationRequestOptions['authorizationRequestPayload'], jar?: CreateOpenid4vpAuthorizationRequestOptions['jar']) {
+  const made = await createOpenid4vpAuthorizationRequest({ authorizationRequestPayload: payload, jar, callbacks: requestCallbacks, now })
+  requests.push({ label, url: made.authorizationRequest, wanted: payload })
+}
+const jar: CreateOpenid4vpAuthorizationRequestOptions['jar'] = { jwtSigner: { method: 'did', alg: 'ES256', didUrl: `${did}#${name}` }, expiresInSeconds: 300 }
+const metadata = { client_name: 'Library', jwks: { keys: [encryption] }, encrypted_response_enc_values_supported: ['A256GCM'], vp_formats_supported: { 'dc+sd-jwt': {} } }
+await request('v1 by DID', { ...common, client_id: `decentralized_identifier:${did}`, response_mode: 'direct_post.jwt', dcql_query, client_metadata: metadata }, jar)
+await request('v1 unsigned', { ...common, client_id: 'redirect_uri:https://verifier.example/post', response_mode: 'direct_post', dcql_query })
+await request('draft 24 by DID', { ...common, client_id: did, response_mode: 'direct_post', presentation_definition }, jar)
+await request('draft 21 by DID', { ...common, client_id: did, client_id_scheme: 'did', response_mode: 'direct_post', presentation_definition }, jar)
+
+const responses: Payload[] = []
+const older = { jwks: { keys: [encryption] }, authorization_encrypted_response_alg: 'ECDH-ES', authorization_encrypted_response_enc: 'A128GCM' }
+for (const { label, client_metadata } of [{ label: 'v1', client_metadata: metadata }, { label: 'draft 24', client_metadata: older }]) {
+  const payload = { ...common, client_id: `decentralized_identifier:${did}`, response_mode: 'direct_post.jwt', dcql_query, client_metadata } as const
+  const made = await createOpenid4vpAuthorizationResponse({
+    authorizationRequestPayload: payload,
+    callbacks: responseCallbacks,
+    authorizationResponsePayload: { vp_token: { degree: ['a~b~c'] } },
+    jarm: {
+      encryption: { nonce: 'mdoc-nonce' },
+      serverMetadata: { authorization_signing_alg_values_supported: [], authorization_encryption_alg_values_supported: ['ECDH-ES'], authorization_encryption_enc_values_supported: ['A128GCM', 'A256GCM'] },
+    },
+  })
+  responses.push({ label, request: payload, response: made.jarm?.responseJwt, plain: made.authorizationResponsePayload })
+}
+
+// How the library reads requests: the version that it guesses, and the name of the verifier.
+const base: Payload = { response_type: 'vp_token', nonce: 'n', response_mode: 'direct_post', response_uri: 'https://v.example/a', client_id: 'redirect_uri:https://v.example/a' }
+const info = [{ format: 'jwt', data: 'x' }]
+const variants: Payload[] = [
+  { dcql_query }, { presentation_definition }, { dcql_query, verifier_info: info }, { dcql_query, verifier_attestations: info },
+  { dcql_query, client_id: did }, { dcql_query, client_id: `decentralized_identifier:${did}` }, { presentation_definition, client_id: did }, { dcql_query, client_id: 'x509_san_dns:v.example' },
+  { presentation_definition, client_id: 'x509_san_dns:v.example' }, { dcql_query, client_id: 'x509_hash:abc' }, { dcql_query, client_id: 'x509_san_uri:https://v.example' },
+  { presentation_definition, client_id: 'v.example', client_id_scheme: 'x509_san_dns' }, { presentation_definition, client_id: 'https://v.example/a', client_id_scheme: 'redirect_uri' },
+  { presentation_definition, client_id: did, client_id_scheme: 'did' },
+  { dcql_query, client_id: 'v.example' }, { dcql_query, client_id: 'https://v.example' }, { dcql_query, client_id: 'openid_federation:https://v.example' }, { dcql_query, client_id: 'verifier_attestation:v' },
+  { dcql_query, client_metadata: { vp_formats: {} } }, { dcql_query, client_metadata: { vp_formats_supported: {} } }, { dcql_query, client_metadata: { vp_formats_supported: { mso_mdoc: { deviceauth_alg_values: [-7] } } } },
+  { dcql_query, client_metadata: { vp_formats_supported: { mso_mdoc: { issuer_signed_alg_values: [-7] } } } }, { dcql_query, transaction_data: ['e30'] }, { presentation_definition, transaction_data: ['e30'] },
+  { dcql_query, response_mode: 'dc_api', client_id: undefined, response_uri: undefined }, { dcql_query, response_mode: 'dc_api.jwt', client_id: 'web-origin:https://v.example', response_uri: undefined },
+  { dcql_query, response_mode: 'dc_api', client_id: 'x509_hash:abc', response_uri: undefined }, { presentation_definition, response_mode: 'w3c_dc_api', client_id: undefined, response_uri: undefined },
+  { dcql_query, response_mode: 'w3c_dc_api', client_id: undefined, response_uri: undefined }, { presentation_definition, client_metadata_uri: 'https://v.example/m' }, { dcql_query, wallet_nonce: 'x' },
+  { dcql_query, client_id: did, verifier_info: info }, { dcql_query, client_id: 'web-origin:https://v.example' }, { dcql_query, client_id: 'origin:https://v.example' },
+]
+
+/** What a function gives, or null if it throws. */
+function attempt<T>(run: () => T): T | null {
+  try {
+    return run()
+  } catch {
+    return null
+  }
+}
+
+const readings: Payload[] = []
+for (const one of variants) {
+  // JSON leaves out what is undefined.
+  const payload = JSON.parse(JSON.stringify({ ...base, ...one })) as Parameters<typeof parseAuthorizationRequestVersion>[0]
+  const version = attempt(() => parseAuthorizationRequestVersion(payload))
+  const client = attempt(() => {
+    const own = getOpenid4vpClientId({
+      responseMode: payload.response_mode, clientId: payload.client_id, legacyClientIdScheme: payload.client_id_scheme, origin: 'https://o.example', version: version ?? 100,
+    })
+    return { prefix: own.clientIdPrefix, identifier: own.clientIdIdentifier, effective: own.effectiveClientId }
+  })
+  readings.push({ payload, version, client })
+}
+console.log(JSON.stringify({ library: '@openid4vc/openid4vp 0.6.0', now_ms: now.getTime(), private_jwk: { ...publicJwk, d }, did, requests, responses, readings }, null, 1))

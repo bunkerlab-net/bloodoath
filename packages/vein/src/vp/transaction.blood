@@ -1,0 +1,129 @@
+/// Transaction data: what the holder confirms by signing its hash with a credential.
+namespace vein.vp
+
+/// One entry of `transaction_data`.
+pub struct TransactionEntry {
+    pub index: u64,
+    /// The base64url text as it was sent. The hash is of this text.
+    pub encoded: str,
+    pub decoded: std.json.Value,
+    /// Credential queries, or input descriptors, any one of which may sign it.
+    pub credential_ids: Vec<str>,
+    pub hash_names: Vec<str>,
+}
+
+/// More entries than a person would confirm at once.
+priv const MAX_ENTRIES: u64 = 32
+
+fn bad_transaction(description: str) -> vein.Error { vein.oauth("invalid_transaction_data", description) }
+
+/// Reads the entries of a request. `.None` if it has none.
+fn read_transactions(payload: std.json.Value) -> Option<Vec<TransactionEntry>> fails { vein.Error } {
+    let .Some(texts) = vein.optional_texts(payload, "transaction_data")? else { return .None }
+    if texts.len() > MAX_ENTRIES { fail bad_transaction("There are too many transaction data entries.") }
+    let out: Vec<TransactionEntry> = []
+    for i in 0..texts.len() {
+        let made = try read_entry(i, texts[i])
+        out.push(made.ok() ?? fail bad_transaction("Failed to parse transaction data."))
+    }
+    .Some(out)
+}
+
+priv fn read_entry(index: u64, encoded: str) -> TransactionEntry fails { vein.Error } {
+    let decoded = vein.read_json(vein.read_base64url(encoded, "transaction data")?, "transaction data")?
+    let _ = vein.required_text(decoded, "type")?
+    let ids = vein.optional_texts(decoded, "credential_ids")? ?? []
+    let names = vein.optional_texts(decoded, "transaction_data_hashes_alg")? ?? ["sha-256"]
+    if ids.is_empty() || names.is_empty() { fail vein.malformed("transaction data") }
+    TransactionEntry { index, encoded: encoded.clone(), decoded, credential_ids: ids, hash_names: names }
+}
+
+/// Fails if an entry names a credential that the query does not have.
+fn check_transaction_ids(entries: [TransactionEntry], ids: [str], where_from: str) fails { vein.Error } {
+    let wrong: Vec<str> = []
+    for one in entries {
+        let unknown = ["'${vein.excerpt(id)}'" for id in one.credential_ids if !vein.lists(ids, id)]
+        if !unknown.is_empty() { wrong.push("entry with index ${one.index} references ${std.text.join(unknown, ", ")}") }
+    }
+    if !wrong.is_empty() { fail bad_transaction("Transaction data references credential ids that are not present in the $where_from: ${std.text.join(wrong, "; ")}.") }
+}
+
+/// The hashes for transaction data, the best one first. Credo prefers SHA-1 if a verifier allows it. Oath has none.
+priv const HASHES: [str; 3] = ["sha-256", "sha-384", "sha-512"]
+
+priv fn hash_of(name: str, encoded: str) -> Option<str> {
+    if !vein.lists(HASHES, name) { return .None }
+    let hash = plasma.HashName.parse(name) ?? return .None;
+    .Some(vein.base64url(hash.digest(encoded)))
+}
+
+/// The claims of a key binding that confirm these entries.
+fn transaction_claims(entries: [TransactionEntry]) -> std.json.Value fails { vein.Error } {
+    let name = ""
+    for one in HASHES { if name.is_empty() && entries.all({ entry => entry.hash_names.contains(one) }) { name = one.clone() } }
+    if name.is_empty() { fail vein.unsupported("every hash that all transaction data entries for one credential allow") }
+    let hashes: Vec<str> = []
+    for one in entries { hashes.push(hash_of(name, one.encoded) ?? fail vein.unsupported("the hash '$name'")) }
+    vein.object_of([("transaction_data_hashes", genome.texts_value(hashes)), ("transaction_data_hashes_alg", vein.text_value(name))])
+}
+
+/// Where a presentation has the hash of an entry.
+@derive(Eq, Show)
+pub struct TransactionHash {
+    pub hash: str,
+    pub hash_name: str,
+    /// Its place in `transaction_data_hashes`.
+    pub index: u64,
+}
+
+/// An entry that a holder confirmed.
+pub struct VerifiedTransaction {
+    pub entry: TransactionEntry,
+    /// The credential query or the input descriptor whose credential signed it.
+    pub credential_id: str,
+    /// One for each presentation for that id.
+    pub presentations: Vec<TransactionHash>,
+}
+
+/// The hashes in one key binding, with the name of their algorithm.
+struct SignedHashes { hashes: Vec<str>, name: str }
+
+/// Reads the hashes that a holder signed. `.None` if there are none.
+fn signed_hashes(credential: serum.SdJwtVc) -> Option<SignedHashes> fails { vein.Error } {
+    let .Some(token) = credential.sd_jwt.key_binding else { return .None }
+    let .Some(hashes) = vein.optional_texts(token.payload, "transaction_data_hashes")? else { return .None };
+    .Some(SignedHashes { hashes, name: vein.optional_text(token.payload, "transaction_data_hashes_alg")? ?? "sha-256" })
+}
+
+/// Fails unless every entry of the request was confirmed with a credential that it names (`verifyTransactionData`).
+///
+/// `shown` has the hashes of each presentation for each id. All of them or none must have hashes.
+fn verify_transactions(entries: [TransactionEntry], shown: [(str, Vec<Option<SignedHashes>>)]) -> Vec<VerifiedTransaction> fails { vein.Error } {
+    for one in shown {
+        let count = [1u64 for own in one.1 if own.is_some()].len()
+        if count != 0 && count != one.1.len() { fail bad_transaction("Multiple presentations were submitted for credential query ${vein.excerpt(one.0)} but not all presentations include a transaction data hash.") }
+    }
+    let out: Vec<VerifiedTransaction> = []
+    for entry in entries {
+        let found: Option<VerifiedTransaction> = .None
+        for id in entry.credential_ids {
+            if found.is_some() { break }
+            for one in shown {
+                if one.0 != id || one.1.is_empty() || one.1[0].is_none() { continue }
+                let presentations: Vec<TransactionHash> = []
+                for own in one.1 { if own is .Some(signed) { presentations.push(find_hash(entry, signed, id)?) } }
+                found = .Some(VerifiedTransaction { entry: entry.clone(), credential_id: id.clone(), presentations })
+                break
+            }
+        }
+        out.push(found ?? fail bad_transaction("Transaction data entry with index ${entry.index} does not have a matching hash in any of the submitted credentials"))
+    }
+    out
+}
+
+priv fn find_hash(entry: TransactionEntry, signed: SignedHashes, id: str) -> TransactionHash fails { vein.Error } {
+    if !entry.hash_names.contains(signed.name) { fail bad_transaction("Transaction data entry with index ${entry.index} is hashed using an alg that it does not allow.") }
+    let hash = hash_of(signed.name, entry.encoded) ?? fail bad_transaction("Transaction data entry with index ${entry.index} is hashed using an unsupported alg.")
+    let at = signed.hashes.find_index({ one => one == hash }) ?? fail bad_transaction("Transaction data entry with index ${entry.index} for presentation ${vein.excerpt(id)} does not have a matching hash in the transaction_data_hashes")
+    TransactionHash { hash, hash_name: signed.name.clone(), index: at }
+}

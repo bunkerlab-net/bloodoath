@@ -1,0 +1,70 @@
+/// Provides everything that a group of cases needs, and runs it.
+namespace vein.vp
+
+/// What cases may use.
+bundle Stage = { vein.Trusts, Vetting, cannula.Cannula, genome.Resolvers, serum.TypeMetadata, spleen.Keys, sql.Db, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.test.Asserts, tissue.Contexts, tissue.Grafts }
+
+/// Runs a group on a new SQLite file, with a server that has its own connection to it.
+fn on_sqlite(what: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env, std.test.Asserts }
+    fails { vein.Error, std.json.Bad, std.os.Errno, sql.Error, std.sys.IoError, cbor.Error }
+{
+    let file = vial.sqlite(schema())?
+    provide { sql.sqlite.Open(file, trusted: true), vial.Keys.Memory(), cannula.Cannula.Canned([]) } {
+        provide { serum.TypeMetadata.Https(), tissue.Contexts.Bundled(), tissue.Grafts.Nothing(), Vetting.Nothing(), genome.Resolvers.Builtin(genome.Config {}) } {
+            let c = cast()?
+            let _ = create_verifier(c.verifying, .Some("acme"), .Some(json("{\"client_name\":\"Acme\"}")?))?
+            let roots: Vec<clot.Certificate> = [c.root.clone()]
+            provide { vein.Trusts.Certificates(roots), Cannula.Loop(c.root.to_pem(), file.clone()) } {
+                match what {
+                    "names" => name_cases(c, .DirectPost)?
+                    "names, encrypted" => name_cases(c, .DirectPostJwt)?
+                    "responses" => response_refusals(c)?
+                    "encryption" => encryption_refusals(c)?
+                    "issuers" => issuer_refusals(c)?
+                    "requests" => request_refusals(c)?
+                    "browsers" => browser_refusals(c)?
+                    "formats" => format_cases(c, .DirectPost)?
+                    "formats, encrypted" => format_cases(c, .DirectPostJwt)?
+                    "old formats" => old_format_cases(c)?
+                    "documents" => document_cases(c)?
+                    "transactions" => transaction_cases(c)?
+                    "pages" => page_cases(c)?
+                    "endings" => ending_cases(c)?
+                    "races" => race_cases(c)?
+                    "choices" => choice_cases(c)?
+                    "drafts" => draft_cases(c)?
+                    _ => std.test.fail_msg("no such case")
+                }
+            }
+        }
+    }
+}
+
+/// An answer that the wallet made for a request, and that nobody has got yet.
+fn unsent(c: Cast, payload: std.json.Value, selection: Selection) -> std.json.Value needs { Stage } fails { vein.Error } {
+    let reply: cannula.Reply = .Answer(cannula.Response { status: 200, headers: http.ClientHeaders.new(), body: std.bytes.of_str("{}") })
+    provide { cannula.Cannula.Canned([reply]) } { accept(c.holding, Wallet {}, payload, .None, selection)?.response }
+}
+
+/// The parameters of a request as the wallet has checked them.
+fn asked_by(c: Cast, draft: RequestDraft) -> (CreatedRequest, Resolved) needs { Stage } fails { vein.Error } {
+    let made = create_request(c.verifying, config(), "acme", draft)?
+    let own = read_request(c, made.authorization_request)?;
+    (made, own)
+}
+
+/// Where the answer to a request goes.
+fn target(own: Resolved) -> str { genome.member_text(own.payload, "response_uri") ?? "" }
+
+fn state_of(c: Cast, made: CreatedRequest) -> OpenId4VcVerificationSessionRecord needs { sql.Db } fails { vein.Error } {
+    (find_session(c.verifying, made.session.id)? ?? fail vein.Error.NotFound { what: "the session" }).body
+}
+
+/// Fails unless the verifier refused an answer, told the wallet nothing about the reason, and has it in the session.
+fn assert_refused(what: str, c: Cast, made: CreatedRequest, reply: vein.Reply, reason: str) needs { sql.Db, std.test.Asserts } fails { vein.Error } {
+    std.test.assert_eq_str("$what: status", "${reply.status}", "400")
+    let own = state_of(c, made)?
+    std.test.assert_eq_str("$what: state", own.state.name(), "Error")
+    assert_says(what, own.errorMessage ?? "", reason)
+    assert own.authorizationResponsePayload.is_none()
+}

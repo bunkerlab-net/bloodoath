@@ -1,0 +1,330 @@
+/// Answers of a wallet (`acceptOpenId4VpAuthorizationRequest` and `declineOpenId4VpAuthorizationRequest`).
+namespace vein.vp
+
+/// What the verifier's server said.
+pub struct ServerAnswer { pub status: u16, pub body: std.json.Value }
+
+/// An answer that was made, and what became of it.
+pub struct Answered {
+    /// Whether the verifier accepted it. Always true over the Digital Credentials API, where nobody has seen it yet.
+    pub is_ok: bool,
+    /// What was sent, or what the application returns to the Digital Credentials API.
+    pub response: std.json.Value,
+    /// The same before it was encrypted.
+    pub payload: std.json.Value,
+    pub server: Option<ServerAnswer>,
+    /// Where to send the user. Verifiers can have one for an answer that they refuse, too.
+    pub redirect_uri: Option<str>,
+    pub presentation_during_issuance_session: Option<str>,
+}
+
+/// Everything that the presentations of an answer have in common.
+struct Occasion {
+    nonce: str,
+    audience: str,
+    transcript: capsid.SessionTranscript,
+    now_ms: i64,
+    mode: capsid.UseMode,
+}
+
+/// Shows credentials to whoever asked, and sends the answer.
+///
+/// `payload` is [[Resolved.payload]], and `origin` the website for the Digital Credentials API. A new copy of a
+/// credential counts as used from here on, also if the verifier can't be reached.
+pub fn accept(tenant: plasma.Tenant, wallet: Wallet, payload: std.json.Value, origin: Option<str>, selection: Selection) -> Answered needs { Holding } fails { vein.Error } {
+    let now_ms = marrow.database_time() catch { e => fail vein.Error.Database(e) }
+    accept_at(tenant, wallet, payload, origin, selection, now_ms)?
+}
+
+fn accept_at(tenant: plasma.Tenant, wallet: Wallet, payload: std.json.Value, origin: Option<str>, selection: Selection, now_ms: i64) -> Answered needs { Holding } fails { vein.Error } {
+    check_form(payload)?
+    let mode = genome.member_text(payload, "response_mode") ?? ""
+    if is_dc_api(mode) != origin.is_some() { fail vein.refused("an origin belongs to a request over the Digital Credentials API, and only to such a request") }
+    let version = answer_version(payload)?
+    let client = client_of(payload, origin, version.number())?
+    let nonce = vein.required_text(payload, "nonce")?
+    let to: Option<vein.Recipient> = if is_encrypted_mode(mode) { .Some(recipient_of(payload)?) } else { .None }
+    let wallet_nonce = vein.random_text(32)?
+    let key: Option<clot.Platelet> = if to is .Some(own) { .Some(own.key.clone()) } else { .None }
+    let transcript = if origin is .Some(own) {
+        if version is .V1 { capsid.SessionTranscript.dc_api(own, nonce, key) } else { capsid.SessionTranscript.dc_api_draft24(own, client.effective, nonce) }
+    } else {
+        let uri = vein.required_text(payload, "response_uri")?
+        if version is .V1 { capsid.SessionTranscript.openid4vp(client.effective, uri, nonce, key) } else { capsid.SessionTranscript.openid4vp_draft18(client.effective, uri, nonce, wallet_nonce) }
+    }
+    let occasion = Occasion { audience: audience_of(client, version, payload, origin), nonce, transcript, now_ms, mode: wallet.mode }
+    let claims = confirmations(payload, selection)?
+    let members = if payload.get_view("dcql_query") is .Some(asked) { answer_dcql(tenant, wallet, asked, selection, claims, version, occasion)? } else {
+        let .Some(asked) = payload.get_view("presentation_definition") else { fail vein.refused("the request has no query") }
+        answer_exchange(tenant, wallet, asked, selection, claims, occasion)?
+    }
+    if genome.member_text(payload, "state") is .Some(state) { members.push(("state", vein.text_value(state))) }
+    let own = vein.object_of(members)
+    let response = if to is .Some(recipient) { encrypt_response(payload, recipient, own, wallet_nonce)? } else { own.clone() }
+    if origin.is_some() { return Answered { is_ok: true, response, payload: own, server: .None, redirect_uri: .None, presentation_during_issuance_session: .None } }
+    send(wallet, payload, response, own)?
+}
+
+/// The claims that confirm transaction data, for each query whose credential signs some.
+priv fn confirmations(payload: std.json.Value, selection: Selection) -> Vec<(str, std.json.Value)> fails { vein.Error } {
+    let entries = read_transactions(payload)? ?? []
+    if entries.len() != selection.transaction_data.len() { fail vein.refused("the selection must name one credential for each transaction data entry of the request") }
+    let groups: Vec<(str, Vec<TransactionEntry>)> = []
+    for i in 0..entries.len() {
+        let id = selection.transaction_data[i]
+        if !entries[i].credential_ids.contains(id) { fail vein.refused("Credential id '${vein.excerpt(id)}' selected to sign transaction data with index '$i' is not present in allowed credential ids for transaction.") }
+        let own = [one.clone() for one in selection.picks if one.query_id == id]
+        if own.is_empty() { fail vein.refused("Credential id '${vein.excerpt(id)}' selected to sign transaction data with index '$i', but credential is not included in the credentials for the presentation.") }
+        if !own.all({ one => one.shelf is .SdJwtVc }) { fail vein.unsupported("signing transaction data with another credential than an SD-JWT VC") }
+        if groups.find_index({ one => one.0 == id }) is .Some(at) { groups[at].1.push(entries[i].clone()) } else { groups.push((id.clone(), [entries[i].clone()])) }
+    }
+    let out: Vec<(str, std.json.Value)> = []
+    for one in groups { out.push((one.0.clone(), transaction_claims(one.1)?)) }
+    out
+}
+
+priv fn claims_for(claims: [(str, std.json.Value)], id: str) -> Option<std.json.Value> {
+    for one in claims { if one.0 == id { return .Some(one.1.clone()) } }
+    .None
+}
+
+/// Shows one SD-JWT VC.
+priv fn show_sd_jwt(tenant: plasma.Tenant, pick: Pick, claims: Option<std.json.Value>, occasion: Occasion) -> std.json.Value needs { Holding } fails { vein.Error } {
+    let copy = serum.use_instance(tenant, pick.record, occasion.mode) catch { e => fail vein.of_token(e) }
+    let shown = copy.credential.present(tenant, serum.PresentOptions {
+        disclose: .Paths(pick.paths.clone() ?? []), key: copy.key.clone(), additional: claims.clone(),
+        verifier: .Some(serum.Audience { audience: occasion.audience.clone(), nonce: occasion.nonce.clone(), issued_at_ms: occasion.now_ms }),
+    }) catch { e => fail vein.of_token(e) }
+    vein.text_value(shown)
+}
+
+/// Shows one mdoc.
+fn show_mdoc(tenant: plasma.Tenant, pick: Pick, occasion: Occasion) -> std.json.Value needs { Holding } fails { vein.Error } {
+    let chosen: Vec<(str, Vec<str>)> = []
+    let elements = pick.elements.clone() ?? genome.empty_object()
+    for space in genome.member_names(elements) { if elements.get_view(space) is .Some(own) { chosen.push((space.clone(), genome.member_names(own))) } }
+    let copy = capsid.use_instance(tenant, pick.record, occasion.mode) catch { e => fail vein.of_mdoc(e) }
+    let shown = capsid.DeviceResponse.present(tenant, copy.mdoc, copy.key, chosen, [], occasion.transcript) catch { e => fail vein.of_mdoc(e) }
+    vein.text_value(shown.to_base64url())
+}
+
+/// A W3C credential out of its record, with only the chosen claims if its format can hold some back.
+priv fn take_w3c(tenant: plasma.Tenant, pick: Pick, mode: capsid.UseMode) -> tissue.VerifiableCredential needs { sql.Db } fails { vein.Error } {
+    let copy = if pick.shelf is .W3c { tissue.use_instance<tissue.W3cCredentialRecord>(tenant, pick.record, mode) catch { e => fail vein.of_w3c(e) } }
+        else { tissue.use_instance<tissue.W3cV2CredentialRecord>(tenant, pick.record, mode) catch { e => fail vein.of_w3c(e) } }
+    if !(copy.credential.format() is .SdJwtW3cVc) { return copy.credential }
+    copy.credential.disclose(.Paths(pick.paths.clone() ?? [])) catch { e => fail vein.of_w3c(e) }
+}
+
+/// The key of a subject with which it can sign a presentation.
+priv fn subject_key(tenant: plasma.Tenant, subject: str, needs_suite: bool) -> str needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { vein.Error } {
+    let did = (genome.parse_did(subject) ?? fail vein.refused("the subject of the credential is no DID, so nobody can prove to be it")).did
+    let methods = try {
+        genome.resolve_created_did_document_with_keys(tenant, did)?.document.methods_by_purpose([.Authentication])?
+    } catch {
+        genome.Fault.Invalid { why } => fail vein.refused(why)
+        genome.Fault.NotFound { why } => fail vein.refused(why)
+        genome.Fault.Unsupported { why } => fail vein.unsupported(why)
+        e => fail vein.Error.Database(e)
+    }
+    for one in methods {
+        if needs_suite && tissue.linked_suite_for(one).is_none() { continue }
+        return if one.id.starts_with("did:") { one.id.clone() } else { "$did${one.id}" }
+    }
+    fail vein.refused("the DID of the subject has no key that can sign the presentation")
+}
+
+/// Shows W3C credentials of one subject in one presentation.
+priv fn show_w3c(tenant: plasma.Tenant, credentials: Vec<tissue.VerifiableCredential>, occasion: Occasion) -> std.json.Value needs { Holding } fails { vein.Error } {
+    if credentials.is_empty() { fail vein.refused("there is no credential to present") }
+    let found = credentials[0].format()
+    let format: receptor.ClaimFormat = match found { .JwtVc => .JwtVp, .LdpVc => .LdpVp, .SdJwtW3cVc => .SdJwtW3cVp, .DiVc => .DiVp, other => fail vein.unsupported("presenting a credential in the format ${other.name()}") }
+    let model: tissue.Model = if found is .JwtVc | .LdpVc { .V1 } else { .V2 }
+    let method: Option<str> = .None
+    let holder: Option<str> = .None
+    if model is .V1 {
+        let subjects = credentials[0].credential.subject_ids()
+        if subjects.is_empty() { fail vein.refused("the credential has no subject, so nobody can prove to be it") }
+        method = .Some(subject_key(tenant, subjects[0], found is .LdpVc)?)
+        holder = .Some(subjects[0].clone())
+    }
+    let presentation = tissue.Presentation.new(model, credentials, holder, .None) catch { e => fail vein.of_w3c(e) }
+    let shown = tissue.sign_presentation(tenant, tissue.SignPresentationOptions {
+        presentation, format, verification_method: method, challenge: occasion.nonce.clone(), domain: .Some(occasion.audience.clone()), now_ms: occasion.now_ms,
+    }) catch { e => fail vein.of_w3c(e) }
+    shown.to_value()
+}
+
+priv fn answer_dcql(tenant: plasma.Tenant, wallet: Wallet, asked: std.json.Value, selection: Selection, claims: [(str, std.json.Value)], version: Version, occasion: Occasion) -> Vec<(str, std.json.Value)>
+    needs { Holding } fails { vein.Error }
+{
+    let query = receptor.dcql.parse(asked, wallet.limits) catch { e => fail vein.of_query(e) }
+    if selection.picks.is_empty() { fail vein.refused("the selection has no credential") }
+    for one in selection.picks { if !query.credentials.any({ own => own.id == one.query_id }) { fail vein.refused("the request has no query '${vein.excerpt(one.query_id)}'") } }
+    let out: Vec<(str, std.json.Value)> = []
+    for own in query.credentials {
+        let list: Vec<std.json.Value> = []
+        for pick in selection.picks {
+            if pick.query_id != own.id { continue }
+            list.push(match pick.shelf {
+                .SdJwtVc => show_sd_jwt(tenant, pick, claims_for(claims, own.id), occasion)?
+                .Mdoc => show_mdoc(tenant, pick, occasion)?
+                .W3c | .W3cV2 => show_w3c(tenant, [take_w3c(tenant, pick, occasion.mode)?], occasion)?
+            })
+        }
+        if list.is_empty() { continue }
+        if list.len() > 1 && !own.multiple { fail vein.refused("the query '${own.id}' takes one credential") }
+        // Before 1.0, a query has one presentation and no list.
+        if version is .V1 { out.push((own.id.clone(), genome.list_value(list))) } else if list.len() == 1 { out.push((own.id.clone(), list[0].clone())) } else {
+            fail vein.unsupported("several presentations for one query in version '${version.name()}'")
+        }
+    }
+    [("vp_token", vein.object_of(out))]
+}
+
+/// A chosen record as a query sees it, to compare it with the definition once more.
+priv fn describe_pick(tenant: plasma.Tenant, pick: Pick) -> receptor.Credential needs { sql.Db } fails { vein.Error } {
+    let gone = vein.Error.NotFound { what: "a chosen credential" }
+    match pick.shelf {
+        .SdJwtVc => {
+            let own = stored(try marrow.record.find<serum.SdJwtVcRecord>(tenant, pick.record))? ?? fail gone
+            own.body.describe(own.id) catch { e => fail vein.of_token(e) }
+        }
+        .Mdoc => {
+            let own = stored(try marrow.record.find<capsid.MdocRecord>(tenant, pick.record))? ?? fail gone
+            let mdoc = own.body.first() catch { e => fail vein.of_mdoc(e) }
+            describe_mdoc(mdoc, own.id)?
+        }
+        .W3c => {
+            let own = stored(try marrow.record.find<tissue.W3cCredentialRecord>(tenant, pick.record))? ?? fail gone
+            tissue.describe<tissue.W3cCredentialRecord>(own.body, own.id) catch { e => fail vein.of_w3c(e) }
+        }
+        .W3cV2 => fail vein.unsupported("a credential of version 2.0 in Presentation Exchange")
+    }
+}
+
+priv fn answer_exchange(tenant: plasma.Tenant, wallet: Wallet, asked: std.json.Value, selection: Selection, claims: [(str, std.json.Value)], occasion: Occasion) -> Vec<(str, std.json.Value)>
+    needs { Holding } fails { vein.Error }
+{
+    let definition = receptor.pex.parse(asked, wallet.limits) catch { e => fail vein.of_query(e) }
+    let credentials: Vec<receptor.Credential> = []
+    let chosen: Vec<receptor.pex.Selection> = []
+    let picks: Vec<Pick> = []
+    for one in selection.picks {
+        // An SD-JWT VC or an mdoc that answers two descriptors is shown twice, because each shows other claims.
+        let described = describe_pick(tenant, one)?
+        let entry = receptor.pex.EntryCredential { claim_format: described.format, record: one.record.clone(), input_credential_index: credentials.len(), disclosed_payload: .None }
+        let is_known = one.shelf is .W3c
+        let known = if is_known { picks.find_index({ own => own.record == one.record }) } else { Option<u64>.None }
+        if known is .Some(at) { entry.input_credential_index = at } else {
+            credentials.push(described)
+            picks.push(one.clone())
+        }
+        if chosen.find_index({ own => own.input_descriptor_id == one.query_id }) is .Some(at) { chosen[at].credentials.push(entry) } else {
+            chosen.push(receptor.pex.Selection { input_descriptor_id: one.query_id.clone(), credentials: [entry] })
+        }
+    }
+    let id = new_id()?
+    let plan = receptor.pex.prepare_submission(definition, chosen, credentials, id, .External, wallet.limits) catch { e => fail vein.of_query(e) }
+    let shown: Vec<std.json.Value> = []
+    for one in plan.presentations {
+        if one.credentials.is_empty() { fail vein.refused("a presentation has no credential") }
+        let pick = picks[one.credentials[0].input_credential_index]
+        shown.push(match pick.shelf {
+            .SdJwtVc => show_sd_jwt(tenant, pick, claims_for(claims, pick.query_id), occasion)?
+            .Mdoc => show_mdoc(tenant, pick, occasion)?
+            _ => {
+                let all: Vec<tissue.VerifiableCredential> = []
+                for own in one.credentials { all.push(take_w3c(tenant, picks[own.input_credential_index], occasion.mode)?) }
+                show_w3c(tenant, all, occasion)?
+            }
+        })
+    }
+    let is_single = shown.len() == 1 && plan.submission.descriptor_map.any({ one => one.path == "$$" })
+    [("vp_token", if is_single { shown[0].clone() } else { genome.list_value(shown) }), ("presentation_submission", plan.submission.to_json())]
+}
+
+/// The verifier's key for the answer. Its parameters must come from the request itself.
+fn recipient_of(payload: std.json.Value) -> vein.Recipient fails { vein.Error } {
+    let .Some(metadata) = payload.get_view("client_metadata") else { fail vein.refused("Authorization request payload does not contain 'client_metadata' needed to extract response encryption JWK.") }
+    let .Some(jwks) = metadata.get_view("jwks") else { fail vein.refused("Authorization request payload 'client_metadata' does not contain 'jwks' needed to extract response encryption JWK.") }
+    vein.recipient_in(jwks) ?? fail vein.refused("Unable to extract encryption JWK from 'client_metadata' for supported alg 'ECDH-ES'")
+}
+
+/// How to encrypt. A verifier of 1.0 lists the ciphers that it reads, and an older one names one.
+priv fn cipher_for(payload: std.json.Value) -> clot.Cipher fails { vein.Error } {
+    let .Some(metadata) = payload.get_view("client_metadata") else { return .A128GCM }
+    if vein.optional_texts(metadata, "encrypted_response_enc_values_supported")? is .Some(names) {
+        for one in vein.CIPHERS { if names.contains(one.name()) { return one } }
+        fail vein.unsupported("every 'enc' of the verifier")
+    }
+    if vein.has(metadata, "authorization_signed_response_alg") { fail vein.unsupported("a signed response") }
+    if vein.optional_text(metadata, "authorization_encrypted_response_alg")? is .Some(alg) && alg != "ECDH-ES" { fail vein.unsupported("this 'authorization_encrypted_response_alg'") }
+    let name = vein.optional_text(metadata, "authorization_encrypted_response_enc")? ?? "A128GCM"
+    for one in vein.CIPHERS { if one.name() == name { return one } }
+    fail vein.unsupported("this 'authorization_encrypted_response_enc'")
+}
+
+/// Encrypts an answer. The nonces of both sides go into the key.
+fn encrypt_response(payload: std.json.Value, to: vein.Recipient, own: std.json.Value, wallet_nonce: str) -> std.json.Value needs { std.sys.Random } fails { vein.Error } {
+    let jwe = vein.seal_to(to, cipher_for(payload)?, own.encode(), wallet_nonce, vein.required_text(payload, "nonce")?)?
+    vein.object_of([("response", vein.text_value(jwe))])
+}
+
+/// Posts an answer to the verifier.
+priv fn send(wallet: Wallet, payload: std.json.Value, response: std.json.Value, own: std.json.Value) -> Answered needs { cannula.Cannula } fails { vein.Error } {
+    let uri = vein.required_text(payload, "response_uri")?
+    vein.check_url(uri, wallet.allows_http, "response_uri")?
+    let made = try cannula.Request.post(uri, "application/x-www-form-urlencoded", std.bytes.of_str(vein.write_form(vein.fields_of(response))))
+    let .Ok(request) = move made else { fail vein.refused("the response can't be sent") }
+    let answer = cannula.Cannula.send(request.at_most(vein.MAX_DOCUMENT)) catch { e => fail vein.Error.Unavailable { why: "the verifier did not answer (${e.name()})" } }
+    let text = answer.text() ?? ""
+    let body = (try vein.read_json(text, "the answer")).ok() ?? vein.text_value(vein.excerpt(text))
+    let redirect = genome.member_text(body, "redirect_uri")
+    if redirect is .Some(found) && (try check_redirect(found)).is_err() { redirect = .None }
+    Answered {
+        is_ok: answer.is_ok(), response: response.clone(), payload: own.clone(), redirect_uri: redirect,
+        presentation_during_issuance_session: if answer.is_ok() { genome.member_text(body, "presentation_during_issuance_session") } else { .None },
+        server: .Some(ServerAnswer { status: answer.status, body }),
+    }
+}
+
+/// What the wallet says no to.
+pub enum Refusal {
+    /// The user does not want to, or the wallet does not have what is asked for. `payload` is [[Resolved.payload]].
+    Request { payload: std.json.Value, error: Option<str>, description: Option<str> },
+    /// The request is wrong.
+    Fault(RequestFault),
+}
+
+/// Tells the verifier that there will be no presentation. The error is `access_denied` if nothing else is given.
+///
+/// The answer is encrypted if the verifier wants that and it is possible. Over the Digital Credentials API, the
+/// application passes the answer on. There is no redirect if nobody knows who the verifier is.
+pub fn decline(wallet: Wallet, refusal: Refusal) -> Answered needs { cannula.Cannula, std.sys.Random } fails { vein.Error } {
+    let (payload, error, description, is_known) = match refusal {
+        .Request { payload, error, description } => (payload.clone(), error.clone() ?? "access_denied", description.clone(), true)
+        .Fault(own) => {
+            let answer = own.error.answer();
+            (own.payload.clone(), answer.error, answer.description, own.is_client_authenticated)
+        }
+    }
+    let mode = genome.member_text(payload, "response_mode") ?? ""
+    if is_dc_api(mode) {
+        // The browser takes the error and nothing else (1.0, appendix A.4).
+        let own = vein.object_of([("error", vein.text_value(error))])
+        return Answered { is_ok: true, response: own.clone(), payload: own, server: .None, redirect_uri: .None, presentation_during_issuance_session: .None }
+    }
+    let members: Vec<(str, std.json.Value)> = [("error", vein.text_value(error))]
+    if description is .Some(text) { members.push(("error_description", vein.text_value(text))) }
+    if genome.member_text(payload, "state") is .Some(state) { members.push(("state", vein.text_value(state))) }
+    let own = vein.object_of(members)
+    let response = own.clone()
+    if is_encrypted_mode(mode) {
+        let made = try encrypt_response(payload, recipient_of(payload)?, own, vein.random_text(32)?)
+        match move made { .Ok(sealed) => response = sealed, .Err(e) => if e.is_ours() { fail e } }
+    }
+    let out = send(wallet, payload, response, own)?
+    if !is_known { out.redirect_uri = .None }
+    out
+}

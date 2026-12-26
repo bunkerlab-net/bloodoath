@@ -1,0 +1,32 @@
+/// Whole presentations between a wallet and a verifier, after Credo's `tests/openid4vp-*.e2e.test.ts`.
+namespace vein.vp
+
+/// Every kind of name in every version that has it.
+fn name_cases(c: Cast, mode: ResponseMode) needs { Stage } fails { vein.Error, std.json.Bad, std.os.Errno, sql.Error } {
+    let _ = keep_degree(c, VCT, by_did(c), "")?
+    for signer in ["", "did", "san", "hash"] {
+        for version in [Version.V1, Version.Draft24, Version.Draft21] {
+            if version is .Draft21 && signer == "hash" { continue }
+            let draft = if version is .V1 { asking(c, signer, degree_query(VCT))? } else { exchanging(c, signer, degree_definition(VCT), version)? }
+            draft.response_mode = mode
+            let made = try round(c, draft)
+            let label = "${version.name()} by '$signer' with ${mode.name()}"
+            std.test.assert_eq_str(label, why(made), "")
+            let .Ok(own) = made else { continue }
+            let shown: Vec<Presented> = if own.dcql is .Some(it) { it.presentations[0].1.clone() } else if own.presentation_exchange is .Some(it) { it.presentations.clone() } else { [] }
+            assert shown.len() == 1
+            let claims = shown[0].credentials[0].claims.encode()
+            // Only what was asked for is disclosed.
+            if !claims.contains("innsbruck") || claims.contains("John Doe") { std.test.fail_msg("$label: $claims") }
+        }
+    }
+    // DCQL was in draft 24 already.
+    let older = asking(c, "did", degree_query(VCT))?
+    older.version = .Draft24
+    older.response_mode = mode
+    std.test.assert_eq_str("DCQL in draft 24", why(try round(c, older)), "")
+}
+
+test "every name in every version" { provide { std.sys.Host } { on_sqlite("names")? } }
+
+test "every name in every version, with encrypted answers" { provide { std.sys.Host } { on_sqlite("names, encrypted")? } }

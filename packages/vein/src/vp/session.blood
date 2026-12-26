@@ -1,0 +1,318 @@
+/// Verifiers and their sessions. A session is one request for a presentation, and takes one answer.
+namespace vein.vp
+
+/// Settings of the verifier (`OpenId4VcVerifierModuleConfig`).
+pub struct Config {
+    /// Where the application serves verifiers, such as `https://example.com/oid4vp`. Each one has its id below that.
+    pub base_url: str,
+    pub authorization_endpoint: str = "/authorize",
+    pub authorization_request_endpoint: str = "/authorization-requests",
+    pub authorization_request_expiration_in_seconds: i64 = 300,
+    /// Credo's `allowInsecureHttpUrls`, for development.
+    pub allows_http: bool = false,
+    /// For the certificates of issuers.
+    pub revocation: serum.RevocationCheck = serum.RevocationCheck {},
+    pub limits: receptor.Limits = receptor.Limits {},
+    /// How much clocks may differ.
+    pub skew_s: i64 = capsid.SKEW_S,
+}
+
+/// Somebody who asks for presentations. A tenant can have several.
+@derive(std.Json)
+pub struct OpenId4VcVerifierRecord {
+    /// Part of the addresses of the verifier, and public. It is not the id of the record.
+    pub verifierId: str,
+    /// Such as `client_name` and `logo_uri`. It is a part of each request.
+    @std.Json(omit_empty: true) pub clientMetadata: Option<std.json.Value> = .None,
+    pub tags: std.Map<str, str> = std.Map.new(),
+}
+
+impl marrow.record.Kept for OpenId4VcVerifierRecord {
+    fn kind() -> str { "OpenId4VcVerifierRecord" }
+    fn tags(x: Self) -> Vec<(str, str)> {
+        let out = x.tags.entries()
+        out.push(("verifierId", x.verifierId.clone()))
+        out
+    }
+    fn uniques(x: Self) -> Vec<(str, str)> { [("verifierId", x.verifierId.clone())] }
+}
+
+priv const ROLE: str = "verifier"
+
+/// Turns the failures of a transaction into ours.
+fn stored<T>(move made: Result<T, sql.Error>) -> T fails { vein.Error } { match move made { .Ok(own) => own, .Err(e) => fail vein.Error.Database(e) } }
+
+/// Makes a verifier. Without `verifier_id`, it gets a random one. Fails with `Refused` if anybody has the id already.
+pub fn create_verifier(tenant: plasma.Tenant, verifier_id: Option<str>, client_metadata: Option<std.json.Value>) -> marrow.record.Record<OpenId4VcVerifierRecord>
+    needs { sql.Db, std.sys.Random } fails { vein.Error }
+{
+    let id = verifier_id ?? new_id()?
+    vein.check_actor_id(id)?
+    if client_metadata is .Some(own) { check_client_metadata(own)? }
+    let record = OpenId4VcVerifierRecord { verifierId: id.clone(), clientMetadata: client_metadata.clone() }
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> marrow.record.Record<OpenId4VcVerifierRecord> {
+            provide { sql.InTx(tx.id()) } {
+                vein.claim_actor(tenant, ROLE, id)?
+                marrow.record.create(tenant, plasma.new_id()?, record.clone())?
+            }
+        })?
+    } catch {
+        std.os.Errno { .. } => fail vein.Error.Crypto(.NoEntropy)
+        sql.Error.UniqueViolation => fail vein.refused("there is a verifier with this id already")
+        e => fail vein.Error.Database(e)
+    }
+}
+
+fn new_id() -> str needs { std.sys.Random } fails { vein.Error } { plasma.new_id() catch { std.os.Errno { .. } => fail vein.Error.Crypto(.NoEntropy) } }
+
+priv fn check_client_metadata(own: std.json.Value) fails { vein.Error } {
+    if !own.is_object() { fail vein.malformed("the client metadata must be an object") }
+    // These come from the request, and a record that sets them would replace the key of each session.
+    for name in ["jwks", "jwks_uri", "vp_formats", "vp_formats_supported", "encrypted_response_enc_values_supported", "authorization_encrypted_response_alg", "authorization_encrypted_response_enc"] {
+        if vein.has(own, name) { fail vein.refused("the client metadata of a verifier can't set '$name'") }
+    }
+}
+
+pub fn find_verifier(tenant: plasma.Tenant, verifier_id: str) -> Option<marrow.record.Record<OpenId4VcVerifierRecord>> needs { sql.Db } fails { vein.Error } {
+    stored(try marrow.record.find_unique<OpenId4VcVerifierRecord>(tenant, "verifierId", verifier_id))?
+}
+
+/// Replaces the metadata of a verifier. Requests that were made before keep the old one.
+pub fn update_verifier(tenant: plasma.Tenant, verifier_id: str, client_metadata: Option<std.json.Value>) -> marrow.record.Record<OpenId4VcVerifierRecord>
+    needs { sql.Db } fails { vein.Error }
+{
+    if client_metadata is .Some(own) { check_client_metadata(own)? }
+    let own = find_verifier(tenant, verifier_id)? ?? fail vein.Error.NotFound { what: "the verifier" }
+    marrow.record.change<OpenId4VcVerifierRecord>(tenant, own.id, |mut one: OpenId4VcVerifierRecord| -> () { one.clientMetadata = client_metadata.clone() }) catch {
+        sql.Error.NotFound => fail vein.Error.NotFound { what: "the verifier" }
+        e => fail vein.Error.Database(e)
+    }
+}
+
+/// Deletes a verifier. Its sessions stay, and nobody can answer them any more.
+pub fn delete_verifier(tenant: plasma.Tenant, verifier_id: str) -> bool needs { sql.Db } fails { vein.Error } {
+    let .Some(own) = find_verifier(tenant, verifier_id)? else { return false }
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> bool {
+            provide { sql.InTx(tx.id()) } {
+                vein.release_actor(tenant, ROLE, verifier_id)?
+                marrow.record.delete<OpenId4VcVerifierRecord>(tenant, own.id)?
+            }
+        })?
+    } catch { e => fail vein.Error.Database(e) }
+}
+
+/// The verifier in an address, and its tenant.
+fn route_verifier(verifier_id: str) -> Option<(plasma.Tenant, marrow.record.Record<OpenId4VcVerifierRecord>)> needs { sql.Db } fails { vein.Error } {
+    if (try vein.check_actor_id(verifier_id)).is_err() { return .None }
+    let .Some(tenant) = stored(try vein.find_actor(ROLE, verifier_id))? else { return .None }
+    let .Some(own) = find_verifier(tenant, verifier_id)? else { return .None };
+    .Some((tenant, own))
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SessionState { RequestCreated, RequestUriRetrieved, ResponseVerified, Error }
+
+pub fn SessionState.name(s: SessionState) -> str {
+    match s { .RequestCreated => "RequestCreated", .RequestUriRetrieved => "RequestUriRetrieved", .ResponseVerified => "ResponseVerified", .Error => "Error" }
+}
+
+/// Whether an answer can still come.
+pub fn SessionState.is_pending(s: SessionState) -> bool { s is .RequestCreated | .RequestUriRetrieved }
+
+/// Who signs a request again for a wallet that posts for it.
+@derive(std.Json)
+pub struct StoredSigner {
+    pub method: str,
+    @std.Json(omit_empty: true) pub didUrl: Option<str> = .None,
+    @std.Json(omit_empty: true) pub x5c: Option<Vec<str>> = .None,
+    @std.Json(omit_empty: true) pub leafCertificateKeyId: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct OpenId4VcVerificationSessionRecord {
+    pub verifierId: str,
+    pub state: SessionState,
+    /// Set in the state `Error`. For the application, and not for the wallet.
+    @std.Json(omit_empty: true) pub errorMessage: Option<str> = .None,
+    /// The signed request.
+    @std.Json(omit_empty: true) pub authorizationRequestJwt: Option<str> = .None,
+    /// The request, if it is not signed.
+    @std.Json(omit_empty: true) pub authorizationRequestPayload: Option<std.json.Value> = .None,
+    @std.Json(omit_empty: true) pub authorizationRequestUri: Option<str> = .None,
+    /// The id in the addresses of the session.
+    pub authorizationRequestId: str,
+    pub openId4VpVersion: Version,
+    pub expiresAt: str,
+    /// The text form of the reference to the key that the answer is encrypted to. It is deleted when the session ends.
+    @std.Json(omit_empty: true) pub responseEncryptionKey: Option<str> = .None,
+    /// The answer, once it is verified.
+    @std.Json(omit_empty: true) pub authorizationResponsePayload: Option<std.json.Value> = .None,
+    /// An answer that was refused, decrypted if that was possible. Nobody has verified it, so use it only to find
+    /// mistakes.
+    @std.Json(omit_empty: true) pub rawInvalidAuthorizationResponsePayload: Option<std.json.Value> = .None,
+    /// For each W3C presentation of the answer, in order, which of its credentials the holder proved to own.
+    pub boundCredentials: Vec<Vec<bool>> = [],
+    @std.Json(omit_empty: true) pub presentationDuringIssuanceSession: Option<str> = .None,
+    @std.Json(omit_empty: true) pub authorizationResponseRedirectUri: Option<str> = .None,
+    /// Whether the redirect gets a `response_code`. See [[redeem_response_code]].
+    pub addsResponseCode: bool = false,
+    @std.Json(omit_empty: true) pub requestSigner: Option<StoredSigner> = .None,
+    /// Of the application.
+    pub metadata: std.Map<str, std.json.Value> = std.Map.new(),
+}
+
+/// The request that the wallet got.
+pub fn OpenId4VcVerificationSessionRecord.request_payload(r: OpenId4VcVerificationSessionRecord) -> std.json.Value fails { vein.Error } {
+    if r.authorizationRequestJwt is .Some(jwt) { return (serum.Token.parse(jwt) catch { e => fail vein.of_token(e) }).payload }
+    r.authorizationRequestPayload.clone() ?? fail vein.malformed("the session has no request")
+}
+
+impl marrow.record.Kept for OpenId4VcVerificationSessionRecord {
+    fn kind() -> str { "OpenId4VcVerificationSessionRecord" }
+    fn tags(x: Self) -> Vec<(str, str)> {
+        let out: Vec<(str, str)> = [
+            ("verifierId", x.verifierId.clone()), ("state", x.state.name()), ("authorizationRequestId", x.authorizationRequestId.clone()),
+            ("openId4VpVersion", x.openId4VpVersion.name()),
+        ]
+        if x.authorizationRequestUri is .Some(uri) { out.push(("authorizationRequestUri", uri.clone())) }
+        let made = try x.request_payload()
+        if made is .Ok(own) {
+            if genome.member_text(own, "nonce") is .Some(nonce) { out.push(("nonce", nonce)) }
+            if genome.member_text(own, "state") is .Some(state) { out.push(("payloadState", state)) }
+        }
+        out
+    }
+    fn uniques(x: Self) -> Vec<(str, str)> { [("authorizationRequestId", x.authorizationRequestId.clone())] }
+}
+
+/// The topic of the event for each change of a session. Its body is an object with `verificationSession`,
+/// `previousState`, `state`, and `verifiedAuthorizationResponse` once an answer was verified ([[Verified.to_value]]).
+pub const SESSION_CHANGED: str = "OpenId4VcVerifier.VerificationSessionStateChanged"
+
+fn announce(tenant: plasma.Tenant, own: marrow.record.Record<OpenId4VcVerificationSessionRecord>, previous: Option<SessionState>, verified: Option<std.json.Value>)
+    needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno }
+{
+    let out = std.json.object()
+    out.push("verificationSession", std.json.Value.parse(std.json.encode(own.body)) ?? .Null)
+    out.push("previousState", if previous is .Some(state) { vein.text_value(state.name()) } else { .Null })
+    out.push("state", vein.text_value(own.body.state.name()))
+    if verified is .Some(answer) { out.push("verifiedAuthorizationResponse", answer) }
+    marrow.event.emit(tenant, SESSION_CHANGED, own.id, out.finish().encode())?
+}
+
+/// The errand that deletes the key of a session.
+const KEY_ERRAND: str = "vein.vp.key"
+priv const CODE_SCOPE: str = "vein.vp.response-code"
+priv const CODE_TTL_MS: i64 = 300_000
+
+/// Stores a new session with its event. The key is deleted a minute after the request expires, whatever happens.
+fn store_session(tenant: plasma.Tenant, record: OpenId4VcVerificationSessionRecord, lasts_ms: i64) -> marrow.record.Record<OpenId4VcVerificationSessionRecord>
+    needs { sql.Db, std.sys.Random } fails { vein.Error }
+{
+    let id = new_id()?
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> marrow.record.Record<OpenId4VcVerificationSessionRecord> {
+            provide { sql.InTx(tx.id()) } {
+                let own = marrow.record.create(tenant, id, record.clone())?
+                if record.responseEncryptionKey is .Some(key) { let _ = marrow.outbox.put(tenant, KEY_ERRAND, key, lasts_ms + 60_000)? }
+                announce(tenant, own, .None, .None)?
+                own
+            }
+        })?
+    } catch {
+        std.os.Errno { .. } => fail vein.Error.Crypto(.NoEntropy)
+        e => fail vein.Error.Database(e)
+    }
+}
+
+/// What a request changes in a session. It touches nothing else, so it can't undo the change of another one.
+struct Change {
+    state: SessionState,
+    error_message: Option<str> = .None,
+    response: Option<std.json.Value> = .None,
+    raw_invalid: Option<std.json.Value> = .None,
+    bound: Vec<Vec<bool>> = [],
+    /// For the event.
+    verified: Option<std.json.Value> = .None,
+}
+
+/// How often to start again if somebody else changes the session at the same time.
+priv const ATTEMPTS: u64 = 50
+
+/// Moves a session on, if it still waits for an answer, and otherwise fails with `Finished`. Of any number of requests
+/// that end one session at the same time, on any replica, one succeeds.
+fn move_session(tenant: plasma.Tenant, id: str, change: Change) -> marrow.record.Record<OpenId4VcVerificationSessionRecord> needs { sql.Db, std.sys.Random } fails { vein.Error } {
+    for _ in 0..ATTEMPTS {
+        let found = stored(try marrow.record.find<OpenId4VcVerificationSessionRecord>(tenant, id))? ?? fail vein.Error.NotFound { what: "the session" }
+        let previous = found.body.state
+        if !previous.is_pending() { fail vein.Error.Finished }
+        if previous == change.state { return found }
+        found.body.state = change.state
+        found.body.errorMessage = change.error_message.clone()
+        found.body.authorizationResponsePayload = change.response.clone()
+        found.body.rawInvalidAuthorizationResponsePayload = change.raw_invalid.clone()
+        found.body.boundCredentials = change.bound.clone()
+        let made: Option<marrow.record.Record<OpenId4VcVerificationSessionRecord>> = try {
+            .Some(save_session(tenant, found, previous, change)?)
+        } catch {
+            marrow.Conflict { .. } => .None
+            std.os.Errno { .. } => fail vein.Error.Crypto(.NoEntropy)
+            e => fail vein.Error.Database(e)
+        }
+        if made is .Some(own) { return own.clone() }
+    }
+    fail vein.Error.Database(.Busy)
+}
+
+priv fn save_session(tenant: plasma.Tenant, record: marrow.record.Record<OpenId4VcVerificationSessionRecord>, previous: SessionState, change: Change) -> marrow.record.Record<OpenId4VcVerificationSessionRecord>
+    needs { sql.Db, std.sys.Random } fails { sql.Error, marrow.Conflict, std.os.Errno }
+{
+    sql.tx_write(|mut tx: sql.Tx| -> marrow.record.Record<OpenId4VcVerificationSessionRecord> {
+        provide { sql.InTx(tx.id()) } {
+            let own = record.clone()
+            marrow.record.save(tenant, mut own)?
+            if !change.state.is_pending() {
+                if own.body.responseEncryptionKey is .Some(key) { let _ = marrow.outbox.put(tenant, KEY_ERRAND, key, 0)? }
+            }
+            announce(tenant, own, .Some(previous), change.verified.clone())?
+            own
+        }
+    })?
+}
+
+pub fn find_session(tenant: plasma.Tenant, id: str) -> Option<marrow.record.Record<OpenId4VcVerificationSessionRecord>> needs { sql.Db } fails { vein.Error } {
+    stored(try marrow.record.find<OpenId4VcVerificationSessionRecord>(tenant, id))?
+}
+
+/// Sessions by Credo's tags: `verifierId`, `state`, `nonce`, `payloadState`, `authorizationRequestUri`,
+/// `authorizationRequestId` and `openId4VpVersion`.
+pub fn search_sessions(tenant: plasma.Tenant, query: marrow.record.Query, page: marrow.record.Page) -> Vec<marrow.record.Record<OpenId4VcVerificationSessionRecord>> needs { sql.Db } fails { vein.Error } {
+    stored(try marrow.record.search<OpenId4VcVerificationSessionRecord>(tenant, query, page))?
+}
+
+/// Deletes a session and the key that its answer is encrypted to. Returns whether there was one.
+pub fn delete_session(tenant: plasma.Tenant, id: str) -> bool needs { sql.Db, std.sys.Random } fails { vein.Error } {
+    let .Some(own) = find_session(tenant, id)? else { return false }
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> bool {
+            provide { sql.InTx(tx.id()) } {
+                if own.body.responseEncryptionKey is .Some(key) { let _ = marrow.outbox.put(tenant, KEY_ERRAND, key, 0)? }
+                marrow.record.delete<OpenId4VcVerificationSessionRecord>(tenant, id)?
+            }
+        })?
+    } catch {
+        std.os.Errno { .. } => fail vein.Error.Crypto(.NoEntropy)
+        e => fail vein.Error.Database(e)
+    }
+}
+
+/// The session whose redirect had this `response_code` (OpenID4VP 1.0, section 13.3). A code works once and for five
+/// minutes. Only the browser that was redirected has it, so whoever brings it is who presented the credentials, and not
+/// somebody who was talked into it with a link.
+pub fn redeem_response_code(tenant: plasma.Tenant, code: str) -> Option<marrow.record.Record<OpenId4VcVerificationSessionRecord>> needs { sql.Db } fails { vein.Error } {
+    if code.is_empty() || code.len() > 128 { return .None }
+    let .Some(id) = stored(try marrow.once.take(tenant, CODE_SCOPE, code))? else { return .None }
+    find_session(tenant, id)?
+}

@@ -1,0 +1,103 @@
+/// Whom to trust, and for what.
+namespace vein
+
+/// Who signed something. Nobody has checked the signature or the certificates yet.
+pub enum Signer {
+    /// A key of a DID.
+    Did { did_url: str },
+    /// Certificates in the header of the token, the signer's own first.
+    X509 { chain: Vec<clot.Certificate> },
+    /// A key that the sender chose. It proves that the sender has it and nothing more, so nobody is asked about it.
+    Jwk { key: clot.Platelet },
+}
+
+/// A credential that somebody presented.
+pub enum Evidence {
+    SdJwtVc { credential: serum.SdJwtVc, metadata: Option<serum.ResolvedType> },
+    Mdoc { mdoc: capsid.Mdoc },
+    W3c { credential: tissue.VerifiableCredential },
+}
+
+/// The credential query that a credential answers. Decide trust on this, and not on the `vct` of the credential:
+/// anybody can publish a type that extends another one, and a query also finds credentials of such types.
+pub struct Asked { pub query: receptor.dcql.Query, pub query_id: str }
+
+/// What the signer has to be trusted for (`OpenId4VcVerificationTypes`). `session` is the id of the record.
+pub enum Cause {
+    /// A verifier's request for a presentation, or any other request object.
+    AuthorizationRequest { jwt: str, payload: std.json.Value },
+    /// The issuer of a credential that was presented. `asked` is only there for a DCQL query.
+    PresentedCredential { session: str, evidence: Evidence, asked: Option<Asked> },
+    KeyAttestation { session: str, jwt: str, payload: std.json.Value },
+    IssuerMetadata { jwt: str, payload: std.json.Value },
+    ClientAttestation { session: str, jwt: str, payload: std.json.Value },
+}
+
+/// Credo's `getTrustedIssuersForVerification`. An application puts its own layer here.
+pub service Trusts {
+    /// `.None` leaves it to the default: every DID is accepted, and no certificate. A list is complete, so an empty one
+    /// trusts nobody.
+    fn trusted(tenant: plasma.Tenant, signer: Signer, cause: Cause) -> Option<Vec<serum.TrustedIssuer>> fails { Error }
+}
+
+/// The default for everything.
+pub layer Trusts.Unset(): Trusts {
+    fn trusted(_tenant: plasma.Tenant, _signer: Signer, _cause: Cause) -> Option<Vec<serum.TrustedIssuer>> fails { Error } { .None }
+}
+
+/// The same certificates for every purpose and tenant, as Credo's `trustedCertificates`. DIDs keep the default.
+pub layer Trusts.Certificates(roots: view Vec<clot.Certificate>): Trusts {
+    fn trusted(_tenant: plasma.Tenant, signer: Signer, _cause: Cause) -> Option<Vec<serum.TrustedIssuer>> fails { Error } {
+        if signer is .X509 { .. } { .Some([serum.TrustedIssuer.X509(capsid.Trust { issuance: roots.to_owned() })]) } else { .None }
+    }
+}
+
+/// The certificates in an answer of [[Trusts]].
+fn certificates_in(trusted: Option<Vec<serum.TrustedIssuer>>) -> Vec<capsid.Trust> {
+    let out: Vec<capsid.Trust> = []
+    for one in trusted ?? [] { if one is .X509(own) { out.push(own.clone()) } }
+    out
+}
+
+/// The DIDs in an answer of [[Trusts]]. `.None` is everybody.
+fn dids_in(trusted: Option<Vec<serum.TrustedIssuer>>) -> Option<Vec<str>> {
+    let .Some(all) = trusted else { return .None }
+    let out: Vec<str> = []
+    for one in all { if one is .Did { did } { out.push(did.clone()) } }
+    .Some(out)
+}
+
+/// Which tenant has an issuer or a verifier. The addresses of an endpoint have the id and not the tenant, so that nobody
+/// sees which of them belong together. Credo keeps this in its tenant record.
+@derive(std.Json)
+pub struct ActorRecord { pub role: str, pub actorId: str, pub tenantId: str }
+
+impl marrow.record.Kept for ActorRecord {
+    fn kind() -> str { "OpenId4VcActorRecord" }
+    fn tags(x: Self) -> Vec<(str, str)> { [("tenantId", x.tenantId.clone())] }
+    fn uniques(x: Self) -> Vec<(str, str)> { [("actor", "${x.role}:${x.actorId}")] }
+}
+
+/// The id of an issuer or a verifier is a part of its addresses.
+fn check_actor_id(id: str) fails { Error } {
+    let own: [u8] = id
+    let is_good = own.len > 0 && own.len <= 128 && own.all({ b => b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '-' || b == '_' || b == '.' || b == '~' })
+    if !is_good || id == "." || id == ".." { fail refused("an id must have 1 to 128 of the characters A-Z a-z 0-9 - _ . ~") }
+}
+
+/// Takes an id for a tenant. Fails with `UniqueViolation` if any tenant has it.
+fn claim_actor(tenant: plasma.Tenant, role: str, actor_id: str) needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let own = ActorRecord { role: role.clone(), actorId: actor_id.clone(), tenantId: tenant.id() }
+    let _ = marrow.record.create(plasma.Tenant.root(), plasma.new_id()?, own)?
+}
+
+/// The tenant that has this issuer or verifier.
+fn find_actor(role: str, actor_id: str) -> Option<plasma.Tenant> needs { sql.Db } fails { sql.Error } {
+    let found = marrow.record.find_unique<ActorRecord>(plasma.Tenant.root(), "actor", "$role:$actor_id")?
+    if found is .Some(own) { plasma.Tenant.parse(own.body.tenantId) } else { .None }
+}
+
+fn release_actor(tenant: plasma.Tenant, role: str, actor_id: str) needs { sql.Db } fails { sql.Error } {
+    let found = marrow.record.find_unique<ActorRecord>(plasma.Tenant.root(), "actor", "$role:$actor_id")?
+    if found is .Some(own) && own.body.tenantId == tenant.id() { let _ = marrow.record.delete<ActorRecord>(plasma.Tenant.root(), own.id)? }
+}

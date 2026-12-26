@@ -1,0 +1,324 @@
+/// Requests of a verifier (`createAuthorizationRequest`).
+namespace vein.vp
+
+@derive(Copy, Eq, Show)
+pub enum ResponseMode {
+    DirectPost,
+    /// The answer is encrypted, also against whoever can read the verifier's logs.
+    DirectPostJwt,
+    /// Over the Digital Credentials API of a browser. The application hands the answer to [[verify_response]].
+    DcApi,
+    DcApiJwt,
+}
+
+pub fn ResponseMode.name(m: ResponseMode) -> str { match m { .DirectPost => "direct_post", .DirectPostJwt => "direct_post.jwt", .DcApi => "dc_api", .DcApiJwt => "dc_api.jwt" } }
+
+/// Which name of its certificate the verifier uses.
+@derive(Copy, Eq, Show)
+pub enum CertificateName { SanDns, Hash }
+
+/// Who signs the request, which also decides the name of the verifier.
+pub enum RequestSigner {
+    /// The name is the address for the answer, or the website for the Digital Credentials API.
+    Nobody,
+    Did { did_url: str },
+    /// `chain[0]` is the certificate of `key`. With `SanDns`, it must have the host of the base URL.
+    X509 { chain: Vec<clot.Certificate>, key: plasma.KeyRef, name: CertificateName },
+}
+
+/// How a wallet fetches a signed request.
+@derive(Copy, Eq, Show)
+pub enum FetchMethod {
+    Get,
+    /// The wallet can send a `wallet_nonce`, and gets a request that is signed for it alone. Credo's verifier does not
+    /// have this. Wallets that don't know it use `GET`.
+    Post,
+}
+
+/// What to ask for (`OpenId4VpCreateAuthorizationRequestOptions`).
+pub struct RequestDraft {
+    pub signer: RequestSigner,
+    /// Exactly one of the two queries. 1.0 has only DCQL, and draft 21 only Presentation Exchange.
+    pub dcql: Option<std.json.Value> = .None,
+    /// As in Credo, `format` of the whole definition is not enforced. Put it on each input descriptor.
+    pub presentation_exchange: Option<std.json.Value> = .None,
+    /// What the holder has to confirm, as objects.
+    pub transaction_data: Vec<std.json.Value> = [],
+    /// Statements of others about the verifier, for 1.0.
+    pub verifier_info: Option<std.json.Value> = .None,
+    pub response_mode: ResponseMode = .DirectPostJwt,
+    pub version: Version = .V1,
+    /// Where the wallet sends the user after the answer. It must have at least 128 random bits of its own, or use
+    /// `adds_response_code`.
+    pub redirect_uri: Option<str> = .None,
+    /// Adds a fresh `response_code` to the redirect. See [[redeem_response_code]].
+    pub adds_response_code: bool = false,
+    /// The websites that may pass on a signed request over the Digital Credentials API.
+    pub expected_origins: Option<Vec<str>> = .None,
+    pub expiration_in_seconds: Option<i64> = .None,
+    /// Instead of `openid4vp://`: another scheme such as `haip-vp://`, or an https address.
+    pub base_uri: Option<str> = .None,
+    /// For a request that is a part of issuing a credential.
+    pub presentation_during_issuance_session: Option<str> = .None,
+    pub request_uri_method: FetchMethod = .Get,
+    /// Stored with the session.
+    pub metadata: std.Map<str, std.json.Value> = std.Map.new(),
+}
+
+pub struct CreatedRequest {
+    /// The address for the wallet, such as for a QR code.
+    pub authorization_request: str,
+    /// The parameters in it. This is what a website passes to the Digital Credentials API.
+    pub request_object: std.json.Value,
+    pub session: marrow.record.Record<OpenId4VcVerificationSessionRecord>,
+}
+
+fn has_mdoc(draft: RequestDraft) -> bool {
+    if draft.dcql is .Some(query) && query.get_view("credentials") is .Some(all) {
+        if genome.elements(all).any({ one => vein.says(one, "format", "mso_mdoc") }) { return true }
+    }
+    if draft.presentation_exchange is .Some(definition) && definition.get_view("input_descriptors") is .Some(all) {
+        for one in genome.elements(all) { if one.get_view("format") is .Some(format) && vein.has(format, "mso_mdoc") { return true } }
+    }
+    false
+}
+
+/// The rules for a draft that need nothing but the draft.
+priv fn check_draft(draft: RequestDraft, config: Config) fails { vein.Error } {
+    let (version, name) = (draft.version, draft.version.name())
+    let is_browser = draft.response_mode is .DcApi | .DcApiJwt
+    if draft.dcql.is_some() == draft.presentation_exchange.is_some() { fail vein.refused("a request needs either a DCQL query or a presentation definition") }
+    if version is .Draft21 {
+        if is_browser { fail vein.refused("OpenID4VP version '$name' cannot be used with responseMode '${draft.response_mode.name()}'. Use version 'v1' or 'v1.draft24' instead.") }
+        if !draft.transaction_data.is_empty() { fail vein.refused("OpenID4VP version '$name' cannot be used with transactionData. Use version 'v1' or 'v1.draft24' instead.") }
+        if draft.dcql.is_some() { fail vein.refused("OpenID4VP version '$name' cannot be used with dcql. Use version 'v1' or 'v1.draft24' instead.") }
+        if draft.signer is .X509 { name: .Hash, .. } { fail vein.refused("OpenID4VP version '$name' cannot be used with clientIdPrefix 'x509_hash'. Use clientIdPrefix 'x509_san_dns', or version 'v1' instead.") }
+    }
+    if !(version is .V1) && draft.verifier_info.is_some() { fail vein.refused("OpenID4VP version '$name' cannot be used with verifierInfo. Use version 'v1' instead.") }
+    // Wallets tell versions apart by such names, and this one is newer. They would sign what 1.0 has.
+    if version is .Draft24 && draft.signer is .X509 { name: .Hash, .. } && (is_browser || has_mdoc(draft)) { fail vein.refused("OpenID4VP version '$name' cannot be used with clientIdPrefix 'x509_hash' for mDOC credentials or the Digital Credentials API. Use 'x509_san_dns', or version 'v1' instead.") }
+    if version is .V1 && draft.presentation_exchange.is_some() { fail vein.refused("OpenID4VP version '$name' cannot be used with presentationExchange. Use dcql instead (recommended), or use older versions 'v1.draft24' and 'v1.draft21'.") }
+
+    if draft.dcql is .Some(query) {
+        let own = receptor.dcql.parse(query, config.limits) catch { e => fail vein.refused("Invalid DCQL query: ${vein.of_query(e).why()}") }
+        if own.credentials.any({ one => !one.require_cryptographic_holder_binding }) { fail vein.refused("Setting 'require_cryptographic_holder_binding' to false in DCQL Query is not supported. Only presentations with cryptographic holder binding are supported.") }
+    }
+    if draft.presentation_exchange is .Some(definition) {
+        let made = try {
+            receptor.pex.parse(definition, config.limits)?.validate()?
+        } catch { e => fail vein.refused("Invalid presentation definition: ${vein.of_query(e).why()}") }
+        made
+    }
+    if is_browser {
+        if draft.redirect_uri.is_some() { fail vein.refused("'authorizationResponseRedirectUri' cannot be be used with response mode 'dc_api' and 'dc_api.jwt'.") }
+        if draft.base_uri.is_some() { fail vein.refused("'baseUri' cannot be used with response mode 'dc_api' and 'dc_api.jwt'.") }
+        if !(draft.signer is .Nobody) && (draft.expected_origins ?? []).is_empty() { fail vein.refused("The 'expected_origins' parameter MUST be present when using the dc_api response mode in combination with jar.") }
+    }
+    if draft.adds_response_code && draft.redirect_uri.is_none() { fail vein.refused("a response code needs a redirect") }
+    if draft.redirect_uri is .Some(uri) { check_redirect(uri)? }
+    if draft.base_uri is .Some(uri) { check_redirect(uri)? }
+    // The transcript of drafts has a value from the header of the encrypted answer.
+    if !(version is .V1) && draft.response_mode is .DirectPost && has_mdoc(draft) {
+        fail vein.refused("Unable to create authorization request with response mode 'direct_post' containing mDOC credentials. ISO 18013-7 requires the usage of response mode 'direct_post.jwt', and needs parameters from the encrypted response header to verify the mDOC sigature. Either use version 'v1', or update the response mode to 'direct_post.jwt'")
+    }
+}
+
+/// Fails for an address that a browser would run or read instead of visiting.
+fn check_redirect(uri: str) fails { vein.Error } {
+    if !uri.contains(":") || uri.len() > 8_192 { fail vein.refused("the redirect is no absolute URI") }
+    let scheme = std.text.ascii_lower_str(plasma.scheme_of(uri))
+    let own: [u8] = scheme
+    let is_good = own.len > 0 && own.all({ b => b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '+' || b == '-' || b == '.' })
+    if !is_good || vein.lists(["javascript", "data", "vbscript", "file", "blob", "about"], scheme) { fail vein.refused("a redirect may not have this scheme") }
+}
+
+/// The COSE algorithms for mdocs: ESP256, ESP384 and Ed25519, then ES256, ES384 and EdDSA. The last three are the older
+/// names of the same, and the ones that most mdocs have.
+fn mdoc_algorithms() -> std.json.Value { genome.list_value([vein.number_value(-9), vein.number_value(-51), vein.number_value(-19), vein.number_value(-7), vein.number_value(-35), vein.number_value(-8)]) }
+
+/// What the verifier can read, and the key for the answer.
+priv fn client_metadata(draft: RequestDraft, verifier: OpenId4VcVerifierRecord, encryption: Option<std.json.Value>) -> std.json.Value {
+    let out = if verifier.clientMetadata is .Some(own) { own.clone() } else { genome.empty_object() }
+    let algorithms = genome.texts_value(vein.signature_algorithms())
+    let proofs = genome.texts_value(["Ed25519Signature2018", "Ed25519Signature2020"])
+    if encryption is .Some(jwk) {
+        genome.put_member(mut out, "jwks", vein.object_of([("keys", genome.list_value([jwk.clone()]))]))
+        if draft.version is .V1 { genome.put_member(mut out, "encrypted_response_enc_values_supported", genome.texts_value(["A128GCM", "A256GCM", "A128CBC-HS256"])) } else {
+            // These versions can name only one. HAIP wants the first, and ISO 18013-7 the second.
+            genome.put_member(mut out, "authorization_encrypted_response_alg", vein.text_value("ECDH-ES"))
+            genome.put_member(mut out, "authorization_encrypted_response_enc", vein.text_value(if draft.version is .Draft24 { "A128GCM" } else { "A256GCM" }))
+        }
+    }
+    let both = vein.object_of([("kb-jwt_alg_values", algorithms.clone()), ("sd-jwt_alg_values", algorithms.clone())])
+    if !(draft.version is .V1) {
+        let alg = vein.object_of([("alg", algorithms.clone())])
+        let proof = vein.object_of([("proof_type", proofs)])
+        genome.put_member(mut out, "vp_formats", vein.object_of([
+            ("mso_mdoc", vein.object_of([("alg", genome.texts_value(["ES256", "ES384", "ES512", "EdDSA"]))])),
+            ("jwt_vc", alg.clone()), ("jwt_vc_json", alg.clone()), ("jwt_vp_json", alg.clone()), ("jwt_vp", alg), ("ldp_vc", proof.clone()), ("ldp_vp", proof),
+            ("vc+sd-jwt", both.clone()), ("dc+sd-jwt", both),
+        ]))
+        return out
+    }
+    let asked: Vec<str> = []
+    if draft.dcql is .Some(query) && query.get_view("credentials") is .Some(all) { for one in genome.elements(all) { if genome.member_text(one, "format") is .Some(format) { asked.push(format) } } }
+    let formats: Vec<(str, std.json.Value)> = []
+    let cose = mdoc_algorithms()
+    if asked.contains("dc+sd-jwt") { formats.push(("dc+sd-jwt", both)) }
+    if asked.contains("vc+sd-jwt") { formats.push(("vc+sd-jwt", vein.object_of([("alg_values", algorithms.clone())]))) }
+    if asked.contains("mso_mdoc") { formats.push(("mso_mdoc", vein.object_of([("deviceauth_alg_values", cose.clone()), ("issuerauth_alg_values", cose)]))) }
+    if asked.contains("jwt_vc_json") { formats.push(("jwt_vc_json", vein.object_of([("alg_values", algorithms)]))) }
+    if asked.contains("ldp_vc") { formats.push(("ldp_vc", vein.object_of([("proof_type_values", proofs)]))) }
+    genome.put_member(mut out, "vp_formats_supported", vein.object_of(formats))
+    out
+}
+
+/// Makes a request, and the session that waits for its answer.
+pub fn create_request(tenant: plasma.Tenant, config: Config, verifier_id: str, draft: RequestDraft) -> CreatedRequest
+    needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { vein.Error }
+{
+    check_draft(draft, config)?
+    let verifier = find_verifier(tenant, verifier_id)? ?? fail vein.Error.NotFound { what: "the verifier" }
+    if !(draft.response_mode is .DirectPostJwt | .DcApiJwt) { return build(tenant, config, verifier.body, draft, .None)? }
+    let (key, public) = spleen.Keys.create(tenant, .None, .P256, .Agree) catch { e => fail vein.Error.Key(e) }
+    let own = public ?? fail vein.Error.Key(.NotFound)
+    match try build(tenant, config, verifier.body, draft, .Some((key.clone(), own))) {
+        .Ok(made) => made.clone()
+        .Err(e) => {
+            // Nobody would ever delete it. If this fails too, the first failure is the one to report.
+            let _ = try spleen.Keys.delete(tenant, key)
+            fail e.clone()
+        }
+    }
+}
+
+priv fn build(tenant: plasma.Tenant, config: Config, verifier: OpenId4VcVerifierRecord, draft: RequestDraft, encryption: Option<(plasma.KeyRef, clot.Platelet)>) -> CreatedRequest
+    needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { vein.Error }
+{
+    let is_browser = draft.response_mode is .DcApi | .DcApiJwt
+    let is_first = draft.version is .V1
+    let lasts_s = draft.expiration_in_seconds ?? config.authorization_request_expiration_in_seconds
+    if lasts_s <= 0 { fail vein.refused("Authorization request expiration must be a positive integer if provided.") }
+    if lasts_s > 86_400 * 366 { fail vein.refused("a request must expire within a year") }
+    let nonce = vein.random_text(32)?
+    let state = vein.random_text(32)?
+    let id = new_id()?
+    // The session is in the address, because an encrypted answer says nothing about it.
+    let response_uri = "${plasma.join_uri(config.base_url, [verifier.verifierId.clone(), config.authorization_endpoint.clone()])}?session=$id"
+    if !is_browser { vein.check_url(response_uri, config.allows_http, "the base URL")? }
+
+    let client_id: Option<str> = match draft.signer {
+        .Nobody => if is_browser { .None } else if draft.version is .Draft21 { .Some(response_uri.clone()) } else { .Some("redirect_uri:$response_uri") }
+        .Did { did_url } => {
+            let own = genome.parse_did(did_url) ?? fail vein.refused("the signer is no DID URL");
+            .Some(if is_first { "decentralized_identifier:${own.did}" } else { own.did })
+        }
+        .X509 { chain, name, .. } => {
+            if chain.is_empty() { fail vein.refused("the signer has no certificate") }
+            if !response_uri.starts_with("https://") && !config.allows_http { fail vein.refused("The X509 certificate issuer must be a HTTPS URI.") }
+            if name is .Hash { .Some("x509_hash:${certificate_hash(chain[0])}") } else {
+                let host = vein.host_of(response_uri)?
+                if !has_dns_name(chain[0], host)? { fail vein.refused("The domain of the OpenID4VCI issuer does not match a SAN DNS name in the x5c certificate. The OpenID4VCI domain is '$host'") };
+                .Some(if draft.version is .Draft21 { host } else { "x509_san_dns:$host" })
+            }
+        }
+    }
+    let scheme: Option<str> = if !(draft.version is .Draft21) { .None } else { match draft.signer { .Nobody => .Some("redirect_uri"), .Did { .. } => .Some("did"), .X509 { .. } => .Some("x509_san_dns") } }
+
+    let jwk: Option<std.json.Value> = if encryption is .Some(own) {
+        // The name of the key in the key service stays inside.
+        let kid = own.1.thumbprint();
+        .Some(vein.read_json(clot.Jwk { key: own.1.clone(), kid: .Some(kid), usage: .Some("enc"), alg: .Some("ECDH-ES") }.to_json(), "the key")?)
+    } else { .None }
+
+    let fields: Vec<(str, std.json.Value)> = [("nonce", vein.text_value(nonce))]
+    if draft.presentation_exchange is .Some(own) { fields.push(("presentation_definition", own.clone())) }
+    if draft.dcql is .Some(own) { fields.push(("dcql_query", own.clone())) }
+    if !draft.transaction_data.is_empty() { fields.push(("transaction_data", genome.texts_value([vein.base64url(one.encode()) for one in draft.transaction_data]))) }
+    fields.push(("response_mode", vein.text_value(draft.response_mode.name())))
+    fields.push(("response_type", vein.text_value("vp_token")))
+    fields.push(("client_metadata", client_metadata(draft, verifier, jwk)))
+    if draft.verifier_info is .Some(own) { fields.push(("verifier_info", own.clone())) }
+    if client_id is .Some(own) { fields.push(("client_id", vein.text_value(own))) }
+    if is_browser {
+        if draft.expected_origins is .Some(all) { fields.push(("expected_origins", genome.texts_value(all))) }
+    } else {
+        fields.push(("state", vein.text_value(state)))
+        fields.push(("response_uri", vein.text_value(response_uri)))
+        if scheme is .Some(own) { fields.push(("client_id_scheme", vein.text_value(own))) }
+    }
+    let payload = vein.object_of(fields)
+    let ids = query_ids(payload)
+    if draft.verifier_info is .Some(own) {
+        for one in check_verifier_info(own)? { if !ids.contains(one) { fail vein.refused("Verifier info (attestations) were provided, but the verifier info used credential ids that are not present in the query") } }
+    }
+    if read_transactions(payload)? is .Some(entries) { check_transaction_ids(entries, ids, "query")? }
+
+    let now_ms = marrow.database_time() catch { e => fail vein.Error.Database(e) }
+    let now_s = std.i64.div_floor(now_ms, 1_000)
+    let record = OpenId4VcVerificationSessionRecord {
+        verifierId: verifier.verifierId.clone(), state: .RequestCreated, authorizationRequestId: id.clone(), openId4VpVersion: draft.version,
+        expiresAt: plasma.iso_time(now_ms + lasts_s * 1_000), responseEncryptionKey: if encryption is .Some(own) { .Some(own.0.text()) } else { .None },
+        presentationDuringIssuanceSession: draft.presentation_during_issuance_session.clone(), authorizationResponseRedirectUri: draft.redirect_uri.clone(),
+        addsResponseCode: draft.adds_response_code, metadata: draft.metadata.clone(),
+    }
+    let object = payload.clone()
+    let by = own_signer(draft.signer)
+    if by is .Some(signer) {
+        let claims = vein.object_of([("iat", vein.number_value(now_s)), ("exp", vein.number_value(now_s + lasts_s)), ("aud", vein.text_value("https://self-issued.me/v2"))])
+        for one in fields { genome.put_member(mut claims, one.0, one.1) }
+        let jwt = vein.sign_jwt(tenant, signer, REQUEST_TYPE, claims)?
+        let shown: Vec<(str, std.json.Value)> = if client_id is .Some(own) { [("client_id", vein.text_value(own))] } else { [] }
+        if is_browser { shown.push(("request", vein.text_value(jwt))) } else {
+            let uri = plasma.join_uri(config.base_url, [verifier.verifierId.clone(), config.authorization_request_endpoint.clone(), id.clone()])
+            shown.push(("request_uri", vein.text_value(uri)))
+            record.authorizationRequestUri = .Some(uri)
+            if draft.request_uri_method is .Post {
+                shown.push(("request_uri_method", vein.text_value("post")))
+                record.requestSigner = .Some(store_signer(signer))
+            }
+            if scheme is .Some(own) { shown.push(("client_id_scheme", vein.text_value(own))) }
+        }
+        record.authorizationRequestJwt = .Some(jwt)
+        object = vein.object_of(shown)
+    } else { record.authorizationRequestPayload = .Some(payload) }
+
+    CreatedRequest {
+        authorization_request: vein.with_query(draft.base_uri ?? "openid4vp://", vein.fields_of(object)),
+        session: store_session(tenant, record, lasts_s * 1_000)?,
+        request_object: object,
+    }
+}
+
+/// The `typ` of a request object.
+const REQUEST_TYPE: str = "oauth-authz-req+jwt"
+
+priv fn own_signer(signer: RequestSigner) -> Option<vein.OwnSigner> {
+    match signer {
+        .Nobody => .None
+        .Did { did_url } => .Some(.Did { did_url: did_url.clone() })
+        .X509 { chain, key, .. } => .Some(.X509 { chain: chain.clone(), key: key.clone() })
+    }
+}
+
+priv fn store_signer(by: vein.OwnSigner) -> StoredSigner {
+    match by {
+        .Did { did_url } => StoredSigner { method: "did", didUrl: .Some(did_url.clone()) }
+        .X509 { chain, key } => StoredSigner { method: "x5c", x5c: .Some([one.to_base64() for one in chain]), leafCertificateKeyId: .Some(key.text()) }
+        .Jwk { key } => StoredSigner { method: "jwk", leafCertificateKeyId: .Some(key.text()) }
+    }
+}
+
+/// Signs the request of a session once more, with the nonce of a wallet in it.
+fn sign_again(tenant: plasma.Tenant, session: OpenId4VcVerificationSessionRecord, wallet_nonce: str) -> str
+    needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock } fails { vein.Error }
+{
+    let stored = session.requestSigner.clone() ?? fail vein.refused("the request can't be signed again")
+    let by: vein.OwnSigner = if stored.didUrl is .Some(did_url) { .Did { did_url: did_url.clone() } } else {
+        let key = plasma.KeyRef.parse(stored.leafCertificateKeyId ?? "") ?? fail vein.malformed("the signer of the session");
+        .X509 { chain: vein.read_chain(stored.x5c ?? [])?, key }
+    }
+    let payload = session.request_payload()?
+    genome.put_member(mut payload, "wallet_nonce", vein.text_value(wallet_nonce))
+    vein.sign_jwt(tenant, by, REQUEST_TYPE, payload)?
+}

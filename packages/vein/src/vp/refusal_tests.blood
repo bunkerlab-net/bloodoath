@@ -1,0 +1,305 @@
+/// What a verifier and a wallet must refuse.
+namespace vein.vp
+
+fn with(value: std.json.Value, name: str, member: std.json.Value) -> std.json.Value {
+    let own = value.clone()
+    genome.put_member(mut own, name, member)
+    own
+}
+
+fn without(value: std.json.Value, name: str) -> std.json.Value {
+    let own = value.clone()
+    genome.remove_member(mut own, name)
+    own
+}
+
+fn response_refusals(c: Cast) needs { Stage } fails { vein.Error, std.json.Bad, std.os.Errno, sql.Error } {
+    let _ = keep_degree(c, VCT, by_did(c), "")?
+    let ask = asking(c, "did", degree_query(VCT))?
+
+    // The same answer twice.
+    let (first, own) = asked_by(c, ask)?
+    let response = unsent(c, own.payload, own.matches.select()?)?
+    assert post(target(own), response).status == 200
+    let again = post(target(own), response)
+    assert again.status == 400 && again.body.contains("Invalid session")
+    assert state_of(c, first)?.state is .ResponseVerified
+
+    // An answer to one session sent to another one, with the right state. Only the nonce tells.
+    let (second, other) = asked_by(c, ask)?
+    let moved = with(response, "state", vein.text_value(genome.member_text(other.payload, "state") ?? ""))
+    let reply = post(target(other), moved)
+    assert_refused("another nonce", c, second, reply, "nonce")?
+    assert !reply.body.contains("nonce") && reply.body.contains("One or more presentations failed verification.")
+
+    // Without the right state it does not get that far.
+    let (third, other) = asked_by(c, ask)?
+    assert_refused("another state", c, third, post(target(other), response), "'state'")?
+
+    // An answer that was made for somebody else, who passes it on.
+    let (fourth, other) = asked_by(c, ask)?
+    let theirs = with(other.payload, "client_id", vein.text_value("decentralized_identifier:did:web:evil.example"))
+    assert_refused("another audience", c, fourth, post(target(other), unsent(c, theirs, other.matches.select()?)?), "aud")?
+
+    // The session of one tenant at the address of another one.
+    let _ = create_verifier(c.issuing, .Some("rival"), .None)?
+    let (fifth, other) = asked_by(c, ask)?
+    let good = unsent(c, other.payload, other.matches.select()?)?
+    let reply = post(target(other).replace("/acme/", "/rival/"), good)
+    assert reply.status == 400 && reply.body.contains("Invalid 'session' parameter")
+    assert (try verify_response(c.issuing, config(), fifth.session.id, good, .None)) is .Err(.NotFound { .. })
+    assert state_of(c, fifth)?.state.is_pending()
+
+    // A claim is missing.
+    let (sixth, other) = asked_by(c, ask)?
+    let chosen = other.matches.select()?
+    chosen.picks[0].paths = .Some([])
+    assert_refused("a missing claim", c, sixth, post(target(other), unsent(c, other.payload, chosen)?), "does not satisfy")?
+
+    // A presentation for a query that is not there.
+    let (seventh, other) = asked_by(c, ask)?
+    let good = unsent(c, other.payload, other.matches.select()?)?
+    let .Some(token) = good.get_view("vp_token") else { std.test.fail_msg("no vp_token"); return }
+    let .Some(shown) = token.get_view("degree") else { std.test.fail_msg("no presentation"); return }
+    let more = with(good, "vp_token", with(token.to_owned(), "extra", shown.to_owned()))
+    assert_refused("an unknown query", c, seventh, post(target(other), more), "not present in the dcql query")?
+
+    // Two presentations for a query that takes one.
+    let (eighth, other) = asked_by(c, ask)?
+    let good = unsent(c, other.payload, other.matches.select()?)?
+    let list = if good.get_view("vp_token") is .Some(it) && it.get_view("degree") is .Some(all) { genome.elements(all) } else { [] }
+    assert list.len() == 1
+    let twice = with(good, "vp_token", vein.object_of([("degree", genome.list_value([list[0].clone(), list[0].clone()]))]))
+    assert_refused("two for one", c, eighth, post(target(other), twice), "which allows one")?
+
+    // A credential of another type than the one that was asked for.
+    let other_id = keep_degree(c, "https://issuer.example/other", by_did(c), "")?
+    let (ninth, other) = asked_by(c, ask)?
+    let chosen = other.matches.select()?
+    chosen.picks[0].record = other_id
+    assert_refused("another type", c, ninth, post(target(other), unsent(c, other.payload, chosen)?), "not one of the requested vct values")?
+
+    // A key binding that is not there, and one from another key.
+    let (tenth, other) = asked_by(c, ask)?
+    let good = unsent(c, other.payload, other.matches.select()?)?
+    let text = if good.get_view("vp_token") is .Some(it) && it.get_view("degree") is .Some(all) { genome.elements(all)[0].as_str() ?? "" } else { "" }
+    let at = text.len() - text.split("~")[text.split("~").len() - 1].len()
+    let bare_text = text[0..at].clone()
+    let bare = with(good, "vp_token", vein.object_of([("degree", genome.list_value([vein.text_value(bare_text)]))]))
+    assert_refused("no holder binding", c, tenth, post(target(other), bare), "")?
+
+    // Bodies.
+    let (_, other) = asked_by(c, ask)?
+    let form: Option<str> = .Some("application/x-www-form-urlencoded")
+    let large = answer(config(), call_of(true, target(other), form, Vec.filled<u8>(vein.MAX_BODY + 1, 'a'))) ?? vein.Reply { status: 0 }
+    assert large.status == 413
+    for body in ["vp_token", "a=1&a=2", "state=%zz", ""] {
+        let made = answer(config(), call_of(true, target(other), form, std.bytes.of_str(body))) ?? vein.Reply { status: 0 }
+        if made.status != 400 { std.test.fail_msg("'$body' got ${made.status}") }
+    }
+
+    // A session that has expired, by the clock of the check and by that of the database.
+    let (eleventh, other) = asked_by(c, ask)?
+    let good = unsent(c, other.payload, other.matches.select()?)?
+    let late = try verify_at(c.verifying, config(), eleventh.session, good, .None, clock()? + 301_000)
+    assert_says("expired", why(late), "session expired")
+    assert state_of(c, eleventh)?.errorMessage == .Some("session expired")
+    let (twelfth, other) = asked_by(c, ask)?
+    let _ = marrow.record.change<OpenId4VcVerificationSessionRecord>(c.verifying, twelfth.session.id, |mut one: OpenId4VcVerificationSessionRecord| -> () { one.expiresAt = "2020-01-01T00:00:00.000Z" })?
+    assert_refused("expired in the database", c, twelfth, post(target(other), unsent(c, other.payload, other.matches.select()?)?), "session expired")?
+    let gone = answer(config(), call_of(false, genome.member_text(twelfth.request_object, "request_uri") ?? "", .None, [])) ?? vein.Reply { status: 0 }
+    assert gone.status == 404 || gone.status == 400
+}
+
+test "a verifier refuses responses" { provide { std.sys.Host } { on_sqlite("responses")? } }
+
+fn encryption_refusals(c: Cast) needs { Stage } fails { vein.Error, std.json.Bad, std.os.Errno, sql.Error } {
+    let _ = keep_degree(c, VCT, by_did(c), "")?
+    let ask = asking(c, "did", degree_query(VCT))?
+    ask.response_mode = .DirectPostJwt
+    let (first, old) = asked_by(c, ask)?
+    let (second, new) = asked_by(c, ask)?
+    let before = unsent(c, old.payload, old.matches.select()?)?
+
+    // For the key of the other session, with the name of that key and with the name of the right one.
+    assert_refused("another key", c, second, post(target(new), before), "encrypted to another key")?
+    let (third, new) = asked_by(c, ask)?
+    let theirs = vein.recipient_in(member_at(old.payload, ["client_metadata", "jwks"])) ?? fail vein.refused("no key")
+    let ours = vein.recipient_in(member_at(new.payload, ["client_metadata", "jwks"])) ?? fail vein.refused("no key")
+    let named = vein.Recipient { key: theirs.key.clone(), kid: ours.kid.clone(), jwk: ours.jwk.clone() }
+    let sealed = vein.seal_to(named, .A128GCM, "{\"vp_token\":{}}", "", vein.required_text(new.payload, "nonce")?)?
+    assert_refused("openid4vc-decrypt-bound-key", c, third, post(target(new), vein.object_of([("response", vein.text_value(sealed))])), "Failed to decrypt")?
+
+    // The key is gone after the session has ended.
+    assert post(target(old), before).status == 200
+    let key = plasma.KeyRef.parse(first.session.body.responseEncryptionKey ?? "") ?? fail vein.refused("no key")
+    assert (try spleen.Keys.public(c.verifying, key)).is_ok()
+    for _ in 0..20u64 { if marrow.outbox.take(vein.errands(), vein.ERRAND_TTL_MS)? is .Some(errand) { vein.work(errand)? } }
+    assert (try spleen.Keys.public(c.verifying, key)) is .Err(.NotFound)
+    // Sessions that still wait keep theirs.
+    let (fourth, new) = asked_by(c, ask)?
+    for _ in 0..5u64 { if marrow.outbox.take(vein.errands(), vein.ERRAND_TTL_MS)? is .Some(errand) { vein.work(errand)? } }
+    let plain = asking(c, "did", degree_query(VCT))?
+    // An answer in clear text to a request that wants it encrypted, and the reverse.
+    assert_refused("not encrypted", c, fourth, post(target(new), unsent(c, with(new.payload, "response_mode", vein.text_value("direct_post")), new.matches.select()?)?), "Expected jarm response")?
+    let (fifth, _) = asked_by(c, plain)?
+    let reply = post("${BASE}/acme/authorize?session=${fifth.session.body.authorizationRequestId}", before)
+    assert_refused("encrypted without need", c, fifth, reply, "not a valid JARM response mode")?
+
+    // openid4vp-binary-apu-mdoc-nonce: only an mdoc of a draft needs that value to be text.
+    let (sixth, new) = asked_by(c, ask)?
+    let own = unsent(c, with(new.payload, "response_mode", vein.text_value("direct_post")), new.matches.select()?)?
+    let binary: Vec<u8> = [255, 254, 0]
+    let sealed = vein.seal_to(recipient_of(new.payload)?, .A256GCM, own.encode(), binary, vein.required_text(new.payload, "nonce")?)?
+    let reply = post(target(new), vein.object_of([("response", vein.text_value(sealed))]))
+    std.test.assert_eq_str("a binary 'apu'", state_of(c, sixth)?.errorMessage ?? "", "")
+    assert reply.status == 200
+
+    // openid4vc-base-path-413: nobody reads the body for a verifier that does not exist.
+    let nobody = answer(config(), call_of(true, "$BASE/nobody/authorize", .Some("application/json"), Vec.filled<u8>(vein.MAX_BODY + 1, 'a')))
+    assert (nobody ?? vein.Reply { status: 0 }).status == 404
+}
+
+test "a verifier refuses encrypted responses" { provide { std.sys.Host } { on_sqlite("encryption")? } }
+
+/// The member at a path, or null.
+fn member_at(value: std.json.Value, path: [str]) -> std.json.Value {
+    let own = value.clone()
+    for name in path { own = if own.get_view(name) is .Some(next) { next.to_owned() } else { .Null } }
+    own
+}
+
+fn issuer_refusals(c: Cast) needs { Stage } fails { vein.Error, std.json.Bad, std.os.Errno, sql.Error } {
+    let ask = asking(c, "did", degree_query(VCT))?
+    let stranger = new_key(c.issuing, .P256)?
+    let foreign = certify(c.issuing, "CN=Stranger", stranger.1, "CN=Stranger", stranger, (-10, 100), true, [])?
+    let leaf = new_key(c.issuing, .P256)?
+    let untrusted = certify(c.issuing, "CN=Leaf", leaf.1, "CN=Stranger", stranger, (-5, 50), false, ["issuer.example"])?
+    let expired = certify(c.issuing, "CN=Leaf", leaf.1, "C=DE,CN=Root", c.root_key, (-9, -1), false, ["issuer.example"])?
+    // The good one first, so that a refusal below is about the certificate.
+    let _ = foreign
+    for (chain, key, reason) in [(c.issuer_chain.clone(), c.issuer_key.clone(), ""), ([untrusted], leaf.0.clone(), "certificate"), ([expired], leaf.0.clone(), "certificate")] {
+        let id = keep_degree(c, VCT, .X5c { chain: chain.clone(), key: key.clone(), iss: .None }, "")?
+        let (made, own) = asked_by(c, ask)?
+        let reply = post(target(own), unsent(c, own.payload, own.matches.select()?)?)
+        if reason.is_empty() { std.test.assert_eq_str("a trusted certificate", state_of(c, made)?.errorMessage ?? "", "") } else { assert_refused("a certificate", c, made, reply, reason)? }
+        let _ = marrow.record.delete<serum.SdJwtVcRecord>(c.holding, id)?
+    }
+    // An application that lists DIDs trusts no other one.
+    let _ = keep_degree(c, VCT, by_did(c), "")?
+    let (made, own) = asked_by(c, ask)?
+    let response = unsent(c, own.payload, own.matches.select()?)?
+    provide { Trusts.Dids(["did:web:somebody.example"]) } {
+        assert_refused("another DID", c, made, post(target(own), response), "trusted")?
+    }
+}
+
+/// Trusts these DIDs only, for everything.
+layer Trusts.Dids(own: Vec<str>): vein.Trusts {
+    fn trusted(_tenant: plasma.Tenant, _signer: vein.Signer, _cause: vein.Cause) -> Option<Vec<serum.TrustedIssuer>> fails { vein.Error } { .Some([serum.TrustedIssuer.Did { did: one.clone() } for one in own]) }
+}
+
+test "a verifier refuses issuers" { provide { std.sys.Host } { on_sqlite("issuers")? } }
+
+/// A signed request with any parameters.
+fn forged(tenant: plasma.Tenant, by: vein.OwnSigner, typ: str, payload: std.json.Value) -> str needs { Stage } fails { vein.Error } {
+    let jwt = vein.sign_jwt(tenant, by, typ, payload)?
+    by_value(payload, jwt)
+}
+
+fn by_value(payload: std.json.Value, jwt: str) -> str { vein.with_query("openid4vp://", [("client_id", genome.member_text(payload, "client_id") ?? ""), ("request", jwt.clone())]) }
+
+/// A token with any header, whose last part is `signature`.
+fn token_of(header: str, payload: std.json.Value, signature: [u8]) -> str { "${vein.base64url(header)}.${vein.base64url(payload.encode())}.${vein.base64url(signature)}" }
+
+/// Why the wallet refuses a request, or nothing.
+fn say(c: Cast, text: str) -> str needs { Holding } { why(try read_request(c, text)) }
+
+fn request_refusals(c: Cast) needs { Stage } fails { vein.Error, std.json.Bad, std.os.Errno, sql.Error } {
+    let _ = keep_degree(c, VCT, by_did(c), "")?
+    let san = create_request(c.verifying, config(), "acme", asking(c, "san", degree_query(VCT))?)?.session.body.request_payload()?
+    let did = create_request(c.verifying, config(), "acme", asking(c, "did", degree_query(VCT))?)?.session.body.request_payload()?
+    let open = create_request(c.verifying, config(), "acme", asking(c, "", degree_query(VCT))?)?.session.body.request_payload()?
+    let typ = REQUEST_TYPE
+    let certified: vein.OwnSigner = .X509 { chain: c.verifier_chain.clone(), key: c.verifier_key.0.clone() }
+    let own: vein.OwnSigner = .Did { did_url: c.verifier.kid.clone() }
+
+    // Both are good as they are.
+    std.test.assert_eq_str("by certificate", say(c, forged(c.verifying, certified, typ, san)?), "")
+    std.test.assert_eq_str("by DID", say(c, forged(c.verifying, own, typ, did)?), "")
+
+    // Names that the signer does not have.
+    assert_says("another host", say(c, forged(c.verifying, certified, typ, with(san, "client_id", vein.text_value("x509_san_dns:bank.example")))?), "san dns names")
+    assert_says("another hash", say(c, forged(c.verifying, certified, typ, with(san, "client_id", vein.text_value("x509_hash:${vein.base64url(std.crypto.sha256("x"))}")))?), "sha-256 hash")
+    assert_says("another DID", say(c, forged(c.verifying, own, typ, with(did, "client_id", vein.text_value("decentralized_identifier:${c.issuer.did}")))?), "same DID")
+    assert_says("an answer to another host", say(c, forged(c.verifying, certified, typ, with(san, "response_uri", vein.text_value("https://evil.example/a")))?), "response_uri")
+    // get-domain-from-url-hostname: people read the first name, and the answer goes to the second.
+    assert_says("a user name in the address", say(c, forged(c.verifying, certified, typ, with(san, "response_uri", vein.text_value("https://verifier.example@evil.example/a")))?), "response_uri")
+    assert_says("a name without a signature", say(c, vein.with_query("openid4vp://", vein.fields_of(san))), "requires a signed JAR request")
+    assert_says("a signature on a name without one", say(c, forged(c.verifying, own, typ, open)?), "MUST NOT be signed")
+    assert_says("two addresses", say(c, vein.with_query("openid4vp://", vein.fields_of(with(open, "redirect_uri", vein.text_value("https://evil.example"))))), "redirect_uri")
+    assert_says("another address", say(c, vein.with_query("openid4vp://", vein.fields_of(with(open, "response_uri", vein.text_value("https://evil.example"))))), "MUST match the response_uri")
+
+    // Signatures.
+    let good = vein.sign_jwt(c.verifying, certified, typ, san)?
+    let parts = good.split(".")
+    let changed = "${parts[0]}.${vein.base64url(with(san, "nonce", vein.text_value("another")).encode())}.${parts[2]}"
+    assert_says("a changed request", say(c, by_value(san, changed)), "signature")
+    assert_says("another name outside", say(c, vein.with_query("openid4vp://", [("client_id", "x509_san_dns:bank.example"), ("request", good.clone())])), "does not match the request object client_id")
+    assert !say(c, by_value(did, token_of("{\"alg\":\"none\",\"typ\":\"$typ\",\"kid\":\"${c.verifier.kid}\"}", did, []))).is_empty()
+    // The public key as the secret of an HMAC.
+    let header = "{\"alg\":\"HS256\",\"typ\":\"$typ\",\"kid\":\"${c.verifier.kid}\"}"
+    let head = token_of(header, did, [])
+    let mac = std.crypto.hmac_sha256(std.bytes.of_str(clot.Jwk { key: c.verifier.public.clone() }.to_json()), head[0..head.len() - 1])
+    assert !say(c, by_value(did, token_of(header, did, mac))).is_empty()
+    assert_says("another type of token", say(c, forged(c.verifying, certified, "JWT", san)?), "typ")
+    assert_says("an expired request", why(try read_late(c, by_value(san, good), clock()? + 600_000)), "not valid at this time")
+
+    // Certificates.
+    let strangers: Vec<clot.Certificate> = [certify(c.issuing, "CN=Stranger", c.device.1, "CN=Stranger", new_key(c.issuing, .P256)?, (-10, 100), true, [])?]
+    assert_says("somebody else's authority", why(try read_as(c.holding, .Text(by_value(san, good)), ResolveOptions { trusted: .Some(strangers) }, clock()?)), "certificate")
+    let old: vein.OwnSigner = .X509 { chain: [certify(c.issuing, "CN=Old", c.verifier_key.1, "C=DE,CN=Root", c.root_key, (-9, -1), false, ["verifier.example"])?], key: c.verifier_key.0.clone() }
+    assert_says("an expired certificate", say(c, forged(c.verifying, old, typ, san)?), "certificate")
+
+    // Queries.
+    assert_says("two queries", say(c, vein.with_query("openid4vp://", vein.fields_of(with(open, "presentation_definition", json(degree_definition(VCT))?)))), "version")
+    assert_says("a scope", say(c, vein.with_query("openid4vp://", vein.fields_of(with(without(open, "dcql_query"), "scope", vein.text_value("degree"))))), "scope")
+    assert_says("no nonce", say(c, vein.with_query("openid4vp://", vein.fields_of(without(open, "nonce")))), "nonce")
+    assert_says("a nonce that nobody sent", say(c, vein.with_query("openid4vp://", vein.fields_of(with(open, "wallet_nonce", vein.text_value("x"))))), "wallet_nonce")
+}
+
+test "a wallet refuses requests" { provide { std.sys.Host } { on_sqlite("requests")? } }
+
+fn browser_refusals(c: Cast) needs { Stage } fails { vein.Error, std.json.Bad, std.os.Errno, sql.Error } {
+    let _ = keep_degree(c, VCT, by_did(c), "")?
+    let page = "https://shop.example"
+    let ask = asking(c, "did", degree_query(VCT))?
+    ask.response_mode = .DcApi
+    assert_says("a signed request without origins", why(try create_request(c.verifying, config(), "acme", ask)), "expected_origins")
+    ask.expected_origins = .Some([page.clone()])
+    let made = create_request(c.verifying, config(), "acme", ask)?
+    // A page that passes on the request of another one.
+    assert_says("a page that passes it on", why(try read_from_page(c, made.request_object, "https://evil.example")), "expected_origins")
+    let own = read_from_page(c, made.request_object, page)?
+    let sent = accept(c.holding, Wallet {}, own.payload, .Some(page.clone()), own.matches.select()?)?
+    assert_says("an answer from another page", why(try verify_response(c.verifying, config(), made.session.id, sent.response, .Some("https://evil.example"))), "origin")
+    // An answer over the API at the address for others.
+    let made = create_request(c.verifying, config(), "acme", ask)?
+    let reply = post("${BASE}/acme/authorize?session=${made.session.body.authorizationRequestId}", sent.response)
+    assert reply.status == 400
+}
+
+test "requests from a page" { provide { std.sys.Host } { on_sqlite("browsers")? } }
+
+test "a request URI that leads inside" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite(schema())?, trusted: true), vial.Keys.Memory(), cannula.Cannula.Live(cannula.Config {}), tissue.Contexts.Bundled(), vein.Trusts.Unset() } {
+            provide { genome.Resolvers.Builtin(genome.Config {}) } {
+                for (uri, reason) in [("https://127.0.0.1/r", "private_address"), ("https://169.254.169.254/latest", "private_address"), ("https://localhost/r", "private_address"), ("https://[::1]/r", "private_address"), ("http://verifier.example/r", "https URL"), ("https://a@verifier.example/r", "https URL")] {
+                    let text = vein.with_query("openid4vp://", [("client_id", "decentralized_identifier:did:web:a.example"), ("request_uri", uri.clone())])
+                    assert_says(uri, why(try read_as(plasma.Tenant.root(), .Text(text), ResolveOptions {}, 0)), reason)
+                }
+            }
+        }
+    }
+}

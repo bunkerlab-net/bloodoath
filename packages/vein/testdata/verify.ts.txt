@@ -1,0 +1,52 @@
+// Reads what Oath made with @openid4vc/openid4vp 0.6.0. Fails if any of it is refused.
+import { type CallbackContext, type Jwk } from '@openid4vc/oauth2'
+import { Openid4vpClient, Openid4vpVerifier } from '@openid4vc/openid4vp'
+import { createHash } from 'node:crypto'
+import { compactDecrypt, compactVerify, importJWK } from 'jose'
+import library from './library.json'
+import ours from './ours.json'
+
+function unused(): never {
+  throw new Error('this callback is not for this test')
+}
+const hash: CallbackContext['hash'] = (data, alg) => createHash(alg.replace('-', '')).update(data).digest()
+const decryptJwe: CallbackContext['decryptJwe'] = async (jwe) => {
+  const own = await compactDecrypt(jwe, await importJWK(library.private_jwk, 'ECDH-ES'))
+  return { decrypted: true, payload: new TextDecoder().decode(own.plaintext), decryptionJwk: library.private_jwk }
+}
+let failed = 0
+for (const one of ours.requests) {
+  const signerJwk = one.public as Jwk
+  const callbacks: CallbackContext = {
+    hash, decryptJwe,
+    encryptJwe: unused, signJwt: unused, generateRandom: unused, clientAuthentication: unused,
+    verifyJwt: async (signer, { compact, header }) => {
+      await compactVerify(compact, await importJWK(signerJwk, signer.alg ?? header.alg))
+      return { verified: true, signerJwk }
+    },
+    getX509CertificateMetadata: () => ({ sanDnsNames: ['verifier.example'], sanUriNames: [] }),
+    fetch: async () => new Response(one.jwt, { headers: { 'content-type': 'application/oauth-authz-req+jwt' } }),
+  }
+  const client = new Openid4vpClient({ callbacks })
+  try {
+    const parsed = client.parseOpenid4vpAuthorizationRequest({ authorizationRequest: one.page ? (one.object as Record<string, unknown>) : one.url })
+    const own = await client.resolveOpenId4vpAuthorizationRequest({ authorizationRequestPayload: parsed.params, responseMode: one.page ? { type: 'dc_api', expectedOrigin: 'https://shop.example' } : { type: 'direct_post' }, callbacks })
+    console.log('ok', one.label, '->', own.client.prefix, own.version)
+  } catch (error) {
+    failed += 1
+    console.log('REFUSED', one.label, String(error).slice(0, 300))
+  }
+}
+const verifier = new Openid4vpVerifier({ callbacks: { hash, decryptJwe, encryptJwe: unused, signJwt: unused, generateRandom: unused, clientAuthentication: unused, verifyJwt: unused } })
+for (const one of ours.responses) {
+  try {
+    const own = await verifier.parseOpenid4vpAuthorizationResponse({ authorizationRequestPayload: one.request as Parameters<typeof verifier.parseOpenid4vpAuthorizationResponse>[0]['authorizationRequestPayload'], authorizationResponse: one.response, callbacks: { decryptJwe } })
+    const isSame = JSON.stringify(own.authorizationResponsePayload.vp_token) === JSON.stringify(one.plain.vp_token)
+    if (!isSame) failed += 1
+    console.log(isSame ? 'ok' : 'DIFFERENT', 'response', JSON.stringify(own.authorizationResponsePayload), Object.keys(own.jarm ?? {}).join())
+  } catch (error) {
+    failed += 1
+    console.log('REFUSED response', String(error).slice(0, 300))
+  }
+}
+process.exit(failed === 0 ? 0 : 1)

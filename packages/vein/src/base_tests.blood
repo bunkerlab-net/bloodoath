@@ -1,0 +1,126 @@
+/// The part that both protocols share.
+namespace vein
+
+fn reason<T>(made: Result<T, Error>) -> str { if made is .Err(e) { e.why() } else { "" } }
+
+fn expect_says(what: str, text: str, part: str) needs { std.test.Asserts } { if text.is_empty() || !text.contains(part) { std.test.assert_eq_str(what, text, "..$part..") } }
+
+priv const HEAD: str = "eyJ0eXAiOiJkcG9wK2p3dCIsImFsZyI6IkVTMjU2IiwiandrIjp7Imt0eSI6IkVDIiwieCI6Imw4dEZyaHgtMzR0VjNoUklDUkRZOXpDa0RscEJoRjQyVVFVZldWQVdCRnMiLCJ5IjoiOVZFNGpmX09rX282NHpiVFRsY3VOSmFqSG10NnY5VERWclUwQ2R2R1JEQSIsImNydiI6IlAtMjU2In19"
+/// RFC 9449, figure 2.
+priv const PROOF: str = "$HEAD.eyJqdGkiOiItQndDM0VTYzZhY2MybFRjIiwiaHRtIjoiUE9TVCIsImh0dSI6Imh0dHBzOi8vc2VydmVyLmV4YW1wbGUuY29tL3Rva2VuIiwiaWF0IjoxNTYyMjYyNjE2fQ.2-GxA6T8lP4vfrg8v-FdWP0A0zdrj8igiMLvqRMUvwnQg4PtFLbdLXiOSsX0x7NVY-FNyJK70nfbV37xRZT3Lg"
+priv const THUMBPRINT: str = "0ZcOCORZNYy-DWpqq30jZyJGHTN0d2HglBV3uiguA4I"
+
+priv fn then(now_s: i64) -> capsid.Moment { capsid.Moment { now_ms: now_s * 1_000 } }
+
+priv fn token_request() -> DpopRequest { DpopRequest { method: "POST", url: "https://server.example.com/token" } }
+
+test "DPoP proofs: the example of RFC 9449, and what is refused" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Open(vial.sqlite([m.up.clone() for m in marrow.migrations()])?, trusted: true), vial.Keys.Memory(), cannula.Cannula.Canned([]) } {
+            let tenant = plasma.Tenant.root()
+            let check = DpopCheck { request: token_request(), thumbprint: .Some(THUMBPRINT) }
+            let when = 1_562_262_616i64
+
+            // Everything that is wrong first, so that none of it uses the proof up.
+            let wrong = [
+                (DpopCheck { request: DpopRequest { method: "GET", url: "https://server.example.com/token" } }, when, "another method"),
+                (DpopCheck { request: DpopRequest { method: "POST", url: "https://server.example.com/other" } }, when, "another address"),
+                (DpopCheck { request: token_request(), thumbprint: .Some("x") }, when, "another key"),
+                (DpopCheck { request: token_request(), algorithms: .Some(["EdDSA"]) }, when, "algorithm"),
+                (DpopCheck { request: DpopRequest { method: "POST", url: "https://server.example.com/token", access_token: .Some("t") } }, when, "access token"),
+                (DpopCheck { request: DpopRequest { method: "POST", url: "https://server.example.com/token", nonce: .Some("n") } }, when, "nonce"),
+                (check.clone(), when + 1_000, "too old"), (check.clone(), when - 1_000, "future"),
+            ]
+            for one in wrong { expect_says(one.2, reason(try verify_dpop(tenant, PROOF, one.0, then(one.1))), one.2) }
+            let changed = PROOF.replace(".2-Gx", ".3-Gx")
+            expect_says("a changed proof", reason(try verify_dpop(tenant, changed, check, then(when))), "signature")
+            for header in ["{\"typ\":\"dpop+jwt\",\"alg\":\"none\"}", "{\"typ\":\"dpop+jwt\",\"alg\":\"HS256\",\"jwk\":{\"kty\":\"oct\",\"k\":\"AAAA\"}}", "{\"typ\":\"JWT\",\"alg\":\"ES256\"}"] {
+                assert (try verify_dpop(tenant, "${base64url(header)}.e30.AAAA", check, then(when))).is_err()
+            }
+
+            // The query does not count, and one proof is good for one request.
+            let good = verify_dpop(tenant, PROOF, DpopCheck { request: DpopRequest { method: "POST", url: "https://server.example.com/token?a=1#b" }, thumbprint: .Some(THUMBPRINT) }, then(when))?
+            assert good.thumbprint == THUMBPRINT
+            expect_says("a replay", reason(try verify_dpop(tenant, PROOF, check, then(when + 1))), "used before")
+
+            // Ours, with an access token and a nonce.
+            provide { genome.Resolvers.Builtin(genome.Config {}) } {
+                let (key, public) = spleen.Keys.create(tenant, .None, .P256, .Sign)?
+                let request = DpopRequest { method: "GET", url: "https://a.example/x?y=1", access_token: .Some("token"), nonce: .Some("n") }
+                let own = create_dpop(tenant, key, request, when * 1_000)?
+                let made = verify_dpop(tenant, own, DpopCheck { request }, then(when))?
+                assert made.thumbprint == (public ?? fail Error.Key(.NotFound)).thumbprint()
+            }
+        }
+    }
+}
+
+test "PKCE: the example of RFC 7636, appendix B" {
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+    let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    verify_pkce(verifier, challenge, .S256)?
+    for (one, other, method) in [("$verifier.", challenge.clone(), ChallengeMethod.S256), (verifier.clone(), challenge.clone(), .Plain), ("short", "short", .Plain), ("${verifier}é", challenge.clone(), .S256)] {
+        assert (try verify_pkce(one, other, method)).is_err()
+    }
+    provide { std.sys.Host } {
+        let made = create_pkce(.None)?
+        verify_pkce(made.verifier, made.challenge, .S256)?
+        assert create_pkce(.Some(["plain"]))?.method is .Plain && create_pkce(.Some(["plain", "S256"]))?.method is .S256
+        assert (try create_pkce(.Some(["S512"]))).is_err()
+    }
+}
+
+test "forms" {
+    let own = read_form("a=1+2&b=%C3%A9&c&&d=x%3Dy")?
+    assert own == [("a", "1 2"), ("b", "é"), ("c", ""), ("d", "x=y")]
+    assert read_form(write_form(own))? == own
+    for text in ["a=1&a=2", "a=%", "a=%zz", "a=%ff", "%ff=1"] { assert (try read_form(text)).is_err() }
+    let many = ""
+    for i in 0..300u64 { many.push("a$i=&") }
+    assert (try read_form(many)).is_err()
+    assert with_query("https://a.example/x?y=1#z", [("q", "a b")]) == "https://a.example/x?y=1&q=a+b#z"
+}
+
+test "bodies" {
+    let post: fn(str, str) -> Call = { kind, body => Call { method: "POST", path: "/", headers: [("CONTENT-type", kind.clone())], body: std.bytes.of_str(body) } }
+    assert post("application/json; charset=utf-8", "{\"a\":1}").parameters()?.encode() == "{\"a\":1}"
+    for (kind, body) in [("application/json", "[]"), ("application/json", "{\"a\":1,\"a\":2}"), ("text/plain", "a=1"), ("application/json", "{")] {
+        assert (try post(kind, body).parameters()).is_err()
+    }
+    // Deep enough to end a parser that calls itself.
+    assert (try post("application/json", "{\"a\":".repeat(5_000)).parameters()).is_err()
+}
+
+test "get-domain-from-url-hostname" {
+    assert host_of("https://Verifier.Example:8443/a?b@c")? == "verifier.example"
+    // 0.7.5 cuts the text at the first slash, and so takes the user name for a part of the host.
+    for url in ["https://good.example@evil.example/", "https://good.example:x@evil.example/", "ftp://a.example/", "https://", "good.example"] { assert (try host_of(url)).is_err() }
+}
+
+priv fn page(status: u16, kind: str, body: str) -> cannula.Reply fails { http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    headers.set("Content-Type", kind)?;
+    .Answer(cannula.Response { status, headers, body: std.bytes.of_str(body) })
+}
+
+test "metadata of an authorization server" {
+    assert well_known_url("https://a.example/tenant/1", "oauth-authorization-server")? == "https://a.example/.well-known/oauth-authorization-server/tenant/1"
+    provide { std.sys.Host } {
+        let issuer = "https://a.example/t"
+        let good = "{\"issuer\":\"$issuer\",\"token_endpoint\":\"https://a.example/token\"}"
+        provide { cannula.Cannula.Canned([page(404, "text/plain", "")?, page(503, "text/plain", "")?, page(200, "application/json; charset=utf-8", good)?]) } {
+            assert fetch_authorization_server_metadata(issuer, false)?.is_some()
+            let asked = [one.url.clone() for one in cannula.Recorded.calls()]
+            assert asked == ["https://a.example/.well-known/oauth-authorization-server/t", "https://a.example/t/.well-known/oauth-authorization-server", "https://a.example/t/.well-known/openid-configuration"]
+        }
+        // Metadata of another server, of another type, and none.
+        for reply in [page(200, "application/json", "{\"issuer\":\"https://evil.example\"}")?, page(200, "text/html", good)?, page(200, "application/json", "[]")?] {
+            provide { cannula.Cannula.Canned([reply.clone()]) } { assert (try fetch_authorization_server_metadata(issuer, false)).is_err() }
+        }
+        provide { cannula.Cannula.Canned([]) } { assert (try fetch_authorization_server_metadata("http://a.example", false)).is_err() }
+        provide { cannula.Cannula.Canned([page(200, "application/jwk-set+json", "{\"keys\":[]}")?, page(200, "application/json", "{\"keys\":{}}")?]) } {
+            assert fetch_jwks("https://a.example/jwks", false)?.encode() == "{\"keys\":[]}"
+            assert (try fetch_jwks("https://a.example/jwks", false)).is_err()
+        }
+    }
+}

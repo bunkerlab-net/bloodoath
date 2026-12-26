@@ -1,0 +1,77 @@
+/// Requests and answers that `@openid4vc/openid4vp` 0.6.0 made, and how it reads others. `testdata/README.md` says how
+/// they were recorded.
+namespace vein.vp
+
+priv fn recorded() -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.json.decode<std.json.Value>(std.sys.Fs.read_text("packages/vein/testdata/library.json")?)?
+}
+
+test "versions and names as the library reads them" {
+    provide { std.sys.Host } {
+        let all = genome.elements(member_at(recorded()?, ["readings"]))
+        assert all.len() == 34
+        for one in all {
+            let payload = member_at(one, ["payload"])
+            let version = try version_of(payload)
+            let wanted = member_at(one, ["version"]).as_i64()
+            // Its number for the version after 1.0, which Oath does not have, is 101.
+            let expected = if wanted is .Some(number) { "${std.num.min(number, 100)}" } else { "none" }
+            std.test.assert_eq_str("the version of ${payload.encode()}", if version is .Ok(number) { "$number" } else { "none" }, expected)
+            let client = member_at(one, ["client"])
+            let number = version.ok() ?? 100
+            let own = try client_of(payload, .Some("https://o.example"), number)
+            let .Ok(found) = own else { std.test.fail_msg("no name in ${payload.encode()}"); continue }
+            std.test.assert_eq_str("the name in ${payload.encode()}", "${found.prefix.name()} ${found.identifier} ${found.effective}",
+                "${genome.member_text(client, "prefix") ?? ""} ${genome.member_text(client, "identifier") ?? ""} ${genome.member_text(client, "effective") ?? ""}")
+        }
+    }
+}
+
+test "requests that the library made" {
+    provide { std.sys.Host } {
+        let own = recorded()?
+        let now_ms = member_at(own, ["now_ms"]).as_i64() ?? 0
+        provide { sql.sqlite.Open(vial.sqlite(schema())?, trusted: true), vial.Keys.Memory(), cannula.Cannula.Canned([]), tissue.Contexts.Bundled(), vein.Trusts.Unset() } {
+            provide { genome.Resolvers.Builtin(genome.Config {}) } {
+                let count: u64 = 0
+                for one in genome.elements(member_at(own, ["requests"])) {
+                    let label = genome.member_text(one, "label") ?? ""
+                    let read = try read_as(plasma.Tenant.root(), .Text(genome.member_text(one, "url") ?? ""), ResolveOptions {}, now_ms)
+                    std.test.assert_eq_str(label, why(read), "")
+                    let .Ok(made) = read else { continue }
+                    let wanted = member_at(one, ["wanted"])
+                    for name in genome.member_names(wanted) {
+                        std.test.assert_eq_str("$label: $name", plasma.jcs_text(member_at(made.payload, [name.clone()]).encode())?, plasma.jcs_text(member_at(wanted, [name.clone()]).encode())?)
+                    }
+                    assert made.signed.is_some() == label.ends_with("by DID")
+                    let version = if label.starts_with("v1") { "v1" } else if label.starts_with("draft 24") { "v1.draft24" } else { "v1.draft21" }
+                    std.test.assert_eq_str("$label: version", made.version.name(), version)
+                    count += 1
+                }
+                assert count == 4
+            }
+        }
+    }
+}
+
+test "encrypted responses that the library made" {
+    provide { std.sys.Host } {
+        let own = recorded()?
+        provide { vial.Keys.Memory() } {
+            let secret = clot.Thrombin.from_jwk(member_at(own, ["private_jwk"]).encode())?
+            defer secret.wipe()
+            let key = spleen.Keys.import(plasma.Tenant.root(), .None, secret, .Agree)?
+            let session = OpenId4VcVerificationSessionRecord {
+                verifierId: "v", state: .RequestCreated, authorizationRequestId: "r", openId4VpVersion: .V1, expiresAt: "", responseEncryptionKey: .Some(key.text()),
+            }
+            let count: u64 = 0
+            for one in genome.elements(member_at(own, ["responses"])) {
+                let (plain, party_u) = open_response(plasma.Tenant.root(), session, member_at(one, ["request"]), genome.member_text(one, "response") ?? "")?
+                assert plain.encode() == member_at(one, ["plain"]).encode()
+                assert std.text.from_utf8_slice(party_u)? == "mdoc-nonce"
+                count += 1
+            }
+            assert count == 2
+        }
+    }
+}

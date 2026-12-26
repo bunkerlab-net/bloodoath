@@ -1,0 +1,195 @@
+/// Versions of OpenID4VP, and the names that verifiers have in them.
+namespace vein.vp
+
+/// The versions that a verifier can choose.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Version {
+    @std.Json(rename: "v1") V1,
+    @std.Json(rename: "v1.draft24") Draft24,
+    @std.Json(rename: "v1.draft21") Draft21,
+}
+
+pub fn Version.name(v: Version) -> str { match v { .V1 => "v1", .Draft24 => "v1.draft24", .Draft21 => "v1.draft21" } }
+
+/// The kinds of names, as 1.0 calls them. Older names are read too: `did`, `https`, `web-origin` and `entity_id`.
+@derive(Copy, Eq, Show)
+pub enum Prefix { PreRegistered, RedirectUri, VerifierAttestation, OpenIdFederation, DecentralizedIdentifier, X509SanUri, X509Hash, X509SanDns, Origin }
+
+pub fn Prefix.name(p: Prefix) -> str {
+    match p {
+        .PreRegistered => "pre-registered"
+        .RedirectUri => "redirect_uri"
+        .VerifierAttestation => "verifier_attestation"
+        .OpenIdFederation => "openid_federation"
+        .DecentralizedIdentifier => "decentralized_identifier"
+        .X509SanUri => "x509_san_uri"
+        .X509Hash => "x509_hash"
+        .X509SanDns => "x509_san_dns"
+        .Origin => "origin"
+    }
+}
+
+priv fn prefix_from(name: str) -> Option<Prefix> {
+    match name {
+        "redirect_uri" => .Some(.RedirectUri)
+        "verifier_attestation" => .Some(.VerifierAttestation)
+        "https" | "openid_federation" | "entity_id" => .Some(.OpenIdFederation)
+        "did" | "decentralized_identifier" => .Some(.DecentralizedIdentifier)
+        "x509_san_uri" => .Some(.X509SanUri)
+        "x509_hash" => .Some(.X509Hash)
+        "x509_san_dns" => .Some(.X509SanDns)
+        "origin" | "web-origin" => .Some(.Origin)
+        _ => .None
+    }
+}
+
+/// Who asks (`getOpenid4vpClientId`).
+@derive(Eq, Show)
+pub struct Client {
+    pub prefix: Prefix,
+    /// The name without its prefix.
+    pub identifier: str,
+    /// What a presentation has to be made for, before the rules of the Digital Credentials API.
+    pub effective: str,
+}
+
+fn is_dc_api(mode: str) -> bool { mode == "dc_api" || mode == "dc_api.jwt" || mode == "w3c_dc_api" || mode == "w3c_dc_api.jwt" }
+
+/// Whether answers in this mode are encrypted. Credo forgets the oldest name.
+fn is_encrypted_mode(mode: str) -> bool { mode == "direct_post.jwt" || mode == "dc_api.jwt" || mode == "w3c_dc_api.jwt" }
+
+/// Reads the name of the verifier in a request. `origin` is the website for the Digital Credentials API, whose requests
+/// need no name of their own.
+fn client_of(payload: std.json.Value, origin: Option<str>, version: u64) -> Client fails { vein.Error } {
+    let mode = vein.optional_text(payload, "response_mode")? ?? ""
+    let given = vein.optional_text(payload, "client_id")? ?? ""
+    if given.is_empty() {
+        if !is_dc_api(mode) { fail vein.invalid_request("Failed to parse client identifier. Missing required client_id parameter for response_mode '${vein.excerpt(mode)}'.") }
+        let own = origin.clone() ?? fail vein.invalid_request("Failed to parse client identifier. 'origin' is required for requests without a client_id and response_mode 'dc_api' and 'dc_api.jwt'")
+        return Client { prefix: .Origin, effective: if version >= 25 { "origin:$own" } else { "web-origin:$own" }, identifier: own }
+    }
+    if !is_dc_api(mode) && vein.optional_text(payload, "client_id_scheme")? is .Some(scheme) {
+        // `x509_hash` came later than this parameter, so no reader of it can know that value.
+        let found: Option<Prefix> = if scheme == "pre-registered" { .Some(.PreRegistered) } else if scheme == "x509_hash" { .None } else { prefix_from(scheme) }
+        let prefix = found ?? fail vein.invalid_request("Failed to parse client identifier. Unsupported client_id_scheme value '${vein.excerpt(scheme)}'.")
+        return Client { prefix, identifier: given.clone(), effective: given }
+    }
+    let .Some(at) = std.bytes.find_byte_opt(given, ':') else { return Client { prefix: .PreRegistered, identifier: given.clone(), effective: given } }
+    let prefix = prefix_from(given[0..at]) ?? fail vein.invalid_request("Failed to parse client identifier. Unsupported client_id '${vein.excerpt(given)}'.")
+    // A DID and an https URL are their own prefix.
+    let is_whole = given.starts_with("did:") || given.starts_with("https:")
+    Client { prefix, identifier: if is_whole { given.clone() } else { given[at + 1..].clone() }, effective: given }
+}
+
+/// The thumbprint of a certificate that `x509_hash` uses.
+fn certificate_hash(certificate: clot.Certificate) -> str { vein.base64url(std.crypto.sha256(certificate.to_der())) }
+
+/// Fails unless the verifier may use its name: the signer of the request has to be who it says, and answers have to go
+/// to the same party (`validateOpenid4vpClientId`). `signer` is `.None` for a request without a signature.
+fn check_client(client: Client, payload: std.json.Value, signer: Option<vein.Signer>) fails { vein.Error } {
+    let mode = vein.optional_text(payload, "response_mode")? ?? ""
+    let response_uri = vein.optional_text(payload, "response_uri")?
+    let name = client.prefix.name()
+    match client.prefix {
+        .RedirectUri => {
+            if signer.is_some() { fail vein.invalid_request("Using client identifier prefix \"redirect_uri\" the request MUST NOT be signed.") }
+            if is_dc_api(mode) { fail vein.invalid_request("The client identifier prefix 'redirect_uri' is not supported when using the $mode response mode.") }
+            if response_uri != .Some(client.identifier.clone()) { fail vein.oauth("invalid_client", "When the client identifier prefix is 'redirect_uri', the client id identifier MUST match the response_uri.") }
+        }
+        .DecentralizedIdentifier => {
+            let .Some(.Did { did_url }) = signer else { fail vein.invalid_request("Using client identifier prefix \"decentralized_identifier\" requires a signed JAR request.") }
+            let own = genome.parse_did(did_url)
+            if own.is_none() || !client.identifier.starts_with("did:") || (own ?? fail vein.malformed("the DID")).did != client.identifier {
+                fail vein.invalid_request("With client identifier prefix '$name' the JAR request must be signed by the same DID as the client identifier.")
+            }
+        }
+        .X509SanDns | .X509Hash => {
+            let .Some(.X509 { chain }) = signer else { fail vein.invalid_request("Using client identifier prefix '$name' requires a signed JAR request.") }
+            if client.prefix is .X509Hash {
+                if certificate_hash(chain[0]) != client.identifier { fail vein.invalid_request("Invalid client identifier. It is not the sha-256 hash of the leaf x5c certificate.") }
+                return
+            }
+            if !has_dns_name(chain[0], client.identifier)? { fail vein.invalid_request("Invalid client identifier. One of the leaf certificates san dns names must match the client identifier '${vein.excerpt(client.identifier)}'.") }
+            if !is_dc_api(mode) {
+                let host = vein.host_of(response_uri ?? "") catch { _ => fail vein.invalid_request("Invalid client identifier. The request has no usable response_uri.") }
+                if host != client.identifier { fail vein.invalid_request("Invalid client identifier. The fully qualified domain name of the response_uri value MUST match the Client Identifier without the prefix x509_san_dns.") }
+            }
+        }
+        .Origin => if !is_dc_api(mode) { fail vein.invalid_request("The client identifier prefix 'origin' is only supported when using a DC API response mode.") }
+        // Credo does not support these. Only the first of them needs a signature by somebody that Oath can't check.
+        .PreRegistered | .VerifierAttestation | .OpenIdFederation | .X509SanUri => fail vein.invalid_request("Client id prefix '$name' is not supported")
+    }
+}
+
+fn has_dns_name(certificate: clot.Certificate, name: str) -> bool fails { vein.Error } {
+    let names = try { certificate.pedigree()?.dns_names()? } catch { e => fail vein.Error.Crypto(e) }
+    names.contains(name)
+}
+
+/// Which version a request is, as Credo guesses it: the newest that allows all of its parts. 100 is 1.0, and others are
+/// the numbers of drafts (`parseAuthorizationRequestVersion`).
+fn version_of(payload: std.json.Value) -> u64 fails { vein.Error } {
+    let below: u64 = 102
+    let least: u64 = 18
+    let id = genome.member_text(payload, "client_id") ?? ""
+    let scheme = genome.member_text(payload, "client_id_scheme")
+    let mode = genome.member_text(payload, "response_mode") ?? ""
+    let metadata = if payload.get_view("client_metadata") is .Some(own) { own.to_owned() } else { genome.empty_object() }
+    let formats = if metadata.get_view("vp_formats_supported") is .Some(own) { own.to_owned() } else { genome.empty_object() }
+    let mdoc = if formats.get_view("mso_mdoc") is .Some(own) { own.to_owned() } else { genome.empty_object() }
+
+    let rules: Vec<(bool, bool, u64)> = [
+        // Whether the request has the part, whether it needs a version below, and the version.
+        (vein.has(payload, "verifier_info"), false, 100),
+        (vein.has(payload, "verifier_attestations"), true, 100),
+        (vein.has(mdoc, "deviceauth_alg_values") || vein.has(mdoc, "issuerauth_alg_values"), false, 28),
+        (vein.has(mdoc, "issuer_signed_alg_values") || vein.has(mdoc, "device_signed_alg_values"), true, 28),
+        (vein.has(metadata, "vp_formats_supported"), false, 27),
+        (vein.has(metadata, "vp_formats"), true, 27),
+        (id.starts_with("openid_federation:") || id.starts_with("decentralized_identifier:"), false, 26),
+        (id.starts_with("did:"), true, 26),
+        (vein.has(payload, "presentation_definition") || vein.has(payload, "presentation_definition_uri"), true, 26),
+        (vein.has(payload, "verifier_attestations"), false, 26),
+        (id.starts_with("x509_san_uri:") || id.starts_with("web-origin:"), true, 25),
+        (id.starts_with("x509_hash:") || id.starts_with("origin:"), false, 25),
+        (mode == "w3c_dc_api" || mode == "w3c_dc_api.jwt", true, 23),
+        (mode == "dc_api" || mode == "dc_api.jwt", false, 23),
+        (is_dc_api(mode) && (vein.has(payload, "transaction_data") || vein.has(payload, "dcql_query")), false, 23),
+        (vein.has(payload, "transaction_data"), false, 22),
+        (scheme.is_some(), true, 22),
+        (id.contains(":") && !id.starts_with("did:") && !id.starts_with("https:") && prefix_from(plasma.scheme_of(id)).is_some(), false, 22),
+        (id.is_empty() || vein.has(payload, "dcql_query") || is_dc_api(mode), false, 21),
+        (vein.has(payload, "client_metadata_uri"), true, 21),
+        (vein.has(payload, "request_uri_method") || vein.has(payload, "wallet_nonce"), false, 21),
+        (scheme == .Some("verifier_attestation"), false, 20),
+        (scheme == .Some("x509_san_dns") || scheme == .Some("x509_san_uri"), false, 19),
+    ]
+    for one in rules {
+        if !one.0 { continue }
+        if one.1 { below = std.num.min(below, one.2) } else { least = std.num.max(least, one.2) }
+    }
+    let most = std.num.max(below - 1, 18)
+    if least > most { fail vein.invalid_request("Could not infer openid4vp version from the openid4vp request payload. Based on specification requirements, lowest required version is $least and highest possible version is $most") }
+    std.num.min(most, 100)
+}
+
+/// The version that a wallet answers in. A request in one of the other drafts gets the nearest one.
+///
+/// Little tells draft 24 apart from the two drafts after it. Only the names of verifiers that came later do. Credo looks
+/// for `x509_san_dns` alone, and so answers a request of its own verifier by DID as 1.0, which that verifier refuses.
+fn answer_version(payload: std.json.Value) -> Version fails { vein.Error } {
+    let number = version_of(payload)?
+    let id = genome.member_text(payload, "client_id") ?? ""
+    let is_newer = ["x509_hash:", "origin:", "decentralized_identifier:", "openid_federation:"].any({ one => id.starts_with(one) })
+    if number >= 24 && number < 27 && !is_newer { return .Draft24 }
+    if number > 24 { .V1 } else if number <= 21 { .Draft21 } else { .Draft24 }
+}
+
+/// The number that [[client_of]] wants.
+fn Version.number(v: Version) -> u64 { match v { .V1 => 100, .Draft24 => 24, .Draft21 => 21 } }
+
+/// For whom a presentation has to be.
+fn audience_of(client: Client, version: Version, payload: std.json.Value, origin: Option<str>) -> str {
+    let mode = genome.member_text(payload, "response_mode") ?? ""
+    if version is .V1 && is_dc_api(mode) && origin is .Some(own) { "origin:$own" } else { client.effective.clone() }
+}

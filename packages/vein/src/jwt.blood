@@ -1,0 +1,187 @@
+/// JWTs whose signer is a DID, a key or a certificate (Credo's `shared/callbacks.ts`), and JWEs to one key.
+///
+/// `clot` knows no `none`, and the keys here are public ones, so a symmetric algorithm is refused whatever a header says.
+namespace vein
+
+/// How a token names its signer.
+@derive(Copy, Eq, Show)
+pub enum Method { Did, X509, Jwk }
+
+/// Who signs, with a key of ours.
+pub enum OwnSigner {
+    Did { did_url: str },
+    /// The first certificate is the one of `key`.
+    X509 { chain: Vec<clot.Certificate>, key: plasma.KeyRef },
+    /// The public key goes into the header, as DPoP wants it.
+    Jwk { key: plasma.KeyRef },
+}
+
+/// The algorithms for signatures, by their names in Credo and in its order. Symmetric ones are not among them, because
+/// a verifier and a wallet share no secret.
+pub fn signature_algorithms() -> Vec<str> { ["RS256", "RS384", "RS512", "ES256", "ES384", "ES512", "PS256", "PS384", "PS512", "EdDSA", "Ed25519", "ES256K"] }
+
+/// Reads certificates of a header, in standard base64.
+fn read_chain(texts: [str]) -> Vec<clot.Certificate> fails { Error } {
+    if texts.len == 0 { fail malformed("'x5c' has no certificate") }
+    if texts.len > 16 { fail malformed("'x5c' has too many certificates") }
+    let out: Vec<clot.Certificate> = []
+    for one in texts {
+        let der = std.enc.base64_decode_vec(one, .Standard) catch { _ => fail malformed("a certificate in 'x5c' is not in base64") }
+        out.push(clot.Certificate.from_der(der) catch { e => fail Error.Crypto(e) })
+    }
+    out
+}
+
+/// Who says to have signed the token (`jwtSignerFromJwt`): the first of the ways that it uses and `allowed` has.
+pub fn signer_of(token: serum.Token, allowed: [Method]) -> Signer fails { Error } {
+    let header = token.jws.header
+    if token.seal().is_symmetric() { fail refused("a symmetric algorithm can't show who signed") }
+    let (takes_x509, takes_did, takes_jwk) = (allowed.any({ one => one is .X509 }), allowed.any({ one => one is .Did }), allowed.any({ one => one is .Jwk }))
+    if !header.x5c.is_empty() && takes_x509 { return .X509 { chain: read_chain(header.x5c)? } }
+    let iss = optional_text(token.payload, "iss")?
+    let kid = header.kid.clone() ?? ""
+    let issuer = iss ?? ""
+    if takes_did && (kid.starts_with("did:") || issuer.starts_with("did:")) {
+        // An issuer has the name of the client as `iss` in a proof of possession (OpenID4VCI).
+        if kid.starts_with("did:") {
+            let own = genome.parse_did(kid) ?? fail malformed("the 'kid' is no DID URL")
+            if iss.is_some() && token.typ() != .Some("openid4vci-proof+jwt") && own.did != issuer { fail refused("the 'kid' belongs to another DID than the 'iss'") }
+            return .Did { did_url: kid }
+        }
+        if !kid.starts_with("#") { fail refused("the 'kid' must be a DID URL, or a fragment if the 'iss' is a DID") }
+        return .Did { did_url: "$issuer$kid" }
+    }
+    if header.jwk is .Some(own) && takes_jwk { return .Jwk { key: own.key.clone() } }
+    fail refused("the token does not name its signer in a way that is allowed here")
+}
+
+/// The key of a DID for authentication.
+fn did_key(tenant: plasma.Tenant, did_url: str) -> clot.Platelet needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { Error } {
+    let own = genome.parse_did(did_url) ?? fail malformed("this is no DID URL")
+    if own.fragment.is_none() { fail refused("the DID URL names no key") }
+    try {
+        let document = genome.resolve_did_document(tenant, did_url)?
+        genome.public_key_of(document.dereference_key(did_url, [.Authentication])?)?
+    } catch {
+        genome.Fault.Invalid { why } => fail refused(why)
+        genome.Fault.NotFound { why } => fail refused(why)
+        genome.Fault.Unsupported { why } => fail unsupported(why)
+        e => fail Error.Database(e)
+    }
+}
+
+/// Checks who signed a token, and returns the key.
+///
+/// The certificates come from `trusted` if it is set, and otherwise from [[Trusts]]. Without a `cause`, only the
+/// signature counts, as for a proof that somebody has a key.
+pub fn verify_jwt(tenant: plasma.Tenant, token: serum.Token, signer: Signer, cause: Option<Cause>, trusted: Option<Vec<clot.Certificate>>, moment: capsid.Moment, revocation: serum.RevocationCheck) -> clot.Platelet
+    needs { Trusts, cannula.Cannula, genome.Resolvers, sql.Db, std.sys.Clock } fails { Error }
+{
+    if token.seal().is_symmetric() { fail refused("a symmetric algorithm can't show who signed") }
+    let key = match signer {
+        .Did { did_url } => {
+            if cause is .Some(why) && Trusts.trusted(tenant, signer, why)? is .Some(list) {
+                let own = genome.parse_did(did_url) ?? fail malformed("this is no DID URL")
+                let is_trusted = (dids_in(.Some(list)) ?? []).contains(own.did)
+                if !is_trusted { fail refused("the signer ${excerpt(own.did)} is not trusted") }
+            }
+            did_key(tenant, did_url)?
+        }
+        .X509 { chain } => {
+            let roots: Vec<clot.Certificate> = []
+            if trusted is .Some(own) { roots = own.clone() } else if cause is .Some(why) {
+                for one in certificates_in(Trusts.trusted(tenant, signer, why)?) { for root in one.issuance { roots.push(root.clone()) } }
+            }
+            if roots.is_empty() { fail refused("no trusted certificates are known for the signer") }
+            let _ = serum.validate_chain(chain, roots, std.i64.div_floor(moment.now_ms, 1_000), revocation) catch { e => fail of_token(e) }
+            chain[0].key.clone()
+        }
+        .Jwk { key } => key.clone()
+    }
+    token.check_signature(key) catch { e => fail of_token(e) }
+    key
+}
+
+/// Signs a JWT. Its header has `alg`, `typ` and what names the signer.
+pub fn sign_jwt(tenant: plasma.Tenant, by: OwnSigner, typ: str, payload: std.json.Value) -> str
+    needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock } fails { Error }
+{
+    let header: Vec<(str, std.json.Value)> = []
+    let own = match by {
+        .Did { did_url } => {
+            let made = genome.resolve_verification_method_from_created_did(tenant, did_url, []) catch {
+                genome.Fault.Invalid { why } => fail refused(why)
+                genome.Fault.NotFound { why } => fail refused(why)
+                genome.Fault.Unsupported { why } => fail unsupported(why)
+                e => fail Error.Database(e)
+            }
+            header.push(("kid", text_value(did_url)))
+            let key = made.key_ref ?? fail refused("the record of the DID does not say where the key is")
+            serum.Signatory.new(key, made.key) catch { e => fail of_token(e) }
+        }
+        .X509 { chain, key } => {
+            if chain.is_empty() { fail refused("the signer has no certificate") }
+            header.push(("x5c", genome.texts_value([one.to_base64() for one in chain])))
+            serum.Signatory.new(key, chain[0].key) catch { e => fail of_token(e) }
+        }
+        .Jwk { key } => {
+            let public = spleen.Keys.public(tenant, key) catch { e => fail Error.Key(e) }
+            let own = public ?? fail refused("a shared key can't sign for others")
+            header.push(("jwk", read_json(clot.Jwk { key: own.clone() }.to_json(), "the key")?))
+            serum.Signatory.new(key, own) catch { e => fail of_token(e) }
+        }
+    }
+    header.push(("alg", text_value(own.seal.name())))
+    header.push(("typ", text_value(typ)))
+    serum.sign_token(tenant, own, object_of(header), payload) catch { e => fail of_token(e) }
+}
+
+/// The ciphers that Credo uses for an encrypted answer, in its order.
+pub const CIPHERS: [clot.Cipher; 3] = [.A128GCM, .A256GCM, .A128CbcHs256]
+
+/// A key that somebody wants an answer to be encrypted to.
+pub struct Recipient { pub key: clot.Platelet, pub kid: Option<str>, pub jwk: std.json.Value }
+
+/// The key in a set of keys to encrypt to with `ECDH-ES`, or `.None`. Keys for signatures and for other algorithms, and
+/// keys that can't be read, are passed over. One with `use: enc` comes first.
+fn recipient_in(jwks: std.json.Value) -> Option<Recipient> {
+    let best: Option<Recipient> = .None
+    let rank: u64 = 0
+    let .Some(keys) = jwks.get_view("keys") else { return .None }
+    let count: u64 = 0
+    for one in genome.elements(keys) {
+        count += 1
+        if count > 32 { break }
+        let made = try clot.Jwk.from_json(one.encode())
+        let .Ok(own) = made else { continue }
+        if !(own.key.kind() is .Ec { .. } | .X25519) { continue }
+        if own.usage == .Some("sig") || (own.alg.is_some() && own.alg != .Some("ECDH-ES")) { continue }
+        let value = 1 + (if own.usage == .Some("enc") { 1u64 } else { 0 }) + (if own.alg.is_some() { 2u64 } else { 0 })
+        if value > rank { rank = value; best = .Some(Recipient { key: own.key.clone(), kid: own.kid.clone(), jwk: one.clone() }) }
+    }
+    best
+}
+
+/// Encrypts to one key with `ECDH-ES`. `party_u` and `party_v` are the decoded `apu` and `apv`.
+fn seal_to(to: Recipient, cipher: clot.Cipher, plain: [u8], party_u: [u8], party_v: [u8]) -> str needs { std.sys.Random } fails { Error } {
+    let header = clot.JweHeader { wrapping: .EcdhEs, cipher, kid: to.kid.clone(), party_u: party_u.to_vec(), party_v: party_v.to_vec() }
+    header.encrypt(plain, to.key) catch { e => fail Error.Crypto(e) }
+}
+
+/// Decrypts a token with one key of ours, which the caller knows from its own record. The sender can't choose another
+/// one: a `kid` in the header has to be the one that was published.
+fn open_with(tenant: plasma.Tenant, key: plasma.KeyRef, kid: str, jwe: clot.Jwe) -> Vec<u8> needs { spleen.Keys } fails { Error } {
+    if jwe.header.kid is .Some(named) && named != kid { fail refused("the token is encrypted to another key") }
+    if !(jwe.header.wrapping is .EcdhEs) { fail unsupported("another 'alg' than ECDH-ES for encryption") }
+    if !CIPHERS.any({ one => one == jwe.header.cipher }) { fail unsupported("this 'enc'") }
+    let peer = jwe.header.epk.clone() ?? fail malformed("the token has no 'epk'")
+    let public = spleen.Keys.public(tenant, key) catch { e => fail Error.Key(e) }
+    let own = public ?? fail Error.Key(.NotFound)
+    // The key service would refuse it as well. This way it is the sender's mistake and not ours.
+    if !((try spleen.shape_of(own)) == (try spleen.shape_of(peer))) { fail refused("the 'epk' is on another curve than the key") }
+    let z = spleen.Keys.agree(tenant, key, peer) catch { e => fail Error.Key(e) }
+    defer z.wipe()
+    let secret = jwe.header.derive_key(z.expose_bytes()) catch { e => fail Error.Crypto(e) }
+    defer secret.wipe()
+    jwe.decrypt_derived(secret, [.EcdhEs], CIPHERS) catch { e => fail Error.Crypto(e) }
+}

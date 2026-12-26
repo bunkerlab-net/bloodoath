@@ -1,0 +1,155 @@
+/// The endpoints of a verifier, and its work in the background.
+namespace vein.vp
+
+/// The parts of a path below the base URL. `.None` if the path is not below it.
+fn parts_below(config: Config, path: str) -> Option<Vec<str>> {
+    let .Ok(own) = try std.url.parse(config.base_url) else { return .None }
+    let base = own.path.clone()
+    let prefix = if base.ends_with("/") { base } else { "$base/" }
+    if !path.starts_with(prefix) { return .None };
+    let below = path[prefix.len()..].clone();
+    .Some(below.split("/"))
+}
+
+/// Answers a request for one of these paths, and gives `.None` for every other path:
+///
+/// - `POST <base>/<verifier>/authorize`, where wallets send their answers
+/// - `GET <base>/<verifier>/authorization-requests/<id>`, where they fetch signed requests, and `POST` if the draft had
+///   [[FetchMethod.Post]]
+///
+/// It waits for nothing but the database, the key service and `cannula`.
+pub fn answer(config: Config, call: vein.Call) -> Option<vein.Reply> needs { Verifying } {
+    let .Some(parts) = parts_below(config, call.path) else { return .None }
+    if parts.len() < 2 { return .None }
+    let below = "/${std.text.join(parts.view_of()[1..].to_vec(), "/")}"
+    let requests = "${plasma.join_uri("", [config.authorization_request_endpoint.clone()])}/"
+    let is_response = below == plasma.join_uri("", [config.authorization_endpoint.clone()])
+    let id: Option<str> = if below.starts_with(requests) { .Some(below[requests.len()..].clone()) } else { .None }
+    if !is_response && id.is_none() { return .None }
+    let made = try route_verifier(parts[0])
+    match move made {
+        .Err(e) => .Some(vein.Reply.fault(e.answer(), []))
+        .Ok(.None) => .Some(not_found("Not found"))
+        .Ok(.Some(own)) => {
+            let (tenant, verifier) = own
+            if is_response { return .Some(take_response(tenant, config, verifier.body, call)) };
+            .Some(give_request(tenant, config, verifier.body, id ?? "", call))
+        }
+    }
+}
+
+priv fn not_found(why: str) -> vein.Reply { vein.Reply.fault(vein.OAuthFault { error: "not_found", description: .Some(why.clone()), status: 404 }, []) }
+
+priv fn wrong_method(allowed: str) -> vein.Reply {
+    let out = vein.Reply.fault(vein.OAuthFault { error: "invalid_request", description: .Some("The method is not allowed here."), status: 405 }, [])
+    out.headers.push(("Allow", allowed.clone()))
+    out
+}
+
+/// The signed request of a session (`authorizationRequestEndpoint.ts`).
+priv fn give_request(tenant: plasma.Tenant, config: Config, verifier: OpenId4VcVerifierRecord, id: str, call: vein.Call) -> vein.Reply needs { Verifying } {
+    if call.method != "GET" && call.method != "POST" { return wrong_method("GET, POST") }
+    let made = try request_for(tenant, verifier, id, call)
+    match move made {
+        .Ok(own) => own.clone()
+        .Err(.Finished) => vein.Reply.fault(vein.OAuthFault { error: "invalid_request", description: .Some("Invalid state for authorization request") }, [])
+        .Err(e) => vein.Reply.fault(e.answer(), [])
+    }
+}
+
+priv fn session_by_request(tenant: plasma.Tenant, verifier: OpenId4VcVerifierRecord, id: str) -> Option<marrow.record.Record<OpenId4VcVerificationSessionRecord>> needs { sql.Db } fails { vein.Error } {
+    if id.is_empty() || id.len() > 128 { return .None }
+    let .Some(own) = stored(try marrow.record.find_unique<OpenId4VcVerificationSessionRecord>(tenant, "authorizationRequestId", id))? else { return .None }
+    if own.body.verifierId == verifier.verifierId { .Some(own) } else { .None }
+}
+
+priv fn request_for(tenant: plasma.Tenant, verifier: OpenId4VcVerifierRecord, id: str, call: vein.Call) -> vein.Reply needs { Verifying } fails { vein.Error } {
+    let .Some(session) = session_by_request(tenant, verifier, id)? else { return not_found("Authorization request not found") }
+    // A request without a signature is in the address that the wallet got, so nobody can fetch it.
+    let .Some(jwt) = session.body.authorizationRequestJwt else { return not_found("Authorization request not found") }
+    if session.body.authorizationRequestUri.is_none() { return not_found("Authorization request not found") }
+    if !session.body.state.is_pending() { fail vein.Error.Finished }
+    let now_ms = marrow.database_time() catch { e => fail vein.Error.Database(e) }
+    if plasma.iso_time(now_ms) > session.body.expiresAt { return not_found("Session expired") }
+    let text = jwt.clone()
+    if call.method == "POST" {
+        if session.body.requestSigner.is_none() { return wrong_method("GET") }
+        let body = if call.body.is_empty() { genome.empty_object() } else { call.parameters()? }
+        if vein.optional_text(body, "wallet_nonce")? is .Some(nonce) {
+            if nonce.is_empty() || nonce.len() > 1_024 { fail vein.malformed("'wallet_nonce' must have 1 to 1024 characters") }
+            text = sign_again(tenant, session.body, nonce)?
+        }
+    }
+    // A wallet may fetch the request several times.
+    let _ = move_session(tenant, session.id, Change { state: .RequestUriRetrieved })?
+    vein.Reply { status: 200, headers: [("Content-Type", "application/oauth-authz-req+jwt"), ("Cache-Control", "no-store")], body: text }
+}
+
+/// The session that an answer is for (`getVerificationSession`).
+priv fn session_for(tenant: plasma.Tenant, verifier: OpenId4VcVerifierRecord, call: vein.Call, body: std.json.Value) -> marrow.record.Record<OpenId4VcVerificationSessionRecord> needs { sql.Db } fails { vein.Error } {
+    let given = vein.read_form(call.query)?
+    if given.find_index({ one => one.0 == "session" }) is .Some(at) { return session_by_request(tenant, verifier, given[at].1)? ?? fail vein.invalid_request("Invalid 'session' parameter") }
+    // Requests of other programs in the same tenant can have an address without it.
+    let query: marrow.record.Query = if vein.optional_text(body, "response")? is .Some(text) {
+        let jwe = clot.Jwe.parse(text) catch { _ => fail vein.invalid_request("Invalid response") }
+        let nonce = std.text.from_utf8_slice(jwe.header.party_v) catch { _ => fail vein.invalid_request("Invalid 'apv' parameter") }
+        if nonce.is_empty() { fail vein.invalid_request("Missing 'session' query param or 'apv' value in header of encrypted JARM response.") }
+        .All([marrow.record.Query.tag("nonce", nonce), marrow.record.Query.tag("verifierId", verifier.verifierId)])
+    } else {
+        let state = vein.optional_text(body, "state")? ?? fail vein.invalid_request("Missing required 'state' parameter in response without response encryption");
+        .All([marrow.record.Query.tag("payloadState", state), marrow.record.Query.tag("verifierId", verifier.verifierId)])
+    }
+    stored(try marrow.record.find_one<OpenId4VcVerificationSessionRecord>(tenant, query))? ?? fail vein.invalid_request("Invalid 'state' or 'apv' parameter")
+}
+
+/// Takes the answer of a wallet (`authorizationEndpoint.ts`).
+priv fn take_response(tenant: plasma.Tenant, config: Config, verifier: OpenId4VcVerifierRecord, call: vein.Call) -> vein.Reply needs { Verifying } {
+    if call.method != "POST" { return wrong_method("POST") }
+    let found = try {
+        let body = call.parameters()?
+        (session_for(tenant, verifier, call, body)?, body)
+    }
+    let (session, body) = match move found { .Ok(own) => own, .Err(e) => return vein.Reply.fault(e.answer(), []) }
+    let made = try verify_response(tenant, config, session.id, body, .None)
+    // Only the answer that ended the session gets the redirect. A copy of it that arrives later learns nothing.
+    match move made {
+        .Ok(own) => {
+            let out: Vec<(str, std.json.Value)> = []
+            if own.session.body.presentationDuringIssuanceSession is .Some(id) { out.push(("presentation_during_issuance_session", vein.text_value(id))) }
+            if redirect_of(tenant, own.session) is .Some(uri) { out.push(("redirect_uri", vein.text_value(uri))) }
+            vein.Reply.json(200, vein.object_of(out))
+        }
+        .Err(.Finished) => vein.Reply.fault(vein.Error.Finished.answer(), [])
+        .Err(e) => {
+            // If this side failed, the session still waits, and the wallet should try again and not leave.
+            let redirect: Option<str> = if e.is_ours() { .None } else { redirect_of(tenant, session) }
+            let more: Vec<(str, std.json.Value)> = if redirect is .Some(uri) { [("redirect_uri", vein.text_value(uri))] } else { [] }
+            // The wallet did what it should, so this is no error (1.0, section 8.2).
+            if e is .Declined { .. } { vein.Reply.json(200, vein.object_of(more)) } else { vein.Reply.fault(e.answer(), more) }
+        }
+    }
+}
+
+/// Where the wallet sends the user after an answer that ended the session, with a new code if the draft wanted one.
+///
+/// The code is made after the session has ended. If that fails, the user gets no redirect, and the application sees the
+/// result of the session all the same.
+priv fn redirect_of(tenant: plasma.Tenant, session: marrow.record.Record<OpenId4VcVerificationSessionRecord>) -> Option<str> needs { sql.Db, std.sys.Random } {
+    let uri = session.body.authorizationResponseRedirectUri.clone() ?? return .None
+    if !session.body.addsResponseCode { return .Some(uri) }
+    let made = try vein.random_text(32)
+    let .Ok(code) = made else { return .None }
+    if (try marrow.once.put(tenant, CODE_SCOPE, code, session.id, CODE_TTL_MS)) != Result.Ok(true) { return .None };
+    .Some(vein.with_query(uri, [("response_code", code)]))
+}
+
+/// The errands of this protocol, for `marrow.outbox.take`. Use [[vein.errands]] for those of the package.
+fn errands() -> Vec<str> { [KEY_ERRAND] }
+
+/// Deletes the key of a session that has ended. It is no failure if it is gone already.
+fn work(errand: marrow.outbox.Errand) needs { spleen.Keys, sql.Db } fails { sql.Error } {
+    let tenant = plasma.Tenant.parse(errand.tenant_id)
+    let key = plasma.KeyRef.parse(errand.body)
+    let (.Some(owner), .Some(own)) = (tenant, key) else { marrow.outbox.abandon(errand)?; return }
+    if (try spleen.Keys.delete(owner, own)).is_ok() { let _ = marrow.outbox.finish(errand)? } else { marrow.outbox.fail_errand(errand)? }
+}

@@ -1,0 +1,66 @@
+/// Documents that other servers publish: metadata and sets of keys.
+namespace vein
+
+/// Fetches a document. `.None` if the server has none (404). The address must be `https`, unless `allows_http`.
+///
+/// `accept` lists the content types, the preferred one first.
+fn fetch_text(url: str, accept: [str], allows_http: bool) -> Option<(str, str)> needs { cannula.Cannula } fails { Error } {
+    check_url(url, allows_http, "the address")?
+    let request = cannula.Request.get(url).at_most(MAX_DOCUMENT).with_header("Accept", std.text.join(accept.to_vec(), ", ")) catch { _ => fail refused("the request can't be made") }
+    let answer = cannula.Cannula.send(request) catch { e => fail Error.Unavailable { why: "the document could not be fetched (${e.name()})" } }
+    if answer.status == 404 { return .None }
+    if !answer.is_ok() { fail Error.Unavailable { why: "the server answered with status ${answer.status}" } }
+    let kind = std.text.ascii_lower_str((answer.header("Content-Type") ?? "").split(";")[0].trim())
+    let text = answer.text() catch { _ => fail malformed("the document is not UTF-8") };
+    .Some((kind, text))
+}
+
+/// Fetches a JSON object, such as the metadata of a server (`fetchWellKnownMetadata`).
+pub fn fetch_json(url: str, allows_http: bool) -> Option<std.json.Value> needs { cannula.Cannula } fails { Error } {
+    let .Some(found) = fetch_text(url, ["application/json"], allows_http)? else { return .None }
+    if found.0 != "application/json" { fail malformed("the document is not application/json") }
+    let own = read_json(found.1, "the document")?
+    if !own.is_object() { fail malformed("the document must be an object") }
+    .Some(own)
+}
+
+/// Fetches a set of keys (`fetchJwks`).
+pub fn fetch_jwks(url: str, allows_http: bool) -> std.json.Value needs { cannula.Cannula } fails { Error } {
+    let found = fetch_text(url, ["application/jwk-set+json", "application/json"], allows_http)? ?? fail Error.NotFound { what: "the set of keys" }
+    if found.0 != "application/jwk-set+json" && found.0 != "application/json" { fail malformed("the set of keys has another content type") }
+    let own = read_json(found.1, "the set of keys")?
+    let .Some(keys) = own.get_view("keys") else { fail malformed("the set of keys has no 'keys'") }
+    if !keys.is_array() { fail malformed("'keys' must be an array") }
+    own
+}
+
+/// The address of a well-known document: `name` goes between the host and the path of `issuer` (RFC 8414, section 3).
+pub fn well_known_url(issuer: str, name: str) -> str fails { Error } {
+    let parsed = std.url.parse(issuer) catch { _ => fail malformed("the issuer is no URL") }
+    plasma.join_uri(parsed.origin(), [".well-known/$name", parsed.path.clone()])
+}
+
+/// The metadata of an authorization server (`fetchAuthorizationServerMetadata`): as OAuth places it, then as many servers
+/// do with a path, then the one of OpenID. Its `issuer` must be exactly the one that was asked for.
+pub fn fetch_authorization_server_metadata(issuer: str, allows_http: bool) -> Option<std.json.Value> needs { cannula.Cannula } fails { Error } {
+    let first = well_known_url(issuer, "oauth-authorization-server")?
+    let places: Vec<str> = [first.clone()]
+    let second = plasma.join_uri(issuer, [".well-known/oauth-authorization-server"])
+    if second != first { places.push(second) }
+    places.push(plasma.join_uri(issuer, [".well-known/openid-configuration"]))
+    let trouble: Option<Error> = .None
+    for place in places {
+        // A server that does not answer under one address can still have the document under the next.
+        match try fetch_json(place, allows_http) {
+            .Ok(.Some(own)) => {
+                if !says(own, "issuer", issuer) { fail refused("the metadata is for another 'issuer'") }
+                return .Some(own.clone())
+            }
+            .Ok(.None) => {}
+            .Err(.Unavailable { why }) => if trouble.is_none() { trouble = .Some(.Unavailable { why: why.clone() }) }
+            .Err(e) => fail e.clone()
+        }
+    }
+    if trouble is .Some(e) { fail e.clone() }
+    .None
+}

@@ -1,0 +1,202 @@
+/// What a verifier can ask for, whom it trusts for what, and several credentials in one answer.
+namespace vein.vp
+
+/// Trusts the issuers of credentials for one query only.
+layer Trusts.ForQuery(id: str): vein.Trusts {
+    fn trusted(_tenant: plasma.Tenant, _signer: vein.Signer, cause: vein.Cause) -> Option<Vec<serum.TrustedIssuer>> fails { vein.Error } {
+        if cause is .PresentedCredential { asked: .Some(own), .. } && own.query_id == id && own.query.credentials.any({ one => one.id == id }) { .None } else { .Some([]) }
+    }
+}
+
+/// Has another authority for driving licences than for other documents.
+layer Trusts.ByDocument(licences: clot.Certificate, others: clot.Certificate): vein.Trusts {
+    fn trusted(_tenant: plasma.Tenant, _signer: vein.Signer, cause: vein.Cause) -> Option<Vec<serum.TrustedIssuer>> fails { vein.Error } {
+        let .PresentedCredential { evidence: .Mdoc { mdoc }, .. } = cause else { return .None }
+        let root = if mdoc.doc_type() == MDL { licences.clone() } else { others.clone() };
+        .Some([serum.TrustedIssuer.X509(capsid.Trust { issuance: [root] })])
+    }
+}
+
+/// Two device responses as one. The signatures stay good, because each document has its own.
+fn merged(first: str, second: str) -> str fails { cbor.Error, vein.Error } {
+    let whole = cbor.decode(vein.read_base64url(first, "a response")?)?
+    let other = cbor.decode(vein.read_base64url(second, "a response")?)?
+    let more = other.get_text("documents") ?? .Null
+    let .Map { entries } = whole else { fail vein.malformed("a response") }
+    let out: Vec<cbor.MapEntry> = []
+    for one in entries {
+        let entry = one.clone()
+        if entry.key is .Text { v: "documents" } {
+            let all: Vec<cbor.Value> = []
+            for list in [entry.value.clone(), more.clone()] { if list is .Array { items } { for it in items { all.push(it.clone()) } } }
+            entry.value = .Array { items: all }
+        }
+        out.push(entry)
+    }
+    vein.base64url(cbor.encode(.Map { entries: out })?)
+}
+
+const CARD: str = "org.example.card"
+
+/// An input descriptor for the family name in a type of mdoc.
+fn descriptor(doc_type: str) -> str { "{\"id\":\"$doc_type\",\"format\":{\"mso_mdoc\":{\"alg\":[\"ES256\"]}},\"constraints\":{\"limit_disclosure\":\"required\",\"fields\":[{\"path\":[\"$$['$SPACE']['family_name']\"],\"intent_to_retain\":false}]}}" }
+
+/// Its place in a submission with one device response.
+fn entry(doc_type: str) -> str { "{\"id\":\"$doc_type\",\"format\":\"mso_mdoc\",\"path\":\"$$\"}" }
+
+fn choice_cases(c: Cast) needs { Stage } fails { vein.Error, std.json.Bad, std.os.Errno, sql.Error } {
+    // Two credentials for one query, and one for each of two queries.
+    let first = keep_degree(c, VCT, by_did(c), "")?
+    let second = keep_degree(c, VCT, by_certificate(c), "")?
+    let _ = keep_degree(c, "https://issuer.example/other", by_did(c), "")?
+    let several = "{\"credentials\":[{\"id\":\"degree\",\"multiple\":true,\"format\":\"dc+sd-jwt\",\"meta\":{\"vct_values\":[\"$VCT\"]},\"claims\":[{\"path\":[\"university\"]}]}]}"
+    let (made, own) = asked_by(c, asking(c, "hash", several)?)?
+    let picks: Vec<Pick> = [own.matches.pick("degree", first)?, own.matches.pick("degree", second)?]
+    let sent = accept(c.holding, Wallet {}, own.payload, .None, Selection { picks })?
+    std.test.assert_eq_str("two for one query", state_of(c, made)?.errorMessage ?? "", "")
+    let checked = verified_response(c.verifying, config(), made.session.id)?
+    assert sent.is_ok && (checked.dcql ?? fail vein.refused("no answer")).presentations[0].1.len() == 2
+    let pair = "{\"credentials\":[{\"id\":\"one\",\"format\":\"dc+sd-jwt\",\"meta\":{\"vct_values\":[\"$VCT\"]},\"claims\":[{\"path\":[\"university\"]}]},{\"id\":\"two\",\"format\":\"dc+sd-jwt\",\"meta\":{\"vct_values\":[\"https://issuer.example/other\"]},\"claims\":[{\"path\":[\"name\"]}]}]}"
+    let checked = round(c, asking(c, "did", pair)?)?
+    assert (checked.dcql ?? fail vein.refused("no answer")).presentations.len() == 2
+
+    // openid4vp-trust-dcql-query-id
+    let (made, own) = asked_by(c, asking(c, "did", degree_query(VCT))?)?
+    let response = unsent(c, own.payload, Selection { picks: [own.matches.pick("degree", first)?] })?
+    provide { Trusts.ForQuery("degree") } { assert why(try verify_response(c.verifying, config(), made.session.id, response, .None)).is_empty() }
+    let (made, own) = asked_by(c, asking(c, "did", degree_query(VCT))?)?
+    let response = unsent(c, own.payload, Selection { picks: [own.matches.pick("degree", first)?] })?
+    provide { Trusts.ForQuery("another") } { assert_says("trusted for another query", why(try verify_response(c.verifying, config(), made.session.id, response, .None)), "trusted") }
+
+    // `trusted_authorities` with the key of an authority.
+    let _ = keep_licence(c)?
+    let ours = MDL_QUERY.replace("\"claims\"", "\"trusted_authorities\":[{\"type\":\"aki\",\"values\":[\"${vein.base64url(c.root_key.1.key_identifier())}\"]}],\"claims\"")
+    let theirs = MDL_QUERY.replace("\"claims\"", "\"trusted_authorities\":[{\"type\":\"aki\",\"values\":[\"${vein.base64url(c.device.1.key_identifier())}\"]}],\"claims\"")
+    std.test.assert_eq_str("our authority", why(try round(c, asking(c, "did", ours)?)), "")
+    assert_says("another authority", why(try round(c, asking(c, "did", theirs)?)), "nothing that fits")
+    // A wallet that does not look at it gets no further.
+    let (made, own) = asked_by(c, asking(c, "did", theirs)?)?
+    let (_, plain) = asked_by(c, asking(c, "did", MDL_QUERY)?)?
+    let forced = unsent(c, with(own.payload, "dcql_query", json(MDL_QUERY)?), plain.matches.select()?)?
+    assert_refused("another authority", c, made, post(target(own), forced), "does not satisfy")?
+}
+
+/// Several documents in one device response, which only Presentation Exchange allows, and mdoc-per-document-trust.
+fn document_cases(c: Cast) needs { Stage } fails { vein.Error, std.json.Bad, std.os.Errno, sql.Error, cbor.Error } {
+    let _ = keep_licence(c)?
+    let stranger = new_key(c.issuing, .P256)?
+    let foreign = certify(c.issuing, "C=DE,CN=Stranger", stranger.1, "C=DE,CN=Stranger", stranger, (-10, 100), true, [])?
+    let leaf = new_key(c.issuing, .P256)?
+    let chain: Vec<clot.Certificate> = [certify(c.issuing, "C=DE,CN=Leaf", leaf.1, "C=DE,CN=Stranger", stranger, (-5, 50), false, [])?]
+    let _ = keep_document(c, CARD, leaf.0, chain)?
+    let definition = "{\"id\":\"d-3\",\"input_descriptors\":[${descriptor(MDL)},${descriptor(CARD)}]}"
+    let whole = exchanging(c, "did", definition, .Draft24)?
+    whole.response_mode = .DirectPostJwt
+    let (_, all) = asked_by(c, whole)?
+    for (case, reason) in [("good", ""), ("swapped", "certificate"), ("unnamed", "does not answer"), ("twice", "does not satisfy"), ("unasked", "does not name")] {
+        // The second document is good, and nobody asked for it.
+        let ask = exchanging(c, "did", if case == "unasked" { "{\"id\":\"d-3\",\"input_descriptors\":[${descriptor(MDL)}]}" } else { definition.clone() }, .Draft24)?
+        ask.response_mode = .DirectPostJwt
+        let (made, own) = asked_by(c, ask)?
+        // The wallet makes one response for each document. Both have the same transcript here, because the test
+        // encrypts what it merges with the nonce of the first.
+        let request = made.session.body.request_payload()?
+        let nonce = "wallet-nonce"
+        let client = client_of(request, .None, 24)?
+        let transcript = capsid.SessionTranscript.openid4vp_draft18(client.effective, target(own), vein.required_text(request, "nonce")?, nonce)
+        let occasion = Occasion { nonce: "", audience: "", transcript, now_ms: clock()?, mode: .NewOrFirst }
+        let shown: Vec<str> = []
+        for pick in all.matches.select()?.picks { shown.push(show_mdoc(c.holding, pick, occasion)?.as_str() ?? "") }
+        assert shown.len() == 2
+        let map = match case { "unnamed" | "unasked" => entry(MDL), "twice" => "${entry(MDL)},{\"id\":\"$CARD\",\"format\":\"mso_mdoc\",\"path\":\"$$[1]\"}", _ => "${entry(MDL)},${entry(CARD)}" }
+        let answer_text = vein.object_of([
+            ("vp_token", vein.text_value(merged(shown[0], shown[1])?)), ("state", vein.text_value(genome.member_text(request, "state") ?? "")),
+            ("presentation_submission", json("{\"id\":\"s\",\"definition_id\":\"d-3\",\"descriptor_map\":[$map]}")?),
+        ])
+        let sealed = encrypt_response(request, recipient_of(request)?, answer_text, nonce)?
+        let (licences, others) = if case == "swapped" { (foreign.clone(), c.root.clone()) } else { (c.root.clone(), foreign.clone()) }
+        provide { Trusts.ByDocument(licences, others) } {
+            let checked = try verify_response(c.verifying, config(), made.session.id, sealed, .None)
+            if reason.is_empty() { std.test.assert_eq_str(case, why(checked), "") } else { assert_says(case, state_of(c, made)?.errorMessage ?? "", reason) }
+        }
+    }
+}
+
+test "several credentials, and trust for a purpose" { provide { std.sys.Host } { on_sqlite("choices")? } }
+
+test "several documents in one device response" { provide { std.sys.Host } { on_sqlite("documents")? } }
+
+fn draft_cases(c: Cast) needs { Stage } fails { vein.Error, std.json.Bad, std.os.Errno, sql.Error } {
+    let _ = keep_degree(c, VCT, by_did(c), "")?
+    let old = exchanging(c, "did", degree_definition(VCT), .Draft21)?
+
+    // Draft 21 has none of these, and 1.0 has no Presentation Exchange.
+    let ask = old.clone()
+    ask.transaction_data = [payment("[\"degree\"]")?]
+    assert_says("transaction data in draft 21", refused_draft(c, ask), "transactionData")
+    ask = asking(c, "did", degree_query(VCT))?
+    ask.version = .Draft21
+    assert_says("DCQL in draft 21", refused_draft(c, ask), "dcql")
+    ask = old.clone()
+    ask.response_mode = .DcApi
+    assert_says("dc_api in draft 21", refused_draft(c, ask), "'dc_api'")
+    ask = old.clone()
+    ask.version = .V1
+    assert_says("Presentation Exchange in 1.0", refused_draft(c, ask), "presentationExchange")
+
+    // openid4vp-validate-dcql-query: 0.7.5 makes these requests, and refuses every answer.
+    let credential = "{\"id\":\"degree\",\"format\":\"dc+sd-jwt\",\"meta\":{\"vct_values\":[\"x\"]},\"claims\":[{\"id\":\"a\",\"path\":[\"university\"]}]MORE}"
+    for (query, reason) in [
+        ("{\"credentials\":[${credential.replace("MORE", "")},${credential.replace("MORE", "")}]}", "DCQL"),
+        ("{\"credentials\":[${credential.replace("MORE", "")}],\"credential_sets\":[{\"options\":[[\"nobody\"]]}]}", "DCQL"),
+        ("{\"credentials\":[${credential.replace("MORE", ",\"claim_sets\":[[\"b\"]]")}]}", "DCQL"),
+        ("{\"credentials\":[${credential.replace("MORE", ",\"require_cryptographic_holder_binding\":false")}]}", "holder_binding"),
+    ] { assert_says(query, refused_draft(c, asking(c, "did", query)?), reason) }
+    ask = asking(c, "did", degree_query(VCT))?
+    ask.verifier_info = .Some(json("[{\"format\":\"jwt\",\"data\":\"x\",\"credential_ids\":[\"nobody\"]}]")?)
+    assert_says("verifier info for an unknown query", refused_draft(c, ask), "not present in the query")
+    ask = asking(c, "did", degree_query(VCT))?
+    for uri in ["javascript:alert(1)", "data:text/html,x", "nothing"] {
+        ask.redirect_uri = .Some(uri.clone())
+        assert_says(uri, refused_draft(c, ask), "redirect")
+    }
+
+    // openid4vp-authorization-request-base-uri
+    ask = asking(c, "did", degree_query(VCT))?
+    ask.base_uri = .Some("https://wallet.example/open?x=1")
+    ask.expiration_in_seconds = .Some(60)
+    let made = create_request(c.verifying, config(), "acme", ask)?
+    assert made.authorization_request.starts_with("https://wallet.example/open?x=1&client_id=decentralized_identifier")
+    assert read_request(c, made.authorization_request)?.matches.can_be_satisfied()
+    // A custom expiration is in the record and in the signed request.
+    let request = made.session.body.request_payload()?
+    assert (member_at(request, ["exp"]).as_i64() ?? 0) - (member_at(request, ["iat"]).as_i64() ?? 0) == 60
+    let now_ms = clock()?
+    assert made.session.body.expiresAt <= plasma.iso_time(now_ms + 60_000) && made.session.body.expiresAt > plasma.iso_time(now_ms + 50_000)
+    // openid4vc-exclude-symmetric-algorithms
+    assert !request.encode().contains("HS256") && request.encode().contains("ES256")
+    // verifier-mdoc-legacy-cose-algs: a wallet that compares with its mdoc looks for -7.
+    ask = asking(c, "did", MDL_QUERY)?
+    let request = create_request(c.verifying, config(), "acme", ask)?.session.body.request_payload()?
+    assert member_at(request, ["client_metadata", "vp_formats_supported", "mso_mdoc", "deviceauth_alg_values"]).encode() == "[-9,-51,-19,-7,-35,-8]"
+    // openid4vp-draft21-x509-hash
+    ask = exchanging(c, "hash", degree_definition(VCT), .Draft21)?
+    assert_says("x509_hash in draft 21", refused_draft(c, ask), "x509_hash")
+
+    // `request_uri_method`: the wallet gets a request that is signed for it alone.
+    for signer in ["did", "san"] {
+        ask = asking(c, signer, degree_query(VCT))?
+        ask.request_uri_method = .Post
+        let made = create_request(c.verifying, config(), "acme", ask)?
+        let own = read_request(c, made.authorization_request)?
+        assert vein.has(own.payload, "wallet_nonce") && !vein.has(made.session.body.request_payload()?, "wallet_nonce")
+        assert accept(c.holding, Wallet {}, own.payload, .None, own.matches.select()?)?.is_ok
+        // An old copy, which somebody gives to the wallet instead.
+        let copy: cannula.Reply = .Answer(cannula.Response { status: 200, headers: http.ClientHeaders.new(), body: std.bytes.of_str(made.session.body.authorizationRequestJwt ?? "") })
+        provide { cannula.Cannula.Canned([copy]) } { assert_says("a request for somebody else", why(try read_request(c, made.authorization_request)), "wallet_nonce") }
+    }
+}
+
+priv fn refused_draft(c: Cast, draft: RequestDraft) -> str needs { Stage } { why(try create_request(c.verifying, config(), "acme", draft)) }
+
+test "what a verifier can ask for" { provide { std.sys.Host } { on_sqlite("drafts")? } }

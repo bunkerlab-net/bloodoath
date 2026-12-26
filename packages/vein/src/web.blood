@@ -1,0 +1,118 @@
+/// Requests and answers of the application's HTTP server, and the bodies in them.
+///
+/// The application has the server. It hands each request for a path of Oath to a function that takes a [[Call]] and
+/// gives a [[Reply]], such as `vein.vp.answer`.
+namespace vein
+
+/// A request that reached the application.
+pub struct Call {
+    /// In capital letters.
+    pub method: str,
+    /// Without the query, as it was sent.
+    pub path: str,
+    /// Without the `?`.
+    pub query: str = "",
+    pub headers: Vec<(str, str)> = [],
+    /// The application stops reading at [[MAX_BODY]]. A longer body gets status 413 here too.
+    pub body: Vec<u8> = [],
+}
+
+pub struct Reply {
+    pub status: u16,
+    pub headers: Vec<(str, str)> = [],
+    pub body: str = "",
+}
+
+/// The first header with this name, in any case.
+pub fn Call.header(c: Call, name: str) -> Option<str> {
+    let wanted = std.text.ascii_lower_str(name)
+    for one in c.headers { if std.text.ascii_lower_str(one.0) == wanted { return .Some(one.1.clone()) } }
+    .None
+}
+
+/// Nothing that these endpoints answer may be kept by a cache.
+pub fn Reply.json(status: u16, value: std.json.Value) -> Reply {
+    Reply { status, headers: [("Content-Type", "application/json"), ("Cache-Control", "no-store")], body: value.encode() }
+}
+
+/// An error answer. `more` are further members.
+pub fn Reply.fault(fault: OAuthFault, more: [(str, std.json.Value)]) -> Reply {
+    let members: Vec<(str, std.json.Value)> = [("error", text_value(fault.error))]
+    if fault.description is .Some(text) { members.push(("error_description", text_value(text))) }
+    for one in more { members.push((one.0.clone(), one.1.clone())) }
+    Reply.json(fault.status, object_of(members))
+}
+
+/// More fields than any request of these protocols has.
+priv const MAX_FIELDS: u64 = 256
+
+/// Reads `application/x-www-form-urlencoded`. OAuth forbids to send a parameter twice, because two readers could take
+/// different ones.
+pub fn read_form(text: [u8]) -> Vec<(str, str)> fails { Error } {
+    let own = std.text.from_utf8_slice(text) catch { _ => fail malformed("the form is not UTF-8") }
+    let out: Vec<(str, str)> = []
+    if own.is_empty() { return out }
+    let seen: Set<str> = Set.new()
+    let count: u64 = 1
+    for b in text { if b == '&' { count += 1 } }
+    if count > MAX_FIELDS { fail malformed("the form has too many fields") }
+    for field in own.split("&") {
+        if field.is_empty() { continue }
+        let at: Option<u64> = std.bytes.find_byte_opt(field, '=')
+        let end = at ?? field.len()
+        let name = ""
+        let value = ""
+        std.enc.push_percent_decode_form(mut name, field[0..end]) catch { _ => fail malformed("a name in the form is damaged") }
+        if at.is_some() { std.enc.push_percent_decode_form(mut value, field[end + 1..]) catch { _ => fail malformed("a value in the form is damaged") } }
+        if !seen.insert(name.clone()) { fail malformed("the parameter '${excerpt(name)}' is there twice") }
+        out.push((name, value))
+    }
+    out
+}
+
+/// Writes a form or a query, as `URLSearchParams` does.
+pub fn write_form(fields: [(str, str)]) -> str {
+    let out = ""
+    for one in fields {
+        if !out.is_empty() { out.push("&") }
+        std.url.encode_form(mut out, one.0)
+        out.push("=")
+        std.url.encode_form(mut out, one.1)
+    }
+    out
+}
+
+/// An object as form fields (`objectToQueryParams`): texts as they are, and everything else as JSON.
+fn fields_of(object: std.json.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for name in genome.member_names(object) {
+        if object.get_view(name) is .Some(value) { out.push((name.clone(), value.as_str() ?? value.encode())) }
+    }
+    out
+}
+
+/// Adds parameters to an address, behind those that it has. A fragment stays at the end.
+pub fn with_query(url: str, fields: [(str, str)]) -> str {
+    let at: Option<u64> = std.bytes.find_byte_opt(url, '#')
+    let end = at ?? url.len()
+    let head = url[0..end].clone()
+    head.push(if !head.contains("?") { "?" } else if head.ends_with("?") || head.ends_with("&") { "" } else { "&" })
+    head.push(write_form(fields))
+    head.push(url[end..])
+    head
+}
+
+/// The members of the body: those of a JSON object, or the fields of a form as texts.
+pub fn Call.parameters(c: Call) -> std.json.Value fails { Error } {
+    if c.body.len() > MAX_BODY { fail Error.OAuth(OAuthFault { error: "invalid_request", description: .Some("The request body exceeds the maximum allowed limit."), status: 413 }) }
+    let kind = std.text.ascii_lower_str((c.header("Content-Type") ?? "").split(";")[0].trim())
+    if kind == "application/json" {
+        let own = read_json(c.body, "the body")?
+        if !own.is_object() { fail malformed("the body must be an object") }
+        return own
+    }
+    if kind != "application/x-www-form-urlencoded" { fail malformed("the body must be a form or JSON") }
+    let out = std.json.object()
+    for one in read_form(c.body)? { out.push(one.0, text_value(one.1)) }
+    out.finish()
+}

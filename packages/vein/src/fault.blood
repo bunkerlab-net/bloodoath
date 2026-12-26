@@ -1,0 +1,228 @@
+/// Failures, limits, and small helpers that both protocols use.
+namespace vein
+
+/// An error answer of OAuth 2.0 (RFC 6749, section 5.2).
+@derive(Eq, Show)
+pub struct OAuthFault {
+    /// Such as `invalid_request`.
+    pub error: str,
+    /// For the other side. It never says why a credential was refused.
+    pub description: Option<str> = .None,
+    pub status: u16 = 400,
+    /// For the application: what the description leaves out.
+    pub detail: Option<str> = .None,
+}
+
+/// Why something was not done. No text holds a claim, a key or a token.
+@derive(Eq, Show)
+pub enum Error {
+    /// The other side gets this answer.
+    OAuth(OAuthFault),
+    /// Input that is not what it should be. `what` names the structure and the rule.
+    Malformed { what: str },
+    /// Well-formed input that is not acceptable.
+    Refused { why: str },
+    /// Correct input that this package does not support.
+    Unsupported { what: str },
+    NotFound { what: str },
+    /// Another server did not answer, or not with what was asked.
+    Unavailable { why: str },
+    /// The session has ended, or another request was faster.
+    Finished,
+    /// The wallet answered with an error instead of a presentation.
+    Declined { error: str, description: Option<str> },
+    Crypto(clot.Error),
+    Key(spleen.Fault),
+    Database(sql.Error),
+}
+
+fn malformed(what: str) -> Error { .Malformed { what: what.clone() } }
+
+fn refused(why: str) -> Error { .Refused { why: why.clone() } }
+
+fn unsupported(what: str) -> Error { .Unsupported { what: what.clone() } }
+
+/// `invalid_request` with a description.
+fn invalid_request(description: str) -> Error { oauth("invalid_request", description) }
+
+fn oauth(error: str, description: str) -> Error { .OAuth(OAuthFault { error: error.clone(), description: .Some(description.clone()) }) }
+
+/// The reason as one text, for a record or a log of the application.
+pub fn Error.why(e: Error) -> str {
+    match e {
+        .OAuth(own) => own.detail.clone() ?? own.description.clone() ?? own.error.clone()
+        .Malformed { what } => what.clone()
+        .Refused { why } => why.clone()
+        .Unsupported { what } => "$what is not supported"
+        .NotFound { what } => "$what was not found"
+        .Unavailable { why } => why.clone()
+        .Finished => "Invalid session"
+        .Declined { error, description } => if description is .Some(text) { "$error: $text" } else { error.clone() }
+        .Crypto(own) => crypto_why(own)
+        .Key(own) => "the key service failed: $own"
+        .Database(_) => "the database failed"
+    }
+}
+
+/// Whether the failure is on this side, so that the same request could succeed later.
+pub fn Error.is_ours(e: Error) -> bool {
+    match e {
+        .Database(_) | .Key(.Unavailable { .. }) | .Crypto(.NoEntropy) | .Crypto(.Fault) => true
+        _ => false
+    }
+}
+
+/// What the other side gets to know.
+pub fn Error.answer(e: Error) -> OAuthFault {
+    match e {
+        .OAuth(own) => own.clone()
+        .Finished => OAuthFault { error: "invalid_request", description: .Some("Invalid session") }
+        .Malformed { .. } | .Refused { .. } | .Unsupported { .. } => OAuthFault { error: "invalid_request", description: .Some(e.why()) }
+        _ => OAuthFault { error: "server_error", status: 500, detail: .Some(e.why()) }
+    }
+}
+
+fn crypto_why(e: clot.Error) -> str {
+    match e {
+        .NoEntropy => "the system gave no random bytes"
+        .BadKey { why } | .BadToken { why } | .BadCredential { why } => why.clone()
+        .BadSignature => "the signature is wrong"
+        .Undecryptable => "it can't be decrypted"
+        .Unsupported { what } => "$what is not supported"
+        .Fault => "a calculation failed"
+    }
+}
+
+fn of_did(e: genome.Fault) -> Error { refused(e.why()) }
+
+fn of_token(e: serum.Error) -> Error {
+    match e {
+        .Malformed { what } => malformed(what)
+        .Refused { why } => refused(why)
+        .Unsupported { what } => unsupported(what)
+        .NotFound { what } => Error.NotFound { what: what.clone() }
+        .Unavailable { why } => Error.Unavailable { why: why.clone() }
+        .Crypto(own) => Error.Crypto(own.clone())
+        .Did(own) => of_did(own)
+        .Key(own) => Error.Key(own.clone())
+        .Database(own) => Error.Database(own)
+    }
+}
+
+fn of_mdoc(e: capsid.Error) -> Error {
+    match e {
+        .Malformed { what } => malformed("$what is damaged")
+        .Refused { why } => refused(why)
+        .Unsupported { what } => unsupported(what)
+        .NotFound { what } => Error.NotFound { what: what.clone() }
+        .WrongState { .. } => Error.Finished
+        .Crypto(own) => Error.Crypto(own.clone())
+        .Key(own) => Error.Key(own.clone())
+        .Database(own) => Error.Database(own)
+    }
+}
+
+fn of_w3c(e: tissue.Error) -> Error {
+    match e {
+        .Database(own) => Error.Database(own)
+        .Key(own) => Error.Key(own.clone())
+        .Token(own) => of_token(own)
+        other => refused(other.why())
+    }
+}
+
+fn of_query(e: receptor.Fault) -> Error {
+    match e {
+        .Invalid { what, at } => malformed(if at.is_empty() { what.clone() } else { "$what (${excerpt(at)})" })
+        .Unsupported { what } => unsupported(what)
+        .Unsatisfied { why } => refused(why)
+        .TooMuch { what } => refused("too much work: $what")
+    }
+}
+
+/// The start of a text from outside, for an error.
+fn excerpt(text: str) -> str {
+    if text.len() <= 200 { return text.clone() }
+    text[0..text.floor_char_boundary(200)].clone()
+}
+
+/// The largest body of a request, as in Credo.
+pub const MAX_BODY: u64 = 5_242_880
+/// The largest request object, set of keys or metadata document that is fetched.
+pub const MAX_DOCUMENT: u64 = 1_048_576
+
+/// Bounds on one JSON text from outside.
+const JSON_LIMITS: genome.Limits = genome.Limits { bytes: MAX_BODY, values: 100_000, depth: 32 }
+
+/// JSON from outside. An object with a name twice is refused.
+fn read_json(bytes: [u8], what: str) -> std.json.Value fails { Error } {
+    genome.read_json(bytes, JSON_LIMITS) catch { _ => fail malformed("$what is no acceptable JSON") }
+}
+
+fn read_base64url(text: str, what: str) -> Vec<u8> fails { Error } {
+    std.enc.base64_decode_vec(text, .UrlNoPad) catch { _ => fail malformed("$what is not in base64url") }
+}
+
+fn base64url(bytes: [u8]) -> str { std.enc.base64_str(bytes, .UrlNoPad) }
+
+fn text_value(text: str) -> std.json.Value { genome.text_value(text) }
+
+fn number_value(n: i64) -> std.json.Value { std.json.Value.from_i64(n) }
+
+/// An object from its members.
+fn object_of(members: [(str, std.json.Value)]) -> std.json.Value {
+    let out = std.json.object()
+    for one in members { out.push(one.0, one.1) }
+    out.finish()
+}
+
+/// The text of a member. A member of another type is a failure, and an absent one is not.
+fn optional_text(object: std.json.Value, name: str) -> Option<str> fails { Error } {
+    let .Some(found) = object.get_view(name) else { return .None }
+    .Some(found.as_str() ?? fail malformed("'$name' must be a string"))
+}
+
+fn required_text(object: std.json.Value, name: str) -> str fails { Error } {
+    optional_text(object, name)? ?? fail malformed("'$name' is missing")
+}
+
+/// A list of texts, if it is there.
+fn optional_texts(object: std.json.Value, name: str) -> Option<Vec<str>> fails { Error } {
+    let .Some(found) = object.get_view(name) else { return .None }
+    if !found.is_array() { fail malformed("'$name' must be an array of strings") }
+    let out: Vec<str> = []
+    for one in genome.elements(found) { out.push(one.as_str() ?? fail malformed("'$name' must be an array of strings")) }
+    .Some(out)
+}
+
+fn has(object: std.json.Value, name: str) -> bool { object.get_view(name).is_some() }
+
+/// Whether a member is this text.
+fn says(object: std.json.Value, name: str, text: str) -> bool { if object.get_view(name) is .Some(.Str { value }) { value == text } else { false } }
+
+/// Whether a list has this text.
+fn lists(all: [str], text: str) -> bool { all.any({ one => one == text }) }
+
+/// Random bytes as a text that fits everywhere.
+fn random_text(len: u64) -> str needs { std.sys.Random } fails { Error } {
+    let bytes = std.sys.Random.bytes(len) catch { _ => fail Error.Crypto(.NoEntropy) }
+    base64url(bytes)
+}
+
+/// Whether two secrets are the same, in a time that does not depend on where they differ.
+fn is_same_secret(a: str, b: str) -> bool { std.crypto.sha256(a) == std.crypto.sha256(b) }
+
+/// The host of an address, in lower case (`getDomainFromUrl`). An address with a user name shows one host to people
+/// and means another one, so it is refused.
+pub fn host_of(url: str) -> str fails { Error } {
+    let parsed = std.url.parse(url) catch { _ => fail malformed("this is no URL") }
+    if !(parsed.scheme == "https" || parsed.scheme == "http") || parsed.host.is_empty() { fail malformed("the URL is not one for http or https") }
+    if !parsed.userinfo.is_empty() { fail refused("a URL may not have a user name or a password") }
+    parsed.host.clone()
+}
+
+/// Fails unless `url` is an address that may be asked, which is `https` unless the application allows more.
+fn check_url(url: str, allows_http: bool, what: str) fails { Error } {
+    if !(url.starts_with("https://") || (allows_http && url.starts_with("http://"))) { fail refused("'$what' must be an https URL") }
+    let _ = host_of(url) catch { _ => fail refused("'$what' must be an https URL without a user name") }
+}
