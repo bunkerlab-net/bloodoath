@@ -60,7 +60,8 @@ async function openWallet(url: string) {
         Authorization: `Bearer ${access_token}`,
       })
     )
-    const credential: string = credentials[0].credential
+    // Credo's SQLite storage forgets the version of the offer, so Credo answers as in a draft.
+    const credential: string = credentials[0].credential ?? credentials[0]
     const { cnf, degree } = decode(credential.split('.')[1])
     if (cnf.jwk.x !== jwk.x || degree !== 'bachelor') throw new Error('this is another credential')
     return { sessionId, credential }

@@ -2,6 +2,8 @@
 //
 //   PORT=4000 PEER_URL=http://localhost:4000 node src/main.ts
 //
+// `PEER_DB` names a SQLite file for its records. Without it, they stay in memory.
+//
 // `POST /do/<name>` with JSON calls one of the functions in `actions`, and answers with JSON. A failure is status 500 with
 // its message. Everybody who reaches it can use the agent, so it belongs on a test network only.
 import { DidCommAutoAcceptProof, DidCommHandshakeProtocol } from '@credo-ts/didcomm'

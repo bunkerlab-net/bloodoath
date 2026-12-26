@@ -46,6 +46,7 @@ import { NativeAnoncreds } from '@hyperledger/anoncreds-nodejs'
 import type { Express } from 'express'
 import { PeerKeys } from './keys.ts'
 import { PeerTails } from './school.ts'
+import { openDatabase } from './database.ts'
 import { MemoryStorageModule } from './storage.ts'
 
 export const VCT = 'https://peer.example/degree'
@@ -200,7 +201,7 @@ export async function startAgent(app: Express, url: string): Promise<Peer> {
     },
     dependencies: agentDependencies,
     modules: {
-      storage: new MemoryStorageModule(),
+      storage: process.env.PEER_DB ? await openDatabase(process.env.PEER_DB) : new MemoryStorageModule(),
       kms: new Kms.KeyManagementModule({ backends: [new PeerKeys()] }),
       dids: new DidsModule({ resolvers: [new WebVhDidResolver()], registrars: [new WebVhDidRegistrar()] }),
       webvh: new WebVhModule(),
@@ -238,7 +239,7 @@ export async function startAgent(app: Express, url: string): Promise<Peer> {
 }
 
 type PeerModules = {
-  storage: MemoryStorageModule
+  storage: MemoryStorageModule | Awaited<ReturnType<typeof openDatabase>>
   kms: Kms.KeyManagementModule
   dids: DidsModule
   webvh: WebVhModule

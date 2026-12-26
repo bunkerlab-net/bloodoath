@@ -11,7 +11,8 @@ export const rateOf = (rates: number[]): Rate => ({ per_second: median(rates), s
 export const compare = (oath: Rate, credo: Rate) => {
   if (oath.slowest <= credo.fastest && credo.slowest <= oath.fastest) return 'no difference'
   const ratio = oath.per_second / credo.per_second
-  return ratio > 1 ? `Bloodoath ${ratio.toFixed(1)}x` : `Credo ${(1 / ratio).toFixed(1)}x`
+  const times = Math.max(ratio, 1 / ratio)
+  return `${ratio > 1 ? 'Bloodoath' : 'Credo'} ${times.toFixed(times < 1.05 ? 2 : 1)}x`
 }
 
 export const show = (value: number) => (value >= 100 ? value.toFixed(0) : value.toPrecision(3))

@@ -3,7 +3,7 @@
 //     node src/flows.ts ASSAY RESULTS.json
 //
 // The same small wallet (`load.ts`) drives both sides, from cores that the servers don't use. Node runs JavaScript on one
-// thread, so Credo gets a process for each core, each with its own storage, and Bloodoath one process for all of them.
+// thread, so Credo gets a process for each core, and Bloodoath one process for all of them. Each side has one SQLite file.
 import { fork, spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -24,11 +24,10 @@ const loadCores = process.env.LOAD_CORES ?? '8,9,10,11'
 const [DRIVERS, TOGETHER] = [4, 4]
 const TICKS_PER_SECOND = 100
 
-/** Starts a server on these cores, and returns when it listens. */
-async function start(command: string[], port: number, cores: string[]) {
-  const folder = mkdtempSync(join(tmpdir(), 'flows-'))
+/** Starts a server with this database on these cores, and returns when it listens. */
+async function start(command: string[], port: number, cores: string[], database: string) {
   const child = spawn('taskset', ['-c', cores.join(','), ...command], {
-    env: { ...process.env, NODE_ENV: 'production', PORT: `${port}`, PEER_URL: `http://localhost:${port}`, PEER_DB: join(folder, 'assay.db') },
+    env: { ...process.env, NODE_ENV: 'production', PORT: `${port}`, PEER_URL: `http://localhost:${port}`, PEER_DB: database },
     stdio: ['ignore', 'pipe', 'pipe'],
   })
   const { pid } = child
@@ -58,18 +57,19 @@ async function start(command: string[], port: number, cores: string[]) {
         child.kill()
         await ended
       }
-      rmSync(folder, { recursive: true })
     },
   }
 }
 
 /** Measures one flow against new servers. */
 async function measure(side: 'oath' | 'credo', flow: string, cores: string[]) {
-  const servers =
-    side === 'oath'
-      ? [await start([assay as string], 4100, cores)]
-      : await Promise.all(cores.map((core, at) => start([process.execPath, 'src/main.ts'], 4200 + at, [core])))
+  const folder = mkdtempSync(join(tmpdir(), 'flows-'))
+  const database = join(folder, 'flows.db')
+  const servers: Awaited<ReturnType<typeof start>>[] = []
   try {
+    if (side === 'oath') servers.push(await start([assay as string], 4100, cores, database))
+    // One after the other, because the first one makes the tables.
+    else for (const [at, core] of cores.entries()) servers.push(await start([process.execPath, 'src/main.ts'], 4200 + at, [core], database))
     const drivers = Array.from({ length: DRIVERS }, (_, at) =>
       fork('src/load.ts', [servers[at % servers.length]?.url ?? '', flow, `${TOGETHER}`, `${warm}`, `${time}`], {
         execPath: 'taskset',
@@ -105,6 +105,7 @@ async function measure(side: 'oath' | 'credo', flow: string, cores: string[]) {
     }
   } finally {
     await Promise.all(servers.map((one) => one.stop()))
+    rmSync(folder, { recursive: true })
   }
 }
 

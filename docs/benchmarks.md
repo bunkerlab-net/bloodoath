@@ -80,24 +80,26 @@ is half of the measured time.
 - `issue`: an offer, the token, a nonce and the credential, with OpenID4VCI 1.0. The credential is an SD-JWT VC.
 - `present`: a request with DCQL, and the answer with two claims, with OpenID4VP 1.0 and `direct_post`.
 
-16 flows are open at any time. The times are from the first request of a flow to its last answer.
+16 flows are open at any time. The times are from the first request of a flow to its last answer. Both sides keep their keys in
+memory and their records in one SQLite file, Credo with its own `drizzle-storage` and `libsql`.
 
 | Flow | Cores | Bloodoath, per second | Credo, per second | Faster | p95, Bloodoath / Credo (ms) | CPU time per flow, Bloodoath / Credo (ms) | Peak memory, Bloodoath / Credo (MB) |
 | --- | --: | --: | --: | --- | --: | --: | --: |
-| `issue` | 1 | 110 | 117 | Credo 1.1x | 164 / 154 | 8.97 / 8.41 | 40 / 458 |
-| `issue` | 4 | 162 | 306 | Credo 1.9x | 109 / 62.9 | 10 / 12.9 | 40 / 1533 |
-| `present` | 1 | 168 | 146 | Bloodoath 1.1x | 110 / 124 | 5.9 / 6.75 | 40.8 / 384 |
-| `present` | 4 | 234 | 415 | Credo 1.8x | 77 / 45.7 | 6.53 / 9.52 | 41.3 / 1371 |
+| `issue` | 1 | 110 | 76 | Bloodoath 1.4x | 164 / 235 | 8.99 / 13 | 39.9 / 409 |
+| `issue` | 4 | 163 | 165 | Credo 1.01x | 109 / 113 | 10 / 23.3 | 40.1 / 1376 |
+| `present` | 1 | 168 | 93.8 | Bloodoath 1.8x | 110 / 190 | 5.9 / 10.5 | 40.9 / 362 |
+| `present` | 4 | 235 | 191 | Bloodoath 1.2x | 77 / 102 | 6.52 / 20.4 | 40.9 / 1252 |
 
 Measured on 2026-12-26 on the machine above, in 5 rounds with 5 seconds of warm-up and 10 seconds of measuring. The servers had
-the slower cores 4 to 7, and the wallet had others, which were at most a quarter busy.
+the slower cores 4 to 7, and the wallet had others, which were at most 16 percent busy.
 
-**The two sides don't store in the same way.** Bloodoath writes each step to a SQLite file. Credo keeps its records in the memory of
-the process, because it has no storage of its own for Node without Askar or a database server.
-
-On four cores, Credo is four processes that share nothing, because Node runs JavaScript on one thread. A wallet has to
-stay with its process. Bloodoath is one process with one database, and used about 1.6 of the four cores: its requests wait for the
-single SQLite connection. A server with several replicas uses PostgreSQL, which these rows don't measure.
+- On four cores, Credo is four processes that share the file, because Node runs JavaScript on one thread. Their memory is added up.
+- Bloodoath is one process, and used about 1.6 of the four cores, because its requests wait for the single SQLite connection. Credo
+  used all four. A server with several replicas uses PostgreSQL, which these rows don't measure.
+- With its records in the memory of each process, which no server could do in production, Credo issued 306 and presented 415 per
+  second on four cores.
+- Credo's SQLite storage has no column for the version of an offer. So it sends the credential in the form of an older draft, which
+  the wallet accepts here. The alpha of 0.8 stores the version.
 
 ## What is not measured yet
 
