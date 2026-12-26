@@ -13,10 +13,14 @@ DIDComm v2 is off by default. `Config { didcomm_versions: [.V1, .V2] }` turns it
 | `receive_http(config, media, body, owner)` | Handles the body of a `POST` and gives the `Answer` to send back, if there is one. On a fault, answer with `Fault.status()` |
 | `Session.new(config, owner)`, `Session.receive(frame)` | The same for a WebSocket. The application keeps the session while the socket is open |
 | `Session.collect()`, `Session.sent(ids)`, `Session.put_back(ids)` | What waits for the other end of the socket. Call `collect` twice a second |
-| `run_errand(config, errand)` | Does one row that `marrow.outbox.take(synapse.ERRANDS, ..)` gave. Take it for at least 15 seconds for each way to the receiver |
+| `run_errand(config, errand)` | Does one row that `marrow.outbox.take(synapse.ERRANDS, ..)` gave. Take it for longer than sending takes: 15 seconds for each way to the receiver, or what a `cannula.Budget` allows for all of them |
 
 Everything here needs the bundle `Wire`. Without `owner`, a message is for the tenant that has the key or DID that it
 was sealed for.
+
+Messages for one connection are sent one after the other, in their order. If one can't be delivered, the others for this
+connection wait until it was sent or given up, and those for other connections go on. So any number of workers can call
+`run_errand` at the same time.
 
 ## What a protocol calls
 
@@ -37,6 +41,8 @@ layer Pings(): synapse.Handlers needs { synapse.Handlers, sql.Db, std.sys.Random
   `Handlers.Nothing()`.
 - `Inbound.ready_connection()` gives the connection only if the envelope proves that its other side sent the message.
   Start with it whenever something changes. `ready_connection_unproven()` is for handlers that change nothing.
+- `Inbound.current_connection()` also wants the DID that the other side has now. Use it for everything that decides who
+  the other side is or what it gets from us, such as a new DID, an end, mediation and the queue.
 - `Inbound.settle()` marks the message as handled. Call it in the transaction of the change. If the handler does not,
   the receiver does it afterwards.
 - `post(tenant, outbound)` and `Inbound.post(outbound)` store a message in the outbox. Call them in the transaction of
@@ -72,7 +78,11 @@ An id counts for its sender only, so nobody can use up the ids of somebody else.
 | Fix | What is refused |
 |---|---|
 | `didcomm-v1-unpack-recipient-cap`, `tenants-inbound-recipient-cap` | An envelope with more than 8 recipients, before any key or tenant is looked for. The settings can allow more |
+| | A message of v2 that is only signed and names more than 8 receivers. Each name costs a lookup |
 | `didcomm-authenticated-connection-changes` | A message that nobody proved, on a connection that it would change |
+| | A message without an envelope from the network: over HTTP, on a socket, or as the answer to a message of ours. Only `receive_plain` takes one, from a protocol that found it in an invitation |
+| | An envelope of v1 on a connection of v2, and the reverse |
+| | In v1, a new DID, a hangup, or a message about mediation or pickup from a DID that the other side has replaced. Its other messages are still delivered, and the answers go to the new DID |
 | `mediator-keylist-key-ownership` | A key or DID that another receiver registered, in whichever form it is written. The database checks it, so it holds for replicas too |
 
 Also taken from the alpha, as they change neither the wire nor a default:
@@ -101,11 +111,14 @@ accepts it and logs a warning, except for a signed message in an envelope, which
 | `max_message_bytes` | 5 MiB, as Credo's transports |
 | `max_v1_envelope_recipients`, `max_v2_envelope_recipients` | 8 |
 | `max_attachments`, `max_attachment_bytes` | 100, and 2 MiB each |
-| `max_queued_messages`, `max_queued_bytes` for each receiver | 5,000 and 50 MiB |
+| `max_queued_messages`, `max_queued_bytes` for each receiver | 5,000 and 50 MiB. Forwards that wait in the outbox count too |
 | `max_recipient_keys` for each receiver | 1,000 |
 
 An envelope of v2 has at most two layers of encryption and one signature. A mediator takes one layer off a forward for
 each call. A DID document gives at most 10 ways with 10 keys each.
+
+A forward for a full queue is refused with 503. One that can't be delivered or queued is dropped after its last attempt,
+and does not count as a lost errand.
 
 ## Known weaknesses
 
@@ -116,7 +129,9 @@ each call. A DID document gives at most 10 ways with 10 keys each.
 - `Fault.Undecryptable` does not say why, on purpose.
 - The Ed25519 keys of v1 are in OpenBao's KV engine, because the transit engine can't use them for key agreement.
 - If an answer on the same request gets lost, sending the message again brings no second one, because it was handled.
-- With `DirectDelivery`, a forward waits in the outbox first, and the limits of the queue do not count it there.
+- A message that fails for a reason of its own holds up the later ones for the same connection, for up to 13 minutes.
+- A socket stays bound to whoever opened it. If the other side replaces its DID later, a socket that was opened with the old
+  one gets messages until it closes.
 
 ## Not supported
 

@@ -7,6 +7,9 @@ pub const ERRANDS: [str; 3] = [ATTACHED_ERRAND, REUSE_ERRAND, PICKED_ERRAND]
 pub const ERRAND_TTL_MS: i64 = 120_000
 
 /// Does one errand, and tells the outbox how it went. The caller logs a fault. A temporary one is tried again later.
+///
+/// Strangers can leave messages at our mediator, so one that is refused does not stay in the outbox. It is like a
+/// message that comes over HTTP.
 pub fn run_errand(config: Config, errand: marrow.outbox.Errand) needs { synapse.Wire } fails { synapse.Fault } {
     let tenant = plasma.Tenant.parse(errand.tenant_id) ?? fail synapse.Fault.NotFound { what: "the tenant of an errand" }
     let done = try {
@@ -15,7 +18,9 @@ pub fn run_errand(config: Config, errand: marrow.outbox.Errand) needs { synapse.
     match done {
         .Ok(_) | .Err(.Repeated) => { let _ = marrow.outbox.finish(errand) catch { e => fail synapse.Fault.Database(e) } }
         .Err(e) => {
-            if e.is_temporary() { marrow.outbox.fail_errand(errand) catch { f => fail synapse.Fault.Database(f) } } else { marrow.outbox.abandon(errand) catch { f => fail synapse.Fault.Database(f) } }
+            if e.is_temporary() { marrow.outbox.fail_errand(errand) catch { f => fail synapse.Fault.Database(f) } }
+                else if errand.kind == PICKED_ERRAND { let _ = marrow.outbox.finish(errand) catch { f => fail synapse.Fault.Database(f) } }
+                else { marrow.outbox.abandon(errand) catch { f => fail synapse.Fault.Database(f) } }
             fail e
         }
     }

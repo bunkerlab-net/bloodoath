@@ -191,6 +191,7 @@ pub fn pick_up(tenant: plasma.Tenant, config: Config, connection_id: str, versio
     let is_new = connection.body.version() is .V2
     let own = version ?? (if is_new { PickupVersion.V4 } else { .V2 })
     if (own is .V4) != is_new { fail refuse("this version of Message Pickup does not run over the DIDComm version of the connection") }
+    demand_mediator(tenant, connection_id)?
     let message = synapse.Message.new(match own { .V1 => BATCH_PICKUP, .V2 => STATUS_REQUEST, .V4 => STATUS_REQUEST_V4 })?
     if own is .V1 { message.set("batch_size", std.json.Value.from_u64(batch_size ?? config.maximum_batch_size)) }
     if recipient is .Some(name) {
@@ -279,8 +280,24 @@ priv fn delivery_request(config: Config, i: synapse.Inbound, count: u64, is_v4: 
     out
 }
 
+/// The connection with a mediator of ours. Each message in a delivery is stored and opened later, so nobody else may
+/// give us any that way.
+priv fn from_mediator(i: synapse.Inbound) -> marrow.record.Record<synapse.ConnectionRecord> needs { sql.Db } fails { synapse.Fault } {
+    let own = i.current_connection()?
+    demand_mediator(i.tenant, own.id)?
+    own
+}
+
+priv fn demand_mediator(tenant: plasma.Tenant, connection_id: str) needs { sql.Db } fails { synapse.Fault } {
+    if find_mediation_by_connection(tenant, connection_id, synapse.RECIPIENT)? is .Some(own) {
+        // The answer to our request for mediation can wait in the queue as well.
+        if own.body.state == synapse.MEDIATION_GRANTED || own.body.state == synapse.MEDIATION_REQUESTED { return }
+    }
+    fail refuse("the other side of this connection is not our mediator")
+}
+
 priv fn take_batch(config: Config, i: synapse.Inbound) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
-    let connection = i.ready_connection()?
+    let connection = from_mediator(i)?
     let all = list_of(i.message.to_value(), "messages~attach", MAX_DELIVERY)? ?? fail bad("messages~attach is missing")
     let change = Change.after(i)
     for one in all { change.picked(connection.id, member(one, "message")) }
@@ -295,7 +312,7 @@ priv fn take_batch(config: Config, i: synapse.Inbound) -> Option<synapse.Outboun
 }
 
 priv fn take_status(config: Config, i: synapse.Inbound, is_v4: bool) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
-    let connection = i.ready_connection()?
+    let connection = from_mediator(i)?
     let count = count_of(i.message.to_value(), "message_count")? ?? fail bad("message_count is missing")
     let change = Change.after(i)
     if count == 0 { completed(mut change, i, connection.id) } else { change.reply(synapse.Outbound { message: delivery_request(config, i, count, is_v4)? }) }
@@ -303,7 +320,7 @@ priv fn take_status(config: Config, i: synapse.Inbound, is_v4: bool) -> Option<s
 }
 
 priv fn take_delivery(config: Config, i: synapse.Inbound, is_v4: bool) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
-    let connection = i.ready_connection()?
+    let connection = from_mediator(i)?
     let all = i.message.attachments()?
     if all.len() > MAX_DELIVERY { fail synapse.Fault.TooLarge { what: "the number of messages in a delivery" } }
     let change = Change.after(i)

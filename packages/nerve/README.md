@@ -24,7 +24,8 @@ and seals the messages.
 | `action_menu`, `question_answer`, `drpc` | Action Menu 1.0, Question Answer 1.0, DRPC 1.0 | v1 |
 
 The last row and the two versions 1.0 are off by default, because these are separate packages in Credo. DIDComm v2 is off until
-`Config.wire.didcomm_versions` has it. A message on a connection of the other version is refused with a problem report.
+`Config.wire.didcomm_versions` has it. `synapse` refuses an envelope of the other version than that of the connection, and
+a protocol that does not run over the version gets a problem report.
 
 ## What an application calls
 
@@ -39,6 +40,8 @@ wraps the ones before it. Do the errands of both packages:
 
 - `marrow.outbox.take(nerve.ERRANDS, nerve.ERRAND_TTL_MS)`, then `nerve.run_errand(config, errand)`
 - `marrow.outbox.take(synapse.ERRANDS, ..)`, then `synapse.run_errand(config.wire, errand)`
+
+Several workers can do so at the same time. The messages that one mediator kept for us are opened one after the other.
 
 `config.wire` is the `synapse.Config` with the endpoints, the versions, and whether we are a mediator. Functions that
 send something store the message with the change, and a worker sends it. Only a new key behind a mediator is different:
@@ -135,7 +138,8 @@ Events without a record: `DidCommTrustPingReceivedEvent`, `DidCommTrustPingRespo
 ## Writing another protocol
 
 - One layer of `synapse.Handlers` for each protocol, as `Questions` in `question.blood`.
-- A handler begins with `Inbound.ready_connection()`, checks everything, and collects what follows in a `Change`.
+- A handler begins with `Inbound.ready_connection()`, or with `current_connection()` if it changes who the other side is
+  or what it gets from us. It checks everything, and collects what follows in a `Change`.
   `Change.commit()` stores the records, events, answer and errands in one transaction, together with the mark that the
   message was handled.
 - A new kind of record needs a variant in `Write`. What must exist once gets a unique value in `Kept.uniques`.
@@ -158,6 +162,8 @@ a revocation registry, and a step that is lost can leave a place unused, but nev
 | `did-created-key-binding` and the check of signatures | A response whose DID document is signed only with its own keys, and not with a key of the invitation |
 | | A request that was not sealed with a key of its DID |
 | `didcomm-hangup-abandoned` | Messages on a connection that was hung up. It gets the state `abandoned` |
+| | In v1, a rotation, a hangup, a reuse of the connection, or a message about mediation or pickup from a DID that was replaced |
+| | A delivery or a batch of Message Pickup from anybody but a mediator that we asked for mediation. `pick_up` fails for others too |
 | `mediator-keylist-key-ownership` | A key that another client of the mediator has. `create_routing` then fails. 0.7.5 goes on with a key that gets no messages |
 | | An answer to a keylist update that does not name every key. 0.7.5 looks only at the entries that are there |
 | `quiet-sessions-reply` | Live mode on a single HTTP request. Pickup 2.0 answers `live_delivery: false`, 4.0 with `e.m.live-mode-not-supported` |
@@ -185,7 +191,8 @@ a connection's keys at the mediator after a hangup.
   request, as in Credo.
 - `reuse_wait_ms` is an errand. If nobody answers in this time, a worker makes a new connection.
 - A message that was picked up becomes an errand in the transaction that confirms it. If a replica dies, it is opened
-  later. A delivery with something in it that can't be read is confirmed too, or it would come again forever.
+  later. A delivery with something in it that can't be read is confirmed too, or it would come again forever. One that is
+  refused later is only logged, as if it had come over HTTP.
 - A delivery has at most half as many bytes as a message may have, so that its receiver can read it.
 - Pickup messages are never put into the queue.
 - A receiver of Pickup 4.0 asks again until a delivery is empty, because nobody answers its confirmation.

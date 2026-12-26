@@ -408,7 +408,10 @@ priv fn follow(world: World, his: str, json: str) -> str needs { Stage } fails {
     lose_errands()?
     synapse.receive_sealed(bob.tenant, bob.config.wire, std.bytes.of_str(answer.body))?
     let out: Vec<str> = []
-    while marrow.outbox.take(ALL_ERRANDS, 60_000)? is .Some(errand) { out.push("${errand.kind} ${errand.body}") }
+    while marrow.outbox.take(ALL_ERRANDS, 60_000)? is .Some(errand) {
+        out.push("${errand.kind} ${errand.body}")
+        assert marrow.outbox.finish(errand)?
+    }
     lose_errands()?
     std.text.join(out, "\n")
 }
@@ -422,7 +425,7 @@ priv fn queue(mia: Person, connection_id: str, name: str, body: str) needs { sql
 /// What the mediator answers, message by message.
 fn pickup_answers(world: World) needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
     let (bob, mia) = (world.people[1].clone(), world.people[2].clone())
-    let (hers, his) = join(world, 2, 1)?
+    let (hers, his) = with_mediator(world, .V1)?
     for i in 0..4 { queue(mia, hers, if i == 0 { INDICIO_KEY } else { "did:key:z6Mkother" }, "$i")? }
     let all = follow(world, his, r#"{"@type":"https://didcomm.org/messagepickup/2.0/status-request"}"#)?
     assert all.contains(DELIVERY_REQUEST) && all.contains("\"limit\":4") && !all.contains("recipient_key")
@@ -462,4 +465,60 @@ fn pickup_answers(world: World) needs { Stage } fails { synapse.Fault, sql.Error
     synapse.receive_sealed(bob.tenant, bob.config.wire, std.bytes.of_str(sealed_back(mia, hers, plain)?))?
     let _ = work(world)?
     assert find_basic_messages(bob.tenant)?.is_empty()
+    // Anybody can leave such a thing at a mediator, so it is refused and not kept as a lost errand.
+    assert marrow.outbox.count_lost()? == 0
+}
+
+/// Whoever has the keys of a DID that was replaced can still deliver what was on its way, and changes nothing. In Credo
+/// they can take the connection back, or end it.
+fn replaced(world: World) needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (alice, bob, mia) = (world.people[0].clone(), world.people[1].clone(), world.people[2].clone())
+    let (hers, his) = connected(world)?
+    let old = need_connection(bob.tenant, his)?.body.did.clone() ?? ""
+    let late = sealed(bob, his, message(r#"{"@type":"https://didcomm.org/basicmessage/2.0/message","content":"late"}"#)?)?
+    let thefts = [
+        sealed(bob, his, message(fill(r#"{"@type":"https://didcomm.org/did-rotate/1.0/rotate","to_did":"@@"}"#, old))?)?,
+        sealed(bob, his, synapse.Message.new(HANGUP)?)?,
+    ]
+    let next = rotate(bob.tenant, bob.config, his)?
+    settle(world)?
+    let _ = give(alice, late)?
+    assert find_basic_messages(alice.tenant)?.any({ m => m.body.content == "late" })
+    for one in thefts { refused(try give(alice, one), "replaced by another one") }
+    let own = need_connection(alice.tenant, hers)?.body
+    assert own.state == synapse.COMPLETED && genome.is_same_did(own.theirDid ?? "", next)
+
+    // The same between a mediator and a client of hers.
+    let (at_mia, at_bob) = with_mediator(world, .V1)?
+    let stale: Vec<str> = []
+    for json in [
+        r#"{"@type":"https://didcomm.org/coordinate-mediation/1.0/keylist-update","updates":[{"recipient_key":"did:key:z6MkijBsFPbW4fQyvnpM9Yt2AhHYTh7N1zH6xp1mPrJJfZe1","action":"add"}]}"#,
+        r#"{"@type":"https://didcomm.org/messagepickup/2.0/delivery-request","limit":10}"#, r#"{"@type":"https://didcomm.org/messagepickup/1.0/batch-pickup","batch_size":10}"#,
+        r#"{"@type":"https://didcomm.org/messagepickup/2.0/live-delivery-change","live_delivery":true}"#,
+    ] {
+        let one = message(json)?
+        one.set_return_route(.All)
+        stale.push(sealed(bob, at_bob, one)?)
+    }
+    let hello = ping_message(.V1, true, .None)?
+    hello.set_return_route(.All)
+    let greeting = sealed(bob, at_bob, hello)?
+    set_default_mediator(bob.tenant, .None)?
+    let _ = rotate(bob.tenant, bob.config, at_bob)?
+    settle(world)?
+    assert !need_connection(mia.tenant, at_mia)?.body.previousTheirDids.is_empty()
+    queue(mia, at_mia, "did:key:x", "1")?
+    for one in stale { refused(try give(mia, one), "replaced by another one") }
+    // A socket is a way to pick messages up too, and to read answers.
+    let direct = mia.config.clone()
+    direct.wire.message_forwarding_strategy = .DirectDelivery
+    let socket = Socket.new(direct, .Some(mia.tenant.clone()))
+    assert socket.receive(std.bytes.of_str(greeting))?.is_none() && socket.collect()?.is_empty() && waits_for(mia, at_mia)? == 1
+
+    // Bob is no mediator of Alice's, so he can't leave messages with her to open later.
+    for json in [r#"{"@type":"https://didcomm.org/messagepickup/2.0/delivery","~attach":[{"@id":"1","data":{"json":{"protected":"x"}}}]}"#, r#"{"@type":"https://didcomm.org/messagepickup/1.0/batch","messages~attach":[{"id":"1","message":{"protected":"x"}}]}"#] {
+        refused(try give(alice, sealed(bob, his, message(json)?)?), "not our mediator")
+    }
+    assert sql"SELECT count(*) FROM oath_outbox WHERE kind = $PICKED_ERRAND".scalar<i64>()? == 0
+    refused(try pick_up(alice.tenant, alice.config, hers), "not our mediator")
 }

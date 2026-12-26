@@ -473,7 +473,11 @@ pub fn seal_on_socket(tenant: plasma.Tenant, config: Config, connection_id: str,
 /// Does one errand of [[ERRANDS]] that `marrow.outbox.take` gave, and tells the outbox how it went. The caller logs a
 /// fault. A temporary one is tried again later, and any other is not.
 ///
-/// The time that the caller took the errand for has to be longer than sending takes: 15 seconds for each way.
+/// A message of ours that failed for good stays in the outbox for somebody to look at. A forward does not, because
+/// strangers send those, and nobody here can read them.
+///
+/// The time that the caller took the errand for has to be longer than sending takes: 15 seconds for each way, or what a
+/// `cannula.Budget` leaves for all of them.
 pub fn run_errand(config: Config, errand: marrow.outbox.Errand) needs { Wire } fails { Fault } {
     let tenant = plasma.Tenant.parse(errand.tenant_id) ?? fail Fault.NotFound { what: "the tenant of an errand" }
     let message: Option<Message> = .None
@@ -497,7 +501,9 @@ pub fn run_errand(config: Config, errand: marrow.outbox.Errand) needs { Wire } f
             announce(tenant, connection_id, message, status.text())?
         }
         .Err(e) => {
-            if e.is_temporary() {
+            if errand.kind == PACKAGE_ERRAND && (!e.is_temporary() || errand.is_last_attempt()) {
+                let _ = marrow.outbox.finish(errand) catch { f => fail Fault.Database(f) }
+            } else if e.is_temporary() {
                 marrow.outbox.fail_errand(errand) catch { f => fail Fault.Database(f) }
             } else {
                 marrow.outbox.abandon(errand) catch { f => fail Fault.Database(f) }

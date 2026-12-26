@@ -122,7 +122,25 @@ priv fn forwards() needs { Stage } fails { Fault, sql.Error, spleen.Fault, genom
     // The receiver's own endpoint does not answer, so the message is kept.
     let _ = receive_http(send, V1_MEDIA, forwarded(routing, VERKEY, sealed_text)?)?
     assert work(send)? == ["done"] && marrow.pickup.count(m, "far", .None)? == 2
+
+    // What waits in the outbox counts for the limits too. Strangers send forwards, and could fill it instead. Two messages
+    // from above are in the queue as well, because nobody has confirmed them.
+    let tight = Config { max_queued_messages: 5, ..send.clone() }
+    let _ = receive_http(tight, V1_MEDIA, forwarded(routing, VERKEY, sealed_text)?)?
+    assert (try receive_http(tight, V1_MEDIA, forwarded(routing, VERKEY, sealed_text)?)) is .Err(.QueueFull)
+    assert waiting_for(m, "far")? == 1
+    // One that nobody takes and that does not fit into the queue is gone after its last attempt.
+    let none = Config { max_queued_messages: 0, ..send.clone() }
+    assert work(none)? == ["queue_full"] && waiting_for(m, "far")? == 1
+    let _ = sql"UPDATE oath_outbox SET run_at = 0, attempts = 5".exec()?
+    assert work(none)? == ["queue_full"] && waiting_for(m, "far")? == 0 && marrow.outbox.count_lost()? == 0
+    // The same if the receiver has gone.
+    let _ = receive_http(send, V1_MEDIA, forwarded(routing, VERKEY, sealed_text)?)?
+    let _ = marrow.record.delete<ConnectionRecord>(m, "far")?
+    assert work(send)? == ["undeliverable"] && waiting_for(m, "far")? == 0 && marrow.outbox.count_lost()? == 0
 }
+
+priv fn waiting_for(tenant: plasma.Tenant, connection_id: str) -> i64 needs { sql.Db } fails { sql.Error } { marrow.outbox.load(tenant, PACKAGE_ERRAND, connection_id)?.errands }
 
 priv fn vectors_v1() -> std.json.Value needs { std.sys.Fs } fails { Fault } { vectors("didcomm-v1") catch { _ => fail malformed("no test data") } }
 
