@@ -22,7 +22,7 @@ hk install --mise
 
 `scripts/test-marrow.sh` also tests on PostgreSQL, and `scripts/test-spleen.sh` on OpenBao. Both need Docker.
 
-`scripts/bench.sh` runs the same operations in Bloodoath and in Credo 0.7.5, by turns and on the same core, and prints a table. It needs an idle machine. [docs/benchmarks.md](docs/benchmarks.md) has the results.
+`scripts/bench.sh --all` compares Bloodoath with Credo 0.7.5: the speed of single operations and of whole flows, and the processor and memory that both need. It needs Linux and an idle machine. [docs/benchmarks.md](docs/benchmarks.md) explains it and has the results.
 
 ## Run the demo
 

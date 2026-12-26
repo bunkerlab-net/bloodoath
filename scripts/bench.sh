@@ -3,7 +3,7 @@
 #
 # Usage: scripts/bench.sh                 every operation, about 25 minutes
 #        scripts/bench.sh OPERATION...    only these, for example: scripts/bench.sh sd-jwt-verify
-#        scripts/bench.sh --flows         whole flows over HTTP, and the processor and memory that they need, about 30 minutes
+#        scripts/bench.sh --flows         whole flows over HTTP, and the processor and memory that they need, about 20 minutes
 #        scripts/bench.sh --all           both, and a report in target/benchmarks.md
 #
 # It needs Linux, and the tools that `mise install` installs. It builds everything itself. Close other programs first: it
