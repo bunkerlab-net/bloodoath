@@ -155,9 +155,9 @@ priv fn Model.received(mut s: Model, path: str, body: str) {
             s.note = if path == "sign-out-elsewhere" { "Other sessions ended." } else { "Passkeys updated." }
         }
         "copy" => s.note = "Copied."
-        "connections" | "connections/talk" => s.data.insert(path.clone(), move value)
+        "connections" | "connections/talk" | "wallet/cards" | "wallet/inbox" | "wallet/waiting" | "offices" | "faber/offers" | "acme/requests" => s.data.insert(path.clone(), move value)
         "connections/invite" | "connections/accept" | "connections/end" | "connections/write" | "connections/ping" | "connections/ask" | "connections/answer" | "connections/menu/request" | "connections/menu/send" | "connections/menu/pick" | "connections/call" | "connections/call/answer" | "connections/mediate" => s.connect_reply(path, value)
-        "wallet/cards" | "wallet/inbox" | "wallet/waiting" | "offices" | "faber/catalog" | "faber/offers" | "acme/catalog" | "acme/requests" => s.data.insert(path.clone(), move value)
+        "faber/catalog" | "acme/catalog" => s.data.insert(path.clone(), move value)
         "wallet/read" | "wallet/accept-offer" | "wallet/fetch" | "wallet/answer-request" | "wallet/inbox/accept" | "wallet/inbox/decline" | "wallet/refresh" | "wallet/remove" | "wallet/decline-request" => s.wallet_reply(path, value)
         "faber/offer" | "acme/ask" => s.office_reply(value)
         "offices/connect" => { s.news(false); s.note = "Connection requested." }
@@ -186,18 +186,28 @@ fn Model.reply(mut s: Model, r: Reply) {
     // A reply from a screen we left must never replace the current form.
     let .Some(i) = s.pending.find_index({ p => p.id == r.id }) else { return }
     let p = s.pending.swap_remove(i) catch { std.NotFound {} => return }
-    if r.status >= 200 && r.status < 300 { s.received(p.path, r.body); return }
+    let snapshot_only = p.background || (p.path == "wallet/cards" && (!s.problem.is_empty() || !s.note.is_empty()))
+    if r.status >= 200 && r.status < 300 {
+        if snapshot_only {
+            // A poll owns only its snapshot. Never let a partial reply or
+            // an unavailable feed replace a decision the user just made.
+            let snapshot = std.json.Value.parse(r.body) catch { std.json.Bad { .. } => return }
+            if snapshot.is_object() { s.data.insert(p.path, move snapshot) }
+        } else { s.received(p.path, r.body) }
+        return
+    }
     if r.status == 0 && r.body == "Hidden" { return }
     if r.status == 401 {
         let initial = s.page == .Welcome && p.path == "me"
         s.go(.Welcome)
         if initial { return }
-    }
+    } else if snapshot_only { return }
     if p.path == "link" { s.go(.Welcome) }
     let err = std.json.Value.parse(r.body) catch { std.json.Bad { .. } => std.json.Value.Null }
     s.problem = text(err, "message").to_owned()
     if s.problem.is_empty() {
-        s.problem = if p.path.ends_with("/answer") { "The browser didn’t complete the passkey check. Try again on a device with a passkey." }
+        s.problem = if r.status != 0 { "The server returned HTTP ${r.status}. Try again." }
+            else if p.path.ends_with("/answer") { "The browser didn’t complete the passkey check. Try again on a device with a passkey." }
             else if p.path == "copy" { "Allow clipboard access and try again." }
             else { "Couldn’t reach the server. Check your connection and try again." }
     }
@@ -228,7 +238,12 @@ fn Model.act(mut s: Model, move msg: Msg) {
             for c in card {
                 if text(c, "shelf") == shelf && text(c, "id") == id { found = c.clone(); break }
             }
-            if found.is_object() { s.data.insert("card", move found) }
+            if found.is_object() {
+                if text(found, "status") == "unknown" {
+                    s.send("wallet/refresh", "{\"id\":${q(id)},\"shelf\":${q(shelf)}}")
+                }
+                s.data.insert("card", move found)
+            }
         }
         .SelectForm(id) => s.select_form(id)
         .SubmitForm => s.submit_form()
@@ -283,9 +298,10 @@ fn Model.news(mut s: Model, background: bool) {
             }
         }
         .Wallet => {
+            if !s.link.is_empty() || s.data.get_view_str("card").is_some() || s.data.get_view_str("item").is_some() { return }
             s.fetch("wallet/cards", "{}", background)
-            s.fetch("wallet/inbox", "{}", background)
-            s.fetch("wallet/waiting", "{}", background)
+            s.fetch("wallet/inbox", "{}", true)
+            s.fetch("wallet/waiting", "{}", true)
         }
         .Faber | .Acme => {
             s.fetch(if s.page == .Faber { "faber/offers" } else { "acme/requests" }, "{}", background)

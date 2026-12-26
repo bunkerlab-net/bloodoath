@@ -40,3 +40,43 @@ test "A damaged account or date doesn't open the wallet" {
     assert s.me.is_null()
     assert date(std.json.Value.parse(r#"{"seen_at":9223372036854775807}"#)?, "seen_at").is_empty()
 }
+
+test "A refused proof stays visible through HTTP and malformed poll failures" {
+    let s = Model { page: .Wallet }
+    s.wallet_reply("wallet/answer-request", std.json.Value.parse(r#"{"is_accepted":false,"message":"Revoked."}"#)?)
+    let refused = s.problem.clone()
+    for p in s.pending.clone() { s.reply(Reply { id: p.id, status: 404, body: "Not found" }) }
+    assert refused.contains("Revoked") && s.problem == refused
+    s.act(.Poll)
+    for p in s.pending.clone() { s.reply(Reply { id: p.id, status: 200, body: "not json" }) }
+    assert s.problem == refused
+}
+
+test "An HTTP error is distinct from a connection failure" {
+    let s = Model {}
+    s.send("wallet/read", "{}")
+    s.answer(503, "Service unavailable")
+    assert s.problem.contains("503")
+    s.send("wallet/read", "{}")
+    s.answer(0, "TimeoutError")
+    assert s.problem.contains("reach the server")
+}
+
+test "Acme only requests suggested claims until the verifier changes them" {
+    let s = Model { page: .Acme }
+    s.data.insert("acme/catalog", std.json.Value.parse(r#"{"questions":[{"id":"q","claims":[{"name":"degree","is_suggested":true},{"name":"name","is_suggested":false},{"name":"age"}]}]}"#)?)
+    s.select_form("q")
+    assert s.field("claim-degree") == "yes" && s.field("claim-name").is_empty() && s.field("claim-age").is_empty()
+}
+
+test "Opening an unchecked card asks the issuer once; polling never does" {
+    let s = Model { page: .Wallet }
+    s.data.insert("wallet/cards", std.json.Value.parse(r#"{"cards":[{"id":"one","shelf":"sd","status":"unknown"}]}"#)?)
+    s.act(.ViewCard("sd", "one"))
+    assert s.pending.len() == 1 && s.pending[0].path == "wallet/refresh"
+    s.answer(200, r#"{"id":"one","shelf":"sd","status":"revoked"}"#)
+    s.act(.Poll)
+    for p in s.pending { assert p.path != "wallet/refresh" }
+    let .Some(card) = s.data.get_view_str("card") else { assert false; return }
+    assert text(card, "status") == "revoked"
+}
