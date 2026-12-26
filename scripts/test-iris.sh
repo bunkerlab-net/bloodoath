@@ -8,8 +8,9 @@ chrome=${CHROMIUM:-$(command -v chromium || command -v google-chrome || command 
 "$chrome" --user-data-dir="$profile" --headless --disable-gpu --disable-background-networking --disable-extensions --no-first-run --remote-debugging-port=0 about:blank >"$profile/log" 2>&1 &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || :; wait "$pid" || :; rm -rf "$profile"' EXIT
-for _ in {1..100}; do [[ -s "$profile/DevToolsActivePort" ]] && break; sleep 0.05; done
-if [[ ! -s "$profile/DevToolsActivePort" ]]; then cat "$profile/log"; exit 1; fi
+# The first start on a cold machine takes a while.
+for _ in {1..600}; do [[ -s "$profile/DevToolsActivePort" ]] && break; sleep 0.05; done
+if [[ ! -s "$profile/DevToolsActivePort" ]]; then echo "Chromium did not start" >&2; cat "$profile/log" >&2; exit 1; fi
 node --input-type=module - "$(head -1 "$profile/DevToolsActivePort")" <<'CDP'
 import assert from 'node:assert/strict'
 import {createServer} from 'node:http'
