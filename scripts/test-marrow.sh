@@ -37,9 +37,13 @@ echo "Testing on $(docker exec "$container" postgres --version), port $port"
 
 # How a test takes a PostgreSQL schema of its own.
 uses='let pool = vial\.postgres(url)?'
-# GitHub runs all tests here, so that none runs twice. Other tools set `CI` too.
-packages=()
-if [ -z "${GITHUB_ACTIONS:-}" ]; then mapfile -t packages < <(grep -l "$uses" packages/*/src/*_tests.blood demo/*/src/*_tests.blood | cut -d / -f 1,2 | sort -u); fi
+# GitHub runs all tests here, so that none runs twice. Other tools set `CI` too. The tests of `iris` need another engine
+# and no database, so it has a job of its own.
+if [ -n "${GITHUB_ACTIONS:-}" ]; then
+    mapfile -t packages < <(printf '%s\n' packages/*/package.blood demo/*/package.blood | cut -d / -f 1,2 | grep -vx demo/iris)
+else
+    mapfile -t packages < <(grep -l "$uses" packages/*/src/*_tests.blood demo/*/src/*_tests.blood | cut -d / -f 1,2 | sort -u)
+fi
 
 # One test looks for random safe primes, which sometimes takes minutes. Blood refuses a limit for a test that is not in
 # the run, so only a run of everything has it.
