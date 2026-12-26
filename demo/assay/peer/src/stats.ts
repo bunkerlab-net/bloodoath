@@ -1,4 +1,5 @@
 // How the benchmarks sum up their rounds.
+import { cpus, release } from 'node:os'
 
 export const median = (all: number[]) => all.toSorted((a, b) => a - b)[Math.floor(all.length / 2)] ?? Number.NaN
 
@@ -15,4 +16,7 @@ export const compare = (oath: Rate, credo: Rate) => {
   return `${ratio > 1 ? 'Bloodoath' : 'Credo'} ${times.toFixed(times < 1.05 ? 2 : 1)}x`
 }
 
-export const show = (value: number) => (value >= 100 ? value.toFixed(0) : value.toPrecision(3))
+export const show = (value: number) => (value >= 100 ? value.toFixed(0) : value >= 0.01 ? value.toPrecision(3) : value.toFixed(3))
+
+/** What the numbers were measured with. */
+export const machine = (core = 0) => ({ date: new Date().toISOString(), cpu: cpus()[core]?.model ?? 'unknown processor', kernel: release(), node: process.version.slice(1), credo: '0.7.5' })

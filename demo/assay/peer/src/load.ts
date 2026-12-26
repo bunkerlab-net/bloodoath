@@ -87,8 +87,8 @@ async function openWallet(url: string) {
   return { issue, present }
 }
 
-const [url, flow, together, warm, time] = process.argv.slice(2)
-if (!url || (flow !== 'issue' && flow !== 'present')) throw new Error('usage: load.ts URL issue|present TOGETHER WARM_MS RUN_MS')
+const [url, flow, together, warm, time, pace] = process.argv.slice(2)
+if (!url || (flow !== 'issue' && flow !== 'present')) throw new Error('usage: load.ts URL issue|present TOGETHER WARM_MS RUN_MS [FLOWS_PER_SECOND]')
 const run = (await openWallet(url))[flow]
 
 /** Keeps `together` flows open until the time is over, and lets the last ones finish. */
@@ -106,12 +106,27 @@ const repeat = async (ms: number) => {
   return { times_ms, elapsed_ms: performance.now() - start }
 }
 
-await repeat(Number(warm))
+/** Starts flows at a steady rate, whether the earlier ones are done or not. Time counts from when a flow should have started. */
+const keepPace = async (ms: number, rate: number) => {
+  const times_ms: number[] = []
+  const start = performance.now()
+  const flows = Array.from({ length: Math.max(1, Math.round((ms / 1000) * rate)) }, async (_, at) => {
+    const due = start + (at * 1000) / rate
+    await new Promise((resolve) => setTimeout(resolve, Math.max(0, due - performance.now())))
+    await run()
+    times_ms.push(performance.now() - due)
+  })
+  await Promise.all(flows)
+  return { times_ms, elapsed_ms: performance.now() - start }
+}
+const work = (ms: number) => (pace ? keepPace(ms, Number(pace)) : repeat(ms))
+
+await work(Number(warm))
 const go = once(process, 'message')
 process.send?.('warm')
 await go
 const before = process.cpuUsage()
-const measured = await repeat(Number(time))
+const measured = await work(Number(time))
 const { user, system } = process.cpuUsage(before)
 process.send?.({ ...measured, busy: (user + system) / 1000 / measured.elapsed_ms } satisfies Load)
 process.disconnect?.()

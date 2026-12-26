@@ -5,14 +5,14 @@
 // The sides take turns, so that a warm or busy machine affects both. Every run is a process of its own on the same core.
 import { execFileSync } from 'node:child_process'
 import { writeFileSync } from 'node:fs'
-import { cpus, release } from 'node:os'
-import { compare, median, rateOf, show } from './stats.ts'
+import { core } from './cores.ts'
+import { compare, machine, median, rateOf, show } from './stats.ts'
 
 const [titer, results, ...chosen] = process.argv.slice(2)
 if (!titer || !results) throw new Error('usage: node src/bench.ts TITER RESULTS.json [OPERATION...]')
 
 const env = (name: string, otherwise: number) => Number(process.env[name] ?? otherwise)
-const [rounds, warm, time, core] = [env('ROUNDS', 5), env('WARM_MS', 2000), env('RUN_MS', 3000), env('CORE', 2)]
+const [rounds, warm, time] = [env('ROUNDS', 5), env('WARM_MS', 2000), env('RUN_MS', 3000)]
 const INPUTS = '../../titer/inputs.json'
 
 type Run = { operation: string; count: number; elapsed_ns: number; cpu_ns: number; p50_ns: number; p95_ns: number; p99_ns: number; peak_kb: number }
@@ -52,13 +52,14 @@ for (const operation of operations) {
   console.error(`${operation}: ${rows.at(-1)?.faster}`)
 }
 
-const setup = { date: new Date().toISOString(), cpu: cpus()[core]?.model, core, kernel: release(), node: process.version, credo: '0.7.5', rounds, warm_ms: warm, run_ms: time }
+const setup = { ...machine(core), core, rounds, warm_ms: warm, run_ms: time }
 writeFileSync(results, `${JSON.stringify({ setup, rows }, null, 2)}\n`)
-console.log('| Operation | Faster | Bloodoath, per second | Credo, per second | Bloodoath p50 / p95 / p99 (µs) | Credo p50 / p95 / p99 (µs) | CPU per operation, Bloodoath / Credo (µs) | Peak memory, Bloodoath / Credo (MB) |')
-console.log('|---|---|--:|--:|--:|--:|--:|--:|')
-for (const { operation, oath, credo, faster } of rows) {
-  const times = (one: Sum) => `${show(one.p50_us)} / ${show(one.p95_us)} / ${show(one.p99_us)}`
-  console.log(
-    `| \`${operation}\` | ${faster} | ${show(oath.per_second)} | ${show(credo.per_second)} | ${times(oath)} | ${times(credo)} | ${show(oath.cpu_us)} / ${show(credo.cpu_us)} | ${show(oath.peak_mb)} / ${show(credo.peak_mb)} |`
-  )
-}
+const pair = (oath: number, credo: number) => `${show(oath)} / ${show(credo)}`
+console.log(`
+Measured on ${setup.date.slice(0, 10)} with a ${setup.cpu}, Linux ${setup.kernel} and Node ${setup.node}: on core ${core}, ${rounds} rounds with ${warm / 1000} seconds of
+warm-up and ${time / 1000} seconds of measuring.
+
+| Operation | Bloodoath, per second | Credo, per second | Faster | p95, Bloodoath / Credo (µs) | Peak memory, Bloodoath / Credo (MB) |
+| --- | --: | --: | --- | --: | --: |`)
+for (const { operation, oath, credo, faster } of rows)
+  console.log(`| \`${operation}\` | ${show(oath.per_second)} | ${show(credo.per_second)} | ${faster} | ${pair(oath.p95_us, credo.p95_us)} | ${pair(oath.peak_mb, credo.peak_mb)} |`)
