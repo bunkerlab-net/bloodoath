@@ -44,9 +44,23 @@ CPU profiles of Credo, taken after the run, show where its time goes:
 - `pex-1000`: 62 percent is `@astronautlabs/jsonpath`, which parses and follows the paths of the definition. One selection takes
   3.7 seconds, so a round measured only one.
 - `did-key-resolve`: three quarters is Ed25519 arithmetic in JavaScript, from `@stablelib/ed25519`.
-- `did-jwk-create`: Node makes the key with OpenSSL, and that is faster than `clot`. This is the one row where Credo is ahead.
+- `did-jwk-create`: Node makes the key with OpenSSL, and that is faster than `clot`.
 
 In the rows that create keys, the memory of both sides grows with the number of keys, because they stay in memory.
+
+## AnonCreds
+
+Here Credo is ahead. It calls native code, the Rust library `anoncreds-rs`, and `hemoglobin` does the same arithmetic in Blood. Both
+sides work on the same request, credential and proofs, which that library made. The proof shows one attribute and compares
+another one. With revocation, it covers two credentials, and shows that one of them is not revoked.
+
+| Operation | Bloodoath, per second | Credo, per second | Faster | p95, Bloodoath / Credo (ms) | Peak memory, Bloodoath / Credo (MB) |
+| --- | --: | --: | --- | --: | --: |
+| `anoncreds-prove` | 8.91 | 26 | Credo 2.9x | 113 / 38.6 | 14.2 / 240 |
+| `anoncreds-verify` | 11.9 | 26.8 | Credo 2.3x | 84.5 / 37.7 | 14 / 222 |
+| `anoncreds-verify-revocation` | 4.29 | 11.8 | Credo 2.8x | 240 / 85.3 | 14.2 / 224 |
+
+These rows are from a second run on the same day, with the same settings.
 
 ## DIDComm envelopes
 
@@ -63,5 +77,5 @@ is half of the measured time.
 
 - An application as deployed, with PostgreSQL and OpenBao on both sides.
 - Whole flows over HTTP, and several cores.
-- AnonCreds, which is native code in Credo.
+- Issuing AnonCreds credentials, and making their keys.
 - DIDComm v2.

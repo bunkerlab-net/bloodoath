@@ -3,6 +3,7 @@
 //
 //     node src/titer.ts sd-jwt-verify 2000 5000 ../../titer/inputs.json
 import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import {
   Agent,
   ClaimFormat,
@@ -25,6 +26,7 @@ import {
 } from '@credo-ts/core'
 import { DidCommBasicMessage, DidCommEnvelopeService, DidCommModule } from '@credo-ts/didcomm'
 import { agentDependencies } from '@credo-ts/node'
+import { Presentation } from '@hyperledger/anoncreds-nodejs'
 import { PeerKeys } from './keys.ts'
 import { MemoryStorageModule } from './storage.ts'
 
@@ -218,6 +220,42 @@ const packing = async (isAnonymous: boolean): Promise<Work> => {
   return pack
 }
 
+/** What Credo's services for AnonCreds do: they call this Rust library with JSON. */
+const anoncreds = async (): Promise<Work> => {
+  const r = JSON.parse(readFileSync(join(dirname(file), inputs.anoncreds), 'utf8'))
+  const published = { schemas: r.schemas, credentialDefinitions: r.definitions }
+  const check = (shown: Presentation, isSmall: boolean) => {
+    const registry = isSmall ? {} : { revocationRegistryDefinitions: r.registries, revocationStatusLists: r.lists }
+    const isValid = shown.verify({ presentationRequest: isSmall ? r.asked_small : r.asked, ...published, ...registry })
+    shown.handle.clear()
+    must(isValid, 'the proof is not valid')
+  }
+  if (name === 'anoncreds-prove') {
+    const prove = () =>
+      Presentation.create({
+        presentationRequest: r.asked_small,
+        credentials: [{ credential: r.job.stored }],
+        credentialsProve: [
+          { entryIndex: 0, referent: 'employer', isPredicate: false, reveal: true },
+          { entryIndex: 0, referent: 'poor', isPredicate: true, reveal: true },
+        ],
+        selfAttest: {},
+        linkSecret: r.link_secret,
+        ...published,
+      })
+    check(prove(), true)
+    return async () => {
+      const made = prove()
+      made.toJson()
+      made.handle.clear()
+    }
+  }
+  const isSmall = name === 'anoncreds-verify'
+  const verify = async () => check(Presentation.fromJson(isSmall ? r.presentation_small : r.presentation), isSmall)
+  await verify()
+  return verify
+}
+
 const prepare = async (): Promise<Work> => {
   const [first, second, third] = name.split('-')
   if (first === 'did') {
@@ -230,6 +268,7 @@ const prepare = async (): Promise<Work> => {
   if (first === 'mdoc') return mdoc()
   if (first === 'jwt' || first === 'ldp') return w3c(first === 'jwt')
   if (first === 'dcql' || first === 'pex') return query(first === 'dcql', Number(second))
+  if (first === 'anoncreds') return anoncreds()
   if (first === 'didcomm') return packing(name.endsWith('anonymous'))
   throw new Error('there is no such operation')
 }

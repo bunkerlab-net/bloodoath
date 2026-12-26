@@ -1,9 +1,10 @@
 /// The operations. Each makes what it needs, checks one result, and then hands the repeated part to [[measure]].
 namespace titer
 
-const OPERATIONS: [str; 23] = [
+const OPERATIONS: [str; 26] = [
     "did-key-create", "did-key-resolve", "did-jwk-create", "did-jwk-resolve", "did-peer-create", "did-peer-resolve", "sd-jwt-issue", "sd-jwt-present", "sd-jwt-verify", "mdoc-issue", "mdoc-verify",
     "jwt-vc-issue", "jwt-vc-verify", "ldp-vc-issue", "ldp-vc-verify", "dcql-10", "dcql-100", "dcql-1000", "pex-10", "pex-100", "pex-1000", "didcomm-v1-pack", "didcomm-v1-pack-anonymous",
+    "anoncreds-prove", "anoncreds-verify", "anoncreds-verify-revocation",
 ]
 
 priv fn broken(why: str) -> Broken { Broken { why: why.clone() } }
@@ -220,13 +221,65 @@ priv fn time_packing(name: str, plan: Plan, inputs: std.json.Value) -> str needs
     measure(name, plan) { let _ = synapse.pack_v1(tenant, plain, to, by) catch { e => fail Broken { why: e.name() } } }?
 }
 
+// AnonCreds
+
+/// The credential, requests and proofs that the Rust library of Credo made. Every round reads them from JSON, because Credo hands
+/// JSON to that library in every call.
+priv fn time_anoncreds(name: str, plan: Plan, inputs: std.json.Value, file: str) -> str needs { Bench, std.sys.Fs } fails { Broken } {
+    let folder = file[..(file.rfind("/") ?? fail broken("the inputs have no folder")) + 1].clone()
+    let given = std.sys.Fs.read_text("$folder${text(inputs, "anoncreds")?}") catch { _ => fail broken("the AnonCreds objects can't be read") }
+    let r = std.json.Value.parse(given) catch { _ => fail broken("the AnonCreds objects are no JSON") }
+    let (schemas, definitions) = (part(r, "schemas")?.encode(), part(r, "definitions")?.encode())
+    if name == "anoncreds-prove" {
+        let own = (part(r, "asked_small")?.encode(), part(part(r, "job")?, "stored")?.encode(), text(r, "link_secret")?)
+        check_anoncreds(prove_anoncreds(own, schemas, definitions)?, own.0, schemas, definitions, .None)?
+        return measure(name, plan) { let _ = prove_anoncreds(own, schemas, definitions)? }?
+    }
+    let is_small = name == "anoncreds-verify"
+    let asked = part(r, if is_small { "asked_small" } else { "asked" })?.encode()
+    let shown = part(r, if is_small { "presentation_small" } else { "presentation" })?.encode()
+    let registry: Option<(str, str)> = if is_small { .None } else { .Some((part(r, "registries")?.encode(), part(r, "lists")?.encode())) }
+    check_anoncreds(antibody.read<antibody.Presentation>(shown) catch { e => fail Broken { why: e.why() } }, asked, schemas, definitions, registry)?
+    measure(name, plan) { check_anoncreds(antibody.read<antibody.Presentation>(shown) catch { e => fail Broken { why: e.why() } }, asked, schemas, definitions, registry)? }?
+}
+
+/// Answers the small request, which wants one attribute and one predicate, with `own`: the request, the credential and the link secret.
+priv fn prove_anoncreds(own: (str, str, str), schemas: str, definitions: str) -> antibody.Presentation needs { std.sys.Random } fails { Broken } {
+    try {
+        let credential = antibody.read<antibody.Credential>(own.1)?
+        let all_schemas = antibody.read<Map<str, antibody.Schema>>(schemas)?
+        let all_definitions = antibody.read<Map<str, antibody.CredentialDefinition>>(definitions)?
+        let .Some(schema) = all_schemas.get_view(credential.schema_id) else { fail Broken { why: "no schema" } }
+        let .Some(definition) = all_definitions.get_view(credential.cred_def_id) else { fail Broken { why: "no definition" } }
+        let shown = [antibody.Shown { schema: schema.to_owned(), definition: definition.to_owned(), credential, attributes: [("employer", true)], predicates: ["poor"] }]
+        let request = antibody.read<antibody.ProofRequest>(own.0)?
+        let link = antibody.link_secret_of(own.2)?
+        defer link.wipe()
+        antibody.create_presentation(request, shown, Map.new<str, str>(), link)?
+    } catch {
+        Broken { why } => fail Broken { why }
+        e => fail Broken { why: "$e" }
+    }
+}
+
+priv fn check_anoncreds(presentation: antibody.Presentation, asked: str, schemas: str, definitions: str, registry: Option<(str, str)>) fails { Broken } {
+    try {
+        let published = antibody.Published { schemas: antibody.read<Map<str, antibody.Schema>>(schemas)?, definitions: antibody.read<Map<str, antibody.CredentialDefinition>>(definitions)? }
+        if registry is .Some(own) {
+            published.registries = antibody.read<Map<str, antibody.RevocationRegistryDefinition>>(own.0)?
+            for list in antibody.read<Vec<antibody.RevocationStatusList>>(own.1)? { published.add_list(list.rev_reg_def_id ?? "", list)? }
+        }
+        antibody.verify_presentation(presentation, antibody.read<antibody.ProofRequest>(asked)?, published)?
+    } catch { e => fail Broken { why: e.why() } }
+}
+
 priv fn object(members: [(str, std.json.Value)]) -> std.json.Value {
     let out = std.json.object()
     for one in members { out.push(one.0, one.1) }
     out.finish()
 }
 
-fn perform(name: str, plan: Plan, inputs: std.json.Value) -> str needs { Bench, std.sys.Fs } fails { Broken } {
+fn perform(name: str, plan: Plan, inputs: std.json.Value, file: str) -> str needs { Bench, std.sys.Fs } fails { Broken } {
     match name {
         "did-key-create" => create_dids(name, plan, "key")?
         "did-jwk-create" => create_dids(name, plan, "jwk")?
@@ -239,6 +292,7 @@ fn perform(name: str, plan: Plan, inputs: std.json.Value) -> str needs { Bench, 
         "jwt-vc-issue" | "jwt-vc-verify" => time_w3c(name, plan, inputs, .JwtVc)?
         "ldp-vc-issue" | "ldp-vc-verify" => time_w3c(name, plan, inputs, .LdpVc)?
         "didcomm-v1-pack" | "didcomm-v1-pack-anonymous" => time_packing(name, plan, inputs)?
+        "anoncreds-prove" | "anoncreds-verify" | "anoncreds-verify-revocation" => time_anoncreds(name, plan, inputs, file)?
         _ => if OPERATIONS.to_vec().contains(name) { time_query(name, plan, inputs)? } else { fail Broken { why: "there is no such operation" } }
     }
 }
