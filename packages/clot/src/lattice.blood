@@ -119,19 +119,19 @@ fn subtract_from(mut a: [i32], b: [i32]) requires a.len == b.len { for i in 0..a
 /// Brings coefficients below `2^31 - 2^22` in size below `6283009`.
 @overflow(wrap)
 fn settle(mut a: [i32]) {
-    for i in 0..a.len {
-        let t = (a[i] + (1i32 << 22)) >> 23
-        a[i] = a[i] - t * LATTICE_Q
+    for coefficient in mut a {
+        let t = (coefficient + (1i32 << 22)) >> 23
+        coefficient = coefficient - t * LATTICE_Q
     }
 }
 
 /// Brings coefficients between `-q` and `q` to `0..q`.
 @overflow(wrap)
-fn lift(mut a: [i32]) { for i in 0..a.len { a[i] = a[i] + ((a[i] >> 31) & LATTICE_Q) } }
+fn lift(mut a: [i32]) { for coefficient in mut a { coefficient = coefficient + ((coefficient >> 31) & LATTICE_Q) } }
 
 /// `a = top - a`, which turns signed coefficients into the numbers that are packed, and back.
 @overflow(wrap)
-fn flip(mut a: [i32], top: i32) { for i in 0..a.len { a[i] = top - a[i] } }
+fn flip(mut a: [i32], top: i32) { for coefficient in mut a { coefficient = top - coefficient } }
 
 /// Whether any coefficient is at least `bound` in size, as 1 or 0. It looks at all of them.
 @overflow(wrap)
@@ -236,13 +236,13 @@ fn unpack(bytes: [u8], mut a: [i32], bits: u64) requires 8 * bytes.len == bits *
     let have: u64 = 0
     let at: u64 = 0
     let mask = (1u64 << bits) - 1
-    for i in 0..a.len {
+    for coefficient in mut a {
         if have < bits {
             held = held | (std.bytes.load_u32_le(bytes, at).to_u64() << have)
             at += 4
             have += 32
         }
-        a[i] = (held & mask).to_i32()
+        coefficient = (held & mask).to_i32()
         held = held >> bits
         have -= bits
     }

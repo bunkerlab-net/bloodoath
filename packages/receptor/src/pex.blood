@@ -97,15 +97,14 @@ fn fit(definition: Definition, d: InputDescriptor, c: receptor.Credential, mut m
     for i in 0..fields.len() {
         let field: view Field = fields[i]
         let nodes = nodes_of(field, document, mut meter)?
-        let is_met = false
-        for node in nodes {
+        let is_met = for node in nodes {
             let .Some(value) = meter.value_at(document, node)? else { continue }
             // As the library, which compiles a filter when it first applies it.
             if field.problem is .Some(problem) { fail problem.clone() }
             let passes = if field.schema is .Some(schema) { schema.accepts_field(value, mut meter)? } else { true }
             // A credential may answer a predicate with `true` in place of the value.
-            if passes || (field.predicate.is_some() && value.as_bool() == .Some(true)) { is_met = true; break }
-        }
+            if passes || (field.predicate.is_some() && value.as_bool() == .Some(true)) { break true }
+        } else { false }
         if !is_met {
             if nodes.len() > 0 { return refused("the claim of field $i does not pass its filter") }
             if !field.optional { return refused("no claim at the paths of field $i") }
@@ -434,12 +433,11 @@ priv fn elements_of(claims: std.json.Value, paths: Vec<Vec<receptor.Step>>, mut 
         let element_values: Vec<std.json.Value> = []
         for i in 0..std.num.min(keys.len(), values.len()) {
             meter.spend(paths.len())?
-            let is_named = false
-            for path in paths {
+            let is_named = for path in paths {
                 if path.len() == 2 && path[0] is .Key { name: space } && path[1] is .Key { name } {
-                    if space == spaces[s] && name == keys[i] { is_named = true; break }
+                    if space == spaces[s] && name == keys[i] { break true }
                 }
-            }
+            } else { false }
             if !is_named { continue }
             element_names.push(keys[i].clone())
             element_values.push(meter.duplicate(values[i])?)

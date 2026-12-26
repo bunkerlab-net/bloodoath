@@ -332,10 +332,9 @@ fn Schema.accepts(s: Schema, value: std.json.Value, mut meter: Meter, depth: u64
     if s.types != 0 && s.types & type_bits(value) == 0 { return false }
     if s.constant is .Some(wanted) && !meter.equal(wanted, value, 0)? { return false }
     if s.choices is .Some(choices) {
-        let is_found = false
-        for i in 0..choices.len() {
-            if meter.equal(choices[i], value, 0)? { is_found = true; break }
-        }
+        let is_found = for i in 0..choices.len() {
+            if meter.equal(choices[i], value, 0)? { break true }
+        } else { false }
         if !is_found { return false }
     }
     if value.is_number() && !s.accepts_number(value) { return false }
@@ -353,10 +352,9 @@ fn Schema.accepts(s: Schema, value: std.json.Value, mut meter: Meter, depth: u64
                 }
             }
             if s.contains.len() == 1 {
-                let is_found = false
-                for i in 0..items.len() {
-                    if s.contains[0].accepts(items[i], mut meter, depth + 1)? { is_found = true; break }
-                }
+                let is_found = for i in 0..items.len() {
+                    if s.contains[0].accepts(items[i], mut meter, depth + 1)? { break true }
+                } else { false }
                 if !is_found { return false }
             }
             if s.is_unique {
@@ -390,10 +388,9 @@ fn Schema.accepts(s: Schema, value: std.json.Value, mut meter: Meter, depth: u64
         if !part.accepts(value, mut meter, depth + 1)? { return false }
     }
     if s.any_of.len() > 0 {
-        let is_found = false
-        for part in s.any_of {
-            if part.accepts(value, mut meter, depth + 1)? { is_found = true; break }
-        }
+        let is_found = for part in s.any_of {
+            if part.accepts(value, mut meter, depth + 1)? { break true }
+        } else { false }
         if !is_found { return false }
     }
     if s.one_of.len() > 0 {

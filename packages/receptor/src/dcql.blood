@@ -257,13 +257,12 @@ priv fn meta_of_credential(cq: CredentialQuery, credential: receptor.Credential,
             out.types = credential.types.clone()
             let has: Set<str> = Set.new()
             for t in credential.types { has.insert(t.clone()) }
-            let is_found = false
-            for set in type_values {
+            let is_found = for set in type_values {
                 meter.spend(set.len())?
                 let is_included = true
                 for t in set { if !has.contains(t) { is_included = false } }
-                if is_included { is_found = true; break }
-            }
+                if is_included { break true }
+            } else { false }
             if !is_found { out.issues.push("Expected type to include all values of one of the sets of type_values") }
         }
     }
@@ -401,9 +400,7 @@ priv fn follow(claim: ClaimQuery, i: u64, value: std.json.Value, is_presented: b
     if i >= claim.path.len() {
         let fits = if claim.values is .Some(values) {
             meter.spend(values.len())?
-            let found = false
-            for j in 0..values.len() { if is_same(values[j], value) { found = true; break } }
-            found
+            for j in 0..values.len() { if is_same(values[j], value) { break true } } else { false }
         } else {
             !value.is_null()
         }
@@ -614,23 +611,20 @@ pub fn select_credentials(result: QueryResult, credentials: [receptor.Credential
     if result.credential_sets is .Some(sets) {
         for set in sets {
             if !set.required { continue }
-            let is_done = false
-            for option in set.matching_options {
-                let is_usable = true
-                for id in option { if first_usable(places, firsts, id.clone()) is .None { is_usable = false; break } }
+            let is_done = for option in set.matching_options {
+                let is_usable = for id in option { if first_usable(places, firsts, id) is .None { break false } } else { true }
                 if !is_usable { continue }
                 for id in option {
-                    if taken_ids.insert(id.clone()) { out.push(selected(result, id.clone(), first_usable(places, firsts, id.clone()), credentials)?) }
+                    if taken_ids.insert(id.clone()) { out.push(selected(result, id, first_usable(places, firsts, id), credentials)?) }
                 }
-                is_done = true
-                break
-            }
+                break true
+            } else { false }
             if !is_done { fail .Unsatisfied { why: "no option of a credential set has usable credentials" } }
         }
     } else {
         for found in result.credential_matches {
             let id = found.credential_query_id.clone()
-            let place = first_usable(places, firsts, id.clone())
+            let place = first_usable(places, firsts, id)
             out.push(selected(result, id, place, credentials)?)
         }
     }
