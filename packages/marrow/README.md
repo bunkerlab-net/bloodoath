@@ -20,18 +20,21 @@ Functions declare `needs { sql.Db }` and take the tenant first. An id of another
 
 ## Records
 
+An application defines a type for its records, or stores any JSON in a `GenericRecord`:
+
 ```blood
 @derive(std.Json)
-pub struct GenericRecord { pub content: std.json.Value, pub tags: Vec<(str, str)> }
+pub struct Visit { pub guest: str }
 
-impl marrow.record.Kept for GenericRecord {
-    fn kind() -> str { "GenericRecord" }
-    fn tags(x: Self) -> Vec<(str, str)> { x.tags.clone() }
+impl marrow.record.Kept for Visit {
+    fn kind() -> str { "Visit" }
+    fn tags(x: Self) -> Vec<(str, str)> { [("guest", x.guest.clone())] }
     fn uniques(_x: Self) -> Vec<(str, str)> { [] }
 }
 
-let made = marrow.record.create(tenant, plasma.new_id()?, record)?
-let found = marrow.record.search<GenericRecord>(tenant, marrow.record.Query.tag("color", "red"), marrow.record.Page {})?
+let red = marrow.record.Tag { name: "color", value: "red" }
+let made = marrow.record.create(tenant, plasma.new_id()?, marrow.record.GenericRecord { content, tags: [red] })?
+let found = marrow.record.search<marrow.record.GenericRecord>(tenant, marrow.record.Query.tag("color", "red"), marrow.record.Page {})?
 ```
 
 - `kind` is the name of Credo's record class, and tags have Credo's names.

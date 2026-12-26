@@ -120,6 +120,34 @@ priv fn check_pages() needs { sql.Db } fails { sql.Error } {
     for bad in ["", "x", "e30", std.enc.base64_str(r#"{"createdAt":"soon","id":"a"}"#, .UrlNoPad)] { assert order(Page { after: .Some(bad.clone()) })? == "" }
 }
 
+priv fn color(value: str) -> Tag { Tag { name: "color", value: value.clone() } }
+
+priv fn check_generic() needs { sql.Db } fails { sql.Error, std.json.Bad, marrow.Conflict } {
+    let _ = marrow.migrate()?
+    let own = tenant("1")
+    let text = r#"{"name":"Zoë","list":[1,null,{"deep":true}]}"#
+    let _ = create(own, "a", GenericRecord { content: std.json.Value.parse(text)?, tags: [color("red"), color("blue")] })?
+    let _ = create(own, "b", GenericRecord { content: std.json.Value.parse("{}")? })?
+    let both: Query = .All([Query.tag("color", "red"), Query.tag("color", "blue")])
+    let .Some(found) = find_one<GenericRecord>(own, both)? else { fail sql.Error.NotFound }
+    assert found.id == "a" && found.body.content.encode() == text && count<GenericRecord>(own, .Every)? == 2
+    found.body.tags = [color("green")]
+    save(own, mut found)?
+    assert find_one<GenericRecord>(own, both)?.is_none() && find_one<GenericRecord>(own, Query.tag("color", "green"))?.is_some()
+    assert find<GenericRecord>(tenant("2"), "a")?.is_none()
+}
+
+test "generic records keep any JSON and are found by their tags" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } { check_generic()? }
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_generic()? }
+        }
+    }
+}
+
 test "records are created, changed, saved and deleted" {
     provide { std.sys.Host } {
         provide { sql.sqlite.Memory } { check_changes()? }
