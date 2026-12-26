@@ -41,10 +41,15 @@ uses='let pool = vial\.postgres(url)?'
 packages=()
 if [ -z "${GITHUB_ACTIONS:-}" ]; then mapfile -t packages < <(grep -l "$uses" packages/*/src/*_tests.blood demo/*/src/*_tests.blood | cut -d / -f 1,2 | sort -u); fi
 
+# One test looks for random safe primes, which sometimes takes minutes. Blood refuses a limit for a test that is not in
+# the run, so only a run of everything has it.
+limits=(--timeout 120)
+if [ "$#" -eq 0 ]; then limits+=(--timeout 'antibody.a new key of a credential definition is valid=1200'); fi
+
 # Blood would otherwise repeat the verdict of a run without a database.
 BLOOD_NO_VERDICT_CACHE=1 \
 OATH_TEST_PG_URL="postgres://postgres:marrow@127.0.0.1:$port/postgres?sslmode=disable" \
-    scripts/heavy.sh blood test "${packages[@]}" --timeout 120 "$@"
+    scripts/heavy.sh blood test "${packages[@]}" "${limits[@]}" "$@"
 
 # Each test that uses PostgreSQL creates a schema of its own, so the server knows how many did.
 used="$(docker exec "$container" psql --username postgres --tuples-only --no-align \
