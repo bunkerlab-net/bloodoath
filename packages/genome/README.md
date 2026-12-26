@@ -59,14 +59,14 @@ provide { genome.Resolvers.Builtin(genome.Config { public_url: .Some("https://ag
 | `id`, `context`, `also_known_as`, `controller`, `verification_methods`, `relationship`, `services` | Members |
 | `set_id`, `add_context`, `add_controller`, `set_also_known_as`, `add_service`, `set_services`, `add_verification_method`, `add_reference`, `add_embedded`, `remove` | Changing |
 | `dereference_key`, `dereference_verification_method`, `find_verification_method`, `methods_by_purpose`, `methods_by_type_and_purpose`, `find_method_by_public_key` | Finding methods |
-| `services_of_type`, `services_of_class`, `didcomm_services`, `recipient_keys`, `recipient_keys_with_methods`, `find_matching_ed25519_key` | Services and message keys |
+| `services_of_type`, `services_of_class`, `didcomm_services`, `didcomm_v2_services`, `recipient_keys`, `recipient_keys_with_methods`, `agreement_keys`, `all_recipient_keys`, `find_matching_ed25519_key` | Services and message keys. `all_recipient_keys` has those of both versions of DIDComm |
 | `VerificationMethod.from_value`, `to_value`, `multikey`, `json_web_key_2020`, `ed25519_2018`, `ed25519_2020`, `x25519_2019`, `secp256k1_2019`, `public_key_of`, `verification_method_types_for`, `verification_method_for` | Methods and their keys |
 | `Service.new`, `didcomm_v1`, `indy_agent`, `didcomm_v2`, `from_value`, `to_value`, `class`, `v2_endpoints`, `endpoint_uri`, `protocol_scheme`, `to_new_didcomm_v2` | Services |
 
 ## The methods by themselves
 
 - `did:key` and `did:jwk`: `did_key_of`, `did_key_public`, `did_key_document`, `key_did_document`, `did_jwk_of`, `did_jwk_document`, `did_key_to_verkey`, `verkey_to_did_key`, `verkey_public`.
-- `did:peer`: `peer0_did`, `peer0_document`, `peer1_did` (over JSON), `peer2_did`, `peer2_document`, `encode_peer4`, `peer4_dids`, `peer4_document`, `create_peer_did_document_from_services`, `is_valid_peer_did`, `peer_num_algo`, `is_short_form_did_peer4`, `is_long_form_did_peer4`, `alternative_dids_for_peer_did`.
+- `did:peer`: `peer0_did`, `peer0_document`, `peer1_did` (over JSON), `peer2_did`, `peer2_document`, `encode_peer4`, `peer4_dids`, `peer4_document`, `create_peer_did_document_from_services`, `is_valid_peer_did`, `peer_num_algo`, `is_short_form_did_peer4`, `is_long_form_did_peer4`, `short_form_did`, `is_same_did`, `alternative_dids_for_peer_did`.
 - `did:webvh` logs (`genome.webvh`): `read_log` and `Reading.conclude` check a log and its witness proofs, also for an older version. `create_entry`, `next_entry`, `sign_witness_proof`, `log_text` and `did_web_document` write one. `location_of`, `parse_domain`, `path_segment` and `resource_url` turn DIDs into URLs.
 
 ## Hosting a did:webvh
@@ -99,6 +99,7 @@ These come from Credo 0.8, because 0.7.5 is wrong or unsafe here:
 - Ids are resolved against the DID and compared as a whole. A document with two different keys under one id gives neither.
 - A `did:jwk` with a private key is refused. Its `use` decides whether the key may sign or agree.
 - Methods whose key can't be read are passed over when a method is looked for by its key.
+- A DID with a DIDComm v2 service is also found by the keys in its `keyAgreement`.
 
 `did:webvh` behaves as `didwebvh-ts`, which Credo uses: a deactivated DID has no document unless a version is asked for, and the implicit `#files` endpoint ends with a slash.
 

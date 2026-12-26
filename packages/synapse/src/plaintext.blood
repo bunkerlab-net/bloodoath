@@ -1,0 +1,235 @@
+/// The plaintext of DIDComm v2, and its way into the shape of [[Message]] and back: `normalize.ts` and
+/// `plaintextBuilder.ts` of Credo 0.8.
+namespace synapse
+
+/// Where Issue Credential 2.0 and Present Proof 2.0 keep their formats in version 1. In version 2 all of them are in
+/// `attachments`, and each has its `format`.
+priv const FORMAT_LISTS: [(str, str); 7] = [
+    ("https://didcomm.org/issue-credential/2.0/propose-credential", "filters~attach"),
+    ("https://didcomm.org/issue-credential/2.0/offer-credential", "offers~attach"),
+    ("https://didcomm.org/issue-credential/2.0/request-credential", "requests~attach"),
+    ("https://didcomm.org/issue-credential/2.0/issue-credential", "credentials~attach"),
+    ("https://didcomm.org/present-proof/2.0/propose-presentation", "proposals~attach"),
+    ("https://didcomm.org/present-proof/2.0/request-presentation", "request_presentations~attach"),
+    ("https://didcomm.org/present-proof/2.0/presentation", "presentations~attach"),
+]
+
+priv fn format_list(kind: str) -> Option<str> {
+    let .Some(own) = MessageType.parse(kind) else { return .None }
+    for one in FORMAT_LISTS { if MessageType.parse(one.0) is .Some(expected) { if supports_message(own, expected) { return .Some(one.1.clone()) } } }
+    .None
+}
+
+/// Members of a body that would be taken for a header or a decorator.
+priv const RESERVED: [str; 14] = ["@id", "@type", "from", "to", "from_prior", "ack", "lang", "service", "timing", "thread", "transport", "pleaseAck", "l10n", "appendedAttachments"]
+
+/// The headers that this package reads. Others are ignored, as the specification says.
+priv const MAX_TO: u64 = 1_000
+
+priv fn data_to_v1(data: std.json.Value) -> std.json.Value {
+    let .Some(hash) = genome.member_text(data, "hash") else { return data.clone() }
+    let bytes = plasma.multibase_decode(hash) catch { std.Malformed { .. } => return data.clone() }
+    let (name, digest) = plasma.multihash_decode(bytes) catch { std.Malformed { .. } => return data.clone() }
+    if name != .Sha256 || digest.len() != 32 { return data.clone() }
+    let out = data.clone()
+    genome.remove_member(mut out, "hash")
+    genome.put_member(mut out, "sha256", genome.text_value(std.enc.hex_str(digest)))
+    out
+}
+
+/// The specification does not say how the multihash is written. This is multibase, as in Credo.
+priv fn data_to_v2(data: std.json.Value) -> std.json.Value {
+    let .Some(hash) = genome.member_text(data, "sha256") else { return data.clone() }
+    let digest: [u8; 32] = [0; 32]
+    if hash.len() != 64 { return data.clone() }
+    let read = try std.enc.hex_decode(hash, mut digest)
+    if read.is_err() { return data.clone() }
+    let bytes: Vec<u8> = [0x12, 0x20]
+    bytes.push_bytes(digest)
+    let out = data.clone()
+    genome.remove_member(mut out, "sha256")
+    genome.put_member(mut out, "hash", genome.text_value(plasma.multibase(bytes)))
+    out
+}
+
+/// The members of an attachment that have the same name in both versions.
+priv const SHARED: [str; 5] = ["description", "filename", "format", "lastmod_time", "byte_count"]
+
+/// Turns an attachment of version 2 into the form of version 1.
+pub fn attachment_to_v1(v: std.json.Value) -> std.json.Value fails { Fault } {
+    if !v.is_object() { fail malformed("an attachment must be an object") }
+    let out = std.json.object()
+    out.push("@id", genome.text_value(text_in(v, "id")? ?? ""))
+    if present(v, "data") is .Some(data) { out.push("data", data_to_v1(data)) }
+    for name in SHARED { if present(v, name) is .Some(value) { out.push(name, value) } }
+    if text_in(v, "media_type")? is .Some(kind) { out.push("mime-type", genome.text_value(if kind.contains("/") { kind.clone() } else { "application/$kind" })) }
+    out.finish()
+}
+
+pub fn attachment_to_v2(v: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if genome.member_text(v, "@id") is .Some(id) && !id.is_empty() { out.push("id", genome.text_value(id)) }
+    out.push("data", if present(v, "data") is .Some(data) { data_to_v2(data) } else { genome.empty_object() })
+    for name in SHARED { if present(v, name) is .Some(value) { out.push(name, value) } }
+    if present(v, "mime-type") is .Some(kind) { out.push("media_type", kind) }
+    out.finish()
+}
+
+/// A time header in milliseconds. Seconds beyond the year 9999 are not a time.
+priv fn seconds_in(v: std.json.Value, name: str) -> Option<i64> fails { Fault } {
+    let .Some(found) = present(v, name) else { return .None }
+    let seconds = found.as_i64() ?? fail malformed("$name must be a whole number")
+    if seconds < 0 || seconds > 253_402_300_799 { fail malformed("$name is no time") }
+    .Some(seconds * 1_000)
+}
+
+/// Reads a plaintext message of version 2.
+pub fn Message.from_v2(v: std.json.Value) -> Message fails { Fault } {
+    if !v.is_object() { fail malformed("a message must be an object") }
+    let id = text_in(v, "id")? ?? fail malformed("a message needs an id")
+    let kind = text_in(v, "type")? ?? fail malformed("a message needs a type")
+    let body = present(v, "body") ?? genome.empty_object()
+    if !body.is_object() { fail malformed("the body must be an object") }
+    let out = std.json.object()
+    out.push("@type", genome.text_value(kind))
+    out.push("@id", genome.text_value(id))
+    let list = format_list(kind)
+    for name in genome.member_names(body) {
+        // Version 2 has no decorators. A body can't make one, or it could change what the headers say.
+        if name.starts_with("~") || RESERVED.any({ r => r == name }) || list == .Some(name.clone()) || (list.is_some() && name == "formats") { continue }
+        if body.get_view(name) is .Some(value) { out.push(name, value.to_owned()) }
+    }
+    push_text(mut out, "from", text_in(v, "from")?)
+    if texts_in(v, "to", MAX_TO)? is .Some(to) { out.push("to", genome.texts_value(to)) }
+    push_text(mut out, "from_prior", text_in(v, "from_prior")?)
+    if texts_in(v, "ack", MAX_TO)? is .Some(ack) { out.push("ack", genome.texts_value(ack)) }
+
+    let thread = std.json.object()
+    push_text(mut thread, "thid", text_in(v, "thid")?)
+    push_text(mut thread, "pthid", text_in(v, "pthid")?)
+    let own_thread = thread.finish()
+    if own_thread.len() > 0 { out.push("~thread", own_thread) }
+    if text_in(v, "lang")? is .Some(lang) {
+        out.push("lang", genome.text_value(lang))
+        let own = std.json.object()
+        own.push("locale", genome.text_value(lang))
+        out.push("~l10n", own.finish())
+    }
+    if texts_in(v, "please_ack", MAX_TO)? is .Some(asked) {
+        if asked.contains("") || asked.contains(id) {
+            let own = std.json.object()
+            own.push("on", genome.texts_value(["RECEIPT"]))
+            out.push("~please_ack", own.finish())
+        }
+    }
+
+    let formats: Vec<std.json.Value> = []
+    let formatted: Vec<std.json.Value> = []
+    let others: Vec<std.json.Value> = []
+    if present(v, "attachments") is .Some(all) {
+        if !all.is_array() { fail malformed("attachments must be an array") }
+        for one in genome.elements(all) {
+            let own = attachment_to_v1(one)?
+            let format = genome.member_text(own, "format")
+            if list.is_none() || format.is_none() { others.push(own); continue }
+            let entry = std.json.object()
+            entry.push("attach_id", genome.text_value(genome.member_text(own, "@id") ?? ""))
+            entry.push("format", genome.text_value(format ?? ""))
+            formats.push(entry.finish())
+            genome.remove_member(mut own, "format")
+            formatted.push(own)
+        }
+    }
+    if list is .Some(name) {
+        // A proposal can name a format without an attachment, which stays in the body.
+        if present(body, "formats") is .Some(more) { formats.append_move(genome.elements(more)) }
+        if !formats.is_empty() { out.push("formats", genome.list_value(move formats)) }
+        if present(body, name) is .Some(more) { formatted.append_move(genome.elements(more)) }
+        out.push(name, genome.list_value(move formatted))
+    }
+    if !others.is_empty() { out.push("~attach", genome.list_value(move others)) }
+
+    let route = std.json.object()
+    push_text(mut route, "return_route", text_in(v, "return_route")?)
+    push_text(mut route, "return_route_thread", text_in(v, "return_route_thread")?)
+    let own_route = route.finish()
+    if present(own_route, "return_route").is_some() { out.push("~transport", own_route) }
+
+    let timing = std.json.object()
+    if seconds_in(v, "created_time")? is .Some(ms) { timing.push("out_time", genome.text_value(plasma.iso_time(ms))) }
+    if seconds_in(v, "expires_time")? is .Some(ms) { timing.push("expires_time", genome.text_value(plasma.iso_time(ms))) }
+    let own_timing = timing.finish()
+    if own_timing.len() > 0 { out.push("~timing", own_timing) }
+    Message.from_value(out.finish())?
+}
+
+/// The headers that only the envelope knows.
+pub struct Headers {
+    /// The DID that the envelope is from.
+    pub from: Option<str> = .None,
+    pub to: Vec<str> = [],
+    /// The proof that `from` follows another DID. See [[make_from_prior]].
+    pub from_prior: Option<str> = .None,
+}
+
+/// Writes the message as a plaintext of version 2. What is no header goes into the body.
+pub fn Message.to_v2(m: Message, headers: Headers) -> std.json.Value {
+    let v = m.json
+    let kind = m.kind()
+    let out = std.json.object()
+    out.push("id", genome.text_value(m.id()))
+    out.push("type", genome.text_value(kind))
+    out.push("typ", genome.text_value(V2_PLAIN_MEDIA))
+    push_text(mut out, "from", headers.from)
+    let to = if headers.to.is_empty() { (texts_in(v, "to", MAX_TO) ?? .None) ?? [] } else { headers.to.clone() }
+    if !to.is_empty() { out.push("to", genome.texts_value(to)) }
+    // A proof is never taken from the message, because it could be one that somebody sent us.
+    push_text(mut out, "from_prior", headers.from_prior)
+    let thread = m.thread()
+    push_text(mut out, "thid", thread.thread_id)
+    push_text(mut out, "pthid", thread.parent_thread_id)
+    if !m.ack().is_empty() { out.push("ack", genome.texts_value(m.ack())) }
+    if m.requires_ack() { out.push("please_ack", genome.texts_value([""])) }
+    let lang = m.text("lang")
+    if lang.is_none() { lang = m.locale() }
+    push_text(mut out, "lang", lang)
+    let timing = m.timing()
+    if timing.out_time is .Some(ms) { out.push("created_time", std.json.Value.from_i64(ms / 1_000)) }
+    if timing.expires_time is .Some(ms) { out.push("expires_time", std.json.Value.from_i64(ms / 1_000)) }
+    if m.return_route() is .Some(route) {
+        out.push("return_route", genome.text_value(match route { .Off => "none", .All => "all", .Thread { .. } => "thread" }))
+        if route is .Thread { id } { out.push("return_route_thread", genome.text_value(id)) }
+    }
+
+    // Only what an attachment belongs to leaves the body.
+    let formats: Vec<std.json.Value> = if present(v, "formats") is .Some(own) { genome.elements(own) } else { [] }
+    let has_formats = if present(v, "formats") is .Some(own) { own.is_array() } else { false }
+    let list: Option<str> = if has_formats { format_list(kind) } else { .None }
+    if list.is_none() { formats = [] }
+    let attachments: Vec<std.json.Value> = []
+    if list is .Some(name) {
+        if present(v, name) is .Some(all) {
+            for one in genome.elements(all) {
+                let own = attachment_to_v2(one)
+                let id = genome.member_text(own, "id")
+                for entry in formats {
+                    if id.is_some() && genome.member_text(entry, "attach_id") == id { if present(entry, "format") is .Some(format) { genome.put_member(mut own, "format", format) } }
+                }
+                formats.retain({ entry => id.is_none() || genome.member_text(entry, "attach_id") != id })
+                attachments.push(own)
+            }
+        }
+    }
+    if present(v, "~attach") is .Some(all) { for one in genome.elements(all) { attachments.push(attachment_to_v2(one)) } }
+
+    let body = std.json.object()
+    for name in genome.member_names(v) {
+        if name.starts_with("~") || name.starts_with("@") || name == "from" || name == "to" || name == "from_prior" || name == "ack" || name == "lang" { continue }
+        if list == .Some(name.clone()) || (list.is_some() && name == "formats") { continue }
+        if v.get_view(name) is .Some(value) { body.push(name, value.to_owned()) }
+    }
+    if !formats.is_empty() { body.push("formats", genome.list_value(move formats)) }
+    out.push("body", body.finish())
+    if !attachments.is_empty() { out.push("attachments", genome.list_value(move attachments)) }
+    out.finish()
+}

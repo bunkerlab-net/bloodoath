@@ -1,0 +1,192 @@
+/// Our keys that messages can be for, and whose they are.
+///
+/// An envelope names a key and not a tenant. `marrow.tenant` knows which tenant has a key or a DID, and the tenant's
+/// records know the name of the key in OpenBao, which can't be asked for a key by its public half.
+namespace synapse
+
+/// A key that messages can be for before a DID has it, such as the one in an invitation. Credo finds these in its
+/// out-of-band records and in the key service.
+@derive(std.Json)
+pub struct RecipientKeyRecord {
+    pub recipientKeyFingerprint: str,
+    /// The text of a `plasma.KeyRef`.
+    pub kmsKeyId: str,
+}
+
+impl marrow.record.Kept for RecipientKeyRecord {
+    fn kind() -> str { "RecipientKeyRecord" }
+    fn tags(_x: Self) -> Vec<(str, str)> { [] }
+    fn uniques(x: Self) -> Vec<(str, str)> { [("recipientKeyFingerprint", x.recipientKeyFingerprint.clone())] }
+}
+
+/// The routing keys of a mediator, for all of its receivers.
+@derive(std.Json)
+pub struct MediatorRoutingRecord { pub routingKeys: Vec<RoutingKey> }
+
+@derive(std.Json, Eq, Show)
+pub struct RoutingKey { pub routingKeyFingerprint: str, pub kmsKeyId: str }
+
+/// Credo's id for the only record of its kind.
+pub const MEDIATOR_ROUTING_RECORD_ID: str = "MEDIATOR_ROUTING_RECORD"
+
+impl marrow.record.Kept for MediatorRoutingRecord {
+    fn kind() -> str { "MediatorRoutingRecord" }
+    fn tags(x: Self) -> Vec<(str, str)> { [("routingKeyFingerprints", k.routingKeyFingerprint.clone()) for k in x.routingKeys] }
+    fn uniques(_x: Self) -> Vec<(str, str)> { [] }
+}
+
+// Tenants
+
+/// Sends messages for `name`, a fingerprint or a DID, to the tenant. Another tenant's name is refused.
+priv fn route_name(tenant: plasma.Tenant, name: str) needs { sql.Db, std.sys.Random } fails { Fault } {
+    // Asked first, because a violation inside of a transaction of PostgreSQL ends it.
+    let owner = marrow.tenant.find_by_key(name) catch { e => fail Fault.Database(e) }
+    if owner is .Some(known) {
+        if known == tenant { return }
+        fail Fault.Refused { why: "another tenant has this key or DID" }
+    }
+    marrow.tenant.add_route(tenant, name) catch {
+        std.os.Errno { .. } => fail Fault.Key(.Unavailable { why: "the system gave no random bytes" })
+        e => fail unique_or(e)
+    }
+}
+
+pub fn route_key(tenant: plasma.Tenant, key: clot.Platelet) needs { sql.Db, std.sys.Random } fails { Fault } { route_name(tenant, key.to_multikey())? }
+
+/// Sends messages for a DID of ours to the tenant. Call it for every new DID that others can send messages to,
+/// inside of the transaction that stores it.
+pub fn route_did(tenant: plasma.Tenant, document: genome.DidDocument) needs { sql.Db, std.sys.Random } fails { Fault } {
+    route_name(tenant, genome.short_form_did(document.id()))?
+    let keys = document.all_recipient_keys() catch { _ => fail malformed("the DID document names a key that it does not have") }
+    // A message of version 1 names the Ed25519 key, and the document may list only its X25519 form.
+    let mapped = try document.recipient_keys_with_methods(true)
+    if mapped is .Ok(all) { for one in all { if !keys.any({ k => k.equals(one.key) }) { keys.push(one.key.clone()) } } }
+    for key in keys { route_key(tenant, key)? }
+}
+
+/// The tenant that an envelope is for. Everything that no tenant has is for the root tenant, which then finds no key
+/// if it is not for us at all.
+fn tenant_of(letter: Letter) -> plasma.Tenant needs { sql.Db } fails { Fault } {
+    let names: Vec<str> = []
+    match letter {
+        .SealedV1(sealed) => for seat in sealed.seats {
+            let read = try genome.verkey_public(seat.kid)
+            if read is .Ok(key) { names.push(key.to_multikey()) }
+        }
+        .SealedV2(v) => if present(v, "recipients") is .Some(list) {
+            for one in genome.elements(list) {
+                let .Some(header) = present(one, "header") else { continue }
+                let .Some(kid) = genome.parse_did(genome.member_text(header, "kid") ?? "") else { continue }
+                names.push(genome.short_form_did(kid.did))
+                if kid.method == "key" { names.push(kid.id.clone()) }
+            }
+        }
+        _ => {}
+    }
+    for name in names {
+        if (marrow.tenant.find_by_key(name) catch { e => fail Fault.Database(e) }) is .Some(tenant) { return tenant }
+    }
+    plasma.Tenant.root()
+}
+
+// Keys
+
+priv fn own(reference: str, public: clot.Platelet) -> OwnKey fails { Fault } {
+    OwnKey { reference: plasma.KeyRef.parse(reference) ?? fail Fault.NotFound { what: "the key" }, public: public.clone(), did: .None, kid: .None }
+}
+
+/// The document and keys of a DID of ours. No network is asked for a DID that is not ours.
+fn own_document(tenant: plasma.Tenant, did: str) -> Option<genome.CreatedDid> needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { Fault } {
+    let found = genome.get_created_dids(tenant, .None, .Some(did.clone())) catch { e => fail Fault.Database(e) }
+    if found.is_empty() { return .None }
+    try { .Some(genome.resolve_created_did_document_with_keys(tenant, found[0].body.did)?) } catch {
+        genome.Fault.Invalid { .. } | genome.Fault.NotFound { .. } | genome.Fault.Unsupported { .. } => .None
+        e => fail Fault.Database(e)
+    }
+}
+
+/// The method of `created` with this key, if the key service has its private half. `purposes` as in genome.
+priv fn key_in(created: genome.CreatedDid, key: clot.Platelet, purposes: [genome.Relationship]) -> Option<OwnKey> {
+    let found = try created.document.find_method_by_public_key(key, purposes)
+    let .Ok(method) = found else { return .None }
+    let did = created.document.id()
+    let .Some(name) = genome.kms_key_id_for(did, method, created.keys) else { return .None }
+    let .Some(reference) = plasma.KeyRef.parse(name) else { return .None }
+    let kid = "$did${genome.relative_id(did, method.id)}"
+    .Some(OwnKey { reference, public: key.clone(), did: .Some(did), kid: .Some(kid) })
+}
+
+/// Finds a key of ours by its public half: in our DIDs, in the mediator's routing keys, and in those that wait for
+/// a DID. Credo looks in the same order.
+fn find_own_key(tenant: plasma.Tenant, key: clot.Platelet) -> Option<OwnKey> needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { Fault } {
+    let forms: Vec<clot.Platelet> = [key.clone()]
+    // The document may list only the X25519 form of an Ed25519 key.
+    if key.kind() is .Ed25519 { if (try key.to_x25519()) is .Ok(turned) { forms.push(turned.clone()) } }
+    for form in forms {
+        for record in genome.find_all_dids_by_recipient_key(tenant, form) catch { e => fail Fault.Database(e) } {
+            if record.body.role != .Created { continue }
+            let .Some(created) = own_document(tenant, record.body.did)? else { continue }
+            if key_in(created, form, []) is .Some(found) { return .Some(OwnKey { public: key.clone(), ..found.clone() }) }
+        }
+    }
+    let name = key.to_multikey()
+    let routing = marrow.record.find<MediatorRoutingRecord>(tenant, MEDIATOR_ROUTING_RECORD_ID) catch { e => fail Fault.Database(e) }
+    if routing is .Some(record) { for one in record.body.routingKeys { if one.routingKeyFingerprint == name { return .Some(own(one.kmsKeyId, key)?) } } }
+    let waiting = marrow.record.find_unique<RecipientKeyRecord>(tenant, "recipientKeyFingerprint", name) catch { e => fail Fault.Database(e) }
+    if waiting is .Some(record) { return .Some(own(record.body.kmsKeyId, key)?) }
+    .None
+}
+
+/// The key of ours that a `kid` of DIDComm v2 names. A DID that is not ours is never fetched, because a stranger
+/// chose it.
+fn find_agreement_key(tenant: plasma.Tenant, kid: str) -> Option<OwnKey> needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { Fault } {
+    let .Some(parsed) = genome.parse_did(kid) else { return .None }
+    if own_document(tenant, parsed.did)? is .Some(created) {
+        // A bare `did:key` has only one key.
+        let bare = parsed.did == kid && parsed.method == "key"
+        let reference = if bare { "#${parsed.id}" } else { kid[parsed.did.len()..].clone() }
+        if !reference.is_empty() {
+            let found = try created.document.dereference_key(reference, [.KeyAgreement])
+            if found is .Ok(method) {
+                let read = try genome.public_key_of(method)
+                if read is .Ok(key) { if key_in(created, key, [.KeyAgreement]) is .Some(mine) { return .Some(mine.clone()) } }
+            }
+        }
+    }
+    // Such a DID has its key in its text, and a routing key of a mediator is named in this way.
+    let .Some(document) = local_document(parsed.did) else { return .None }
+    for one in document.agreement_keys() {
+        if parsed.did == kid || genome.relative_id(document.id(), one.method.id) == genome.relative_id(document.id(), kid) {
+            if find_own_key(tenant, one.key)? is .Some(found) { return .Some(OwnKey { did: .None, kid: .None, ..found.clone() }) }
+        }
+    }
+    .None
+}
+
+/// The document of a DID that has it in its text.
+fn local_document(did: str) -> Option<genome.DidDocument> {
+    let read = if did.starts_with("did:key:") { try genome.did_key_document(did) }
+        else if did.starts_with("did:jwk:") { try genome.did_jwk_document(did) }
+        else {
+            match genome.peer_num_algo(did) {
+                .Some(0) => try genome.peer0_document(did)
+                .Some(2) => try genome.peer2_document(did)
+                .Some(4) => try genome.peer4_document(did)
+                _ => return .None
+            }
+        }
+    if read is .Ok(document) { .Some(document.clone()) } else { .None }
+}
+
+/// Marks a key of ours as one that messages can be for, although no DID has it yet.
+pub fn expect_key(tenant: plasma.Tenant, key: plasma.KeyRef, public: clot.Platelet) needs { sql.Db, std.sys.Random } fails { Fault } {
+    let name = public.to_multikey()
+    route_key(tenant, public)?
+    let known = marrow.record.find_unique<RecipientKeyRecord>(tenant, "recipientKeyFingerprint", name) catch { e => fail Fault.Database(e) }
+    if known.is_some() { return }
+    let id = new_id()?
+    let _ = marrow.record.create(tenant, id, RecipientKeyRecord { recipientKeyFingerprint: name, kmsKeyId: key.text() }) catch { e => fail unique_or(e) }
+}
+
+/// Somebody else was faster to store the same thing.
+fn unique_or(e: sql.Error) -> Fault { if e is .UniqueViolation { .Conflict } else { .Database(e) } }

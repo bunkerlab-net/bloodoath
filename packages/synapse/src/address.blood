@@ -1,0 +1,88 @@
+/// Whom a message goes to and who sends it, in a form that a row of the outbox can hold.
+namespace synapse
+
+/// A public key, with the DID URL that names it if one does.
+@derive(std.Json, Eq, Show)
+pub struct Address {
+    /// The key as a multikey, `z6Mk...`.
+    pub key: str,
+    @std.Json(omit_empty: true) pub kid: Option<str> = .None,
+}
+
+pub fn Address.new(key: clot.Platelet, kid: Option<str>) -> Address { Address { key: key.to_multikey(), kid: kid.clone() } }
+
+/// An Ed25519 key in base58 or as a `did:key`.
+pub fn Address.of_verkey(text: str) -> Address fails { Fault } {
+    let did = genome.verkey_to_did_key(text) catch { _ => fail malformed("this is no key") }
+    let key = genome.did_key_public(did) catch { _ => fail malformed("this is no key") }
+    Address { key: key.to_multikey() }
+}
+
+pub fn Address.platelet(a: Address) -> clot.Platelet fails { Fault } { clot.Platelet.from_multikey(a.key) catch { _ => fail malformed("this is no key") } }
+
+/// The Ed25519 key in base58, as DIDComm v1 writes it.
+pub fn Address.verkey(a: Address) -> str fails { Fault } { verkey_of(a.platelet()?)? }
+
+fn verkey_of(key: clot.Platelet) -> str fails { Fault } {
+    genome.did_key_to_verkey(genome.did_key_of(key)) catch { _ => fail malformed("DIDComm v1 needs an Ed25519 key") }
+}
+
+/// One way to reach somebody: Credo's `ResolvedDidCommService`.
+@derive(std.Json, Eq, Show)
+pub struct Route {
+    pub id: str,
+    /// A URL, or [[QUEUE]].
+    pub endpoint: str,
+    pub recipients: Vec<Address>,
+    /// The mediators on the way, the one next to the receiver first.
+    pub routing: Vec<Address> = [],
+}
+
+/// A key of ours that a message is sent from.
+@derive(std.Json, Eq, Show)
+pub struct Sender {
+    /// The text of a `plasma.KeyRef`.
+    pub key_ref: str,
+    pub address: Address,
+}
+
+fn Sender.reference(s: Sender) -> plasma.KeyRef fails { Fault } { plasma.KeyRef.parse(s.key_ref) ?? fail Fault.NotFound { what: "the sender's key" } }
+
+fn own_public(tenant: plasma.Tenant, key: plasma.KeyRef) -> clot.Platelet needs { spleen.Keys } fails { Fault } {
+    let found = spleen.Keys.public(tenant, key) catch { e => fail Fault.Key(e) }
+    found ?? fail Fault.Key(.WrongPurpose)
+}
+
+// The signature decorator `~sig` of Connections 1.0 (Aries RFC 0234)
+
+priv const SIGNATURE_TYPE: str = "https://didcomm.org/signature/1.0/ed25519Sha512_single"
+/// The time in front of the signed text.
+priv const STAMP_LEN: u64 = 8
+
+/// Signs a value with an Ed25519 key, as Credo's `signData`. The result is the member `name~sig`.
+pub fn sign_field(tenant: plasma.Tenant, key: plasma.KeyRef, value: std.json.Value) -> std.json.Value needs { spleen.Keys, std.sys.Clock } fails { Fault } {
+    let public = own_public(tenant, key)?
+    let signer = verkey_of(public)?
+    let data: Vec<u8> = []
+    data.push_u64_be(plasma.now_s().to_u64())
+    data.push_bytes(value.encode())
+    let signature = spleen.Keys.sign(tenant, key, .EdDSA, data) catch { e => fail Fault.Key(e) }
+    let out = std.json.object()
+    out.push("@type", genome.text_value(SIGNATURE_TYPE))
+    out.push("signature", genome.text_value(base64url(signature)))
+    out.push("sig_data", genome.text_value(base64url(data)))
+    out.push("signer", genome.text_value(signer))
+    out.finish()
+}
+
+/// The value in a `~sig`, and the key that signed it, after the signature was checked. The caller must compare the
+/// key with the one that it expects.
+pub fn open_signed_field(field: std.json.Value) -> (std.json.Value, clot.Platelet) fails { Fault } {
+    if !field.is_object() { fail malformed("a signature must be an object") }
+    let key = Address.of_verkey(text_in(field, "signer")? ?? fail malformed("a signature has no signer"))?.platelet()?
+    let data = read_base64(text_in(field, "sig_data")? ?? fail malformed("a signature has no sig_data"))?
+    let signature = read_base64(text_in(field, "signature")? ?? fail malformed("a signature is missing"))?
+    key.verify(.EdDSA, data, signature) catch { _ => fail Fault.Forged { why: "Signature is not valid" } }
+    if data.len() < STAMP_LEN { fail malformed("sig_data is too short") }
+    (read_value(data[STAMP_LEN..data.len()], data.len())?, key)
+}

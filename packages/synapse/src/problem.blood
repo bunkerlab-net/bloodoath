@@ -1,0 +1,94 @@
+/// Problem reports: `notification/1.0/problem-report` (Aries RFC 0035) and `report-problem/2.0/problem-report`
+/// (DIDComm v2.1).
+namespace synapse
+
+pub const PROBLEM_REPORT: str = "https://didcomm.org/notification/1.0/problem-report"
+pub const PROBLEM_REPORT_V2: str = "https://didcomm.org/report-problem/2.0/problem-report"
+
+/// Credo's only reason of the transport.
+pub const MESSAGE_PARSE_FAILURE: str = "message-parse-failure"
+
+/// A report of either version.
+@derive(Eq, Show)
+pub struct ProblemReport {
+    pub code: str,
+    /// For people. In version 2, `{1}` stands for the first of `args`.
+    pub comment: str = "",
+    pub args: Vec<str> = [],
+    /// The other fields of version 1, by their names on the wire, such as `who_retries`.
+    pub details: Vec<(str, str)> = [],
+}
+
+priv const DETAILS: [(str, str); 7] = [
+    ("who_retries", "YOU ME BOTH NONE"), ("where", "CLOUD EDGE WIRE AGENCY"), ("impact", "MESSAGE THREAD CONNECTION"),
+    ("noticed_time", ""), ("tracking_uri", ""), ("escalation_uri", ""), ("escalate_to", ""),
+]
+
+/// Whether the message is a report itself, of any protocol. Nobody answers a report with a report.
+pub fn is_problem_report(kind: str) -> bool {
+    let .Some(own) = MessageType.parse(kind) else { return false }
+    own.name == "problem-report"
+}
+
+/// A report of version 1. A protocol with a type of its own gives it as `kind`.
+pub fn ProblemReport.to_message(p: ProblemReport, kind: str = PROBLEM_REPORT) -> Message needs { std.sys.Random } fails { Fault } {
+    let out = Message.new(kind)?
+    let description = std.json.object()
+    description.push("en", genome.text_value(p.comment))
+    description.push("code", genome.text_value(p.code))
+    out.set("description", description.finish())
+    for one in p.details { out.set_text(one.0, one.1) }
+    out
+}
+
+priv fn is_code(text: str) -> bool {
+    for part in text.split("-") {
+        let bytes: [u8] = part
+        if bytes.len == 0 || !bytes.all({ b => (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') }) { return false }
+    }
+    true
+}
+
+/// The same problem in version 2, about the message `about`. The code gets the prefix `e.p.msg`: it is an error, and
+/// it ends the protocol.
+pub fn ProblemReport.to_message_v2(p: ProblemReport, about: Message) -> Message needs { std.sys.Random } fails { Fault } {
+    let out = Message.new(PROBLEM_REPORT_V2)?
+    let thread = about.thread_id()
+    // A `pthid` is required, and the receiver refuses one with other characters.
+    if !is_thread_id(thread) || !is_thread_id(about.id()) { fail Fault.Refused { why: "a message with such an id can't have a problem report" } }
+    out.set_parent_thread_id(thread)
+    out.set("ack", genome.texts_value([about.id()]))
+    out.set_text("code", if is_code(p.code) { "e.p.msg.${p.code}" } else { "e.p.msg" })
+    out.set_text("comment", "Bad message: {1}")
+    out.set("args", genome.texts_value([p.comment.clone()]))
+    out.set_locale("en")
+    out
+}
+
+/// Reads a report of either version.
+pub fn ProblemReport.from_message(m: Message) -> ProblemReport fails { Fault } {
+    if !is_problem_report(m.kind()) { fail malformed("this is no problem report") }
+    let v = m.to_value()
+    let out = ProblemReport { code: "" }
+    if m.is(PROBLEM_REPORT_V2) {
+        out.code = text_in(v, "code")? ?? fail malformed("a problem report needs a code")
+        out.comment = text_in(v, "comment")? ?? ""
+        if present(v, "args") is .Some(args) {
+            if !args.is_array() || args.len() > 100 { fail malformed("args must be a short array") }
+            // The specification does not say what is in it.
+            for one in genome.elements(args) { out.args.push(one.as_str() ?? one.encode()) }
+        }
+    } else {
+        // Some agents send a bare text, or nothing.
+        if present(v, "description") is .Some(own) {
+            out.comment = own.as_str() ?? genome.member_text(own, "en") ?? ""
+            out.code = genome.member_text(own, "code") ?? ""
+        }
+    }
+    for one in DETAILS {
+        let .Some(text) = text_in(v, one.0)? else { continue }
+        if !one.1.is_empty() && !one.1.split(" ").contains(text) { fail malformed("${one.0} has another value") }
+        out.details.push((one.0.clone(), text))
+    }
+    out
+}

@@ -1,0 +1,63 @@
+/// Whatever arrives, the answer is a fault and never the end of the process.
+namespace synapse
+
+/// The same text cut off, and with one byte changed, at places all over it. The result counts what was still accepted.
+priv fn batter(media: str, text: str, places: u64) -> u64 needs { Wire } {
+    let taken: u64 = 0
+    let bytes = std.bytes.of_str(text)
+    let step = bytes.len() / places + 1
+    for place in 0..places {
+        let at = place * step
+        if at >= bytes.len() { break }
+        let cut = try receive_http(BOTH, media, bytes[0..at])
+        if cut.is_ok() { taken += 1 }
+        for other in [0u8, '"', '{', 0xff] {
+            let changed = bytes.clone()
+            if changed[at] == other { continue }
+            changed[at] = other
+            let read = try receive_http(BOTH, media, changed)
+            if read.is_ok() { taken += 1 }
+        }
+    }
+    taken
+}
+
+priv fn damaged() needs { Stage } fails { Fault, sql.Error, spleen.Fault, genome.Fault } {
+    let (a, b) = (tenant_a(), tenant_b())
+    let alice = new_agent(a, .X25519)?
+    let bob = new_agent(b, .X25519)?
+    connect(a, "ab", alice.did, bob.did, .V2)?
+    connect(b, "ba", bob.did, alice.did, .V2)?
+    let known = message(CHANGE)?
+    // Everything in an envelope is under a signature or a tag, so no change is accepted.
+    assert batter(V2_ENCRYPTED_MEDIA, sealed(a, "ab", known)?, 12) == 0
+    let plain = message(LOOK)?.to_v2(Headers { from: .Some(alice.did.clone()), to: [bob.did.clone()] })
+    assert batter(V2_SIGNED_MEDIA, pack_signed(a, plain, alice.signer, alice.signer_kid)?, 12) == 0
+    let one = new_verkey(b)?
+    assert batter(V1_MEDIA, pack_v1(a, known.to_json(), [one.public.clone()], .None)?, 12) == 0
+    // A text without an envelope has only its shape. Nobody handles it for a connection.
+    let _ = batter(V1_MEDIA, known.to_json(), 40)
+    assert notes(b, "change")?.is_empty()
+
+    // Deep, wide and strange JSON.
+    for text in ["", "null", "\"", "[".repeat(100_000), "{\"@type\":".repeat(10_000), "{\"@id\":\"1\",\"@type\":\"${"a/".repeat(50_000)}\"}", "{\"protected\":\"${"A".repeat(100_001)}\",\"iv\":\"A\",\"ciphertext\":\"A\",\"tag\":\"A\"}"] {
+        assert (try receive_http(BOTH, V1_MEDIA, text)).is_err() && (try receive_http(BOTH, V2_ENCRYPTED_MEDIA, text)).is_err()
+    }
+
+    // An anonymous envelope can say that it is from Alice, but nobody proved it.
+    let claimed = known.to_v2(Headers { from: .Some(alice.did.clone()), to: [bob.did.clone()] })
+    assert (try receive_http(BOTH, V2_ENCRYPTED_MEDIA, pack_anoncrypt(claimed.encode(), [bob.address()], .XC20P)?)) is .Err(.Refused { .. })
+    assert notes(b, "change")?.is_empty()
+    // The same message from her does.
+    let _ = receive_http(BOTH, V2_ENCRYPTED_MEDIA, sealed(a, "ab", known)?)?
+    assert notes(b, "change")? == [known.id()]
+}
+
+test "damaged messages of every kind are refused, and a claimed sender is no sender" {
+    provide { std.sys.Host, std.Log.Null } {
+        let path = vial.sqlite([m.up.clone() for m in marrow.migrations()])?
+        provide { sql.sqlite.Open(path, trusted: true), vial.Keys.Memory(), Shelf([]), Protocols(), cannula.Cannula.Canned([]) } {
+            provide { genome.Registrars.Builtin() } { damaged()? }
+        }
+    }
+}

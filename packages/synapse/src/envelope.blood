@@ -1,0 +1,192 @@
+/// Envelopes: which one it is, and those of DIDComm v1 (Aries RFC 0019).
+///
+/// A sealed envelope of version 1 has a content key, wrapped for each recipient with `crypto_box`, and says who
+/// sent it only to them. The keys on the outside are Ed25519 keys, and the calculation uses their X25519 forms.
+namespace synapse
+
+/// What a text from outside is. The parts are read, and nothing is proven yet.
+enum Letter {
+    SealedV1(BoxV1),
+    /// The text itself, because `clot` reads it again.
+    SealedV2(std.json.Value),
+    SignedV2(std.json.Value),
+    Plain(std.json.Value),
+}
+
+struct Seat { kid: str, wrapped: str, sender: Option<str>, iv: Option<str> }
+
+struct BoxV1 { head: str, is_authcrypt: bool, seats: Vec<Seat>, iv: str, sealed: str, tag: str }
+
+priv fn header_of(v: std.json.Value) -> Option<std.json.Value> {
+    let .Some(text) = genome.member_text(v, "protected") else { return .None }
+    let decoded = try read_base64(text)
+    let .Ok(bytes) = decoded else { return .None }
+    let read = try read_value(bytes, bytes.len())
+    if read is .Ok(head) { if head.is_object() { return .Some(head.clone()) } }
+    .None
+}
+
+/// Credo's `isValidJweStructure`.
+fn is_sealed(v: std.json.Value) -> bool {
+    ["protected", "iv", "ciphertext", "tag"].all({ name => (genome.member_text(v, name) ?? "") != "" })
+}
+
+priv fn has_media(head: std.json.Value, kind: str) -> bool { if genome.member_text(head, "typ") is .Some(typ) { media_type(typ) == kind } else { false } }
+
+/// Finds out what a value is, and refuses more recipients than the settings allow. This happens before any key or
+/// tenant is looked for, because each recipient costs a query and nobody knows yet who sent the message.
+fn sort_letter(config: Config, v: std.json.Value) -> Letter fails { Fault } {
+    if !v.is_object() { fail malformed("it is no DIDComm message") }
+    if is_sealed(v) {
+        let head = header_of(v) ?? fail malformed("the protected header can't be read")
+        let alg = genome.member_text(head, "alg") ?? ""
+        if present(v, "recipients") is .Some(list) {
+            if list.is_array() && (alg == "ECDH-1PU+A256KW" || alg == "ECDH-ES+A256KW" || has_media(head, V2_ENCRYPTED_MEDIA)) {
+                config.demand(.V2)?
+                if list.len() > config.max_v2_envelope_recipients { fail Fault.TooLarge { what: "the number of recipients" } }
+                return .SealedV2(v.clone())
+            }
+        }
+        config.demand(.V1)?
+        return .SealedV1(read_box(config, v, head, alg)?)
+    }
+    if genome.member_text(v, "payload").is_some() && (present(v, "signatures").is_some() || header_of(v).is_some()) {
+        config.demand(.V2)?
+        return .SignedV2(v.clone())
+    }
+    if genome.member_text(v, "@type").is_some() || (genome.member_text(v, "type").is_some() && genome.member_text(v, "id").is_some()) { return .Plain(v.clone()) }
+    fail malformed("it is no DIDComm message")
+}
+
+priv fn read_box(config: Config, v: std.json.Value, head: std.json.Value, alg: str) -> BoxV1 fails { Fault } {
+    if alg != "Authcrypt" && alg != "Anoncrypt" { fail malformed("Unsupported pack algorithm") }
+    if genome.member_text(head, "enc") != .Some("xchacha20poly1305_ietf") { fail malformed("Unsupported enc algorithm") }
+    let list = present(head, "recipients") ?? fail malformed("the envelope has no recipients")
+    if !list.is_array() || list.len() == 0 { fail malformed("the envelope has no recipients") }
+    if list.len() > config.max_v1_envelope_recipients { fail Fault.TooLarge { what: "the number of recipients" } }
+    let seats: Vec<Seat> = []
+    for one in genome.elements(list) {
+        // Another recipient's entry can be broken, which is not our concern.
+        let own = present(one, "header") ?? continue
+        let kid = genome.member_text(own, "kid") ?? continue
+        let wrapped = genome.member_text(one, "encrypted_key") ?? continue
+        seats.push(Seat { kid, wrapped, sender: genome.member_text(own, "sender"), iv: genome.member_text(own, "iv") })
+    }
+    BoxV1 {
+        head: text_in(v, "protected")? ?? "", is_authcrypt: alg == "Authcrypt", seats,
+        iv: text_in(v, "iv")? ?? "", sealed: text_in(v, "ciphertext")? ?? "", tag: text_in(v, "tag")? ?? "",
+    }
+}
+
+/// The content of an envelope, and what it proves.
+struct Opened {
+    plain: Vec<u8>,
+    /// The key that sent it. Absent if the envelope is anonymous.
+    sender: Option<clot.Platelet>,
+    recipient: OwnKey,
+}
+
+/// A key of ours.
+struct OwnKey {
+    reference: plasma.KeyRef,
+    public: clot.Platelet,
+    /// Our DID that has it, in the form of its record.
+    did: Option<str>,
+    /// The DID URL of its method.
+    kid: Option<str>,
+}
+
+/// Raw Diffie-Hellman with a key of ours. Whatever is wrong with the other key, the answer is the same.
+fn agree(tenant: plasma.Tenant, key: plasma.KeyRef, peer: clot.Platelet) -> std.crypto.Secret<Vec<u8>> needs { spleen.Keys } fails { Fault } {
+    spleen.Keys.agree(tenant, key, peer) catch {
+        spleen.Fault.Unavailable { why } => fail Fault.Key(.Unavailable { why })
+        spleen.Fault.WrongPurpose => fail Fault.Key(.WrongPurpose)
+        spleen.Fault.NotFound => fail Fault.NoRecipient
+        _ => fail Fault.Undecryptable
+    }
+}
+
+priv fn box_key(tenant: plasma.Tenant, key: plasma.KeyRef, peer: clot.Platelet) -> clot.Factor needs { spleen.Keys } fails { Fault } {
+    let z = agree(tenant, key, peer)?
+    defer z.wipe()
+    clot.Factor.for_box(z.expose_bytes()) catch { _ => fail Fault.Undecryptable }
+}
+
+priv fn open_seat(tenant: plasma.Tenant, sealed: BoxV1, seat: Seat, own: OwnKey) -> Opened needs { spleen.Keys } fails { Fault } {
+    try {
+        let turned = own.public.to_x25519()?
+        let wrapped = std.enc.base64_decode_vec_with(seat.wrapped, .Url, .Lenient)?
+        let sender: Option<clot.Platelet> = .None
+        let cek: Vec<u8> = []
+        defer std.crypto.Wipe.wipe_in_place(mut cek)
+        if sealed.is_authcrypt {
+            // The sender is in a box of its own, which only we can open.
+            let named = std.enc.base64_decode_vec_with(seat.sender ?? "", .Url, .Lenient)?
+            let first = box_key(tenant, own.reference, clot.sealed_box_key(named)?)?
+            defer first.wipe()
+            let from = genome.verkey_public(std.text.from_utf8(clot.open_sealed_box(first, turned, named)?)?)?
+            let second = box_key(tenant, own.reference, from.to_x25519()?)?
+            defer second.wipe()
+            cek = second.open_box(std.enc.base64_decode_vec_with(seat.iv ?? "", .Url, .Lenient)?, wrapped)?
+            sender = .Some(from)
+        } else {
+            let first = box_key(tenant, own.reference, clot.sealed_box_key(wrapped)?)?
+            defer first.wipe()
+            cek = clot.open_sealed_box(first, turned, wrapped)?
+        }
+        let iv = std.enc.base64_decode_vec_with(sealed.iv, .Url, .Lenient)?
+        let body = std.enc.base64_decode_vec_with(sealed.sealed, .Url, .Lenient)?
+        let tag = std.enc.base64_decode_vec_with(sealed.tag, .Url, .Lenient)?
+        let plain = clot.Cipher.C20P.decrypt(cek, iv, sealed.head, body, tag)?
+        Opened { plain, sender, recipient: own.clone() }
+    } catch {
+        Fault.Key(e) => fail Fault.Key(e)
+        Fault.NoRecipient => fail Fault.NoRecipient
+        _ => fail Fault.Undecryptable
+    }
+}
+
+/// Opens an envelope of version 1 with the first recipient key that is ours.
+fn open_v1(tenant: plasma.Tenant, sealed: BoxV1) -> Opened needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock } fails { Fault } {
+    for seat in sealed.seats {
+        let named = try genome.verkey_public(seat.kid)
+        let .Ok(key) = named else { continue }
+        if find_own_key(tenant, key)? is .Some(own) { return open_seat(tenant, sealed, seat, own)? }
+    }
+    fail Fault.NoRecipient
+}
+
+/// Seals a text for Ed25519 keys. With `sender`, the recipients learn who sent it, and nobody else does.
+pub fn pack_v1(tenant: plasma.Tenant, plain: [u8], recipients: [clot.Platelet], sender: Option<plasma.KeyRef>) -> str
+    needs { spleen.Keys, std.sys.Random } fails { Fault }
+{
+    if recipients.len == 0 { fail Fault.Refused { why: "a message needs a recipient" } }
+    let name: Option<str> = if sender is .Some(key) { .Some(verkey_of(own_public(tenant, key)?)?) } else { .None }
+    let cek = random_bytes(32)?
+    defer std.crypto.Wipe.wipe_in_place(mut cek)
+    let seats: Vec<str> = []
+    for one in recipients {
+        let kid = verkey_of(one)?
+        let to = one.to_x25519() catch { _ => fail malformed("a recipient key has no X25519 form") }
+        if sender is .Some(key) {
+            let nonce = random_bytes(clot.BOX_NONCE_LEN)?
+            let wrap = box_key(tenant, key, to)?
+            defer wrap.wipe()
+            let wrapped = wrap.seal_box(nonce, cek) catch { _ => fail Fault.Undecryptable }
+            let hidden = to.seal_box(name ?? "") catch { _ => fail Fault.Undecryptable }
+            seats.push("{\"encrypted_key\":\"${base64url(wrapped)}\",\"header\":{\"kid\":\"$kid\",\"iv\":\"${base64url(nonce)}\",\"sender\":\"${base64url(hidden)}\"}}")
+        } else {
+            let wrapped = to.seal_box(cek) catch { _ => fail Fault.Undecryptable }
+            seats.push("{\"encrypted_key\":\"${base64url(wrapped)}\",\"header\":{\"kid\":\"$kid\"}}")
+        }
+    }
+    let alg = if sender.is_some() { "Authcrypt" } else { "Anoncrypt" }
+    let head = base64url("{\"enc\":\"xchacha20poly1305_ietf\",\"typ\":\"JWM/1.0\",\"alg\":\"$alg\",\"recipients\":[${std.text.join(seats, ",")}]}")
+    let iv = random_bytes(clot.Cipher.C20P.iv_len())?
+    let (sealed, tag) = clot.Cipher.C20P.encrypt(cek, iv, head, plain) catch { _ => fail Fault.Undecryptable }
+    "{\"protected\":\"$head\",\"iv\":\"${base64url(iv)}\",\"ciphertext\":\"${base64url(sealed)}\",\"tag\":\"${base64url(tag)}\"}"
+}
+
+fn random_bytes(len: u64) -> Vec<u8> needs { std.sys.Random } fails { Fault } {
+    std.sys.Random.bytes(len) catch { std.os.Errno { .. } => fail Fault.Key(.Unavailable { why: "the system gave no random bytes" }) }
+}

@@ -1,0 +1,430 @@
+/// Receiving: from the bytes that arrived to the handler of the message, and to the answer.
+namespace synapse
+
+/// What receiving and sending need.
+pub bundle Wire = { spleen.Keys, genome.Resolvers, cannula.Cannula, sql.Db, std.sys.Clock, std.sys.Random, std.Log, Handlers }
+
+/// A message that arrived: Credo's `DidCommInboundMessageContext`.
+pub struct Inbound {
+    pub tenant: plasma.Tenant,
+    pub message: Message,
+    pub version: Version,
+    /// The connection that the envelope proves, or that a protocol named for a message without an envelope.
+    /// Use [[Inbound.ready_connection]] before changing anything.
+    pub connection: Option<marrow.record.Record<ConnectionRecord>> = .None,
+    /// The key that sealed the message. Absent if nobody proved who sent it.
+    pub sender_key: Option<clot.Platelet> = .None,
+    /// Our key that it was sealed for.
+    pub recipient_key: Option<clot.Platelet> = .None,
+    /// The DID that sealed or signed a message of version 2.
+    pub sender_did: Option<str> = .None,
+    pub recipient_did: Option<str> = .None,
+    /// It came in an encrypted envelope.
+    pub is_sealed: bool = false,
+    /// The other side ended the connection with this message.
+    pub ends_connection: bool = false,
+    /// Milliseconds since 1970.
+    pub received_at: i64,
+    /// An answer can go back the way that the message came.
+    pub can_answer: bool = false,
+    priv sender: Option<Address> = .None,
+    priv recipient: Option<OwnKey> = .None,
+    /// Whether the envelope proves that the other side of the connection sent this.
+    priv is_peer: bool = false,
+    /// The name of the message in `marrow.once`, and who is handling it.
+    priv claim: str = "",
+    priv ticket: str = "",
+}
+
+/// The connection, if it is ready and the envelope proves that the other side of it sent the message. Everything that
+/// changes a connection, or what is bound to one, starts with this.
+pub fn Inbound.ready_connection(i: Inbound) -> marrow.record.Record<ConnectionRecord> fails { Fault } {
+    let own = i.ready_connection_unproven()?
+    if !i.is_peer { fail Fault.Refused { why: "nobody proved that the message is from the other side of the connection" } }
+    own
+}
+
+/// The connection, also if anybody can have sent the message. Only for a handler that changes nothing which belongs to
+/// the connection.
+pub fn Inbound.ready_connection_unproven(i: Inbound) -> marrow.record.Record<ConnectionRecord> fails { Fault } {
+    let own = i.connection.clone() ?? fail Fault.Refused { why: "the message has no connection" }
+    if !own.body.is_ready() && !i.ends_connection { fail Fault.Refused { why: "the connection is not ready" } }
+    own
+}
+
+/// Refuses a message of a protocol that does not run over the version that it came with.
+pub fn Inbound.demand_version(i: Inbound, versions: [Version]) fails { Fault } {
+    if versions.any({ v => v == i.version }) { return }
+    fail Fault.Problem { code: MESSAGE_PARSE_FAILURE, why: "The message type is not supported over DIDComm ${i.version.text()}" }
+}
+
+/// The protocols: `nerve`, and what an application adds.
+///
+/// A layer that needs `Handlers` itself wraps the one around it, which is how middleware is written: look at the
+/// message, call `Handlers.handle` of the outer layer or not, and change the answer.
+///
+/// A handler that changes a record calls [[Inbound.settle]] in the same transaction, so that a message which arrives
+/// twice changes it once. It gives its answer as the result, or stores it in that transaction with [[Inbound.post]] and
+/// gives the result of that.
+pub service Handlers {
+    fn handles(kind: MessageType) -> bool
+    fn handle(inbound: Inbound) -> Option<Outbound> fails { Fault }
+    /// A message of version 2 for a DID of ours came from a DID that has no connection. The result is the id of the
+    /// connection that was made for it, if it answers an invitation.
+    fn welcome(inbound: Inbound) -> Option<str> fails { Fault }
+}
+
+/// No protocols at all, which is where a chain of layers ends.
+pub layer Handlers.Nothing(): Handlers {
+    fn handles(_kind: MessageType) -> bool { false }
+    fn handle(_inbound: Inbound) -> Option<Outbound> fails { Fault } { .None }
+    fn welcome(_inbound: Inbound) -> Option<str> fails { Fault } { .None }
+}
+
+// Each message once
+
+priv const RECEIVED: str = "didcomm.received"
+/// How long a replica may take for a message. If it dies, the message can be sent again after this time.
+priv const CLAIM_MS: i64 = 60_000
+priv const REMEMBER_MS: i64 = 86_400_000
+
+/// The name of a message. An id is unique for its sender only, and a stranger can't use up the ids of somebody else.
+priv fn claim_name(i: Inbound, plain: str) -> str {
+    let who = if i.sender_did is .Some(did) { genome.short_form_did(did) } else if i.sender_key is .Some(key) { key.to_multikey() } else { "" }
+    let text = if who.is_empty() { plain.clone() } else { "$who\n${i.message.id()}" }
+    std.enc.hex_str(std.crypto.sha256(text))
+}
+
+/// Takes the message for this call. `Repeated` if it was handled before, and `Conflict` while somebody else handles it.
+priv fn claim(mut i: Inbound, plain: str) needs { sql.Db, std.sys.Random } fails { Fault } {
+    i.claim = claim_name(i, plain)
+    i.ticket = new_id()?
+    if marrow.once.put(i.tenant, RECEIVED, i.claim, i.ticket, CLAIM_MS) catch { e => fail Fault.Database(e) } { return }
+    let known = marrow.once.peek(i.tenant, RECEIVED, i.claim) catch { e => fail Fault.Database(e) }
+    if known is .Some(text) { if text.starts_with("done:") { fail Fault.Repeated } }
+    fail Fault.Conflict
+}
+
+/// Remembers that the message was handled. Inside of a transaction that changes something, both happen or neither.
+/// `Conflict` if this call lost the message to another one, because it took too long.
+pub fn Inbound.settle(i: Inbound) needs { sql.Db } fails { Fault } {
+    if i.claim.is_empty() { return }
+    let held = marrow.once.take(i.tenant, RECEIVED, i.claim) catch { e => fail Fault.Database(e) }
+    let done = "done:${i.ticket}"
+    if held != .Some(i.ticket.clone()) && held != .Some(done.clone()) { fail Fault.Conflict }
+    if !(marrow.once.put(i.tenant, RECEIVED, i.claim, done, REMEMBER_MS) catch { e => fail Fault.Database(e) }) { fail Fault.Conflict }
+}
+
+/// Lets the message be handled again, because this time did not work.
+priv fn release(i: Inbound) needs { sql.Db } fails { Fault } {
+    let known = marrow.once.peek(i.tenant, RECEIVED, i.claim) catch { e => fail Fault.Database(e) }
+    if known == .Some(i.ticket.clone()) { let _ = marrow.once.take(i.tenant, RECEIVED, i.claim) catch { e => fail Fault.Database(e) } }
+}
+
+// Opening
+
+/// What a message was before it became an `Inbound`.
+priv struct Unpacked { inbound: Inbound, plain: str }
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { plasma.now_ms() }
+
+priv fn open_sealed_v1(tenant: plasma.Tenant, config: Config, sealed: BoxV1) -> Unpacked needs { Wire } fails { Fault } {
+    let opened = open_v1(tenant, sealed)?
+    let connection: Option<marrow.record.Record<ConnectionRecord>> = .None
+    if opened.sender is .Some(key) { connection = find_by_keys(tenant, opened.recipient.public, key)? }
+    let read = try Message.parse(opened.plain, config)
+    let message = match read {
+        .Ok(own) => own.clone()
+        .Err(e) => {
+            if connection is .Some(own) { report_damage(tenant, config, own, opened.plain)? }
+            fail e
+        }
+    }
+    let inbound = Inbound {
+        tenant: tenant.clone(), message, version: .V1, is_peer: connection.is_some(), connection, sender_key: opened.sender.clone(),
+        recipient_key: .Some(opened.recipient.public.clone()), recipient: .Some(opened.recipient.clone()),
+        recipient_did: opened.recipient.did.clone(), is_sealed: true, received_at: now_ms(),
+    }
+    let plain = std.text.from_utf8(opened.plain) catch { _ => fail malformed("the message is no text") }
+    Unpacked { inbound, plain }
+}
+
+/// Tells the other side of a connection that a message can't be read, if the message says which one it is.
+priv fn report_damage(tenant: plasma.Tenant, config: Config, own: marrow.record.Record<ConnectionRecord>, plain: [u8]) needs { sql.Db, std.sys.Random } fails { Fault } {
+    if !own.body.is_ready() || !(own.body.version() is .V1) { return }
+    let read = try read_value(plain, config.max_message_bytes)
+    let .Ok(v) = read else { return }
+    if is_problem_report(genome.member_text(v, "@type") ?? "") { return }
+    let id = genome.member_text(v, "@id") ?? ""
+    if !is_thread_id(id) { return }
+    let report = ProblemReport { code: MESSAGE_PARSE_FAILURE, comment: "The message can't be read" }.to_message()?
+    report.set_parent_thread_id(id)
+    let _ = post(tenant, Outbound { message: report, connection_id: .Some(own.id.clone()) }, 0)?
+}
+
+priv fn check_expiry(plain: std.json.Value) needs { std.sys.Clock } fails { Fault } {
+    let .Some(own) = present(plain, "expires_time") else { return }
+    let seconds = own.as_f64() ?? fail malformed("expires_time is no number")
+    if seconds * 1_000.0 <= now_ms().to_f64() { fail Fault.Expired }
+}
+
+/// Our DIDs in `to`, or the one that the envelope is for.
+priv fn dids_to(message: Message, ours: Option<str>) -> Vec<str> {
+    let named = (texts_in(message.to_value(), "to", 100) ?? .None) ?? []
+    if named.is_empty() { if ours is .Some(did) { return [did.clone()] } }
+    named
+}
+
+priv fn open_letter_v2(tenant: plasma.Tenant, opened: OpenedV2) -> Unpacked needs { Wire } fails { Fault } {
+    check_expiry(opened.plain)?
+    let message = Message.from_v2(opened.plain)?
+    let inbound = Inbound {
+        tenant: tenant.clone(), message, version: .V2, sender_key: if opened.sender is .Some(own) { .Some(own.platelet()?) } else { .None },
+        recipient_key: if opened.recipient is .Some(own) { .Some(own.public.clone()) } else { .None },
+        sender_did: opened.sender_did.clone(), recipient_did: opened.recipient_did.clone(), is_sealed: opened.recipient.is_some(),
+        received_at: now_ms(), sender: opened.sender.clone(), recipient: opened.recipient.clone(),
+    }
+    let to = (texts_in(opened.plain, "to", 1_000) ?? .None) ?? []
+    if opened.recipient_did is .Some(ours) {
+        // DIDComm v2.1, "Message Headers": accept it, and warn.
+        if !to.is_empty() && !is_among(ours, to) { std.Log.warn("synapse: a message does not name us as its receiver", []) }
+    }
+    let ours = opened.recipient_did.clone()
+    // A signed message without encryption is for whoever it names, and only for them.
+    if ours.is_none() { for did in to { if own_document(tenant, did)?.is_some() { ours = .Some(did.clone()) } } }
+    if ours is .Some(did) { find_peer(mut inbound, did)? }
+    Unpacked { inbound, plain: opened.plain.encode() }
+}
+
+/// Finds the connection of a message of version 2, and follows a `from_prior`.
+priv fn find_peer(mut i: Inbound, ours: str) needs { Wire } fails { Fault } {
+    let prior = i.message.text("from_prior")
+    let found: Option<marrow.record.Record<ConnectionRecord>> = .None
+    if i.sender_did is .Some(theirs) { found = find_by_dids(i.tenant, ours, theirs)? }
+    if found is .Some(own) {
+        if i.sender_did is .Some(theirs) {
+            // The other side has replaced this DID, so whoever has its keys now is not the other side.
+            if own.body.theirDid is .Some(current) { if !genome.is_same_did(current, theirs) { fail Fault.Refused { why: "the sender's DID was replaced by another one" } } }
+        }
+    }
+    if prior is .Some(text) {
+        let succession = read_from_prior(i.tenant, text)?
+        let is_new = found.is_none()
+        if is_new { found = find_by_dids(i.tenant, ours, succession.prior)? }
+        if found is .Some(own) {
+            let next = own.clone()
+            let was_ready = own.body.is_ready()
+            let result = follow(i.tenant, mut next, succession, i.sender_did.clone())?
+            // Nothing but the `from_prior` ties the message to the connection.
+            if is_new && !(result is .Applied) { fail Fault.Refused { why: "from_prior does not fit the connection" } }
+            i.ends_connection = was_ready && !next.body.is_ready()
+            found = .Some(next)
+        }
+    }
+    if found is .Some(own) {
+        // The other side uses our new DID, so it needs no proof any more.
+        if own.body.fromPrior.is_some() {
+            if own.body.did is .Some(mine) {
+                if is_among(mine, dids_to(i.message, .Some(ours.clone()))) {
+                    let next = own.clone()
+                    next.body.fromPrior = .None
+                    save_connection(i.tenant, mut next)?
+                    found = .Some(next)
+                }
+            }
+        }
+    }
+    let is_welcome = found.is_none() && i.sender_did.is_some() && i.is_sealed
+    if is_welcome { if Handlers.welcome(i)? is .Some(id) { found = find_connection(i.tenant, id)? } }
+    let .Some(own) = found else { return }
+    i.is_peer = if i.sender_did is .Some(theirs) { if own.body.theirDid is .Some(current) { genome.is_same_did(current, theirs) } else { i.ends_connection } } else { i.ends_connection }
+    // An anonymous message for a DID of a connection is not from the connection.
+    if i.is_peer { i.connection = .Some(own.clone()) }
+}
+
+priv fn unpack(tenant: plasma.Tenant, config: Config, letter: Letter, connection_id: Option<str>) -> Unpacked needs { Wire } fails { Fault } {
+    match letter {
+        .SealedV1(sealed) => open_sealed_v1(tenant, config, sealed)?
+        .SealedV2(v) => open_letter_v2(tenant, open_v2(tenant, config, v)?)?
+        .SignedV2(v) => {
+            let (plain, signer) = open_signed(tenant, v)?
+            open_letter_v2(tenant, OpenedV2 { plain, sender_did: .Some(signer), sender: .None, recipient: .None, recipient_did: .None, is_signed: true })?
+        }
+        .Plain(v) => {
+            // Without an envelope there is only the shape of version 1, as in Credo.
+            if genome.member_text(v, "@type").is_none() { fail malformed("a message of DIDComm v2 needs an envelope") }
+            let connection: Option<marrow.record.Record<ConnectionRecord>> = if connection_id is .Some(id) { find_connection(tenant, id)? } else { .None }
+            Unpacked { inbound: Inbound { tenant: tenant.clone(), message: Message.from_value(v.clone())?, version: .V1, connection, received_at: now_ms() }, plain: v.encode() }
+        }
+    }
+}
+
+// Handling
+
+/// What became of a message.
+struct Handled {
+    inbound: Inbound,
+    /// The sealed answer, if it goes back the way that the message came.
+    answer: Option<str>,
+}
+
+/// Opens a letter, hands it to the handlers, and stores what follows from it.
+fn take_in(owner: Option<plasma.Tenant>, config: Config, letter: Letter, connection_id: Option<str>, has_way_back: bool) -> Handled needs { Wire } fails { Fault } {
+    let tenant = owner ?? tenant_of(letter)?
+    let unpacked = unpack(tenant, config, letter, connection_id)?
+    let inbound = unpacked.inbound
+    check_attachments(inbound.message, config)?
+    inbound.can_answer = has_way_back && inbound.is_sealed && inbound.sender_key.is_some() && inbound.message.has_any_return_route()
+    // A message without an envelope comes from a protocol, which knows what it does, or changes nothing.
+    if inbound.is_sealed || inbound.sender_did.is_some() { claim(mut inbound, unpacked.plain)? }
+    let result = try dispatch(config, inbound)
+    match result {
+        .Ok(reply) => {
+            let answer = finish_answer(config, inbound, reply)?
+            Handled { inbound, answer }
+        }
+        .Err(e) => {
+            if !inbound.claim.is_empty() { if e.is_temporary() { release(inbound)? } else { inbound.settle() ?? {} } }
+            fail e
+        }
+    }
+}
+
+priv fn dispatch(config: Config, i: Inbound) -> Option<Outbound> needs { Wire } fails { Fault } {
+    if config.is_mediator && (i.message.is(FORWARD) || i.message.is(FORWARD_V2)) {
+        if !i.is_sealed { fail Fault.Refused { why: "a forward needs an envelope" } }
+        settle_with(config, i, .None)?
+        return .None
+    }
+    let kind = MessageType.parse(i.message.kind()) ?? fail malformed("the message has no type")
+    let result = try {
+        if !Handlers.handles(kind) { fail Fault.Problem { code: MESSAGE_PARSE_FAILURE, why: "The message type ${kind.text()} is not supported" } }
+        Handlers.handle(i)?
+    }
+    match result {
+        .Ok(reply) => reply.clone()
+        .Err(.Problem { code, why }) => {
+            // Only a known sender gets a report, and never for a report.
+            let .Some(own) = i.connection.clone() else { fail Fault.Problem { code, why } }
+            if !i.is_peer || !own.body.is_ready() || is_problem_report(kind.text()) { fail Fault.Problem { code, why } }
+            let report = ProblemReport { code: code.clone(), comment: why.clone() }
+            if i.version is .V2 { return .Some(Outbound { message: report.to_message_v2(i.message)?, connection_id: .Some(own.id.clone()) }) }
+            let m = report.to_message()?
+            if !is_thread_id(i.message.id()) { return .None }
+            m.set_parent_thread_id(i.message.id())
+            .Some(Outbound { message: m, connection_id: .Some(own.id.clone()) })
+        }
+        .Err(e) => fail e
+    }
+}
+
+/// The row of the message and the messages in it, in one transaction.
+priv fn settle_with(config: Config, i: Inbound, reply: Option<Outbound>) needs { sql.Db, std.sys.Random } fails { Fault } {
+    // A transaction can't be undone with a `Fault` alone, so its reason is kept here.
+    let why: Option<Fault> = .None
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            provide { sql.InTx(tx.id()) } {
+                let done = try settle_steps(config, i, reply)
+                if done is .Err(e) {
+                    why = .Some(e.clone())
+                    fail sql.Error.Transaction
+                }
+            }
+        })?
+    } catch { e => fail why ?? unique_or(e) }
+}
+
+/// Stores the reply, or without one passes on a forward.
+priv fn settle_steps(config: Config, i: Inbound, reply: Option<Outbound>) needs { sql.Db, std.sys.Random } fails { Fault } {
+    i.settle()?
+    if reply is .Some(own) { let _ = post(i.tenant, own, 0)? } else { forward(i.tenant, config, i.message)? }
+}
+
+/// Sends the reply back on the way of the message, or leaves it to the outbox.
+priv fn finish_answer(config: Config, i: Inbound, reply: Option<Outbound>) -> Option<str> needs { Wire } fails { Fault } {
+    let .Some(own) = reply else {
+        i.settle()?
+        return .None
+    }
+    if i.can_answer {
+        let packed = try pack_answer(config, i, own)
+        match packed {
+            .Ok(text) => {
+                i.settle()?
+                // Whoever stored the reply did so in case that this call dies.
+                if own.errand is .Some(id) { forget_errand(id)? }
+                return .Some(text.clone())
+            }
+            .Err(e) => std.Log.warn("synapse: an answer can't go back the way that the message came", [.Str("why", e.name())])
+        }
+    }
+    if own.errand.is_some() {
+        i.settle()?
+        return .None
+    }
+    let next = own.clone()
+    if next.connection_id.is_none() && next.route.is_none() { if i.connection is .Some(c) { next.connection_id = .Some(c.id.clone()) } }
+    if next.connection_id.is_none() && next.route.is_none() {
+        // A sender without a connection that wants no answer on its own way can't get one.
+        std.Log.info("synapse: an answer has no receiver", [])
+        i.settle()?
+        return .None
+    }
+    settle_with(config, i, .Some(next))?
+    .None
+}
+
+/// Seals an answer for whoever sent the message, with the version of the message.
+fn pack_answer(config: Config, i: Inbound, reply: Outbound) -> str needs { Wire } fails { Fault } {
+    let mine = i.recipient.clone() ?? fail Fault.NoRecipient
+    match i.version {
+        .V1 => pack_v1(i.tenant, reply.message.wire_v1(config), [i.sender_key.clone() ?? fail Fault.NoRecipient], .Some(mine.reference))?
+        .V2 => {
+            let to = i.sender.clone() ?? fail Fault.NoRecipient
+            let theirs = i.sender_did.clone() ?? fail Fault.NoRecipient
+            let ours = i.recipient_did.clone() ?? fail Fault.NoRecipient
+            let prior: Option<str> = .None
+            if i.connection is .Some(own) {
+                if own.body.did is .Some(did) { ours = did.clone() }
+                prior = own.body.fromPrior.clone()
+            }
+            let sender = own_sender_v2(i.tenant, ours, [to.clone()])? ?? fail Fault.NotFound { what: "our key for this curve" }
+            let plain = reply.message.to_v2(Headers { from: .Some(ours), to: [theirs], from_prior: prior })
+            pack_authcrypt(i.tenant, plain.encode(), [to], sender)?
+        }
+    }
+}
+
+// What an application calls
+
+/// What goes back to the sender in the answer of an HTTP request, or on the socket.
+pub struct Answer {
+    pub body: str,
+    pub media: str,
+}
+
+/// Handles the body of a `POST`. Answer with 200 and the result, or with [[Fault.status]]. `Repeated` is an answer of
+/// 200 without a body, because the first copy did its work.
+///
+/// Without `owner`, the message is for the tenant that has the key or DID that it was sealed for.
+pub fn receive_http(config: Config, media: str, body: [u8], owner: Option<plasma.Tenant> = .None) -> Option<Answer> needs { Wire } fails { Fault } {
+    let kind = media_type(media)
+    let is_v1 = config.has(.V1) && (kind == V0_MEDIA || kind == V1_MEDIA || kind == media_type(config.didcomm_mime_type))
+    let is_v2 = config.has(.V2) && (kind == V2_ENCRYPTED_MEDIA || kind == V2_SIGNED_MEDIA)
+    if !is_v1 && !is_v2 { fail Fault.UnsupportedMedia }
+    let result = try take_in(owner, config, sort_letter(config, read_value(body, config.max_message_bytes)?)?, .None, true)
+    match result {
+        .Ok(handled) => if handled.answer is .Some(text) { .Some(Answer { body: text.clone(), media: media_for(config, handled.inbound.version) }) } else { .None }
+        .Err(.Repeated) => .None
+        .Err(e) => fail e
+    }
+}
+
+/// Handles a message that came inside of another one, such as a request in an invitation. `connection_id` is where the
+/// protocol says that it belongs, which nobody proved.
+pub fn receive_plain(tenant: plasma.Tenant, config: Config, message: std.json.Value, connection_id: Option<str>) needs { Wire } fails { Fault } {
+    let _ = take_in(.Some(tenant.clone()), config, .Plain(message.clone()), connection_id, false)?
+}
+
+fn media_for(config: Config, version: Version) -> str { match version { .V1 => config.didcomm_mime_type.clone(), .V2 => V2_ENCRYPTED_MEDIA } }

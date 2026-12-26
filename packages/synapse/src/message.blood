@@ -1,0 +1,385 @@
+/// Messages of both versions in one shape, which is that of version 1 with its decorators (Aries RFC 0011). A
+/// protocol reads and writes this shape and never needs to know which version is on the wire. `plaintext.blood`
+/// turns version 2 into it and back, as Credo 0.8 does.
+namespace synapse
+
+/// More than any protocol needs. The size of the text is limited by [[Config.max_message_bytes]].
+priv const MAX_VALUES: u64 = 200_000
+priv const MAX_DEPTH: u64 = 64
+/// Ids go into tags and tables.
+priv const MAX_ID: u64 = 1_024
+priv const MAX_KEYS_IN_SERVICE: u64 = 20
+
+@derive(Eq)
+pub struct Message { priv json: std.json.Value }
+
+/// `~thread`. A message without one starts a thread that has its own id.
+@derive(Eq, Show)
+pub struct Thread {
+    pub thread_id: Option<str> = .None,
+    pub parent_thread_id: Option<str> = .None,
+    pub sender_order: Option<i64> = .None,
+    /// How many messages of each party the sender has seen.
+    pub received_orders: Vec<(str, i64)> = [],
+}
+
+/// `~transport` (Aries RFC 0092): whether the answer may come back on the connection of the message.
+@derive(Eq, Show)
+pub enum ReturnRoute { Off, All, Thread { id: str } }
+
+/// `~timing` (Aries RFC 0032). Times are milliseconds since 1970.
+@derive(Eq, Show)
+pub struct Timing {
+    pub in_time: Option<i64> = .None,
+    pub out_time: Option<i64> = .None,
+    pub stale_time: Option<i64> = .None,
+    pub expires_time: Option<i64> = .None,
+    pub delay_milli: Option<i64> = .None,
+    pub wait_until_time: Option<i64> = .None,
+}
+
+/// Reads JSON within the limits of a message. An object that has a name twice is refused.
+fn read_value(bytes: [u8], most: u64) -> std.json.Value fails { Fault } {
+    if bytes.len > most { fail Fault.TooLarge { what: "the message" } }
+    genome.read_json(bytes, genome.Limits { bytes: most, values: MAX_VALUES, depth: MAX_DEPTH }) catch { _ => fail malformed("it is no JSON that can be read") }
+}
+
+priv fn is_id_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '/'
+}
+
+priv fn is_short_id(text: str) -> bool {
+    let bytes: [u8] = text
+    bytes.len >= 1 && bytes.len <= 64 && bytes.all({ b => is_id_byte(b) || b == '~' })
+}
+
+/// Credo's `MessageIdRegExp`: at most 64 harmless characters, or any text with eight of them in a row.
+fn is_message_id(text: str) -> bool {
+    if is_short_id(text) { return true }
+    if text.len() > MAX_ID { return false }
+    let run: u64 = 0
+    let bytes: [u8] = text
+    for b in bytes {
+        run = if is_id_byte(b) { run + 1 } else { 0 }
+        if run == 8 { return true }
+    }
+    false
+}
+
+/// Credo's `PthidRegExp`: an id, or a DID, because an implicit invitation is one.
+fn is_thread_id(text: str) -> bool { is_short_id(text) || genome.parse_did(text).is_some() }
+
+/// A time as JSON has it, also in the forms that some agents write: with a space, without seconds or a zone, or a day
+/// alone.
+fn read_time(text: str) -> Option<i64> {
+    let bytes: [u8] = text
+    if bytes.len < 10 || bytes.len > 40 || !bytes.all({ b => b < 0x80 }) { return .None }
+    let day = text[0..10]
+    let clock = if bytes.len > 11 { text[11..].clone() } else { "00:00:00Z" }
+    if bytes.len > 10 && bytes[10] != ' ' && bytes[10] != 'T' && bytes[10] != 't' { return .None }
+    if clock.len() < 5 { return .None }
+    if clock.len() == 5 || clock.byte(5) != ':' { clock = "${clock[0..5]}:00${clock[5..]}" }
+    let own: [u8] = clock
+    if !own.any({ b => b == 'Z' || b == 'z' || b == '+' || b == '-' }) { clock.push("Z") }
+    let read = std.time.parse_rfc3339("${day}T$clock") catch { std.Malformed { .. } => return .None }
+    .Some(read.ns / 1_000_000)
+}
+
+/// The member, unless it is absent or `null`.
+fn present(v: std.json.Value, name: str) -> Option<std.json.Value> {
+    let .Some(found) = v.get_view(name) else { return .None }
+    if found.is_null() { .None } else { .Some(found.to_owned()) }
+}
+
+/// A member that must be a text if it is there.
+fn text_in(v: std.json.Value, name: str) -> Option<str> fails { Fault } {
+    let .Some(found) = present(v, name) else { return .None }
+    .Some(found.as_str() ?? fail malformed("$name must be a text"))
+}
+
+fn texts_in(v: std.json.Value, name: str, most: u64) -> Option<Vec<str>> fails { Fault } {
+    let .Some(found) = present(v, name) else { return .None }
+    if !found.is_array() { fail malformed("$name must be an array of texts") }
+    if found.len() > most { fail Fault.TooLarge { what: name.clone() } }
+    let out: Vec<str> = []
+    for one in genome.elements(found) { out.push(one.as_str() ?? fail malformed("$name must be an array of texts")) }
+    .Some(out)
+}
+
+priv fn object_in(v: std.json.Value, name: str) -> Option<std.json.Value> fails { Fault } {
+    let .Some(found) = present(v, name) else { return .None }
+    if !found.is_object() { fail malformed("$name must be an object") }
+    .Some(found)
+}
+
+priv fn whole_number(v: std.json.Value, name: str) -> Option<i64> fails { Fault } {
+    let .Some(found) = present(v, name) else { return .None }
+    .Some(found.as_i64() ?? fail malformed("$name must be a whole number"))
+}
+
+priv fn time_in(v: std.json.Value, name: str) -> Option<i64> fails { Fault } {
+    let .Some(text) = text_in(v, name)? else { return .None }
+    .Some(read_time(text) ?? fail malformed("$name must be a time"))
+}
+
+priv fn read_thread(v: std.json.Value) -> Thread fails { Fault } {
+    let .Some(own) = object_in(v, "~thread")? else { return Thread {} }
+    let made = Thread { thread_id: text_in(own, "thid")?, parent_thread_id: text_in(own, "pthid")?, sender_order: whole_number(own, "sender_order")? }
+    for id in [made.thread_id.clone(), made.parent_thread_id.clone()] {
+        if id is .Some(text) && !is_thread_id(text) { fail malformed("a thread id has other characters or is too long") }
+    }
+    if object_in(own, "received_orders")? is .Some(orders) {
+        let names = genome.member_names(orders)
+        if names.len() > 100 { fail Fault.TooLarge { what: "received_orders" } }
+        for name in names { if whole_number(orders, name)? is .Some(order) { made.received_orders.push((name.clone(), order)) } }
+    }
+    made
+}
+
+priv fn read_route(v: std.json.Value) -> Option<ReturnRoute> fails { Fault } {
+    let .Some(own) = object_in(v, "~transport")? else { return .None }
+    let .Some(route) = text_in(own, "return_route")? else { return .None }
+    .Some(match route {
+        "none" => ReturnRoute.Off
+        "all" => .All
+        "thread" => {
+            let id = text_in(own, "return_route_thread")? ?? fail malformed("return_route_thread is missing")
+            if !is_message_id(id) { fail malformed("return_route_thread is no message id") }
+            .Thread { id }
+        }
+        _ => fail malformed("return_route has another value")
+    })
+}
+
+priv fn read_timing(v: std.json.Value) -> Timing fails { Fault } {
+    let .Some(own) = object_in(v, "~timing")? else { return Timing {} }
+    Timing {
+        in_time: time_in(own, "in_time")?, out_time: time_in(own, "out_time")?, stale_time: time_in(own, "stale_time")?,
+        expires_time: time_in(own, "expires_time")?, delay_milli: whole_number(own, "delay_milli")?, wait_until_time: time_in(own, "wait_until_time")?,
+    }
+}
+
+priv fn read_please_ack(v: std.json.Value) -> Option<Vec<str>> fails { Fault } {
+    let .Some(own) = object_in(v, "~please_ack")? else { return .None }
+    // Aries RFC 0317 lets a sender leave `on` out.
+    let on = texts_in(own, "on", 2)? ?? ["RECEIPT"]
+    if !on.all({ one => one == "RECEIPT" || one == "OUTCOME" }) { fail malformed("~please_ack has another value") }
+    .Some(on)
+}
+
+/// The keys are base58, or `did:key`.
+priv fn read_service(v: std.json.Value) -> Option<Route> fails { Fault } {
+    let .Some(own) = object_in(v, "~service")? else { return .None }
+    let recipients = texts_in(own, "recipientKeys", MAX_KEYS_IN_SERVICE)? ?? fail malformed("~service has no recipientKeys")
+    let routing = texts_in(own, "routingKeys", MAX_KEYS_IN_SERVICE)? ?? []
+    let endpoint = text_in(own, "serviceEndpoint")? ?? fail malformed("~service has no serviceEndpoint")
+    .Some(Route { id: "#service", endpoint, recipients: [Address.of_verkey(k)? for k in recipients], routing: [Address.of_verkey(k)? for k in routing] })
+}
+
+/// Checks what Credo's classes check of every message, and turns the old prefix of its type into the new one.
+pub fn Message.from_value(move v: std.json.Value) -> Message fails { Fault } {
+    if !v.is_object() { fail malformed("a message must be an object") }
+    let id = text_in(v, "@id")? ?? fail malformed("a message needs an @id")
+    if !is_message_id(id) { fail malformed("the @id has other characters or another length") }
+    let kind = without_legacy_prefix(text_in(v, "@type")? ?? fail malformed("a message needs a @type"))
+    if kind.len() > MAX_ID || MessageType.parse(kind).is_none() { fail malformed("the @type is no message type") }
+    genome.put_member(mut v, "@type", genome.text_value(kind))
+    let _ = read_thread(v)?
+    let _ = read_route(v)?
+    let _ = read_timing(v)?
+    let _ = read_please_ack(v)?
+    // The keys are read when somebody sends to them.
+    if object_in(v, "~service")? is .Some(service) {
+        let _ = texts_in(service, "recipientKeys", MAX_KEYS_IN_SERVICE)? ?? fail malformed("~service has no recipientKeys")
+        let _ = texts_in(service, "routingKeys", MAX_KEYS_IN_SERVICE)?
+        let _ = text_in(service, "serviceEndpoint")? ?? fail malformed("~service has no serviceEndpoint")
+    }
+    let _ = object_in(v, "~l10n")?
+    let _ = read_attachments(v, "~attach")?
+    let _ = texts_in(v, "ack", 1_000)?
+    Message { json: v }
+}
+
+/// Reads a message that has no envelope.
+pub fn Message.parse(text: [u8], config: Config) -> Message fails { Fault } { Message.from_value(read_value(text, config.max_message_bytes)?)? }
+
+/// A new message with a random id. `kind` is its type as a URI.
+pub fn Message.new(kind: str) -> Message needs { std.sys.Random } fails { Fault } {
+    let out = std.json.object()
+    out.push("@type", genome.text_value(kind))
+    out.push("@id", genome.text_value(new_id()?))
+    Message.from_value(out.finish())?
+}
+
+pub fn Message.to_value(m: Message) -> std.json.Value { m.json.clone() }
+
+pub fn Message.to_json(m: Message) -> str { m.json.encode() }
+
+impl std.Json for Message {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(x.json, mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Message fails { std.json.Bad } {
+        let v: std.json.Value = std.Json.from_json(bytes, mut at)?
+        Message.from_value(v) catch { _ => fail std.json.Bad { at, expected: "a message", found: .Other } }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Message fails { std.json.Bad } {
+        let v: std.json.Value = std.Json.from_json_at(bytes, mut at, depth)?
+        Message.from_value(v) catch { _ => fail std.json.Bad { at, expected: "a message", found: .Other } }
+    }
+    fn absent() -> Message fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "a message", found: .Missing } }
+}
+
+// Members
+
+pub fn Message.get(m: Message, name: str) -> Option<std.json.Value> { present(m.json, name) }
+
+/// The member if it is a text.
+pub fn Message.text(m: Message, name: str) -> Option<str> { genome.member_text(m.json, name) }
+
+/// Sets a member of the protocol. The decorators have functions of their own, and `@id` and `@type` stay.
+pub fn Message.set(mut m: Message, name: str, value: std.json.Value) {
+    if name != "@id" && name != "@type" { genome.put_member(mut m.json, name, value) }
+}
+
+pub fn Message.set_text(mut m: Message, name: str, value: str) { m.set(name, genome.text_value(value)) }
+
+pub fn Message.id(m: Message) -> str { m.text("@id") ?? "" }
+
+pub fn Message.set_id(mut m: Message, id: str) fails { Fault } {
+    if !is_message_id(id) { fail malformed("the @id has other characters or another length") }
+    genome.put_member(mut m.json, "@id", genome.text_value(id))
+}
+
+/// The type as a URI, always with the new prefix.
+pub fn Message.kind(m: Message) -> str { m.text("@type") ?? "" }
+
+/// Whether this is a message of the type, in any minor version.
+pub fn Message.is(m: Message, kind: str) -> bool {
+    match (MessageType.parse(m.kind()), MessageType.parse(kind)) { (.Some(own), .Some(expected)) => supports_message(own, expected), _ => false }
+}
+
+// Decorators. Each was checked when the message was read, so reading it again does not fail.
+
+pub fn Message.thread(m: Message) -> Thread { read_thread(m.json) ?? Thread {} }
+
+/// The id of the thread that the message belongs to, which is its own if it starts one.
+pub fn Message.thread_id(m: Message) -> str { m.thread().thread_id ?? m.id() }
+
+pub fn Message.parent_thread_id(m: Message) -> Option<str> { m.thread().parent_thread_id.clone() }
+
+priv fn push_text(mut out: std.json.ObjectBuilder, name: str, value: Option<str>) { if value is .Some(text) { out.push(name, genome.text_value(text)) } }
+
+pub fn Message.set_thread(mut m: Message, thread: Thread) {
+    let out = std.json.object()
+    push_text(mut out, "thid", thread.thread_id)
+    push_text(mut out, "pthid", thread.parent_thread_id)
+    if thread.sender_order is .Some(order) { out.push("sender_order", std.json.Value.from_i64(order)) }
+    if !thread.received_orders.is_empty() {
+        let orders = std.json.object()
+        for one in thread.received_orders { orders.push(one.0, std.json.Value.from_i64(one.1)) }
+        out.push("received_orders", orders.finish())
+    }
+    genome.put_member(mut m.json, "~thread", out.finish())
+}
+
+/// Sets only the thread that this message answers in.
+pub fn Message.set_thread_id(mut m: Message, id: str) {
+    let thread = m.thread()
+    thread.thread_id = .Some(id.clone())
+    m.set_thread(thread)
+}
+
+pub fn Message.set_parent_thread_id(mut m: Message, id: str) {
+    let thread = m.thread()
+    thread.parent_thread_id = .Some(id.clone())
+    m.set_thread(thread)
+}
+
+/// `None` if the message says nothing about it.
+pub fn Message.return_route(m: Message) -> Option<ReturnRoute> { read_route(m.json) ?? .None }
+
+pub fn Message.set_return_route(mut m: Message, route: ReturnRoute) {
+    let out = std.json.object()
+    out.push("return_route", genome.text_value(match route { .Off => "none", .All => "all", .Thread { .. } => "thread" }))
+    if route is .Thread { id } { out.push("return_route_thread", genome.text_value(id)) }
+    genome.put_member(mut m.json, "~transport", out.finish())
+}
+
+/// Whether an answer in this thread may come back on the connection of the message.
+pub fn Message.has_return_route(m: Message, thread_id: Option<str>) -> bool {
+    match m.return_route() { .Some(.All) => true, .Some(.Thread { id }) => thread_id == .Some(id.clone()), _ => false }
+}
+
+/// Whether any answer may.
+pub fn Message.has_any_return_route(m: Message) -> bool { m.return_route() is .Some(.All) | .Some(.Thread { .. }) }
+
+pub fn Message.timing(m: Message) -> Timing { read_timing(m.json) ?? Timing {} }
+
+pub fn Message.set_timing(mut m: Message, timing: Timing) {
+    let out = std.json.object()
+    for one in [("in_time", timing.in_time), ("out_time", timing.out_time), ("stale_time", timing.stale_time), ("expires_time", timing.expires_time)] {
+        if one.1 is .Some(ms) { out.push(one.0, genome.text_value(plasma.iso_time(ms))) }
+    }
+    if timing.delay_milli is .Some(ms) { out.push("delay_milli", std.json.Value.from_i64(ms)) }
+    if timing.wait_until_time is .Some(ms) { out.push("wait_until_time", genome.text_value(plasma.iso_time(ms))) }
+    genome.put_member(mut m.json, "~timing", out.finish())
+}
+
+/// The language of the texts in the message (`~l10n`, Aries RFC 0043).
+pub fn Message.locale(m: Message) -> Option<str> { if m.get("~l10n") is .Some(own) { genome.member_text(own, "locale") } else { .None } }
+
+pub fn Message.set_locale(mut m: Message, locale: str) {
+    let out = std.json.object()
+    out.push("locale", genome.text_value(locale))
+    genome.put_member(mut m.json, "~l10n", out.finish())
+}
+
+/// What the sender wants to know (`~please_ack`, Aries RFC 0317): `RECEIPT` or `OUTCOME`. `None` if nothing.
+pub fn Message.please_ack(m: Message) -> Option<Vec<str>> { read_please_ack(m.json) ?? .None }
+
+pub fn Message.requires_ack(m: Message) -> bool { m.please_ack().is_some() }
+
+pub fn Message.set_please_ack(mut m: Message) {
+    let out = std.json.object()
+    out.push("on", genome.texts_value(["RECEIPT"]))
+    genome.put_member(mut m.json, "~please_ack", out.finish())
+}
+
+/// The ids of the messages that this one acknowledges, the header `ack` of version 2.
+pub fn Message.ack(m: Message) -> Vec<str> { (texts_in(m.json, "ack", 1_000) ?? .None) ?? [] }
+
+/// Where to send the answer when there is no connection (`~service`, Aries RFC 0056).
+pub fn Message.service(m: Message) -> Option<Route> fails { Fault } { read_service(m.json)? }
+
+/// The keys are written in base58, as Credo does.
+pub fn Message.set_service(mut m: Message, service: Route) fails { Fault } {
+    let out = std.json.object()
+    out.push("recipientKeys", genome.texts_value([k.verkey()? for k in service.recipients]))
+    if !service.routing.is_empty() { out.push("routingKeys", genome.texts_value([k.verkey()? for k in service.routing])) }
+    out.push("serviceEndpoint", genome.text_value(service.endpoint))
+    genome.put_member(mut m.json, "~service", out.finish())
+}
+
+/// The attachments in `name`, such as `~attach` or `offers~attach`.
+pub fn Message.attachments(m: Message, name: str = "~attach") -> Vec<Attachment> fails { Fault } { read_attachments(m.json, name)? }
+
+pub fn Message.attachment(m: Message, id: str, name: str = "~attach") -> Option<Attachment> fails { Fault } {
+    for one in m.attachments(name)? { if one.id == id { return .Some(one.clone()) } }
+    .None
+}
+
+pub fn Message.add_attachment(mut m: Message, attachment: Attachment, name: str = "~attach") {
+    genome.append_member(mut m.json, name, attachment.to_value(), genome.unranked)
+}
+
+/// Checks the number and the sizes of all attachments, wherever the protocol keeps them.
+fn check_attachments(m: Message, config: Config) fails { Fault } {
+    let count: u64 = 0
+    for name in genome.member_names(m.json) {
+        if !name.ends_with("~attach") { continue }
+        for one in m.attachments(name)? {
+            count += 1
+            if count > config.max_attachments { fail Fault.TooLarge { what: "the number of attachments" } }
+            if one.size() > config.max_attachment_bytes { fail Fault.TooLarge { what: "an attachment" } }
+        }
+    }
+}

@@ -1,0 +1,172 @@
+/// The cases of Credo's `DidCommMessageSender.test.ts`, `DidCommDispatcher.test.ts`, `DidCommDocumentService.test.ts`,
+/// and of `repository/__tests__`.
+namespace synapse
+
+// Ways to somebody
+
+priv fn did_of(services: str, methods: str) -> genome.DidDocument fails { Fault, genome.Fault } {
+    genome.DidDocument.from_value(json("{\"@context\":[\"https://www.w3.org/ns/did/v1\"],\"id\":\"did:example:them\",\"verificationMethod\":[$methods],\"authentication\":[\"did:example:them#a\"],\"service\":[$services]}")?)?
+}
+
+priv const SIGNER: str = r#"{"id":"did:example:them#a","type":"Ed25519VerificationKey2018","controller":"did:example:them","publicKeyBase58":"GjZWsBLgZCR18aL468JAT7w9CZRiBnpxUPPgyQxh4voa"}"#
+priv const OTHER: str = "HKTAiYM8cE2kKC9KaNMZLYj4GS8uWCYMBxP2i1Y92zum"
+
+priv fn services() needs { Bench } fails { Fault } {
+    let tenant = tenant_a()
+    let v1 = routes_of(tenant, "did:example:them", .V1)?
+    assert v1.len() == 2 && v1[0].recipients[0].verkey()? == VERKEY && v1[0].routing[0].verkey()? == OTHER
+    assert v1[0].endpoint == "https://agent.example" && v1[1].endpoint == "https://indy.example" && v1[1].routing[0].verkey()? == OTHER
+    assert routes_of(tenant, "did:example:them", .V2)?.is_empty()
+    // One of them by its id, which the document writes without the DID.
+    let one = routes_of(tenant, "did:example:them#indy", .V1)?
+    assert one.len() == 1 && one[0].endpoint == "https://indy.example" && routes_of(tenant, "did:example:them#none", .V1)?.is_empty()
+    assert versions_of(tenant, "did:example:them")? == [Version.V1] && versions_of(tenant, "did:example:them#v1")? == [Version.V1]
+    assert (try versions_of(tenant, "did:example:them#none")) is .Err(.NotFound { .. })
+    assert (try routes_of(tenant, "did:example:nobody", .V1)) is .Err(.NotFound { .. }) && (try routes_of(tenant, "nothing", .V1)) is .Err(.Malformed { .. })
+}
+
+test "the services of a DID document become ways, by their priority" {
+    let hop = genome.verkey_to_did_key(OTHER)?
+    let fragment = hop[8..].clone()
+    let agent = "{\"id\":\"#indy\",\"type\":\"IndyAgent\",\"priority\":5,\"serviceEndpoint\":\"https://indy.example\",\"recipientKeys\":[\"$VERKEY\"],\"routingKeys\":[\"$OTHER\"]}"
+    let v1 = "{\"id\":\"#v1\",\"type\":\"did-communication\",\"priority\":1,\"serviceEndpoint\":\"https://agent.example\",\"recipientKeys\":[\"#a\"],\"routingKeys\":[\"$hop#$fragment\"]}"
+    let them = did_of("$agent,$v1", SIGNER)?
+    provide { std.sys.Host } {
+        let path = vial.sqlite([m.up.clone() for m in marrow.migrations()])?
+        provide { sql.sqlite.Open(path, trusted: true), vial.Keys.Memory(), Shelf([them]) } { provide { genome.Registrars.Builtin() } { services()? } }
+    }
+}
+
+// Sending
+
+priv fn post_to(id: str) needs { Stage } fails { Fault } { let _ = post(tenant_a(), Outbound { message: message(PING)?, connection_id: .Some(id.clone()) })? }
+
+priv fn trouble() needs { Stage } fails { Fault, sql.Error, spleen.Fault, genome.Fault } {
+    let a = tenant_a()
+    let ours = new_did(a, .V1, "https://alice.example")?
+    // The first service does not answer, so the second one gets the message. Its answer counts.
+    let (key, made) = spleen.Keys.create(tenant_b(), .None, .Ed25519, .SignAndAgree)?
+    let own = genome.OwnKey { key: made ?? fail Fault.NoRecipient, key_id: key.text() }
+    let (document, _) = genome.create_peer_did_document_from_services([
+        genome.ResolvedDidCommService { id: "#one", service_endpoint: "https://one.example", recipient_keys: [own.clone()] },
+        genome.ResolvedDidCommService { id: "#two", service_endpoint: "https://two.example", recipient_keys: [own.clone()] },
+    ])?
+    let theirs = genome.peer4_dids(document)?.1.clone()
+    connect(a, "two", ours, theirs, .V1)?
+    post_to("two")?
+    assert work(BOTH)? == ["done"]
+    // Both are down for now, so it is tried again later. Then one refuses the message for good, and one is private.
+    post_to("two")?
+    assert work(BOTH)? == ["undeliverable"] && marrow.outbox.count_lost()? == 0
+    post_to("two")?
+    assert work(BOTH)? == ["undeliverable"] && marrow.outbox.count_lost()? == 1
+
+    // No connection, no service, a scheme that nobody knows, and a connection without a DID of ours.
+    post_to("gone")?
+    connect(a, "ftp", ours, new_did(tenant_b(), .V1, "ftp://bob.example")?, .V1)?
+    post_to("ftp")?
+    let _ = marrow.record.create(a, "bare", ConnectionRecord { state: COMPLETED, role: REQUESTER })?
+    post_to("bare")?
+    let _ = marrow.record.create(a, "half", ConnectionRecord { state: COMPLETED, role: REQUESTER, theirDid: .Some(theirs) })?
+    post_to("half")?
+    assert work(BOTH)? == ["undeliverable", "undeliverable", "undeliverable", "undeliverable"] && marrow.outbox.count_lost()? == 5
+    let told = [e.body.clone() for e in marrow.event.since(a, 0, 100)? if e.topic == MESSAGE_SENT]
+    assert told.count({ t => t.contains("SentToTransport") }) == 1 && told.count({ t => t.contains("Undeliverable") }) == 5
+
+    // A way without a connection, as an invitation gives one.
+    let mine = own_sender_v1(a, ours)? ?? fail Fault.NoRecipient
+    let _ = post(a, Outbound { message: message(PING)?, route: .Some(Route { id: "x", endpoint: "https://three.example", recipients: [Address.new(own.key, .None)] }), sender: .Some(mine) })?
+    assert work(BOTH)? == ["done"]
+}
+
+test "a message takes the first way that works, and tells when none does" {
+    let ok = cannula.Response { status: 200, headers: http.ClientHeaders.new(), body: [] }
+    let gone = cannula.Response { status: 410, headers: http.ClientHeaders.new(), body: [] }
+    let replies: Vec<cannula.Reply> = [
+        .Fail(.Dropped), .Answer(ok.clone()), .Fail(.Dropped), .Fail(.Dropped),
+        .Answer(gone), .Fail(.Private { host: "two.example" }), .Answer(ok),
+    ]
+    provide { std.sys.Host, std.Log.Null } {
+        let path = vial.sqlite([m.up.clone() for m in marrow.migrations()])?
+        provide { sql.sqlite.Open(path, trusted: true), vial.Keys.Memory(), Shelf([]), Protocols(), cannula.Cannula.Canned(replies) } {
+            provide { genome.Registrars.Builtin() } { trouble()? }
+        }
+    }
+}
+
+// Middleware
+
+/// Stops one type of message, changes the answers to another one, and passes on the rest.
+layer Guard(): Handlers needs { Handlers, sql.Db, std.sys.Random } {
+    fn handles(kind: MessageType) -> bool { kind.protocol.name == "guarded" || Handlers.handles(kind) }
+    fn handle(inbound: Inbound) -> Option<Outbound> fails { Fault } {
+        if inbound.message.is(LOOK) { return .None }
+        let answer = Handlers.handle(inbound)?
+        let .Some(own) = answer else { return .None }
+        let next = own.clone()
+        next.message.set_text("comment", "seen")
+        .Some(next)
+    }
+    fn welcome(inbound: Inbound) -> Option<str> fails { Fault } { Handlers.welcome(inbound)? }
+}
+
+priv fn guarded() needs { Stage } fails { Fault, sql.Error, spleen.Fault, genome.Fault } {
+    let (a, b) = (tenant_a(), tenant_b())
+    let alice = new_did(a, .V1, QUEUE)?
+    let bob = new_did(b, .V1, "https://bob.example")?
+    connect(a, "ab", alice, bob, .V1)?
+    connect(b, "ba", bob, alice, .V1)?
+    let _ = receive_http(BOTH, V1_MEDIA, sealed(a, "ab", message(LOOK)?)?)?
+    assert notes(b, "look")?.is_empty()
+    let ping = message(PING)?
+    ping.set_return_route(.All)
+    let answer = receive_http(BOTH, V1_MEDIA, sealed(a, "ab", ping)?)? ?? fail Fault.NoRecipient
+    assert answer.media == V1_MEDIA
+    let .SealedV1(parts) = sort_letter(BOTH, json(answer.body)?)? else { fail Fault.NoRecipient }
+    let read = Message.parse(open_v1(a, parts)?.plain, BOTH)?
+    assert read.text("comment") == .Some("seen") && read.thread_id() == ping.id()
+}
+
+test "a layer around the handlers sees each message first and each answer last" {
+    provide { std.sys.Host, std.Log.Null } {
+        let path = vial.sqlite([m.up.clone() for m in marrow.migrations()])?
+        provide { sql.sqlite.Open(path, trusted: true), vial.Keys.Memory(), Shelf([]), Protocols(), cannula.Cannula.Canned([]) } {
+            provide { genome.Registrars.Builtin(), Guard() } { guarded()? }
+        }
+    }
+}
+
+// Stored messages
+
+priv fn keeps() needs { sql.Db, std.sys.Random } fails { Fault, sql.Error } {
+    let a = tenant_a()
+    let ping = message(PING)?
+    ping.set_thread_id("thread-1")
+    save_message(a, ping, SENDER, "record-1")?
+    assert find_message(a, PING, "record-1")? == .Some(ping.clone()) && find_message(a, PING, "record-1", .Some(RECEIVER))?.is_none()
+    assert find_message(a, PING, "record-2")?.is_none() && find_message(a, RESPONSE, "record-1")?.is_none() && find_message(tenant_b(), PING, "record-1")?.is_none()
+    for tag in [("role", "sender"), ("associatedRecordId", "record-1"), ("threadId", "thread-1"), ("messageId", ping.id()), ("messageType", PING), ("messageName", "ping"), ("protocolName", "trust_ping"), ("protocolMajorVersion", "1"), ("protocolMinorVersion", "0")] {
+        assert marrow.record.find_one<MessageRecord>(a, marrow.record.Query.tag(tag.0, tag.1))?.is_some()
+    }
+    // A newer minor version takes the same place.
+    let newer = message("https://didcomm.org/trust_ping/1.5/ping")?
+    save_or_update_message(a, newer, RECEIVER, "record-1")?
+    assert find_message(a, PING, "record-1")? == .Some(newer.clone()) && marrow.record.count<MessageRecord>(a, .Every)? == 1
+    save_or_update_message(a, message(RESPONSE)?, RECEIVER, "record-1")?
+    assert marrow.record.count<MessageRecord>(a, .Every)? == 2
+}
+
+test "messages are kept with a record and found by their type" {
+    provide { std.sys.Host } {
+        let path = vial.sqlite([m.up.clone() for m in marrow.migrations()])?
+        provide { sql.sqlite.Open(path, trusted: true) } { keeps()? }
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } {
+                let _ = marrow.migrate()?
+                keeps()?
+            }
+        }
+    }
+}

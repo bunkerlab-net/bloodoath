@@ -1,0 +1,106 @@
+/// The cases of Credo's `Attachment.test.ts` and `SignatureDecoratorUtils.test.ts`.
+namespace synapse
+
+priv const CAT: str = r#"{"@id":"ceffce22-6471-43e4-8945-b604091981c9","description":"A small picture of a cat","filename":"cat.png","mime-type":"text/plain","lastmod_time":"2019-01-23T18:03:27.123Z","byte_count":9200,"data":{"json":{"hello":"world!"},"sha256":"00d7b2068a0b237f14a7979bbfc01ad62f60792e459467bfc4a7d3b9a6dbbe3e"}}"#
+
+priv fn one(text: str) -> Attachment fails { Fault } {
+    let all = read_attachments(json("{\"~attach\":[$text]}")?, "~attach")?
+    all[0].clone()
+}
+
+priv fn with_offers(list: str) -> Message fails { Fault } {
+    Message.from_value(json("{\"@id\":\"12345678\",\"@type\":\"$PING\",\"offers~attach\":[$list]}")?)?
+}
+
+test "an attachment is read, written and gives its content" {
+    let cat = one(CAT)?
+    assert cat.id == "ceffce22-6471-43e4-8945-b604091981c9" && cat.byte_count == .Some(9200) && cat.mime_type == .Some("text/plain")
+    assert cat.to_value() == json(CAT)? && cat.content_json()? == json(r#"{"hello":"world!"}"#)?
+    // Base64, base64url with padding and without. The bytes need both characters that differ, and padding.
+    for text in ["/+A//w==", "_-A__w==", "_-A__w"] {
+        let bytes = one("{\"@id\":\"x\",\"data\":{\"base64\":\"$text\"}}")?.bytes()?
+        assert std.enc.hex_str(bytes) == "ffe03fff"
+    }
+    assert one(r#"{"@id":"x","data":{"base64":"eyJoZWxsbyI6IndvcmxkIn0"}}"#)?.content_json()? == json(r#"{"hello":"world"}"#)?
+    assert (try cat.bytes()).is_err() && (try one(r#"{"@id":"x","data":{"base64":"this is definitely not base64 $$$"}}"#)?.bytes()).is_err()
+    assert (try one(r#"{"@id":"x","data":{}}"#)?.content_json()).is_err()
+    assert std.bytes.eq(Attachment.of_bytes("x", "text/plain", "hi").bytes()?, "hi")
+}
+
+test "a damaged attachment is refused" {
+    for text in ["1", "{}", r#"{"@id":"x"}"#, r#"{"data":[]}"#, r#"{"@id":7,"data":{}}"#, r#"{"data":{"base64":7}}"#, r#"{"data":{"links":"x"}}"#, r#"{"data":{"links":[7]}}"#, r#"{"data":{"sha256":"abc"}}"#, r#"{"byte_count":-1,"data":{}}"#, r#"{"byte_count":1.5,"data":{}}"#, r#"{"lastmod_time":"soon","data":{}}"#, r#"{"mime-type":"cat","data":{}}"#] {
+        assert (try one(text)) is .Err(.Malformed { .. })
+    }
+}
+
+test "attachments that are too large or too many are refused" {
+    let config = Config { max_attachments: 2, max_attachment_bytes: 9 }
+    let small = r#"{"@id":"x","data":{"base64":"aGk="}}"#
+    check_attachments(with_offers("$small,$small")?, config)?
+    assert (try check_attachments(with_offers("$small,$small,$small")?, config)) is .Err(.TooLarge { .. })
+    assert (try check_attachments(with_offers(r#"{"@id":"x","data":{"base64":"aGkgdGhlcmUsIHlvdQ=="}}"#)?, config)) is .Err(.TooLarge { .. })
+    assert (try check_attachments(with_offers(r#"{"@id":"x","data":{"json":{"text":"more than nine"}}}"#)?, config)) is .Err(.TooLarge { .. })
+}
+
+test "signatures of an attachment are added and checked" {
+    provide { std.sys.Random.Live } {
+        provide { vial.Keys.Memory() } {
+            let tenant = plasma.Tenant.root()
+            let own = Attachment.of_bytes("did-document", "application/json", r#"{"id":"did:peer:1"}"#)
+            assert (try own.signers()) is .Err(.Malformed { .. })
+            let (first, first_public) = spleen.Keys.create(tenant, .None, .Ed25519, .SignAndAgree)?
+            own.sign(tenant, first)?
+            assert own.signers()?.len() == 1 && own.signers()?[0].equals(first_public ?? fail Fault.NoRecipient)
+            // A second signature makes a list, as in Credo.
+            let (second, _) = spleen.Keys.create(tenant, .None, .P256, .Sign)?
+            own.sign(tenant, second)?
+            assert genome.elements(present(own.jws ?? .Null, "signatures") ?? .Null).len() == 2 && own.signers()?.len() == 2
+
+            let changed = own.clone()
+            changed.base64 = .Some("eyJpZCI6ImRpZDpwZWVyOjIifQ==")
+            assert (try changed.signers()) is .Err(.Forged { .. })
+            // The key in the protected header made the signature, and the open header may not name another one.
+            let single = Attachment.of_bytes("x", "text/plain", "hi")
+            single.sign(tenant, first)?
+            let jws = single.jws.clone() ?? .Null
+            genome.put_member(mut jws, "header", json(r#"{"kid":"did:key:z6MkmjY8GnV5i9YTDtPETC2uUAW6ejw3nk5mXF5yci5ab7th"}"#)?)
+            single.jws = .Some(jws)
+            assert (try single.signers()) is .Err(.Forged { .. })
+        }
+    }
+}
+
+priv const SIGNED: str = r#"{"@type":"https://didcomm.org/signature/1.0/ed25519Sha512_single","signature":"TeVQ7m4v7y4Gg80JZWN50H9GjWc3XFDQJ3QpoY2kuAK1ZzX9a_7Tls-X-GI9-JLCysPKzB5EnzAy3EIPi082BA","sig_data":"AAAAAAAAAAB7ImRpZCI6ImRpZCIsImRpZF9kb2MiOnsiQGNvbnRleHQiOiJodHRwczovL3d3dy53My5vcmcvbnMvZGlkL3YxIiwic2VydmljZSI6W3siaWQiOiJkaWQ6ZXhhbXBsZToxMjM0NTY3ODlhYmNkZWZnaGkjZGlkLWNvbW11bmljYXRpb24iLCJ0eXBlIjoiZGlkLWNvbW11bmljYXRpb24iLCJwcmlvcml0eSI6MCwicmVjaXBpZW50S2V5cyI6WyJzb21lVmVya2V5Il0sInJvdXRpbmdLZXlzIjpbXSwic2VydmljZUVuZHBvaW50IjoiaHR0cHM6Ly9hZ2VudC5leGFtcGxlLmNvbS8ifV19fQ","signer":"GjZWsBLgZCR18aL468JAT7w9CZRiBnpxUPPgyQxh4voa"}"#
+
+test "the signature decorator of Credo's test is checked and made" {
+    let field = json(SIGNED)?
+    let (value, signer) = open_signed_field(field)?
+    assert genome.member_text(value, "did") == .Some("did") && verkey_of(signer)? == "GjZWsBLgZCR18aL468JAT7w9CZRiBnpxUPPgyQxh4voa"
+    // Padding and the other alphabet.
+    let signature = genome.member_text(field, "signature") ?? ""
+    for text in ["$signature==", signature.replace("_", "/").replace("-", "+")] {
+        let own = field.clone()
+        genome.put_member(mut own, "signature", genome.text_value(text))
+        assert open_signed_field(own)?.0 == value
+    }
+    for own in [("signature", "6sblL1+OMlTFB3KhIQ8HKKZga8te7NAJAmBVPg2WzNYjMHVjfm+LJP6ZS1GUc2FRtfczRyLEfXrXb86SnzBmBA=="), ("sig_data", "not*valid*base64"), ("sig_data", ""), ("signer", "xyz")] {
+        let bad = field.clone()
+        genome.put_member(mut bad, own.0, genome.text_value(own.1))
+        assert (try open_signed_field(bad)).is_err()
+    }
+    provide { std.sys.Random.Live, std.sys.Clock.Fixed } {
+        provide { vial.Keys.Memory() } {
+            let tenant = plasma.Tenant.root()
+            // The key of the test is the text itself, and the clock stands at 0.
+            let key = clot.Thrombin.from_jwk(ed25519_jwk("00000000000000000000000000000My1", "GjZWsBLgZCR18aL468JAT7w9CZRiBnpxUPPgyQxh4voa")?)?
+            defer key.wipe()
+            let own = spleen.Keys.import(tenant, .None, key, .SignAndAgree)?
+            assert sign_field(tenant, own, value)? == field
+        }
+    }
+}
+
+/// The JWK of an Ed25519 key from its seed and its public half in base58.
+fn ed25519_jwk(seed: [u8], verkey: str) -> str fails { std.Malformed } {
+    "{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"d\":\"${base64url(seed)}\",\"x\":\"${base64url(plasma.base58_decode(verkey)?)}\"}"
+}

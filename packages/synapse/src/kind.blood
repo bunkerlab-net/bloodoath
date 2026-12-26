@@ -1,0 +1,81 @@
+/// The types of messages and the names of protocols: Credo's `util/messageType.ts` (Aries RFC 0003).
+namespace synapse
+
+/// The prefix of message types before Aries RFC 0348.
+pub const LEGACY_PREFIX: str = "did:sov:BzCbsNYhMrjHiqZDTUASHg;spec"
+pub const DIDCOMM_ORG: str = "https://didcomm.org"
+
+/// `https://didcomm.org/connections/1.0`, taken apart.
+@derive(Eq, Show)
+pub struct ProtocolUri {
+    /// `https://didcomm.org`.
+    pub document_uri: str,
+    pub name: str,
+    pub major: u64,
+    pub minor: u64,
+}
+
+/// `https://didcomm.org/connections/1.0/request`, taken apart.
+@derive(Eq, Show)
+pub struct MessageType { pub protocol: ProtocolUri, pub name: str }
+
+/// The text before the last `/`, and the text behind it. Neither is empty.
+priv fn cut_last(text: str) -> Option<(str, str)> {
+    let at = std.text.rfind(text, "/") catch { std.NotFound { .. } => return .None }
+    if at == 0 || at + 1 == text.len() { return .None }
+    let tail = text[at + 1..].clone()
+    if tail.contains("\\") { return .None }
+    .Some((text[0..at].clone(), tail))
+}
+
+priv fn number(text: str) -> Option<u64> {
+    let bytes: [u8] = text
+    if bytes.len == 0 || !bytes.all({ b => b >= '0' && b <= '9' }) { return .None }
+    (try std.num.parse_u64(text)).ok()
+}
+
+pub fn ProtocolUri.parse(text: str) -> Option<ProtocolUri> {
+    if text.contains("\n") { return .None }
+    let .Some((front, version)) = cut_last(text) else { return .None }
+    let .Some((document_uri, name)) = cut_last(front) else { return .None }
+    let dot = version.find(".") catch { std.NotFound { .. } => return .None }
+    let .Some(major) = number(version[0..dot]) else { return .None }
+    let .Some(minor) = number(version[dot + 1..]) else { return .None }
+    .Some(ProtocolUri { document_uri, name, major, minor })
+}
+
+pub fn ProtocolUri.text(p: ProtocolUri) -> str { "${p.document_uri}/${p.name}/${p.major}.${p.minor}" }
+
+pub fn MessageType.parse(text: str) -> Option<MessageType> {
+    let .Some((front, name)) = cut_last(text) else { return .None }
+    let .Some(protocol) = ProtocolUri.parse(front) else { return .None }
+    .Some(MessageType { protocol, name })
+}
+
+pub fn MessageType.text(t: MessageType) -> str { "${t.protocol.text()}/${t.name}" }
+
+/// Whether somebody who speaks `expected` understands `incoming`: everything is the same except for the minor
+/// version. The old prefix counts as the new one, unless `allows_legacy_prefix` is false.
+pub fn supports_protocol(incoming: ProtocolUri, expected: ProtocolUri, allows_legacy_prefix: bool = true) -> bool {
+    let document = if allows_legacy_prefix { without_legacy_prefix(incoming.document_uri) } else { incoming.document_uri.clone() }
+    document == expected.document_uri && incoming.name == expected.name && incoming.major == expected.major
+}
+
+pub fn supports_message(incoming: MessageType, expected: MessageType, allows_legacy_prefix: bool = true) -> bool {
+    supports_protocol(incoming.protocol, expected.protocol, allows_legacy_prefix) && incoming.name == expected.name
+}
+
+pub fn without_legacy_prefix(uri: str) -> str {
+    if uri.starts_with(LEGACY_PREFIX) { "$DIDCOMM_ORG${uri[LEGACY_PREFIX.len()..]}" } else { uri.clone() }
+}
+
+pub fn with_legacy_prefix(uri: str) -> str {
+    if uri.starts_with(DIDCOMM_ORG) { "$LEGACY_PREFIX${uri[DIDCOMM_ORG.len()..]}" } else { uri.clone() }
+}
+
+/// The protocols whose messages can carry the old prefix: Credo's classes with `allowDidSovPrefix`.
+priv const LEGACY_PROTOCOLS: [str; 7] = ["basicmessage/1", "connection/1", "connections/1", "issue-credential/1", "present-proof/1", "routing/1", "trust_ping/1"]
+
+fn allows_legacy_prefix(t: MessageType) -> bool {
+    t.protocol.document_uri == DIDCOMM_ORG && LEGACY_PROTOCOLS.any({ p => p == "${t.protocol.name}/${t.protocol.major}" })
+}

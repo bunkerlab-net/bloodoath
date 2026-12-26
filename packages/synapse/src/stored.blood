@@ -1,0 +1,78 @@
+/// Messages that a protocol keeps with one of its records, such as the offer of a credential exchange.
+namespace synapse
+
+pub const SENDER: str = "sender"
+pub const RECEIVER: str = "receiver"
+
+/// Credo's `DidCommMessageRecord`. The message has the shape of version 1, also if it came with version 2.
+@derive(std.Json)
+pub struct MessageRecord {
+    pub message: std.json.Value,
+    /// Whether we were its [[SENDER]] or its [[RECEIVER]].
+    pub role: str,
+    pub associatedRecordId: Option<str> = .None,
+}
+
+impl marrow.record.Kept for MessageRecord {
+    fn kind() -> str { "DidCommMessageRecord" }
+    fn tags(r: Self) -> Vec<(str, str)> {
+        let tags: Vec<(str, str)> = [("role", r.role.clone())]
+        if r.associatedRecordId is .Some(id) { tags.push(("associatedRecordId", id.clone())) }
+        let read = try Message.from_value(r.message.clone())
+        let .Ok(own) = read else { return tags }
+        tags.push(("messageId", own.id()))
+        tags.push(("threadId", own.thread_id()))
+        tags.push(("messageType", own.kind()))
+        if MessageType.parse(own.kind()) is .Some(kind) {
+            tags.push(("messageName", kind.name.clone()))
+            tags.push(("protocolName", kind.protocol.name.clone()))
+            tags.push(("protocolMajorVersion", "${kind.protocol.major}"))
+            tags.push(("protocolMinorVersion", "${kind.protocol.minor}"))
+        }
+        tags
+    }
+    fn uniques(_r: Self) -> Vec<(str, str)> { [] }
+}
+
+/// The message in a record, if it is of the type that the caller expects.
+pub fn MessageRecord.read(r: MessageRecord, kind: str) -> Message fails { Fault } {
+    let own = Message.from_value(r.message.clone())?
+    if !own.is(kind) { fail Fault.Refused { why: "the stored message has another type" } }
+    own
+}
+
+/// Stores a message with the record `associated`.
+pub fn save_message(tenant: plasma.Tenant, own: Message, role: str, associated: str) needs { sql.Db, std.sys.Random } fails { Fault } {
+    let id = new_id()?
+    let _ = marrow.record.create(tenant, id, MessageRecord { message: own.to_value(), role: role.clone(), associatedRecordId: .Some(associated.clone()) }) catch { e => fail unique_or(e) }
+}
+
+priv fn stored_as(tenant: plasma.Tenant, kind: str, associated: str, role: Option<str>) -> Option<marrow.record.Record<MessageRecord>> needs { sql.Db } fails { Fault } {
+    let own = MessageType.parse(kind) ?? fail malformed("the message has no type")
+    let all: Vec<marrow.record.Query> = [
+        .tag("associatedRecordId", associated), .tag("messageName", own.name), .tag("protocolName", own.protocol.name), .tag("protocolMajorVersion", "${own.protocol.major}"),
+    ]
+    if role is .Some(one) { all.push(.tag("role", one)) }
+    marrow.record.find_one<MessageRecord>(tenant, .All(all)) catch { e => fail unique_or(e) }
+}
+
+/// Stores a message in the place of the one of the same type and major version that the record has already.
+pub fn save_or_update_message(tenant: plasma.Tenant, own: Message, role: str, associated: str) needs { sql.Db, std.sys.Random } fails { Fault } {
+    let .Some(known) = stored_as(tenant, own.kind(), associated, .None)? else {
+        save_message(tenant, own, role, associated)?
+        return
+    }
+    let next = known.clone()
+    next.body.message = own.to_value()
+    next.body.role = role.clone()
+    marrow.record.save(tenant, mut next) catch {
+        marrow.Conflict { .. } => fail Fault.Conflict
+        e => fail Fault.Database(e)
+    }
+}
+
+/// The message of a type that a record has. `Conflict` if it has several.
+pub fn find_message(tenant: plasma.Tenant, kind: str, associated: str, role: Option<str> = .None) -> Option<Message> needs { sql.Db } fails { Fault } {
+    let .Some(own) = stored_as(tenant, kind, associated, role)? else { return .None }
+    .Some(own.body.read(kind)?)
+}

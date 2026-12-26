@@ -1,0 +1,184 @@
+/// Attachments (Aries RFC 0017), and the signatures over their content.
+namespace synapse
+
+pub struct Attachment {
+    pub id: str,
+    pub description: Option<str> = .None,
+    pub filename: Option<str> = .None,
+    pub mime_type: Option<str> = .None,
+    /// The format of the content, in version 2.
+    pub format: Option<str> = .None,
+    pub lastmod_time: Option<str> = .None,
+    /// What the sender says about the size. Nobody checked it.
+    pub byte_count: Option<u64> = .None,
+    /// The content, as it came. Read it with [[Attachment.bytes]] or [[Attachment.content_json]].
+    pub base64: Option<str> = .None,
+    pub json: Option<std.json.Value> = .None,
+    pub links: Vec<str> = [],
+    pub sha256: Option<str> = .None,
+    /// A detached JWS, or several under `signatures`. See [[Attachment.signers]].
+    pub jws: Option<std.json.Value> = .None,
+}
+
+priv const MAX_LIST: u64 = 1_000
+/// Each signature costs a calculation.
+priv const MAX_SIGNATURES: u64 = 8
+
+/// Base64url or base64, with or without padding. Agents write all of them.
+fn read_base64(text: str) -> Vec<u8> fails { Fault } {
+    let end = text.len()
+    let bytes: [u8] = text
+    while end > 0 && bytes[end - 1] == '=' { end -= 1 }
+    let own = text[0..end]
+    let first = try std.enc.base64_decode_vec_with(own, .UrlNoPad, .Lenient)
+    if first is .Ok(found) { return found.clone() }
+    std.enc.base64_decode_vec_with(own, .StandardNoPad, .Lenient) catch { std.Malformed { .. } => fail malformed("it is neither base64url nor base64") }
+}
+
+fn base64url(bytes: [u8]) -> str { std.enc.base64_str(bytes, .UrlNoPad) }
+
+priv fn read_attachment(v: std.json.Value) -> Attachment fails { Fault } {
+    if !v.is_object() { fail malformed("an attachment must be an object") }
+    let .Some(data) = present(v, "data") else { fail malformed("an attachment needs data") }
+    if !data.is_object() { fail malformed("the data of an attachment must be an object") }
+    let out = Attachment {
+        id: text_in(v, "@id")? ?? "", description: text_in(v, "description")?, filename: text_in(v, "filename")?,
+        mime_type: text_in(v, "mime-type")?, format: text_in(v, "format")?, lastmod_time: text_in(v, "lastmod_time")?,
+        base64: text_in(data, "base64")?, json: present(data, "json"), links: texts_in(data, "links", MAX_LIST)? ?? [],
+        sha256: text_in(data, "sha256")?, jws: present(data, "jws"),
+    }
+    if out.id.len() > 1_024 { fail malformed("the id of an attachment is too long") }
+    if out.mime_type is .Some(kind) && !kind.contains("/") { fail malformed("mime-type is no media type") }
+    if out.lastmod_time is .Some(time) && read_time(time).is_none() { fail malformed("lastmod_time must be a time") }
+    if out.sha256 is .Some(hash) && (hash.len() != 64 || !std.bytes.of_str(hash).all({ b => std.enc.hex_nibble(b).is_some() })) { fail malformed("sha256 is no hash") }
+    if present(v, "byte_count") is .Some(count) { out.byte_count = .Some(count.as_u64() ?? fail malformed("byte_count must be a whole number")) }
+    out
+}
+
+/// The attachments that a message has in `name`.
+fn read_attachments(v: std.json.Value, name: str) -> Vec<Attachment> fails { Fault } {
+    let .Some(list) = present(v, name) else { return [] }
+    if !list.is_array() { fail malformed("$name must be an array") }
+    if list.len() > MAX_LIST { fail Fault.TooLarge { what: "the number of attachments" } }
+    let out: Vec<Attachment> = Vec.with_capacity(list.len())
+    for i in 0..list.len() { if list.at_view(i) is .Some(one) { out.push(read_attachment(one)?) } }
+    out
+}
+
+pub fn Attachment.to_value(a: Attachment) -> std.json.Value {
+    let data = std.json.object()
+    if a.base64 is .Some(text) { data.push("base64", genome.text_value(text)) }
+    if a.json is .Some(json) { data.push("json", json) }
+    if !a.links.is_empty() { data.push("links", genome.texts_value(a.links)) }
+    if a.jws is .Some(jws) { data.push("jws", jws) }
+    if a.sha256 is .Some(hash) { data.push("sha256", genome.text_value(hash)) }
+    let out = std.json.object()
+    out.push("@id", genome.text_value(a.id))
+    for one in [("description", a.description.clone()), ("filename", a.filename.clone()), ("mime-type", a.mime_type.clone()), ("format", a.format.clone()), ("lastmod_time", a.lastmod_time.clone())] {
+        if one.1 is .Some(text) { out.push(one.0, genome.text_value(text)) }
+    }
+    if a.byte_count is .Some(count) { out.push("byte_count", std.json.Value.from_u64(count)) }
+    out.push("data", data.finish())
+    out.finish()
+}
+
+/// An attachment with a value as its content.
+pub fn Attachment.of_json(id: str, content: std.json.Value) -> Attachment { Attachment { id: id.clone(), mime_type: .Some("application/json"), json: .Some(content.clone()) } }
+
+/// An attachment with bytes as its content. They are written in base64 with padding, which Credo 0.7.5 reads.
+pub fn Attachment.of_bytes(id: str, mime_type: str, content: [u8]) -> Attachment {
+    Attachment { id: id.clone(), mime_type: .Some(mime_type.clone()), base64: .Some(std.enc.base64_str(content, .Standard)) }
+}
+
+/// The size of the content, or a little more.
+fn Attachment.size(a: Attachment) -> u64 {
+    if a.base64 is .Some(text) { text.len() / 4 * 3 } else if a.json is .Some(json) { json.encode().len() } else { 0 }
+}
+
+/// The bytes of a content in base64.
+pub fn Attachment.bytes(a: Attachment) -> Vec<u8> fails { Fault } { read_base64(a.base64 ?? fail malformed("the attachment has no base64"))? }
+
+/// The content as JSON, from either form.
+pub fn Attachment.content_json(a: Attachment) -> std.json.Value fails { Fault } {
+    if a.base64.is_some() {
+        let bytes = a.bytes()?
+        return read_value(bytes, bytes.len())?
+    }
+    a.json.clone() ?? fail malformed("the attachment has neither base64 nor json")
+}
+
+/// Adds a detached JWS. A `payload` in it is left out. A second one makes a list of signatures.
+pub fn Attachment.add_jws(mut a: Attachment, jws: std.json.Value) {
+    let own = jws.clone()
+    genome.remove_member(mut own, "payload")
+    let .Some(first) = a.jws else {
+        a.jws = .Some(own)
+        return
+    }
+    let all: Vec<std.json.Value> = if present(first, "signatures") is .Some(list) { genome.elements(list) } else { [first.clone()] }
+    all.push(own)
+    let out = std.json.object()
+    out.push("signatures", genome.list_value(move all))
+    a.jws = .Some(out.finish())
+}
+
+/// The algorithm with which a key signs.
+fn seal_for(key: clot.Platelet) -> clot.Seal fails { Fault } {
+    let all = key.seals()
+    if all.is_empty() { fail Fault.Refused { why: "this kind of key can't sign" } }
+    all[0]
+}
+
+/// Signs the bytes of the content, as Credo does in DID Exchange: the protected header has the key as `jwk`, and
+/// the other one has its `did:key` as `kid`.
+pub fn Attachment.sign(mut a: Attachment, tenant: plasma.Tenant, key: plasma.KeyRef) needs { spleen.Keys } fails { Fault } {
+    let public = own_public(tenant, key)?
+    let seal = seal_for(public)?
+    let jwk = clot.Jwk { key: public.clone() }.to_json()
+    let head = base64url("{\"alg\":\"${seal.name()}\",\"jwk\":$jwk}")
+    let payload = base64url(a.bytes()?)
+    let signature = spleen.Keys.sign(tenant, key, seal, "$head.$payload") catch { e => fail Fault.Key(e) }
+    let header = std.json.object()
+    header.push("kid", genome.text_value(genome.did_key_of(public)))
+    let out = std.json.object()
+    out.push("header", header.finish())
+    out.push("signature", genome.text_value(base64url(signature)))
+    out.push("protected", genome.text_value(head))
+    a.add_jws(out.finish())
+}
+
+/// The key with which one signature was made, if it is right.
+priv fn check_signature(one: std.json.Value, payload: str) -> clot.Platelet fails { Fault } {
+    let head = text_in(one, "protected")? ?? fail malformed("a signature has no protected header")
+    let signature = read_base64(text_in(one, "signature")? ?? fail malformed("a signature is missing"))?
+    let own = read_value(read_base64(head)?, 65_536)?
+    if present(own, "crit").is_some() { fail malformed("a signature has a header that nobody knows here") }
+    let seal = clot.Seal.from_name(text_in(own, "alg")? ?? "") ?? fail malformed("a signature has an unknown algorithm")
+    let key: Option<clot.Platelet> = .None
+    if present(own, "jwk") is .Some(jwk) {
+        let read = clot.Jwk.from_json(jwk.encode()) catch { _ => fail malformed("the key of a signature can't be read") }
+        key = .Some(read.key.clone())
+    }
+    let kid = text_in(own, "kid")?
+    if kid.is_none() { if present(one, "header") is .Some(open) { kid = text_in(open, "kid")? } }
+    if kid is .Some(name) && name.starts_with("did:key:") {
+        let named = genome.did_key_public(name) catch { _ => fail malformed("the kid of a signature is no did:key") }
+        if key is .Some(first) { if !first.equals(named) { fail Fault.Forged { why: "a signature names two keys" } } }
+        key = .Some(named)
+    }
+    let .Some(found) = key else { fail malformed("a signature does not name its key") }
+    found.verify(seal, "$head.$payload", signature) catch { _ => fail Fault.Forged { why: "a signature of an attachment is wrong" } }
+    found
+}
+
+/// Checks every signature over the content, and returns the keys that made them. Whose keys they are is for the
+/// caller to find out. An attachment without a signature, or with a wrong one, is refused.
+pub fn Attachment.signers(a: Attachment) -> Vec<clot.Platelet> fails { Fault } {
+    let jws = a.jws.clone() ?? fail malformed("the attachment is not signed")
+    let all: Vec<std.json.Value> = if present(jws, "signatures") is .Some(list) { genome.elements(list) } else { [jws.clone()] }
+    if all.is_empty() || all.len() > MAX_SIGNATURES { fail malformed("the attachment has no signature, or too many") }
+    let payload = base64url(a.bytes()?)
+    let out: Vec<clot.Platelet> = []
+    for one in all { out.push(check_signature(one, payload)?) }
+    out
+}

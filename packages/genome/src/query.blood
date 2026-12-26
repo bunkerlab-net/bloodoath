@@ -195,6 +195,42 @@ pub fn DidDocument.recipient_keys(d: DidDocument) -> Vec<clot.Platelet> fails { 
     out
 }
 
+/// The DIDComm v2 services, in the order of the document. They have no priority.
+pub fn DidDocument.didcomm_v2_services(d: DidDocument) -> Vec<Service> {
+    [s.clone() for s in d.services() if s.kind == DIDCOMM_MESSAGING || s.kind == DIDCOMM_LEGACY]
+}
+
+/// The keys in `keyAgreement` that a DIDComm v2 message can be encrypted to, each method once. A key that can't
+/// be read and a reference to a key of another DID are passed over, because nobody could use them.
+pub fn DidDocument.agreement_keys(d: DidDocument) -> Vec<RecipientKey> {
+    let out: Vec<RecipientKey> = []
+    for entry in d.relationship(.KeyAgreement) {
+        let method = match entry {
+            .Reference(id) => {
+                let read = try d.find_verification_method(id)
+                let .Ok(.Some(found)) = read else { continue }
+                found.clone()
+            }
+            .Embedded(own) => own.clone()
+        }
+        if has_method(out, method.id) { continue }
+        let read = try public_key_of(method)
+        let .Ok(key) = read else { continue }
+        let fits = match key.kind() { .X25519 | .Ed25519 => true, .Ec { curve } => curve is .P256 | .P384, _ => false }
+        if fits { out.push(RecipientKey { method, key: key.clone() }) }
+    }
+    out
+}
+
+/// Every key that a peer of either version encrypts to: the recipient keys of the DIDComm v1 services and,
+/// if there is a DIDComm v2 service, the keys in `keyAgreement`. This is `allDidCommRecipientKeys` of Credo 0.8.
+pub fn DidDocument.all_recipient_keys(d: DidDocument) -> Vec<clot.Platelet> fails { Fault } {
+    let out = d.recipient_keys()?
+    if d.didcomm_v2_services().is_empty() { return out }
+    for one in d.agreement_keys() { if !out.any({ k => k.equals(one.key) }) { out.push(one.key.clone()) } }
+    out
+}
+
 /// The Ed25519 key of the document whose X25519 form is `x25519`, as Credo's `findMatchingEd25519Key`.
 pub fn DidDocument.find_matching_ed25519_key(d: DidDocument, x25519: clot.Platelet) -> Option<RecipientKey> {
     let methods = d.verification_methods()

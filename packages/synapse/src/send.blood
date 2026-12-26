@@ -1,0 +1,465 @@
+/// Sending: a message becomes a row in the outbox, in the transaction of the change that it follows from. A worker takes
+/// the row, chooses a way, seals the message, and sends it.
+namespace synapse
+
+/// The kinds of rows in `marrow.outbox` that [[run_errand]] does.
+pub const MESSAGE_ERRAND: str = "didcomm.message"
+pub const PACKAGE_ERRAND: str = "didcomm.package"
+pub const ERRANDS: [str; 2] = [MESSAGE_ERRAND, PACKAGE_ERRAND]
+
+/// A message to send: Credo's `DidCommOutboundMessageContext`.
+pub struct Outbound {
+    pub message: Message,
+    /// Where to. The connection knows both DIDs and the version.
+    pub connection_id: Option<str> = .None,
+    /// Without a connection, or before it knows the other side: the way, and our key.
+    pub route: Option<Route> = .None,
+    pub sender: Option<Sender> = .None,
+    /// Only for a message without a connection. The default is version 1.
+    pub version: Option<Version> = .None,
+    /// The row that [[post]] made for it.
+    pub errand: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct Parcel { message: std.json.Value, connectionId: Option<str>, route: Option<Route>, sender: Option<Sender>, version: Option<Version> }
+
+/// A sealed message that a mediator passes on.
+@derive(std.Json)
+struct Package { connectionId: str, recipient: str, body: str }
+
+fn put_errand(tenant: plasma.Tenant, kind: str, body: str, delay: i64) -> str needs { sql.Db, std.sys.Random } fails { Fault } {
+    marrow.outbox.put(tenant, kind, body, delay) catch {
+        std.os.Errno { .. } => fail Fault.Key(.Unavailable { why: "the system gave no random bytes" })
+        e => fail Fault.Database(e)
+    }
+}
+
+/// Stores a message for sending. Call it in the transaction of the change that the message tells about. The result is
+/// the same message with the id of its row.
+pub fn post(tenant: plasma.Tenant, own: Outbound, delay: i64 = 0) -> Outbound needs { sql.Db, std.sys.Random } fails { Fault } {
+    let parcel = Parcel { message: own.message.to_value(), connectionId: own.connection_id.clone(), route: own.route.clone(), sender: own.sender.clone(), version: own.version }
+    let id = put_errand(tenant, MESSAGE_ERRAND, std.json.encode(parcel), delay)?
+    Outbound { errand: .Some(id), ..own.clone() }
+}
+
+/// How long a stored answer waits, so that it can first go back the way that the message came.
+priv const ANSWER_DELAY_MS: i64 = 10_000
+
+/// Stores the answer to a message in the transaction of the change. Return the result from the handler: the answer then
+/// goes back at once if there is a way, and the row is removed.
+pub fn Inbound.post(i: Inbound, own: Outbound) -> Outbound needs { sql.Db, std.sys.Random } fails { Fault } {
+    let next = own.clone()
+    if next.connection_id.is_none() && next.route.is_none() { if i.connection is .Some(c) { next.connection_id = .Some(c.id.clone()) } }
+    if next.connection_id.is_none() && next.route.is_none() { return next }
+    post(i.tenant, next, if i.can_answer { ANSWER_DELAY_MS } else { 0 })?
+}
+
+/// Removes a row that nobody has taken yet.
+fn forget_errand(id: str) needs { sql.Db } fails { Fault } {
+    let _ = marrow.outbox.finish(marrow.outbox.Errand { id: id.clone(), tenant_id: "", kind: "", body: "", attempts: 0 }) catch { e => fail Fault.Database(e) }
+}
+
+fn Message.wire_v1(m: Message, config: Config) -> str {
+    let own = m.clone()
+    if config.use_did_sov_prefix_where_allowed {
+        if MessageType.parse(m.kind()) is .Some(kind) { if allows_legacy_prefix(kind) { own.set_text("@type", with_legacy_prefix(m.kind())) } }
+    }
+    own.to_json()
+}
+
+// Our keys
+
+/// Our Ed25519 key of a DID, for version 1.
+fn own_sender_v1(tenant: plasma.Tenant, did: str) -> Option<Sender> needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { Fault } {
+    let .Some(created) = own_document(tenant, did)? else { return .None }
+    for method in created.document.methods_by_purpose([.Authentication]) catch { _ => fail malformed("our DID document can't be read") } {
+        let read = try genome.public_key_of(method)
+        let .Ok(key) = read else { continue }
+        if !(key.kind() is .Ed25519) { continue }
+        if key_in(created, key, [.Authentication]) is .Some(own) { return .Some(Sender { key_ref: own.reference.text(), address: Address.new(key, own.kid.clone()) }) }
+    }
+    .None
+}
+
+/// Our key of a DID on the curve of one of the recipients, for version 2.
+fn own_sender_v2(tenant: plasma.Tenant, did: str, recipients: [Address]) -> Option<Sender> needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { Fault } {
+    let .Some(created) = own_document(tenant, did)? else { return .None }
+    for one in recipients {
+        let curve = one.platelet()?.kind()
+        for mine in created.document.agreement_keys() {
+            if mine.key.kind() != curve { continue }
+            if key_in(created, mine.key, [.KeyAgreement]) is .Some(own) { return .Some(Sender { key_ref: own.reference.text(), address: Address.new(mine.key, own.kid.clone()) }) }
+        }
+    }
+    .None
+}
+
+// Ways
+
+/// More would only be there to make us work.
+priv const MAX_ROUTES: u64 = 10
+priv const MAX_HOPS: u64 = 10
+
+/// A routing key of version 2 with the DID URL that a mediator knows it by.
+priv fn hop_v2(tenant: plasma.Tenant, text: str) -> Address needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { Fault } {
+    let parsed = genome.parse_did(text) ?? fail malformed("a routing key is no DID URL")
+    if parsed.method == "key" {
+        let document = local_document(parsed.did) ?? fail malformed("a routing key can't be read")
+        let all = document.agreement_keys()
+        if all.is_empty() { fail malformed("a routing key can't be encrypted to") }
+        return Address.new(all[0].key, .Some("${parsed.did}${genome.relative_id(parsed.did, all[0].method.id)}"))
+    }
+    let (did, key) = resolve_key(tenant, text, .KeyAgreement)?
+    Address.new(key, .Some("$did${text[parsed.did.len()..]}"))
+}
+
+priv fn hop_v1(tenant: plasma.Tenant, text: str) -> Address needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { Fault } {
+    let key = if !text.starts_with("did:") { genome.verkey_public(text) catch { _ => fail malformed("a routing key can't be read") } }
+        else if text.starts_with("did:key:") { genome.did_key_public((genome.parse_did(text) ?? fail malformed("a routing key is no DID URL")).did) catch { _ => fail malformed("a routing key can't be read") } }
+        else { resolve_key(tenant, text, .Authentication)?.1 }
+    if !(key.kind() is .Ed25519) { fail malformed("a routing key of DIDComm v1 is no Ed25519 key") }
+    Address.new(key, .None)
+}
+
+/// The real endpoint behind an endpoint that is a DID, which is a mediator. Its own key is one more hop.
+priv fn behind_did(tenant: plasma.Tenant, did: str, version: Version) -> (str, Address) needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { Fault } {
+    let document = resolve_document(tenant, did)?
+    for service in document.services() {
+        let uri = ""
+        if service.kind == genome.DIDCOMM_MESSAGING || service.kind == genome.DIDCOMM_LEGACY {
+            let read = try service.v2_endpoints()
+            if read is .Ok(all) { for one in all { if uri.is_empty() && !one.uri.starts_with("did:") { uri = one.uri.clone() } } }
+        }
+        if uri.is_empty() && version is .V1 { if service.endpoint_uri() is .Some(own) { if !own.starts_with("did:") { uri = own.clone() } } }
+        if uri.is_empty() { continue }
+        if version is .V2 {
+            let all = document.agreement_keys()
+            if all.is_empty() { fail malformed("a mediator has no key that a forward can be encrypted to") }
+            return (uri, Address.new(all[0].key, .Some("${document.id()}${genome.relative_id(document.id(), all[0].method.id)}")))
+        }
+        let all = document.recipient_keys_with_methods(true) catch { _ => fail malformed("a mediator names a key that it does not have") }
+        for one in all { if one.key.kind() is .Ed25519 { return (uri, Address.new(one.key, .None)) } }
+    }
+    fail Fault.NotFound { what: "the endpoint of a mediator" }
+}
+
+/// The services for this version. A DID URL with a fragment names one of them, by a relative or an absolute id.
+priv fn services_for(document: genome.DidDocument, did_url: str, version: Version) -> Vec<genome.Service> fails { Fault } {
+    let all = match version { .V1 => document.didcomm_services(), .V2 => document.didcomm_v2_services() }
+    let start = did_url.find("#") catch { std.NotFound { .. } => return all }
+    let own = document.id()
+    let found = [s.clone() for s in all if genome.relative_id(own, s.id) == did_url[start..]]
+    if found.len() > 1 { fail malformed("the DID document has two services with this id") }
+    found
+}
+
+/// The versions of DIDComm that a DID, or the one service that a DID URL names, can be reached with. An empty answer
+/// is a fault, as in Credo.
+pub fn versions_of(tenant: plasma.Tenant, did_url: str) -> Vec<Version> needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { Fault } {
+    let document = resolve_document(tenant, (genome.parse_did(did_url) ?? fail malformed("this is no DID")).did)?
+    let out: Vec<Version> = []
+    for version in [Version.V1, .V2] { if !services_for(document, did_url, version)?.is_empty() { out.push(version) } }
+    if out.is_empty() { fail Fault.NotFound { what: "a DIDComm service of this DID" } }
+    out
+}
+
+/// The ways to somebody that their DID document has for this version, in its order. A way that can't be read is
+/// passed over if there is another one. A DID URL can name one service.
+pub fn routes_of(tenant: plasma.Tenant, did: str, version: Version) -> Vec<Route> needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { Fault } {
+    let document = resolve_document(tenant, (genome.parse_did(did) ?? fail malformed("this is no DID")).did)?
+    let out: Vec<Route> = []
+    let last: Option<Fault> = .None
+    let services = services_for(document, did, version)?
+    for service in services {
+        if out.len() >= MAX_ROUTES { break }
+        match version {
+            .V1 => {
+                let read = try route_v1(tenant, document, service)
+                match read { .Ok(own) => out.push(own.clone()), .Err(e) => { last = .Some(e.clone()) } }
+            }
+            .V2 => {
+                let listed = try service.v2_endpoints()
+                let .Ok(endpoints) = listed else {
+                    last = .Some(malformed("the endpoint of a service can't be read"))
+                    continue
+                }
+                for one in endpoints {
+                    if out.len() >= MAX_ROUTES { break }
+                    let read = try route_v2(tenant, document, service.id, one)
+                    match read { .Ok(own) => out.push(own.clone()), .Err(e) => { last = .Some(e.clone()) } }
+                }
+            }
+        }
+    }
+    if out.is_empty() { if last is .Some(e) { fail e.clone() } }
+    out
+}
+
+priv fn route_v1(tenant: plasma.Tenant, document: genome.DidDocument, service: genome.Service) -> Route needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { Fault } {
+    let recipients: Vec<Address> = []
+    if service.recipient_keys.len() > MAX_HOPS || (service.routing_keys ?? []).len() > MAX_HOPS { fail Fault.TooLarge { what: "the number of keys of a service" } }
+    for text in service.recipient_keys {
+        if service.kind == genome.INDY_AGENT {
+            recipients.push(hop_v1(tenant, text)?)
+            continue
+        }
+        let method = document.dereference_key(text, [.Authentication, .KeyAgreement]) catch { _ => fail malformed("a service names a key that its document does not have") }
+        let key = genome.public_key_of(method) catch { _ => fail malformed("a recipient key can't be read") }
+        if key.kind() is .X25519 { if document.find_matching_ed25519_key(key) is .Some(found) { key = found.key.clone() } }
+        if !(key.kind() is .Ed25519) { fail malformed("a recipient key of DIDComm v1 is no Ed25519 key") }
+        recipients.push(Address.new(key, .None))
+    }
+    let routing = [hop_v1(tenant, text)? for text in service.routing_keys ?? []]
+    let endpoint = service.endpoint_uri() ?? fail malformed("a service has no endpoint")
+    if endpoint.starts_with("did:") {
+        let (uri, hop) = behind_did(tenant, endpoint, .V1)?
+        endpoint = uri
+        routing.push(hop)
+    }
+    Route { id: service.id.clone(), endpoint, recipients, routing }
+}
+
+priv fn route_v2(tenant: plasma.Tenant, document: genome.DidDocument, id: str, own: genome.DidCommV2Endpoint) -> Route needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { Fault } {
+    let named = own.routing_keys ?? []
+    if named.len() > MAX_HOPS { fail Fault.TooLarge { what: "the number of keys of a service" } }
+    // The document has the hop next to the sender first, and a `Route` the one next to the receiver.
+    let routing = [hop_v2(tenant, text)? for text in named]
+    routing.reverse()
+    let endpoint = own.uri.clone()
+    if endpoint.starts_with("did:") {
+        let (uri, hop) = behind_did(tenant, endpoint, .V2)?
+        endpoint = uri
+        routing.push(hop)
+    }
+    let did = document.id()
+    let recipients = [Address.new(k.key, .Some("$did${genome.relative_id(did, k.method.id)}")) for k in document.agreement_keys()]
+    Route { id: id.clone(), endpoint, recipients, routing }
+}
+
+/// The keys that a message is encrypted for: those of the first DID, on the curve of our key.
+priv fn on_curve(all: [Address], sender: Sender) -> Vec<Address> fails { Fault } {
+    let curve = sender.address.platelet()?.kind()
+    let out: Vec<Address> = []
+    for one in all { if one.platelet()?.kind() == curve && out.len() < 8 { out.push(one.clone()) } }
+    out
+}
+
+/// Seals a message for a route, with the forwards for the mediators on it. A message of version 2 that can't be sealed
+/// is not sent with version 1 instead, because the other side did not agree to that.
+fn pack_for(tenant: plasma.Tenant, config: Config, m: Message, version: Version, route: Route, sender: Sender, connection: Option<marrow.record.Record<ConnectionRecord>>) -> str
+    needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { Fault }
+{
+    if route.recipients.is_empty() { fail malformed("a service has no recipient keys") }
+    match version {
+        .V1 => {
+            let sealed = pack_v1(tenant, m.wire_v1(config), [r.platelet()? for r in route.recipients], .Some(sender.reference()?))?
+            wrap_v1(tenant, config, sealed, route.recipients[0].verkey()?, route.routing)?
+        }
+        .V2 => {
+            let to = on_curve(route.recipients, sender)?
+            if to.is_empty() { fail malformed("the other side has no key on the curve of ours") }
+            let theirs = (genome.parse_did(to[0].kid ?? "") ?? fail malformed("a recipient has no DID URL")).did
+            let ours = (genome.parse_did(sender.address.kid ?? "") ?? fail malformed("our key has no DID URL")).did
+            let prior: Option<str> = if connection is .Some(own) { own.body.fromPrior.clone() } else { .None }
+            let plain = m.to_v2(Headers { from: .Some(ours), to: [theirs.clone()], from_prior: prior })
+            let sealed = pack_authcrypt(tenant, plain.encode(), to, sender)?
+            wrap_v2(config, sealed, genome.short_form_did(theirs), route.routing, m.timing().expires_time)?
+        }
+    }
+}
+
+// Transports
+
+priv fn scheme(url: str) -> str { let end = url.find(":") catch { std.NotFound { .. } => return "" }; std.text.lower(url[0..end].clone()) }
+
+/// Hands a sealed message to an endpoint. The result is what came back, if we asked for an answer.
+priv fn transmit(config: Config, endpoint: str, version: Version, body: str, wants_answer: bool) -> Option<Vec<u8>> needs { cannula.Cannula } fails { Fault } {
+    match scheme(endpoint) {
+        "http" | "https" => {
+            let request = cannula.Request.post(endpoint, media_for(config, version), std.bytes.of_str(body)) catch { _ => fail Fault.Undeliverable { why: "the content type can't be sent", is_final: true } }
+            let answer = cannula.Cannula.send(request.at_most(config.max_message_bytes)) catch { e => fail unsent(e) }
+            if !answer.is_ok() { fail Fault.Undeliverable { why: "the endpoint answered with ${answer.status}", is_final: answer.status == 400 || answer.status == 410 || answer.status == 413 || answer.status == 415 } }
+            if answer.body.is_empty() { .None } else { .Some(answer.body.clone()) }
+        }
+        "ws" | "wss" => {
+            let socket = cannula.Cannula.open(cannula.Request.get(endpoint).at_most(config.max_message_bytes)) catch { e => fail unsent(e) }
+            let sent = try cannula.Cannula.transmit(mut socket, .Text(body.clone()))
+            let answer: Option<Vec<u8>> = .None
+            if sent.is_ok() && wants_answer {
+                let read = try cannula.Cannula.receive(mut socket, config.reply_wait_ms)
+                if read is .Ok(.Some(.Message(own))) { answer = .Some(match own { .Text(text) => std.bytes.of_str(text), .Binary(bytes) => bytes.clone() }) }
+            }
+            cannula.Cannula.close(move socket)
+            if sent is .Err(e) { fail unsent(e) }
+            answer
+        }
+        _ => fail Fault.Undeliverable { why: "no transport for this endpoint", is_final: true }
+    }
+}
+
+/// A URL that is wrong or leads to a private address stays so. Everything else can work later.
+priv fn unsent(e: cannula.Fault) -> Fault { Fault.Undeliverable { why: e.name(), is_final: e is .BadUrl | .BadRequest | .Private { .. } } }
+/// What became of a message that was sent.
+@derive(Copy, Eq, Show)
+pub enum SendStatus { SentToTransport, QueuedForPickup }
+
+pub fn SendStatus.text(s: SendStatus) -> str { match s { .SentToTransport => "SentToTransport", .QueuedForPickup => "QueuedForPickup" } }
+
+/// Tries the ways in their order. If all of them fail and one is the queue, the message goes there.
+priv fn deliver(tenant: plasma.Tenant, config: Config, own: Outbound) -> SendStatus needs { Wire } fails { Fault } {
+    let connection: Option<marrow.record.Record<ConnectionRecord>> = .None
+    if own.connection_id is .Some(id) { connection = .Some(find_connection(tenant, id)? ?? fail Fault.Undeliverable { why: "the connection is gone", is_final: true }) }
+    let version = if connection is .Some(c) { c.body.version() } else { own.version ?? .V1 }
+    config.demand(version)?
+    let m = own.message.clone()
+
+    let routes: Vec<Route> = if own.route is .Some(route) { [route.clone()] } else { [] }
+    let ours: Option<str> = .None
+    if connection is .Some(c) {
+        ours = c.body.did.clone()
+        if routes.is_empty() { if c.body.theirDid is .Some(did) { routes = routes_of(tenant, did, version)? } }
+        // Kept in the record until a message with it arrived somewhere.
+        if c.body.nextParentThreadId is .Some(id) { if (m.parent_thread_id() ?? id) == id { m.set_parent_thread_id(id) } }
+    }
+    if routes.is_empty() { fail Fault.Undeliverable { why: "the other side has no way to it", is_final: true } }
+    // Somebody without an endpoint gets the answer on the way back.
+    if m.return_route().is_none() { if !has_endpoint(tenant, config, ours)? { m.set_return_route(.All) } }
+
+    let last = Fault.Undeliverable { why: "no way was tried", is_final: true }
+    for route in routes {
+        if route.endpoint == QUEUE { continue }
+        let sent = try send_on(tenant, config, own, m, version, route, connection)
+        match sent {
+            .Ok(answer) => {
+                if connection is .Some(c) { if c.body.nextParentThreadId.is_some() { clear_parent_thread(tenant, c)? } }
+                if answer is .Some(bytes) { take_answer(tenant, config, bytes) }
+                return .SentToTransport
+            }
+            .Err(e) => {
+                std.Log.info("synapse: a way to the receiver does not work", [.Str("why", e.name())])
+                // One way that may work later is a reason to try again.
+                if !(last is .Undeliverable { is_final: false, .. }) { last = e.clone() }
+            }
+        }
+    }
+    if connection is .Some(c) {
+        for route in routes {
+            if route.endpoint != QUEUE { continue }
+            let packed = seal_on(tenant, config, own, m, version, route, connection)?
+            let _ = queue_message(tenant, config, c.id, ["did:key:${r.key}" for r in route.recipients], packed)?
+            return .QueuedForPickup
+        }
+    }
+    fail last
+}
+
+priv fn seal_on(tenant: plasma.Tenant, config: Config, own: Outbound, m: Message, version: Version, route: Route, connection: Option<marrow.record.Record<ConnectionRecord>>) -> str needs { Wire } fails { Fault } {
+    let sender = own.sender.clone()
+    if sender.is_none() {
+        if connection is .Some(c) {
+            let did = c.body.did.clone() ?? fail Fault.Undeliverable { why: "the connection has no DID of ours", is_final: true }
+            sender = match version { .V1 => own_sender_v1(tenant, did)?, .V2 => own_sender_v2(tenant, did, route.recipients)? }
+        }
+    }
+    pack_for(tenant, config, m, version, route, sender ?? fail Fault.Undeliverable { why: "no key of ours fits", is_final: true }, connection)?
+}
+
+priv fn send_on(tenant: plasma.Tenant, config: Config, own: Outbound, m: Message, version: Version, route: Route, connection: Option<marrow.record.Record<ConnectionRecord>>) -> Option<Vec<u8>> needs { Wire } fails { Fault } {
+    let packed = seal_on(tenant, config, own, m, version, route, connection)?
+    transmit(config, route.endpoint, version, packed, m.has_any_return_route())?
+}
+
+/// Whether others can send to us: by the document of our DID, or by the settings before there is one.
+priv fn has_endpoint(tenant: plasma.Tenant, config: Config, did: Option<str>) -> bool needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { Fault } {
+    let .Some(own) = did else { return !config.endpoints.is_empty() }
+    let .Some(created) = own_document(tenant, own)? else { return !config.endpoints.is_empty() }
+    created.document.services().any({ s => (s.endpoint_uri() ?? QUEUE) != QUEUE })
+}
+
+priv fn clear_parent_thread(tenant: plasma.Tenant, own: marrow.record.Record<ConnectionRecord>) needs { sql.Db } fails { Fault } {
+    let _ = marrow.record.change<ConnectionRecord>(tenant, own.id, { mut c => c.nextParentThreadId = .None }) catch { e => fail Fault.Database(e) }
+}
+
+/// Handles what came back. The message itself was sent, so nothing that goes wrong here sends it again.
+priv fn take_answer(tenant: plasma.Tenant, config: Config, bytes: [u8]) needs { Wire } {
+    let result = try take_bytes(tenant, config, bytes)
+    if result is .Err(e) { std.Log.warn("synapse: an answer can't be handled", [.Str("why", e.name())]) }
+}
+
+priv fn take_bytes(tenant: plasma.Tenant, config: Config, bytes: [u8]) needs { Wire } fails { Fault } {
+    let _ = take_in(.Some(tenant.clone()), config, sort_letter(config, read_value(bytes, config.max_message_bytes)?)?, .None, false)?
+}
+
+/// Passes on a sealed message as a mediator: to the receiver's endpoint, or into the queue.
+priv fn deliver_package(tenant: plasma.Tenant, config: Config, own: Package) -> SendStatus needs { Wire } fails { Fault } {
+    let connection = find_connection(tenant, own.connectionId)? ?? fail Fault.Undeliverable { why: "the connection is gone", is_final: true }
+    let version = connection.body.version()
+    if connection.body.theirDid is .Some(did) {
+        // A DID that can't be resolved now is a reason to keep the message, not to lose it.
+        let ways: Vec<Route> = []
+        let read = try routes_of(tenant, did, version)
+        if read is .Ok(all) { ways = all.clone() }
+        for route in ways {
+            if route.endpoint == QUEUE { continue }
+            let sent = try transmit(config, route.endpoint, version, own.body, false)
+            if sent.is_ok() { return .SentToTransport }
+        }
+    }
+    let _ = queue_message(tenant, config, own.connectionId, [own.recipient.clone()], own.body)?
+    .QueuedForPickup
+}
+
+/// Credo's `DidCommMessageSentEvent`.
+pub const MESSAGE_SENT: str = "DidCommMessageSent"
+
+priv fn announce(tenant: plasma.Tenant, connection_id: str, m: Option<Message>, status: str) needs { sql.Db, std.sys.Random } fails { Fault } {
+    let .Some(own) = m else { return }
+    let body = std.json.object()
+    body.push("connectionId", genome.text_value(connection_id))
+    body.push("messageId", genome.text_value(own.id()))
+    body.push("messageType", genome.text_value(own.kind()))
+    body.push("status", genome.text_value(status))
+    marrow.event.emit(tenant, MESSAGE_SENT, connection_id, body.finish().encode()) catch {
+        std.os.Errno { .. } => fail Fault.Key(.Unavailable { why: "the system gave no random bytes" })
+        e => fail Fault.Database(e)
+    }
+}
+
+/// Does one errand of [[ERRANDS]] that `marrow.outbox.take` gave, and tells the outbox how it went. The caller logs a
+/// fault. A temporary one is tried again later, and any other is not.
+///
+/// The time that the caller took the errand for has to be longer than sending takes: 15 seconds for each way.
+pub fn run_errand(config: Config, errand: marrow.outbox.Errand) needs { Wire } fails { Fault } {
+    let tenant = plasma.Tenant.parse(errand.tenant_id) ?? fail Fault.NotFound { what: "the tenant of an errand" }
+    let message: Option<Message> = .None
+    let connection_id = ""
+    let result = try {
+        if errand.kind == PACKAGE_ERRAND {
+            let own: Package = std.json.decode(errand.body) catch { _ => fail malformed("the errand can't be read") }
+            connection_id = own.connectionId.clone()
+            deliver_package(tenant, config, own)?
+        } else {
+            let parcel: Parcel = std.json.decode(errand.body) catch { _ => fail malformed("the errand can't be read") }
+            let own = Outbound { message: Message.from_value(parcel.message.clone())?, connection_id: parcel.connectionId.clone(), route: parcel.route.clone(), sender: parcel.sender.clone(), version: parcel.version }
+            message = .Some(own.message.clone())
+            connection_id = parcel.connectionId.clone() ?? ""
+            deliver(tenant, config, own)?
+        }
+    }
+    match result {
+        .Ok(status) => {
+            let _ = marrow.outbox.finish(errand) catch { e => fail Fault.Database(e) }
+            announce(tenant, connection_id, message, status.text())?
+        }
+        .Err(e) => {
+            if e.is_temporary() {
+                marrow.outbox.fail_errand(errand) catch { f => fail Fault.Database(f) }
+            } else {
+                marrow.outbox.abandon(errand) catch { f => fail Fault.Database(f) }
+                announce(tenant, connection_id, message, "Undeliverable")?
+            }
+            fail e
+        }
+    }
+}

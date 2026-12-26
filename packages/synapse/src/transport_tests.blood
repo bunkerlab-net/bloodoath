@@ -1,0 +1,331 @@
+/// Two agents and a mediator, in both versions, and what each of them refuses.
+namespace synapse
+
+// Directly
+
+priv fn talks(version: Version) needs { Stage } fails { Fault, sql.Error, spleen.Fault, genome.Fault } {
+    let (a, b) = (tenant_a(), tenant_b())
+    let name = version.text()
+    let alice = new_did(a, version, "https://alice.example")?
+    let bob = new_did(b, version, "https://bob.example")?
+    connect(a, "ab-$name", alice, bob, version)?
+    connect(b, "ba-$name", bob, alice, version)?
+
+    // There, and back as a message of its own, because Alice has an endpoint.
+    let ping = message(PING)?
+    let _ = post(a, Outbound { message: ping.clone(), connection_id: .Some("ab-$name") })?
+    std.test.assert_eq(name, std.text.join(work(BOTH)?, " "), "done done")
+    assert notes(b, "ping")?.contains(ping.id()) && noted_for(b, "ping")?.contains("ba-$name")
+    assert noted_for(a, "ping_response")?.contains("ab-$name")
+
+    // Without an endpoint, the answer comes back on the same request.
+    let carol = new_did(a, version, QUEUE)?
+    connect(a, "cb-$name", carol, bob, version)?
+    connect(b, "bc-$name", bob, carol, version)?
+    let _ = post(a, Outbound { message: message(PING)?, connection_id: .Some("cb-$name") })?
+    std.test.assert_eq(name, std.text.join(work(BOTH)?, " "), "done")
+    assert noted_for(b, "ping")?.contains("bc-$name") && noted_for(a, "ping_response")?.contains("cb-$name")
+
+    // An answer that the handler stored goes back at once too, and its row is gone.
+    let _ = post(a, Outbound { message: message(STORED)?, connection_id: .Some("cb-$name") })?
+    std.test.assert_eq(name, std.text.join(work(BOTH)?, " "), "done")
+    assert noted_for(a, "ping_response")?.count({ n => n == "cb-$name" }) == 2
+    assert sql"SELECT count(*) FROM oath_outbox".scalar<i64>()? == 0
+
+    // What Bob sends without being asked waits until Carol asks.
+    let _ = post(b, Outbound { message: message(PING)?, connection_id: .Some("bc-$name") })?
+    std.test.assert_eq(name, std.text.join(work(BOTH)?, " "), "done")
+    assert marrow.pickup.count(b, "bc-$name", .None)? == 1
+}
+
+priv fn all_talks() needs { Stage } fails { Fault, sql.Error, spleen.Fault, genome.Fault } {
+    talks(.V1)?
+    talks(.V2)?
+}
+
+test "two agents exchange messages over HTTP in both versions" {
+    provide { std.sys.Host, std.Log.Null } {
+        let path = vial.sqlite([m.up.clone() for m in marrow.migrations()])?
+        provide { sql.sqlite.Open(path, trusted: true), vial.Keys.Memory(), Shelf([]), cannula.Cannula.Canned([]), Protocols() } {
+            provide { genome.Registrars.Builtin(), OverSqlite(BOTH, path) } { all_talks()? }
+        }
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool), vial.Keys.Memory(), Shelf([]), cannula.Cannula.Canned([]), Protocols() } {
+                let _ = marrow.migrate()?
+                let schema = own_schema()?
+                provide { genome.Registrars.Builtin(), OverPostgres(BOTH, url, schema) } { all_talks()? }
+            }
+        }
+    }
+}
+
+// Through a mediator
+
+priv fn mediated(version: Version) needs { Stage } fails { Fault, sql.Error, spleen.Fault, genome.Fault } {
+    let (a, b, m) = (tenant_a(), tenant_b(), plasma.Tenant.root())
+    let name = version.text()
+    let config = Config { is_mediator: true, ..BOTH }
+
+    // The mediator has a routing key for version 1 and a DID for version 2.
+    let bob = ""
+    let served = ""
+    if version is .V1 {
+        let routing = mediator_routing_keys(m)?
+        assert mediator_routing_keys(m)? == routing
+        let key = clot.Platelet.from_multikey(routing[0].routingKeyFingerprint) catch { _ => fail Fault.NoRecipient }
+        bob = new_did_v1(b, "https://mediator.example", [key])?
+        served = (own_sender_v1(b, bob)? ?? fail Fault.NoRecipient).address.verkey()?
+    } else {
+        let mediator = new_agent(m, .X25519, "https://mediator.example")?
+        bob = new_agent(b, .X25519, mediator.did)?.did
+        served = genome.short_form_did(bob)
+    }
+    // Bob's own connection with the mediator.
+    let near = new_did(b, version, QUEUE)?
+    let far = new_did(m, version, "https://mediator.example")?
+    connect(b, "bm-$name", near, far, version)?
+    connect(m, "mb-$name", far, near, version)?
+    let _ = marrow.record.create(m, "mediation-$name", MediationRecord { state: MEDIATION_GRANTED, role: MEDIATOR, connectionId: "mb-$name", threadId: "t" })?
+    assert update_keylist(m, config, "mb-$name", [KeylistChange { recipient: served }])? == [KeylistResult.Success]
+
+    let alice = new_did(a, version, "https://alice.example")?
+    connect(a, "am-$name", alice, bob, version)?
+    connect(b, "ma-$name", bob, alice, version)?
+    let ping = message(PING)?
+    let _ = post(a, Outbound { message: ping.clone(), connection_id: .Some("am-$name") })?
+    let done = std.text.join(work(config)?, ", ")
+    std.test.assert_eq("$name: $done", done, "done, done")
+    // It waits at the mediator, who can't read it.
+    assert !notes(b, "ping")?.contains(ping.id()) && marrow.pickup.count(m, "mb-$name", .None)? == 1
+
+    // Bob opens a socket. Nothing goes out on it before an envelope says who he is and asks for answers.
+    let session = Session.new(config)
+    assert !session.is_bound() && session.collect()?.is_empty() && (try session.pack(message(PING)?)).is_err()
+    let quiet = session.receive(sealed(b, "bm-$name", message(PING)?)?)?
+    assert quiet.is_none() && !session.is_bound()
+    let hello = message(PING)?
+    hello.set_return_route(.All)
+    let answer = session.receive(sealed(b, "bm-$name", hello)?)? ?? fail Fault.NoRecipient
+    take_bytes(b, config, answer)?
+    assert noted_for(b, "ping_response")?.contains("bm-$name") && session.connection() == .Some((m.clone(), "mb-$name"))
+
+    // Another socket of his gets nothing, because the message is on its way. After a broken socket it does.
+    let first = session.collect()?
+    assert first.len() == 1 && session.collect()?.is_empty()
+    session.put_back([first[0].id.clone()])?
+    let waiting = session.collect()?
+    assert waiting.len() == 1
+    take_bytes(b, config, waiting[0].body)?
+    session.sent([waiting[0].id.clone()])?
+    assert notes(b, "ping")?.contains(ping.id()) && noted_for(b, "ping")?.contains("ma-$name")
+    assert sql"SELECT count(*) FROM oath_pickup WHERE connection_id = ${"mb-$name"}".scalar<i64>()? == 0
+
+    // Bob's answer goes to Alice's own endpoint. The one to his ping without a return route waits for him.
+    let answers = std.text.join(work(config)?, ", ")
+    std.test.assert_eq("$name: $answers", answers, "done, done")
+    assert noted_for(a, "ping_response")?.contains("am-$name") && marrow.pickup.count(m, "mb-$name", .None)? == 1
+}
+
+priv fn all_mediated() needs { Stage } fails { Fault, sql.Error, spleen.Fault, genome.Fault } {
+    mediated(.V1)?
+    mediated(.V2)?
+}
+
+test "a mediator keeps messages until the receiver opens a socket" {
+    let config = Config { is_mediator: true, ..BOTH }
+    provide { std.sys.Host, std.Log.Null } {
+        let path = vial.sqlite([m.up.clone() for m in marrow.migrations()])?
+        provide { sql.sqlite.Open(path, trusted: true), vial.Keys.Memory(), Shelf([]), cannula.Cannula.Canned([]), Protocols() } {
+            provide { genome.Registrars.Builtin(), OverSqlite(config, path) } { all_mediated()? }
+        }
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool), vial.Keys.Memory(), Shelf([]), cannula.Cannula.Canned([]), Protocols() } {
+                let _ = marrow.migrate()?
+                let schema = own_schema()?
+                provide { genome.Registrars.Builtin(), OverPostgres(config, url, schema) } { all_mediated()? }
+            }
+        }
+    }
+}
+
+// Refusals
+
+priv fn deliver_to(version: Version, body: str) needs { Wire } fails { Fault } { let _ = receive_http(BOTH, media_of(version), body)? }
+
+priv fn refusals(version: Version) needs { Stage } fails { Fault, sql.Error, spleen.Fault, genome.Fault } {
+    let (a, b) = (tenant_a(), tenant_b())
+    let name = version.text()
+    let alice = new_did(a, version, "https://alice.example")?
+    let bob = new_did(b, version, "https://bob.example")?
+    let mallory = new_did(a, version, "https://mallory.example")?
+    connect(a, "ab-$name", alice, bob, version)?
+    connect(b, "ba-$name", bob, alice, version)?
+    connect(a, "mb-$name", mallory, bob, version)?
+
+    // The same message twice changes something once. The sender gets no error, so that it stops trying.
+    let change = message(CHANGE)?
+    let text = sealed(a, "ab-$name", change)?
+    deliver_to(version, text)?
+    deliver_to(version, text)?
+    // Sealed again it is still the same message.
+    deliver_to(version, sealed(a, "ab-$name", change)?)?
+    assert notes(b, "change")?.count({ n => n == change.id() }) == 1
+
+    // Another sender can use the id, and nobody else's message is lost by that.
+    let same_id = message(LOOK)?
+    let theirs = message(PING)?
+    theirs.set_id(same_id.id())?
+    deliver_to(version, sealed(a, "mb-$name", theirs)?)?
+    deliver_to(version, sealed(a, "ab-$name", same_id)?)?
+    assert notes(b, "look")?.contains(same_id.id())
+
+    // Mallory has no connection with Bob, and her envelope proves only that it is hers.
+    assert (try deliver_to(version, sealed(a, "mb-$name", message(CHANGE)?)?)) is .Err(.Refused { .. })
+    // A handler that is busy lets the sender try the same message again.
+    let busy = sealed(a, "ab-$name", message(BUSY)?)?
+    for _ in 0..2 { assert (try deliver_to(version, busy)) is .Err(.Conflict) }
+    // For the wrong tenant there is no key.
+    assert (try receive_http(BOTH, media_of(version), text, .Some(a.clone()))) is .Err(.NoRecipient)
+    assert (try receive_http(BOTH, "text/plain", text)) is .Err(.UnsupportedMedia)
+    assert (try receive_http(Config { max_message_bytes: 100, ..BOTH }, media_of(version), text)) is .Err(.TooLarge { .. })
+    let large = message(LOOK)?
+    large.add_attachment(Attachment.of_bytes("x", "text/plain", "more than nine bytes"))
+    assert (try receive_http(Config { max_attachment_bytes: 9, ..BOTH }, media_of(version), sealed(a, "ab-$name", large)?)) is .Err(.TooLarge { .. })
+    if version is .V2 { assert (try receive_http(Config {}, V2_ENCRYPTED_MEDIA, text)) is .Err(.UnsupportedMedia) && (try receive_http(Config {}, V1_MEDIA, text)) is .Err(.VersionOff { .. }) }
+
+    // A problem goes back as a report, and a report about a report does not.
+    let failing = message(FAILS)?
+    deliver_to(version, sealed(a, "ab-$name", failing)?)?
+    let unknown = message("https://example.org/nobody/1.0/knows")?
+    deliver_to(version, sealed(a, "ab-$name", unknown)?)?
+    // Nothing else waits: Mallory's ping has an answer that nobody could get.
+    let errands = ""
+    for _ in 0..2 { if marrow.outbox.take(ERRANDS, 60_000)? is .Some(e) { errands.push(e.body) } }
+    assert errands.contains("not-today") && errands.contains(failing.id()) && errands.contains(MESSAGE_PARSE_FAILURE) && errands.contains(unknown.id())
+    assert marrow.outbox.take(ERRANDS, 60_000)?.is_none()
+    let report = ProblemReport { code: "x" }.to_message()?
+    assert (try deliver_to(version, sealed(a, "ab-$name", report)?)) is .Err(.Problem { .. })
+    assert (try deliver_to(version, sealed(a, "mb-$name", message(FAILS)?)?)) is .Err(.Problem { .. })
+}
+
+/// A message without an envelope, for example from an invitation, can name a connection. Credo 0.7.5 lets it change
+/// that connection.
+priv fn plaintext() needs { Stage } fails { Fault, sql.Error, spleen.Fault, genome.Fault } {
+    let (a, b) = (tenant_a(), tenant_b())
+    let alice = new_did(a, .V1, "https://alice.example")?
+    let bob = new_did(b, .V1, "https://bob.example")?
+    connect(b, "plain", bob, alice, .V1)?
+    assert (try receive_plain(b, BOTH, message(CHANGE)?.to_value(), .Some("plain"))) is .Err(.Refused { .. })
+    assert (try receive_plain(b, BOTH, message(LOOK)?.to_value(), .None)) is .Err(.Refused { .. })
+    let look = message(LOOK)?
+    receive_plain(b, BOTH, look.to_value(), .Some("plain"))?
+    assert notes(b, "look")?.contains(look.id()) && !noted_for(b, "change")?.contains("plain")
+    // Over the network nobody can name a connection at all.
+    assert (try receive_http(BOTH, V1_MEDIA, message(LOOK)?.to_json())) is .Err(.Refused { .. })
+    assert (try receive_http(BOTH, V2_ENCRYPTED_MEDIA, letter(.Some(alice), [bob])?.encode())) is .Err(.Malformed { .. })
+}
+
+priv fn play_refusals() needs { Bench0 } fails { Fault, sql.Error, spleen.Fault, genome.Fault } {
+    provide { vial.Keys.Memory(), Shelf([]), cannula.Cannula.Canned([]), Protocols() } {
+        provide { genome.Registrars.Builtin() } {
+            refusals(.V1)?
+            refusals(.V2)?
+            plaintext()?
+        }
+    }
+}
+
+test "replayed, foreign, unproven and large messages are refused" {
+    provide { std.sys.Host, std.Log.Null } {
+        let path = vial.sqlite([m.up.clone() for m in marrow.migrations()])?
+        provide { sql.sqlite.Open(path, trusted: true) } { play_refusals()? }
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } {
+                let _ = marrow.migrate()?
+                play_refusals()?
+            }
+        }
+    }
+}
+
+// Rotation of DIDs in version 2
+
+priv fn theirs_now(tenant: plasma.Tenant, id: str) -> str needs { sql.Db } fails { Fault } { (find_connection(tenant, id)? ?? fail Fault.NoRecipient).body.theirDid ?? "" }
+
+/// A message of version 2 from an agent, with a `from_prior` if there is one.
+priv fn from_agent(tenant: plasma.Tenant, agent: Agent, to: Agent, m: Message, prior: Option<str>) -> str needs { Bench } fails { Fault } {
+    let plain = m.to_v2(Headers { from: .Some(agent.did.clone()), to: [to.did.clone()], from_prior: prior.clone() })
+    pack_authcrypt(tenant, plain.encode(), [to.address()], agent.sender)?
+}
+
+priv fn rotations() needs { Stage } fails { Fault, sql.Error, spleen.Fault, genome.Fault } {
+    let (a, b) = (tenant_a(), tenant_b())
+    let alice = new_agent(a, .X25519)?
+    let next = new_agent(a, .X25519)?
+    let mallory = new_agent(a, .X25519)?
+    let bob = new_agent(b, .X25519)?
+    connect(b, "r", bob.did, alice.did, .V2)?
+
+    // Mallory signs with her own key, takes Alice's proof for herself, and changes it.
+    let proof = make_from_prior(a, alice.did, .Some(next.did.clone()))?
+    let forged = make_from_prior(a, mallory.did, .Some(mallory.did.clone()))?
+    let changed = "${proof[0..proof.len() - 5]}AAAAA"
+    assert (try deliver_to(.V2, from_agent(a, mallory, bob, message(CHANGE)?, .Some(forged))?)).is_err()
+    assert (try deliver_to(.V2, from_agent(a, mallory, bob, message(CHANGE)?, .Some(proof.clone()))?)) is .Err(.Refused { .. })
+    assert (try deliver_to(.V2, from_agent(a, next, bob, message(CHANGE)?, .Some(changed))?)) is .Err(.Forged { .. })
+    let parts = proof.split(".")
+    let other = genome.member_text(read_value(read_base64(parts[1])?, 65_536)?, "iss") ?? ""
+    assert genome.is_same_did(other, alice.did) && theirs_now(b, "r")? == alice.did
+
+    // The new DID takes over, and the message is already from the connection.
+    let first = message(CHANGE)?
+    deliver_to(.V2, from_agent(a, next, bob, first, .Some(proof.clone()))?)?
+    assert notes(b, "change")?.contains(first.id()) && theirs_now(b, "r")? == next.did
+    assert marrow.event.since(b, 0, 100)?.any({ e => e.topic == CONNECTION_DID_ROTATED && e.record_id == "r" })
+    // The proof comes with each message until Bob answers, and changes nothing the second time.
+    deliver_to(.V2, from_agent(a, next, bob, message(CHANGE)?, .Some(proof))?)?
+    // Whoever has the keys of the old DID now is not Alice.
+    assert (try deliver_to(.V2, from_agent(a, alice, bob, message(CHANGE)?, .None)?)) is .Err(.Refused { .. })
+
+    // Our own proof goes out until the other side uses the new DID.
+    let new_bob = new_agent(b, .X25519)?
+    let ours = make_from_prior(b, bob.did, .Some(new_bob.did.clone()))?
+    let _ = marrow.record.change<ConnectionRecord>(b, "r", |mut c: ConnectionRecord| -> () {
+        c.did = .Some(new_bob.did.clone())
+        c.previousDids.push(bob.did.clone())
+        c.fromPrior = .Some(ours.clone())
+    })?
+    deliver_to(.V2, from_agent(a, next, bob, message(CHANGE)?, .None)?)?
+    assert (find_connection(b, "r")? ?? fail Fault.NoRecipient).body.fromPrior.is_some()
+    deliver_to(.V2, from_agent(a, next, new_bob, message(CHANGE)?, .None)?)?
+    assert (find_connection(b, "r")? ?? fail Fault.NoRecipient).body.fromPrior.is_none()
+
+    // An end, in an anonymous envelope. Afterwards there is no way back.
+    let end = make_from_prior(a, next.did, .None)?
+    let plain = message(LOOK)?.to_v2(Headers { to: [new_bob.did.clone()], from_prior: .Some(end) })
+    deliver_to(.V2, pack_anoncrypt(plain.encode(), [new_bob.address()], .XC20P)?)?
+    let over = find_connection(b, "r")? ?? fail Fault.NoRecipient
+    assert over.body.state == ABANDONED && over.body.theirDid.is_none() && over.body.errorMessage == .Some("Connection hangup by other party")
+    assert marrow.event.since(b, 0, 100)?.any({ e => e.topic == "ConnectionStateChanged" && e.body.contains("\"previousState\":\"completed\"") })
+    assert (try deliver_to(.V2, from_agent(a, next, new_bob, message(CHANGE)?, .None)?)) is .Err(.Refused { .. })
+
+    // A message that is only good until a time that is over.
+    let late = message(LOOK)?
+    late.set_timing(Timing { expires_time: .Some(1_000) })
+    assert (try deliver_to(.V2, from_agent(a, mallory, bob, late, .None)?)) is .Err(.Expired)
+}
+
+test "a connection follows its other side to a new DID, and nobody else" {
+    provide { std.sys.Host, std.Log.Null } {
+        let path = vial.sqlite([m.up.clone() for m in marrow.migrations()])?
+        provide { sql.sqlite.Open(path, trusted: true), vial.Keys.Memory(), Shelf([]), cannula.Cannula.Canned([]) } {
+            provide { genome.Registrars.Builtin(), Protocols() } { rotations()? }
+        }
+    }
+}

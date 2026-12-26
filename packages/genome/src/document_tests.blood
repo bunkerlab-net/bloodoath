@@ -197,6 +197,23 @@ test "DIDComm v2 services, new and legacy" {
     }
 }
 
+// The keys are those of `did:example:bob` in appendix B of DIDComm Messaging v2.1. The cases are those of
+// `allDidCommRecipientKeys` in Credo 0.8.
+test "a DIDComm v2 service makes the keys in keyAgreement recipient keys" {
+    let text = r##"{"id":"did:example:bob","verificationMethod":[{"id":"#p256","type":"JsonWebKey2020","controller":"did:example:bob","publicKeyJwk":{"kty":"EC","crv":"P-256","x":"FQVaTOksf-XsCUrt4J1L2UGvtWaDwpboVlqbKBY2AIo","y":"6XFB9PYo7dyC5ViJSO9uXNYkxTJWn0d_mqJ__ZYhcNY"}}],
+        "keyAgreement":["did:example:other#key","did:example:bob#p256",{"id":"#x","type":"JsonWebKey2020","controller":"did:example:bob","publicKeyJwk":{"kty":"OKP","crv":"X25519","x":"GDTrI66K0pFfO54tlCSvfjjNapIs44dzpneBgyx0S3E"}},"#p256",
+            {"id":"#strange","type":"SomethingElse2030","controller":"did:example:bob"},
+            {"id":"#k1","type":"JsonWebKey2020","controller":"did:example:bob","publicKeyJwk":{"kty":"EC","crv":"secp256k1","x":"aToW5EaTq5mlAf8C5ECYDSkqsJycrW-e1SQ6_GJcAOk","y":"JAGX94caA21WKreXwYUaOCYTBMrqaX4KWIlsQZTHWCk"}}],
+        "service":[{"id":"#s","type":"KIND","serviceEndpoint":{"uri":"https://example.com"}}]}"##
+    let document = DidDocument.parse(text.replace("KIND", "DIDCommMessaging"))?
+    assert document.didcomm_v2_services().len() == 1 && document.recipient_keys()?.is_empty()
+    let kinds = [k.kind() for k in document.all_recipient_keys()?]
+    assert kinds == [clot.KeyKind.Ec { curve: .P256 }, .X25519]
+    assert [k.method.id.clone() for k in document.agreement_keys()] == ["#p256", "#x"]
+    // Without such a service, nobody encrypts to them.
+    assert DidDocument.parse(text.replace("KIND", "LinkedDomains"))?.all_recipient_keys()?.is_empty()
+}
+
 priv fn x25519_of(base58: str) -> clot.Platelet fails { std.Malformed, clot.Error } {
     clot.Platelet.x25519(plasma.base58_decode(base58)?)?
 }

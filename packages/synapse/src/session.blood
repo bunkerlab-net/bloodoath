@@ -1,0 +1,64 @@
+/// A WebSocket that somebody opened to us. The application keeps a [[Session]] as long as the socket is open. It is the
+/// only state in memory, and nothing is lost with it: what was not confirmed is still in the queue.
+namespace synapse
+
+pub struct Session {
+    config: Config,
+    /// Whose application this is, if it has only one tenant behind this address.
+    owner: Option<plasma.Tenant>,
+    /// The last message that asked for answers on this socket.
+    last: Option<Inbound>,
+}
+
+pub fn Session.new(config: Config, owner: Option<plasma.Tenant> = .None) -> Session { Session { config: config.clone(), owner: owner.clone(), last: .None } }
+
+/// Whether answers and queued messages may go out on this socket.
+pub fn Session.is_bound(s: Session) -> bool { s.last.is_some() }
+
+/// The tenant and connection at the other end, once an envelope proved it.
+pub fn Session.connection(s: Session) -> Option<(plasma.Tenant, str)> {
+    if s.last is .Some(own) { if own.connection is .Some(c) { return .Some((own.tenant, c.id.clone())) } }
+    .None
+}
+
+/// Handles one whole message of the socket, text or binary. Send the result back on it, if there is one. After a fault
+/// the socket can stay open.
+pub fn Session.receive(mut s: Session, frame: [u8]) -> Option<str> needs { Wire } fails { Fault } {
+    let result = try take_in(s.owner, s.config, sort_letter(s.config, read_value(frame, s.config.max_message_bytes)?)?, .None, true)
+    match result {
+        .Ok(handled) => {
+            if handled.inbound.can_answer { s.last = .Some(handled.inbound.clone()) }
+            handled.answer.clone()
+        }
+        .Err(.Repeated) => .None
+        .Err(e) => fail e
+    }
+}
+
+/// Seals a message for the other end of the socket, with the version that it uses. For protocols that send without
+/// being asked, such as the live mode of Message Pickup.
+pub fn Session.pack(s: Session, message: Message) -> str needs { Wire } fails { Fault } {
+    let own = s.last.clone() ?? fail Fault.Refused { why: "nobody asked for messages on this socket" }
+    pack_answer(s.config, own, Outbound { message: message.clone() })?
+}
+
+/// Messages that waited for the other end of the socket, as they were sealed by their senders. Call it twice a second,
+/// send the bodies, and then call [[Session.sent]], or [[Session.put_back]] if the socket broke. Only one replica gets
+/// each message, also when somebody has several sockets.
+///
+/// This is the strategy `DirectDelivery`. With the others, the receiver gets messages through Message Pickup.
+pub fn Session.collect(s: Session, limit: i64 = 10) -> Vec<marrow.pickup.Queued> needs { sql.Db } fails { Fault } {
+    if !s.config.is_mediator || !(s.config.message_forwarding_strategy is .DirectDelivery) { return [] }
+    let .Some((tenant, id)) = s.connection() else { return [] }
+    marrow.pickup.take(tenant, id, .None, limit) catch { e => fail Fault.Database(e) }
+}
+
+pub fn Session.sent(s: Session, ids: [str]) needs { sql.Db } fails { Fault } {
+    let .Some((tenant, id)) = s.connection() else { return }
+    marrow.pickup.remove(tenant, id, ids) catch { e => fail Fault.Database(e) }
+}
+
+pub fn Session.put_back(s: Session, ids: [str]) needs { sql.Db } fails { Fault } {
+    let .Some((tenant, id)) = s.connection() else { return }
+    marrow.pickup.put_back(tenant, id, ids) catch { e => fail Fault.Database(e) }
+}

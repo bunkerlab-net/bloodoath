@@ -1,0 +1,234 @@
+/// Messages without their envelopes. The cases are those of Credo 0.7.5 in `util/__tests__/messageType.test.ts`,
+/// `__tests__/DidCommMessage.test.ts` and `decorators`, and of Credo 0.8 in `v2/__tests__/normalize.test.ts` and
+/// `plaintextBuilder.test.ts`.
+namespace synapse
+
+const PING: str = "https://didcomm.org/trust_ping/1.0/ping"
+priv const ID: str = "d61c7e3d-d4af-469b-8d42-33fd14262e17"
+
+fn json(text: str) -> std.json.Value fails { Fault } { read_value(text, text.len())? }
+
+/// The text of a value, whatever the order of its members was.
+fn canon(v: std.json.Value) -> str fails { Fault } { genome.canonical(v) catch { _ => fail malformed("no canonical form") } }
+
+/// A message of `trust_ping` with more members.
+priv fn ping_with(members: str) -> Message fails { Fault } { Message.from_value(json("{\"@id\":\"$ID\",\"@type\":\"$PING\"$members}")?)? }
+
+priv fn kind(text: str) -> MessageType fails { Fault } { MessageType.parse(text) ?? fail malformed("no type") }
+
+test "a message type and a protocol are taken apart" {
+    let own = kind("https://didcomm.org/connections/1.0/request")?
+    assert own.name == "request" && own.protocol == (ProtocolUri { document_uri: "https://didcomm.org", name: "connections", major: 1, minor: 0 })
+    assert own.text() == "https://didcomm.org/connections/1.0/request" && own.protocol.text() == "https://didcomm.org/connections/1.0"
+    let issue = kind("https://didcomm.org/issue-credential/4.5/propose-credential")?
+    assert issue.protocol.major == 4 && issue.protocol.minor == 5
+    assert ProtocolUri.parse("https://didcomm.org/connections/1.0") == .Some(own.protocol)
+    for text in ["", "/", "a/b", "https://didcomm.org/connections/1/request", "https://didcomm.org/connections/x.0/request", "https://didcomm.org/connections/1.0/",
+        "connections/1.0/request", "https://didcomm.org/connections/99999999999999999999999.0/request", "https://didcomm.org/con\\nections/1.0/request"] {
+        assert MessageType.parse(text).is_none()
+    }
+}
+
+test "only the minor version may differ, and the old prefix counts as the new one" {
+    let expected = kind("https://didcomm.org/connections/1.4/request")?
+    for text in ["https://didcomm.org/connections/1.0/request", "https://didcomm.org/connections/1.8/request", "https://didcomm.org/connections/1.4/request"] {
+        assert supports_message(kind(text)?, expected) && supports_protocol(kind(text)?.protocol, expected.protocol)
+    }
+    for text in ["https://didcomm.org/connections/2.4/request", "https://didcomm.org/connections/1.4/response", "https://didcomm.org/out-of-band/1.4/request", "https://example.com/connections/1.4/request"] {
+        assert !supports_message(kind(text)?, expected)
+    }
+    let old = kind("did:sov:BzCbsNYhMrjHiqZDTUASHg;spec/connections/1.0/request")?
+    assert supports_message(old, expected) && !supports_message(old, expected, false)
+    // It works in one direction only, as in Credo.
+    assert !supports_message(expected, old) && supports_message(old, old, false)
+    assert without_legacy_prefix("did:sov:BzCbsNYhMrjHiqZDTUASHg;spec/connections/1.0/request") == "https://didcomm.org/connections/1.0/request"
+    assert without_legacy_prefix("did:sov:mySovDid;spec/connections/1.0/request") == "did:sov:mySovDid;spec/connections/1.0/request"
+    assert with_legacy_prefix(PING) == "did:sov:BzCbsNYhMrjHiqZDTUASHg;spec/trust_ping/1.0/ping"
+    assert allows_legacy_prefix(kind(PING)?) && !allows_legacy_prefix(kind("https://didcomm.org/issue-credential/2.0/ack")?)
+}
+
+test "a message needs an id and a type, and the old prefix of its type is replaced" {
+    let read = Message.from_value(json("{\"@id\":\"$ID\",\"@type\":\"did:sov:BzCbsNYhMrjHiqZDTUASHg;spec/trust_ping/1.0/ping\",\"comment\":\"hi\"}")?)?
+    assert read.kind() == PING && read.id() == ID && read.thread_id() == ID && read.text("comment") == .Some("hi")
+    assert read.is("https://didcomm.org/trust_ping/1.9/ping") && !read.is("https://didcomm.org/trust_ping/2.0/ping")
+    for text in ["[]", "{}", "{\"@id\":\"$ID\"}", "{\"@type\":\"$PING\"}", "{\"@id\":7,\"@type\":\"$PING\"}", "{\"@id\":\"\",\"@type\":\"$PING\"}", "{\"@id\":\"a b c\",\"@type\":\"$PING\"}", "{\"@id\":\"$ID\",\"@type\":\"ping\"}"] {
+        assert (try Message.from_value(json(text)?)) is .Err(.Malformed { .. })
+    }
+    // Credo's expression for ids finds eight good characters anywhere, or a short id of nothing else.
+    assert is_message_id("urn:uuid:$ID") && is_message_id("1") && is_message_id("a~b") && !is_message_id("a:b:c") && !is_message_id("")
+    assert (try json("{\"@id\":\"1\",\"@id\":\"2\"}")).is_err()
+}
+
+test "the thread decorator" {
+    let read = ping_with(r#","~thread":{"thid":"ceffce22-6471-43e4-8945-b604091981c9","pthid":"917a109d-eae3-42bc-9436-b02426d3ce2c","sender_order":2,"received_orders":{"did:sov:3ecf688c-cb3f-467b-8636-6b0c7f1d9022":1}}"#)?
+    let thread = read.thread()
+    assert thread.thread_id == .Some("ceffce22-6471-43e4-8945-b604091981c9") && read.thread_id() == "ceffce22-6471-43e4-8945-b604091981c9"
+    assert read.parent_thread_id() == .Some("917a109d-eae3-42bc-9436-b02426d3ce2c") && thread.sender_order == .Some(2)
+    assert thread.received_orders == [("did:sov:3ecf688c-cb3f-467b-8636-6b0c7f1d9022", 1)]
+    let copy = ping_with("")?
+    copy.set_thread(thread)
+    assert copy.get("~thread") == read.get("~thread")
+    for id in ["did:example:123456789abcdefghi", "did:web:example%3Acom", "did:indy:sovrin:staging:3ecf688c-cb3f-467b-8636-6b0c7f1d9022", "did:example:123456789abcdefghi?service=agent&relativeRef=my%20ref", "did:example:123456789abcdefghi?query=value#fragment"] {
+        assert ping_with(",\"~thread\":{\"pthid\":\"$id\"}")?.parent_thread_id() == .Some(id.clone())
+    }
+    // 65 characters are too many for an id.
+    for id in ["invalid-did:format", "did:", "did:method", "12345678901234567890123456789012345678901234567890123456789012345", "invalid!@#%^&*()format", "did:example:incomplete%ZZencoding"] {
+        assert (try ping_with(",\"~thread\":{\"pthid\":\"$id\"}")).is_err() && (try ping_with(",\"~thread\":{\"thid\":\"$id\"}")).is_err()
+    }
+    for own in ["[]", "7", r#"{"sender_order":"2"}"#, r#"{"sender_order":1.5}"#, r#"{"thid":[]}"#] { assert (try ping_with(",\"~thread\":$own")).is_err() }
+}
+
+test "the transport decorator" {
+    let id = "7d5d797c-db60-489f-8787-87bbd1acdb7e"
+    let threaded = ping_with(",\"~transport\":{\"return_route\":\"thread\",\"return_route_thread\":\"$id\"}")?
+    assert threaded.return_route() == .Some(ReturnRoute.Thread { id: id.clone() })
+    assert threaded.has_return_route(.Some(id.clone())) && !threaded.has_return_route(.None) && !threaded.has_return_route(.Some(ID)) && threaded.has_any_return_route()
+    let all = ping_with(r#","~transport":{"return_route":"all"}"#)?
+    assert all.has_return_route(.None) && all.has_any_return_route()
+    let none = ping_with(r#","~transport":{"return_route":"none"}"#)?
+    assert none.return_route() == .Some(ReturnRoute.Off) && !none.has_any_return_route() && ping_with("")?.return_route().is_none()
+    none.set_return_route(.Thread { id: id.clone() })
+    assert none.get("~transport") == threaded.get("~transport")
+    for own in [r#"{"return_route":"random"}"#, r#"{"return_route":"thread"}"#, r#"{"return_route":"thread","return_route_thread":"no id"}"#] { assert (try ping_with(",\"~transport\":$own")).is_err() }
+}
+
+test "the timing decorator" {
+    let read = ping_with(r#","~timing":{"in_time":"2019-01-23 18:03:27.123Z","out_time":"2019-01-23 18:03:27.123Z","stale_time":"2019-01-24 18:25Z","expires_time":"2019-01-25 18:25Z","delay_milli":12345,"wait_until_time":"2019-01-24 00:00Z"}"#)?
+    let copy = ping_with("")?
+    copy.set_timing(read.timing())
+    // As Credo writes it.
+    assert copy.get("~timing") == .Some(json(r#"{"in_time":"2019-01-23T18:03:27.123Z","out_time":"2019-01-23T18:03:27.123Z","stale_time":"2019-01-24T18:25:00.000Z","expires_time":"2019-01-25T18:25:00.000Z","delay_milli":12345,"wait_until_time":"2019-01-24T00:00:00.000Z"}"#)?)
+    assert read_time("2019-01-24") == read_time("2019-01-24T00:00:00") && read_time("2019-01-24T02:00+02:00") == read_time("2019-01-24")
+    for text in ["", "soon", "2019-13-40", "2019-01-24 1", "2019-01-24X00:00", "2019-01-24T99:99:99Z", "ééééééééééé"] { assert read_time(text).is_none() }
+    assert (try ping_with(r#","~timing":{"in_time":"soon"}"#)).is_err() && (try ping_with(r#","~timing":{"in_time":7}"#)).is_err()
+}
+
+test "the decorators for acknowledgement, language and service" {
+    let ack = ping_with(r#","~please_ack":{"on":["RECEIPT"]}"#)?
+    assert ack.requires_ack() && ack.please_ack() == .Some(["RECEIPT"]) && !ping_with("")?.requires_ack()
+    assert ping_with(r#","~please_ack":{}"#)?.requires_ack()
+    for own in [r#"{"on":["NOW"]}"#, r#"{"on":"RECEIPT"}"#, "[]"] { assert (try ping_with(",\"~please_ack\":$own")).is_err() }
+    let made = ping_with("")?
+    made.set_please_ack()
+    assert made.get("~please_ack") == ack.get("~please_ack")
+
+    made.set_locale("nl")
+    assert made.locale() == .Some("nl") && made.get("~l10n") == .Some(json(r#"{"locale":"nl"}"#)?)
+
+    let service = r#"{"recipientKeys":["GjZWsBLgZCR18aL468JAT7w9CZRiBnpxUPPgyQxh4voa"],"routingKeys":["GjZWsBLgZCR18aL468JAT7w9CZRiBnpxUPPgyQxh4voa"],"serviceEndpoint":"https://example.com"}"#
+    let read = ping_with(",\"~service\":$service")?
+    let route = read.service()? ?? fail malformed("no service")
+    assert route.endpoint == "https://example.com" && route.recipients.len() == 1 && route.recipients[0].key.starts_with("z6Mk")
+    made.set_service(route)?
+    assert made.get("~service") == .Some(json(service)?)
+    assert (try ping_with(r#","~service":{"recipientKeys":["test"],"serviceEndpoint":"https://example.com"}"#)?.service()).is_err()
+    assert (try ping_with(r#","~service":{"serviceEndpoint":"https://example.com"}"#)).is_err()
+}
+
+// Version 2
+
+priv fn to_v1(text: str) -> std.json.Value fails { Fault } { Message.from_v2(json(text)?)?.to_value() }
+
+test "a plaintext of version 2 becomes a message in the shape of version 1" {
+    let v1 = to_v1("""
+        {"id":"msg-123","type":"https://didcomm.org/basicmessage/2.0/message","from":"did:peer:alice","to":["did:peer:bob"],"thid":"thread-1","pthid":"parent-1",
+         "lang":"en","return_route":"thread","return_route_thread":"thread-1","please_ack":[""],"ack":["m1"],"from_prior":"a.b.c","created_time":1516269022,"expires_time":1516385931,"unknown":1,
+         "body":{"content":"Hello"},"attachments":[{"id":"a1","media_type":"didcomm-encrypted+json","format":"f","data":{"json":{"a":1}}}]}
+        """)?
+    let wanted = json("""
+        {"@type":"https://didcomm.org/basicmessage/2.0/message","@id":"msg-123","content":"Hello","from":"did:peer:alice","to":["did:peer:bob"],"from_prior":"a.b.c","ack":["m1"],
+         "~thread":{"thid":"thread-1","pthid":"parent-1"},"lang":"en","~l10n":{"locale":"en"},"~please_ack":{"on":["RECEIPT"]},
+         "~attach":[{"@id":"a1","data":{"json":{"a":1}},"format":"f","mime-type":"application/didcomm-encrypted+json"}],
+         "~transport":{"return_route":"thread","return_route_thread":"thread-1"},"~timing":{"out_time":"2018-01-18T09:50:22.000Z","expires_time":"2018-01-19T18:18:51.000Z"}}
+        """)?
+    std.test.assert_eq("v1", canon(v1)?, canon(wanted)?)
+    // Only an acknowledgement of this message is meant for us.
+    assert Message.from_v2(json(r#"{"id":"m2","type":"https://a.b/c/2.0/d","please_ack":["m2"]}"#)?)?.requires_ack()
+    assert !Message.from_v2(json(r#"{"id":"m2","type":"https://a.b/c/2.0/d","please_ack":["m1"]}"#)?)?.requires_ack()
+}
+
+test "a body can't set a header or a decorator" {
+    let v1 = to_v1("""
+        {"id":"msg-1","type":"https://didcomm.org/a/1.0/b","body":{"@id":"evil","@type":"https://evil/x/1.0/y","id":"mine","type":"kind","from":"did:evil:1","to":["did:evil:2"],"from_prior":"x","lang":"xx","ack":["y"],
+         "~thread":{"thid":"evil"},"~transport":{"return_route":"all"},"~service":{"recipientKeys":[],"serviceEndpoint":"x"},"~timing":{"in_time":"never"},
+         "service":1,"timing":1,"thread":1,"transport":1,"pleaseAck":1,"l10n":1,"appendedAttachments":1,"expires_time":"kept"}}
+        """)?
+    std.test.assert_eq("v1", canon(v1)?, canon(json(r#"{"@id":"msg-1","@type":"https://didcomm.org/a/1.0/b","id":"mine","type":"kind","expires_time":"kept"}"#)?)?)
+}
+
+test "a damaged plaintext of version 2 is refused" {
+    for text in ["[]", "{}", r#"{"id":"1"}"#, r#"{"type":"https://a.b/c/1.0/d"}"#, r#"{"id":"1","type":"nothing"}"#, r#"{"id":"1","type":"https://a.b/c/1.0/d","body":[]}"#,
+        r#"{"id":"1","type":"https://a.b/c/1.0/d","to":"did:x:y"}"#, r#"{"id":"1","type":"https://a.b/c/1.0/d","to":[1]}"#, r#"{"id":"1","type":"https://a.b/c/1.0/d","from":1}"#,
+        r#"{"id":"1","type":"https://a.b/c/1.0/d","thid":"a b"}"#, r#"{"id":"1","type":"https://a.b/c/1.0/d","created_time":"now"}"#, r#"{"id":"1","type":"https://a.b/c/1.0/d","expires_time":99999999999999999}"#,
+        r#"{"id":"1","type":"https://a.b/c/1.0/d","attachments":{}}"#, r#"{"id":"1","type":"https://a.b/c/1.0/d","attachments":[1]}"#, r#"{"id":"1","type":"https://a.b/c/1.0/d","attachments":[{"id":"x"}]}"#,
+        r#"{"id":"1","type":"https://a.b/c/1.0/d","return_route":"sideways"}"#] {
+        assert (try to_v1(text)) is .Err(.Malformed { .. })
+    }
+}
+
+test "a message in the shape of version 1 becomes a plaintext of version 2 and comes back" {
+    let own = Message.from_value(json("""
+        {"@type":"https://didcomm.org/fake/1.0/message","@id":"msg-456","content":"Hi","expires_time":"of the protocol","from_prior":"never sent again","~thread":{"thid":"t-1","pthid":"p-1"},"~l10n":{"locale":"fr"},"~please_ack":{"on":["RECEIPT"]},
+         "~transport":{"return_route":"all"},"~timing":{"out_time":"2018-01-18T09:50:22.000Z","expires_time":"2018-01-19T18:18:51.000Z","stale_time":"2018-01-19T18:18:51.000Z"},"ack":["m0"],
+         "~attach":[{"@id":"a1","mime-type":"text/plain","filename":"x","data":{"base64":"aGk=","sha256":"00d7b2068a0b237f14a7979bbfc01ad62f60792e459467bfc4a7d3b9a6dbbe3e"}}]}
+        """)?)?
+    let v2 = own.to_v2(Headers { from: .Some("did:peer:a"), to: ["did:peer:b"], from_prior: .Some("ours") })
+    let wanted = json("""
+        {"id":"msg-456","type":"https://didcomm.org/fake/1.0/message","typ":"application/didcomm-plain+json","from":"did:peer:a","to":["did:peer:b"],"from_prior":"ours","thid":"t-1","pthid":"p-1","ack":["m0"],"please_ack":[""],"lang":"fr",
+         "created_time":1516269022,"expires_time":1516385931,"return_route":"all","body":{"content":"Hi","expires_time":"of the protocol"},
+         "attachments":[{"id":"a1","media_type":"text/plain","filename":"x","data":{"base64":"aGk=","hash":"zQmNMrGzdEoVU7qv1cYy2cYBGmwfdGZAdvSnHZdKzGEiAKR"}}]}
+        """)?
+    // The hash is compared by its content, because it is our own output.
+    let hash = present(genome.elements(present(v2, "attachments") ?? .Null)[0], "data") ?? .Null
+    let (name, digest) = plasma.multihash_decode(plasma.multibase_decode(genome.member_text(hash, "hash") ?? "")?)?
+    assert name == .Sha256 && std.enc.hex_str(digest) == "00d7b2068a0b237f14a7979bbfc01ad62f60792e459467bfc4a7d3b9a6dbbe3e"
+    for name in genome.member_names(wanted) { if name != "attachments" { std.test.assert_eq(name, (present(v2, name) ?? .Null).encode(), (present(wanted, name) ?? .Null).encode()) } }
+    assert genome.member_names(v2).len() == genome.member_names(wanted).len()
+
+    let back = Message.from_v2(v2)?
+    std.test.assert_eq("attachments", canon(back.get("~attach") ?? .Null)?, canon(own.get("~attach") ?? .Null)?)
+    assert back.thread() == own.thread()
+    assert back.locale() == .Some("fr") && back.ack() == ["m0"]
+    assert back.timing().out_time == own.timing().out_time && back.timing().expires_time == own.timing().expires_time
+}
+
+test "the formats of a credential or a proof are in the attachments of version 2" {
+    let own = Message.from_value(json("""
+        {"@type":"https://didcomm.org/issue-credential/2.0/propose-credential","@id":"msg-1","formats":[{"attach_id":"f1","format":"hlindy/cred-filter@v2.0"},{"attach_id":"none","format":"left"}],
+         "filters~attach":[{"@id":"f1","data":{"json":{"a":1}}}],"~attach":[{"@id":"x","data":{"json":2}}]}
+        """)?)?
+    let v2 = own.to_v2(Headers {})
+    assert present(v2, "attachments") == .Some(json(r#"[{"id":"f1","data":{"json":{"a":1}},"format":"hlindy/cred-filter@v2.0"},{"id":"x","data":{"json":2}}]"#)?)
+    assert present(v2, "body") == .Some(json(r#"{"formats":[{"attach_id":"none","format":"left"}]}"#)?)
+    let back = Message.from_v2(v2)?
+    assert back.get("filters~attach") == own.get("filters~attach") && back.get("~attach") == own.get("~attach") && back.get("formats").is_some()
+    assert genome.elements(back.get("formats") ?? .Null).len() == 2
+
+    // A newer minor version has the same list, and another protocol has none.
+    let newer = Message.from_v2(json(r#"{"id":"m","type":"https://didcomm.org/present-proof/2.2/presentation","attachments":[{"id":"p","format":"f","data":{"json":1}}],"body":{"presentations~attach":[{"@id":"q","data":{"json":2}}]}}"#)?)?
+    assert newer.attachments("presentations~attach")?.len() == 2 && newer.attachments()?.is_empty()
+    let other = Message.from_value(json(r#"{"@id":"m","@type":"https://didcomm.org/other/2.0/x","formats":[],"filters~attach":[{"@id":"q","data":{"json":2}}]}"#)?)?.to_v2(Headers {})
+    assert present(other, "attachments").is_none() && present(present(other, "body") ?? .Null, "filters~attach").is_some()
+}
+
+test "problem reports of both versions" {
+    provide { std.sys.Random.Live } {
+        let report = ProblemReport { code: "message-parse-failure", comment: "it is broken", details: [("who_retries", "YOU")] }
+        let v1 = report.to_message()?
+        assert v1.kind() == PROBLEM_REPORT && v1.get("description") == .Some(json(r#"{"en":"it is broken","code":"message-parse-failure"}"#)?)
+        assert ProblemReport.from_message(v1)? == report
+        assert (try ProblemReport.from_message(Message.from_value(json("{\"@id\":\"$ID\",\"@type\":\"$PROBLEM_REPORT\",\"description\":{\"en\":\"\",\"code\":\"x\"},\"who_retries\":\"NOBODY\"}")?)?)).is_err()
+
+        // The report names the thread as its parent, and has no `thid`.
+        let about = ping_with(r#","~thread":{"thid":"thread-1"}"#)?
+        let v2 = report.to_message_v2(about)?.to_v2(Headers {})
+        assert genome.member_text(v2, "pthid") == .Some("thread-1") && present(v2, "thid").is_none() && present(v2, "ack") == .Some(json("[\"$ID\"]")?)
+        assert present(v2, "body") == .Some(json(r#"{"code":"e.p.msg.message-parse-failure","comment":"Bad message: {1}","args":["it is broken"]}"#)?)
+        let read = ProblemReport.from_message(Message.from_v2(v2)?)?
+        assert read.code == "e.p.msg.message-parse-failure" && read.args == ["it is broken"]
+        assert genome.member_text(present(ProblemReport { code: "Not Kebab" }.to_message_v2(about)?.to_v2(Headers {}), "body") ?? .Null, "code") == .Some("e.p.msg")
+        assert (try ProblemReport.from_message(Message.from_v2(json("{\"id\":\"1\",\"type\":\"$PROBLEM_REPORT_V2\",\"pthid\":\"1\",\"body\":{}}")?)?)).is_err()
+        // An id that is allowed for a message is not always allowed for a thread.
+        assert (try report.to_message_v2(Message.from_value(json("{\"@id\":\"urn:uuid:$ID\",\"@type\":\"$PING\"}")?)?)) is .Err(.Refused { .. })
+    }
+}

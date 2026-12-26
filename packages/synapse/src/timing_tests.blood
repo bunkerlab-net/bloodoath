@@ -1,0 +1,54 @@
+/// How long one envelope takes. The keys are in memory and the database is SQLite, so this is without OpenBao. Run it
+/// with:
+///
+///     blood test packages/synapse/src/timing_tests.blood --release --show-output
+namespace synapse
+
+priv const ROUNDS: u64 = 200
+
+/// Packs and opens a basic message for one recipient. Gives microseconds for each.
+priv fn measure_v1() -> (u64, u64) needs { Bench } fails { Fault, spleen.Fault } {
+    let (a, b) = (tenant_a(), tenant_b())
+    let alice = new_verkey(a)?
+    let bob = new_verkey(b)?
+    let text = "{\"@id\":\"12345678\",\"@type\":\"https://didcomm.org/basicmessage/1.0/message\",\"content\":\"hello\"}"
+    let packed = ""
+    let started = std.sys.Clock.now()
+    for _ in 0..ROUNDS { packed = pack_v1(a, text, [bob.public.clone()], .Some(alice.key.clone()))? }
+    let half = std.sys.Clock.now()
+    for _ in 0..ROUNDS {
+        let .SealedV1(parts) = sort_letter(BOTH, json(packed)?)? else { fail Fault.NoRecipient }
+        let _ = open_v1(b, parts)?
+    }
+    ((half - started) / 1_000 / ROUNDS, (std.sys.Clock.now() - half) / 1_000 / ROUNDS)
+}
+
+priv fn measure_v2(curve: spleen.KeyShape) -> (u64, u64) needs { Bench } fails { Fault, spleen.Fault, genome.Fault } {
+    let (a, b) = (tenant_a(), tenant_b())
+    let alice = new_agent(a, curve)?
+    let bob = new_agent(b, curve)?
+    let text = letter(.Some(alice.did.clone()), [bob.did.clone()])?.encode()
+    let packed = ""
+    let started = std.sys.Clock.now()
+    for _ in 0..ROUNDS { packed = pack_authcrypt(a, text, [bob.address()], alice.sender)? }
+    let half = std.sys.Clock.now()
+    for _ in 0..ROUNDS { let _ = open_v2(b, BOTH, json(packed)?)? }
+    ((half - started) / 1_000 / ROUNDS, (std.sys.Clock.now() - half) / 1_000 / ROUNDS)
+}
+
+@tag("slow")
+test "how long packing and opening an envelope takes" {
+    provide { std.sys.Host } {
+        let path = vial.sqlite([m.up.clone() for m in marrow.migrations()])?
+        provide { sql.sqlite.Open(path, trusted: true), vial.Keys.Memory(), Shelf([]) } {
+            provide { genome.Registrars.Builtin() } {
+                let v1 = measure_v1()?
+                std.sys.Stdio.eprintln("v1 authcrypt: pack ${v1.0} us, unpack ${v1.1} us")
+                for one in [("X25519", spleen.KeyShape.X25519), ("P-256", .P256), ("P-384", .P384)] {
+                    let v2 = measure_v2(one.1)?
+                    std.sys.Stdio.eprintln("v2 authcrypt ${one.0}: pack ${v2.0} us, unpack ${v2.1} us")
+                }
+            }
+        }
+    }
+}

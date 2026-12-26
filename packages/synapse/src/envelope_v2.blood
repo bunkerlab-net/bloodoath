@@ -1,0 +1,241 @@
+/// Envelopes of DIDComm Messaging v2.1: encrypted with a known sender (authcrypt), encrypted without one
+/// (anoncrypt), signed, and what the specification allows of one inside of another.
+///
+/// The checks are those of "Message Layer Addressing Consistency". Who sent a message is known from the key that
+/// sealed or signed it, and what the message says about its sender must agree with that.
+namespace synapse
+
+priv const ANONYMOUS: [clot.Cipher; 3] = [.A256CbcHs512, .A256GCM, .XC20P]
+/// The algorithms that the specification wants everybody to verify.
+priv const SEALS: [clot.Seal; 3] = [.EdDSA, .ES256, .ES256K]
+
+/// `apv`: the hash of the sorted ids of all recipients.
+fn party_v(kids: [str]) -> Vec<u8> {
+    let sorted = kids.to_vec()
+    sorted.sort()
+    std.slice.to_vec(std.crypto.sha256(std.text.join(sorted, ".")))
+}
+
+priv fn addressees(to: [Address]) -> Vec<clot.Addressee> fails { Fault } {
+    if to.len == 0 { fail Fault.Refused { why: "a message needs a recipient" } }
+    let out: Vec<clot.Addressee> = []
+    let did = ""
+    for one in to {
+        let kid = one.kid.clone() ?? fail Fault.Refused { why: "a recipient of DIDComm v2 needs the DID URL of its key" }
+        let parsed = genome.parse_did(kid) ?? fail malformed("the id of a recipient's key is no DID URL")
+        if !did.is_empty() && did != parsed.did { fail Fault.Refused { why: "a message is encrypted for the keys of one DID" } }
+        did = parsed.did.clone()
+        out.push(clot.Addressee { kid, key: one.platelet()? })
+    }
+    out
+}
+
+/// Seals a text for the keys of one DID, which are of one kind, and proves to them that `sender` sent it. The sender's
+/// key is of the same kind, and its `kid` is a method in `keyAgreement` of its DID.
+pub fn pack_authcrypt(tenant: plasma.Tenant, plain: [u8], to: [Address], sender: Sender) -> str needs { spleen.Keys, std.sys.Random } fails { Fault } {
+    let all = addressees(to)?
+    let skid = sender.address.kid.clone() ?? fail Fault.Refused { why: "a sender of DIDComm v2 needs the DID URL of its key" }
+    let key = sender.reference()?
+    let head = clot.JweHeader {
+        wrapping: .Ecdh1PuA256KW, cipher: .A256CbcHs512, typ: .Some(V2_ENCRYPTED_MEDIA), skid: .Some(skid.clone()),
+        party_u: std.bytes.of_str(skid), party_v: party_v([a.kid.clone() for a in all]),
+    }
+    head.encrypt_from(plain, all, |peer: clot.Platelet| -> std.crypto.Secret<Vec<u8>> { agree(tenant, key, peer)? }) catch {
+        Fault.Key(e) => fail Fault.Key(e)
+        Fault.NoRecipient => fail Fault.NotFound { what: "the sender's key" }
+        _ => fail Fault.Refused { why: CANT_ENCRYPT }
+    }
+}
+
+priv const CANT_ENCRYPT: str = "the keys of the recipient can't be encrypted to"
+
+/// Seals a text for the keys of one DID, and tells nobody who sent it.
+pub fn pack_anoncrypt(plain: [u8], to: [Address], cipher: clot.Cipher) -> str needs { std.sys.Random } fails { Fault } {
+    let all = addressees(to)?
+    if !ANONYMOUS.any({ c => c == cipher }) { fail Fault.Refused { why: "DIDComm v2 does not have this cipher" } }
+    let head = clot.JweHeader { wrapping: .EcdhEsA256KW, cipher, typ: .Some(V2_ENCRYPTED_MEDIA), party_v: party_v([a.kid.clone() for a in all]) }
+    head.encrypt_to(plain, all) catch { _ => fail Fault.Refused { why: CANT_ENCRYPT } }
+}
+
+/// Signs a plaintext, so that anybody can see who wrote it. `kid` is a method in `authentication` of the DID in
+/// `from`.
+pub fn pack_signed(tenant: plasma.Tenant, plain: std.json.Value, key: plasma.KeyRef, kid: str) -> str needs { spleen.Keys } fails { Fault } {
+    let own = genome.parse_did(kid) ?? fail malformed("the id of the signer's key is no DID URL")
+    let _ = check_from(plain, own.did)?
+    let seal = seal_for(own_public(tenant, key)?)?
+    if !SEALS.any({ s => s == seal }) { fail Fault.Refused { why: "DIDComm v2 does not have signatures of this kind" } }
+    let head = base64url("{\"typ\":\"$V2_SIGNED_MEDIA\",\"alg\":\"${seal.name()}\"}")
+    let payload = base64url(plain.encode())
+    let signature = spleen.Keys.sign(tenant, key, seal, "$head.$payload") catch { e => fail Fault.Key(e) }
+    // The examples of the specification have the `kid` in the open header, and some agents read it only there.
+    let out = std.json.object()
+    let one = std.json.object()
+    one.push("protected", genome.text_value(head))
+    one.push("signature", genome.text_value(base64url(signature)))
+    let open = std.json.object()
+    open.push("kid", genome.text_value(kid))
+    one.push("header", open.finish())
+    out.push("payload", genome.text_value(payload))
+    out.push("signatures", genome.list_value([one.finish()]))
+    out.finish().encode()
+}
+
+/// The DID in `from`, which must be `did`. It has no fragment.
+priv fn check_from(plain: std.json.Value, did: str) -> str fails { Fault } {
+    let from = text_in(plain, "from")? ?? fail Fault.Forged { why: "the message does not say who it is from" }
+    let parsed = genome.parse_did(from) ?? fail malformed("from is no DID")
+    if parsed.fragment.is_some() || !genome.is_same_did(parsed.did, did) { fail Fault.Forged { why: "from is not the DID of the key that sent the message" } }
+    did.clone()
+}
+
+/// A key of somebody else that a DID URL names, if the DID allows it for this purpose. The DID is resolved, and a
+/// path or query in the URL can't choose another version of its document. The first part of the result is the DID
+/// in the form that is stored.
+fn resolve_key(tenant: plasma.Tenant, did_url: str, purpose: genome.Relationship) -> (str, clot.Platelet) needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { Fault } {
+    let parsed = genome.parse_did(did_url) ?? fail malformed("the id of the sender's key is no DID URL")
+    // A DID alone names no key, also if it has only one.
+    if parsed.did == did_url { fail malformed("the id of the sender's key names no key") }
+    let document = resolve_document(tenant, parsed.did)?
+    let method = document.dereference_key(did_url[parsed.did.len()..], [purpose]) catch { _ => fail Fault.Forged { why: "the sender's DID does not have this key for this purpose" } }
+    let key = genome.public_key_of(method) catch { _ => fail malformed("the sender's key can't be read") }
+    (document.id(), key)
+}
+
+fn resolve_document(tenant: plasma.Tenant, did: str) -> genome.DidDocument needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { Fault } {
+    let document = try { genome.resolve_did_document(tenant, did)? } catch {
+        genome.Fault.Invalid { .. } | genome.Fault.NotFound { .. } | genome.Fault.Unsupported { .. } => fail Fault.NotFound { what: "the document of a DID" }
+        e => fail Fault.Database(e)
+    }
+    if !genome.is_same_did(document.id(), did) { fail Fault.Forged { why: "the document of a DID has another id" } }
+    document
+}
+
+/// What an envelope of version 2 has in it, and what it proves.
+struct OpenedV2 {
+    plain: std.json.Value,
+    /// The DID whose key sealed or signed the message, in the form that is stored.
+    sender_did: Option<str>,
+    /// The key that sealed it, with its DID URL.
+    sender: Option<Address>,
+    /// Ours. A message that is only signed has none.
+    recipient: Option<OwnKey>,
+    /// Our DID as the envelope names it.
+    recipient_did: Option<str>,
+    is_signed: bool,
+}
+
+priv struct Seal2 { plain: Vec<u8>, sender: Option<Address>, sender_did: Option<str>, recipient: OwnKey, kid: str }
+
+/// Opens one layer.
+priv fn unseal(tenant: plasma.Tenant, v: std.json.Value) -> Seal2 needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock } fails { Fault } {
+    let parcel = clot.Parcel.parse(v.encode()) catch { _ => fail malformed("the envelope can't be read") }
+    let head: clot.JweHeader = parcel.header
+    if !std.bytes.eq(head.party_v, party_v(parcel.kids)) { fail Fault.Forged { why: "apv does not fit the recipients" } }
+    let mine: Option<OwnKey> = .None
+    let place: u64 = 0
+    for i in 0..parcel.kids.len() {
+        if find_agreement_key(tenant, parcel.kids[i])? is .Some(found) {
+            mine = .Some(found.clone())
+            place = i
+            break
+        }
+    }
+    let .Some(own) = mine else { fail Fault.NoRecipient }
+
+    let sender: Option<Address> = .None
+    let sender_did: Option<str> = .None
+    let sender_key: Option<clot.Platelet> = .None
+    if head.wrapping is .Ecdh1PuA256KW {
+        // Without a `skid`, the name of the key is in `apu`.
+        let named = std.text.from_utf8_slice(head.party_u.view_of()) catch { std.Malformed { .. } => fail malformed("apu is no text") }
+        if named.is_empty() { fail malformed("an envelope with a sender needs apu") }
+        if head.skid is .Some(skid) { if skid != named { fail Fault.Forged { why: "apu does not fit skid" } } }
+        let (did, key) = resolve_key(tenant, named, .KeyAgreement)?
+        let parsed = genome.parse_did(named) ?? fail malformed("skid is no DID URL")
+        sender = .Some(Address.new(key, .Some("$did${named[parsed.did.len()..]}")))
+        sender_did = .Some(did)
+        sender_key = .Some(key)
+    }
+    let reference = own.reference
+    let plain = parcel.decrypt(place, sender_key, [.EcdhEsA256KW, .Ecdh1PuA256KW], ANONYMOUS, |peer: clot.Platelet| -> std.crypto.Secret<Vec<u8>> { agree(tenant, reference, peer)? }) catch {
+        Fault.Key(e) => fail Fault.Key(e)
+        _ => fail Fault.Undecryptable
+    }
+    Seal2 { plain, sender, sender_did, recipient: own, kid: parcel.kids[place].clone() }
+}
+
+/// Whether `to` has the DID of `kid`.
+priv fn is_addressed(plain: std.json.Value, kid: str) -> bool {
+    let .Some(own) = genome.parse_did(kid) else { return false }
+    let all = (texts_in(plain, "to", 1_000) ?? .None) ?? []
+    all.any({ one => if genome.parse_did(one) is .Some(did) { genome.is_same_did(did.did, own.did) } else { false } })
+}
+
+/// Checks the only signature of a signed message and returns what is in it, and the DID of the signer.
+fn open_signed(tenant: plasma.Tenant, v: std.json.Value) -> (std.json.Value, str) needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { Fault } {
+    let payload = text_in(v, "payload")? ?? fail malformed("a signed message has no payload")
+    let one = v.clone()
+    if present(v, "signatures") is .Some(all) {
+        if !all.is_array() || all.len() != 1 { fail malformed("a signed message must have exactly one signature") }
+        one = genome.elements(all)[0].clone()
+    }
+    let head_text = text_in(one, "protected")? ?? fail malformed("a signature has no protected header")
+    let head = read_value(read_base64(head_text)?, 65_536)?
+    if !head.is_object() || present(head, "crit").is_some() { fail malformed("a signature has a header that nobody knows here") }
+    if text_in(head, "typ")? is .Some(typ) {
+        // The example in the specification says that it is a JWM.
+        let kind = media_type(typ)
+        if kind != V2_SIGNED_MEDIA && kind != "application/jwm" { fail malformed("a signed message has another typ") }
+    }
+    let seal = clot.Seal.from_name(text_in(head, "alg")? ?? "") ?? fail malformed("a signature has an unknown algorithm")
+    if !SEALS.any({ s => s == seal }) { fail malformed("a signature has an algorithm that DIDComm v2 does not have") }
+    let kid = text_in(head, "kid")?
+    if kid.is_none() { if present(one, "header") is .Some(open) { kid = text_in(open, "kid")? } }
+    let (did, key) = resolve_key(tenant, kid ?? fail malformed("a signature does not name its key"), .Authentication)?
+    let signature = read_base64(text_in(one, "signature")? ?? fail malformed("a signature is missing"))?
+    key.verify(seal, "$head_text.$payload", signature) catch { _ => fail Fault.Forged { why: "the signature is wrong" } }
+    let bytes = read_base64(payload)?
+    let plain = read_value(bytes, bytes.len())?
+    let _ = check_from(plain, did)?
+    (plain, did)
+}
+
+fn is_signed_letter(v: std.json.Value) -> bool { v.is_object() && genome.member_text(v, "payload").is_some() }
+
+/// Opens an envelope with all of its layers, of which there are at most three: an anonymous one that hides the sender,
+/// one with a sender, and a signature.
+fn open_v2(tenant: plasma.Tenant, config: Config, v: std.json.Value) -> OpenedV2 needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock } fails { Fault } {
+    let outer = unseal(tenant, v)?
+    let plain = read_value(outer.plain, config.max_message_bytes)?
+    let sender = outer.sender.clone()
+    let sender_did = outer.sender_did.clone()
+    let recipient = outer.recipient.clone()
+    let kid = outer.kid.clone()
+    if plain.is_object() && is_sealed(plain) {
+        if sender.is_some() { fail malformed("an envelope with a sender may not have another envelope in it") }
+        if present(plain, "recipients") is .Some(list) { if list.len() > config.max_v2_envelope_recipients { fail Fault.TooLarge { what: "the number of recipients" } } }
+        let inner = unseal(tenant, plain)?
+        // Only hiding the sender is a reason for two envelopes. This also ends the recursion.
+        if inner.sender.is_none() { fail malformed("an anonymous envelope may not have another one in it") }
+        plain = read_value(inner.plain, config.max_message_bytes)?
+        if plain.is_object() && is_sealed(plain) { fail malformed("there are too many envelopes") }
+        sender = inner.sender.clone()
+        sender_did = inner.sender_did.clone()
+        recipient = inner.recipient.clone()
+        kid = inner.kid.clone()
+    }
+    let is_signed = false
+    if is_signed_letter(plain) {
+        let (own, signer) = open_signed(tenant, plain)?
+        if sender_did is .Some(did) { if did != signer { fail Fault.Forged { why: "the signer is not the sender" } } }
+        // Otherwise a recipient could pass a signed message on to somebody else, as if it were for them.
+        if !is_addressed(own, kid) { fail Fault.Forged { why: "the message was signed for somebody else" } }
+        plain = own
+        sender_did = .Some(signer)
+        is_signed = true
+    }
+    if sender_did is .Some(did) { let _ = check_from(plain, did)? }
+    let named = genome.parse_did(kid) ?? fail malformed("the id of our key is no DID URL")
+    let recipient_did: Option<str> = if recipient.did is .Some(did) { .Some(did.clone()) } else { .Some(named.did.clone()) }
+    OpenedV2 { plain, sender_did, sender, recipient: .Some(recipient), recipient_did, is_signed }
+}

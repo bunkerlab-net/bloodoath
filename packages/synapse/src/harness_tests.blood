@@ -1,0 +1,109 @@
+/// What the tests share: DIDs without a network, and agents with keys.
+namespace synapse
+
+bundle Bench = { spleen.Keys, genome.Resolvers, genome.Registrars, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs }
+
+/// Resolves the DIDs of `documents`, and those that have their document in their text.
+layer Shelf(documents: Vec<genome.DidDocument>): genome.Resolvers {
+    fn describe(_method: str) -> Option<genome.Resolver> { .Some(genome.Resolver { allows_caching: false, allows_local_record: false, is_public: false }) }
+    fn methods() -> Vec<str> { ["example", "key", "jwk", "peer"] }
+    fn resolve(_tenant: plasma.Tenant, did: genome.Did, _options: genome.ResolveOptions) -> genome.Resolution fails { sql.Error } {
+        for one in documents { if one.id() == did.did { return genome.Resolution { did_document: .Some(one.clone()), did_document_metadata: std.json.Value.Null } } }
+        genome.Resolution { did_document: local_document(did.did), did_document_metadata: std.json.Value.Null }
+    }
+}
+
+const BOTH: Config = Config { didcomm_versions: [.V1, .V2] }
+
+fn tenant_a() -> plasma.Tenant { plasma.Tenant.parse("0000000000000000000000000000000a") ?? plasma.Tenant.root() }
+fn tenant_b() -> plasma.Tenant { plasma.Tenant.parse("0000000000000000000000000000000b") ?? plasma.Tenant.root() }
+
+fn vectors(name: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, Fault, std.Malformed } {
+    json(std.sys.Fs.read_text("packages/synapse/testdata/$name.json")?)?
+}
+
+/// One member of an object, which must be there.
+fn member(v: std.json.Value, name: str) -> std.json.Value fails { Fault } { present(v, name) ?? fail malformed("the test data has no $name") }
+
+/// The documents of the specification's appendix, of Alice and of Bob.
+fn example_documents() -> Vec<genome.DidDocument> needs { std.sys.Fs } fails { std.sys.IoError, Fault, genome.Fault, std.Malformed } {
+    let all = vectors("didcomm-v2.1")?
+    [genome.DidDocument.from_value(member(all, "senderDocument")?)?, genome.DidDocument.from_value(member(all, "recipientDocument")?)?]
+}
+
+/// Makes `did:example:bob` a DID of the tenant, with the keys that the specification publishes.
+fn become_bob(tenant: plasma.Tenant) needs { Bench } fails { std.sys.IoError, Fault, genome.Fault, spleen.Fault, std.Malformed, clot.Error, sql.Error, marrow.Conflict } {
+    let all = vectors("didcomm-v2.1")?
+    let document = genome.DidDocument.from_value(member(all, "recipientDocument")?)?
+    let keys: Vec<genome.DidDocumentKey> = []
+    for one in genome.elements(member(all, "recipientSecrets")?) {
+        let secret = clot.Thrombin.from_jwk(one.encode())?
+        defer secret.wipe()
+        let key = spleen.Keys.import(tenant, .None, secret, .Agree)?
+        keys.push(genome.DidDocumentKey { kms_key_id: key.text(), relative_id: genome.relative_id("did:example:bob", genome.member_text(one, "kid") ?? "") })
+    }
+    genome.import_did(tenant, "did:example:bob", .Some(document), keys, false)?
+}
+
+/// An agent of DIDComm v1: one key, which waits for messages.
+struct Verkey { key: plasma.KeyRef, public: clot.Platelet }
+
+fn new_verkey(tenant: plasma.Tenant) -> Verkey needs { Bench } fails { spleen.Fault, Fault } {
+    let (key, public) = spleen.Keys.create(tenant, .None, .Ed25519, .SignAndAgree)?
+    let own = public ?? fail Fault.NoRecipient
+    expect_key(tenant, key, own)?
+    Verkey { key, public: own }
+}
+
+/// An agent of DIDComm v2: a `did:peer:4` with a key to sign and one to encrypt.
+struct Agent {
+    did: str,
+    signer: plasma.KeyRef,
+    signer_kid: str,
+    sender: Sender,
+}
+
+/// Where messages for the agent go.
+fn Agent.address(a: Agent) -> Address { a.sender.address.clone() }
+
+fn new_agent(tenant: plasma.Tenant, curve: spleen.KeyShape, endpoint: str = "https://example.com/didcomm", routing: Vec<str> = []) -> Agent
+    needs { Bench } fails { spleen.Fault, genome.Fault, Fault }
+{
+    let (signer, signing) = spleen.Keys.create(tenant, .None, .Ed25519, .Sign)?
+    let (agreer, agreement) = spleen.Keys.create(tenant, .None, curve, .Agree)?
+    let first = (signing ?? fail Fault.NoRecipient).to_multikey()
+    let own = agreement ?? fail Fault.NoRecipient
+    let document = genome.DidDocument.from_value(json("""
+        {"@context":["https://www.w3.org/ns/did/v1"],"id":"",
+         "verificationMethod":[{"id":"#key-1","type":"Multikey","controller":"#id","publicKeyMultibase":"$first"},{"id":"#key-2","type":"Multikey","controller":"#id","publicKeyMultibase":"${own.to_multikey()}"}],
+         "authentication":["#key-1"],"keyAgreement":["#key-2"]}
+        """)?)?
+    document.add_service(genome.Service.didcomm_v2("#didcomm", [genome.DidCommV2Endpoint { uri: endpoint.clone(), routing_keys: .Some(routing.clone()), accept: .Some(["didcomm/v2"]) }]))
+    let made = genome.create(tenant, genome.CreateOptions {
+        method: .Some("peer"), num_algo: .Some(4), did_document: .Some(document),
+        keys: [genome.DidDocumentKey { kms_key_id: signer.text(), relative_id: "#key-1" }, genome.DidDocumentKey { kms_key_id: agreer.text(), relative_id: "#key-2" }],
+    })
+    let did = made.did_state.did.clone() ?? fail malformed("the DID was not made: ${made.did_state.reason ?? ""}")
+    route_did(tenant, made.did_state.did_document.clone() ?? fail Fault.NoRecipient)?
+    Agent { did, signer, signer_kid: "$did#key-1", sender: Sender { key_ref: agreer.text(), address: Address.new(own, .Some("$did#key-2")) } }
+}
+
+/// A plaintext of version 2 between two DIDs.
+fn letter(from: Option<str>, to: [str]) -> std.json.Value fails { Fault } {
+    let sender = if from is .Some(did) { ",\"from\":\"$did\"" } else { "" }
+    json("{\"id\":\"12345678\",\"typ\":\"$V2_PLAIN_MEDIA\",\"type\":\"$PING\"$sender,\"to\":[${std.text.join(["\"$did\"" for did in to], ",")}],\"body\":{\"comment\":\"hi\"}}")?
+}
+
+/// The same value with a member changed.
+fn with_member(v: std.json.Value, name: str, value: std.json.Value) -> std.json.Value {
+    let out = v.clone()
+    genome.put_member(mut out, name, value)
+    out
+}
+
+/// The same text with its character in the middle changed to another one of base64url.
+fn flipped(text: str) -> str {
+    let at = text.len() / 2
+    let other = if text.byte(at) == 'A' { "B" } else { "A" }
+    "${text[0..at]}$other${text[at + 1..]}"
+}

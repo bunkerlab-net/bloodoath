@@ -1,0 +1,257 @@
+/// The mediator's records and queue, sockets, and replicas that do the same thing at the same time.
+namespace synapse
+
+priv fn grant(m: plasma.Tenant, connection_id: str) needs { sql.Db, std.sys.Random } fails { Fault, sql.Error } {
+    let id = new_id()?
+    let _ = marrow.record.create(m, id, MediationRecord { state: MEDIATION_GRANTED, role: MEDIATOR, connectionId: connection_id.clone(), threadId: "t" })?
+}
+
+priv fn add_name(recipient: str) -> KeylistChange { KeylistChange { recipient: recipient.clone() } }
+priv fn remove_name(recipient: str) -> KeylistChange { KeylistChange { recipient: recipient.clone(), is_removal: true } }
+
+priv const VERKEY: str = "GjZWsBLgZCR18aL468JAT7w9CZRiBnpxUPPgyQxh4voa"
+
+/// A key stays with whoever registered it first. In Credo 0.7.5 a second receiver could register it too, and the first
+/// one got no more messages.
+priv fn keylists() needs { sql.Db, std.sys.Random, std.test.Asserts } fails { Fault, sql.Error, genome.Fault } {
+    let m = plasma.Tenant.root()
+    grant(m, "bob")?
+    grant(m, "mallory")?
+    let did = genome.verkey_to_did_key(VERKEY)?
+    assert update_keylist(m, BOTH, "bob", [add_name(VERKEY), add_name(VERKEY), add_name("no key"), remove_name("did:web:never.example")])? == [KeylistResult.Success, .Success, .ClientError, .NoChange]
+    // In whichever form she writes it.
+    assert update_keylist(m, BOTH, "mallory", [add_name(VERKEY), add_name(did), remove_name(did)])? == [KeylistResult.ClientError, .ClientError, .NoChange]
+    let own = granted_to(m, "bob")?
+    assert own.body.recipientKeys == [VERKEY] && own.body.recipientDids.is_empty()
+    assert marrow.record.find_unique<MediationRecord>(m, "recipient", recipient_name(VERKEY) ?? "")?.is_some()
+
+    // The same with DIDs, in the long and the short form.
+    let long = "did:web:bob.example"
+    assert update_keylist(m, BOTH, "bob", [add_name(long)])? == [KeylistResult.Success] && update_keylist(m, BOTH, "mallory", [add_name(long)])? == [KeylistResult.ClientError]
+    // After he gave it up, anybody can have it.
+    assert update_keylist(m, BOTH, "bob", [remove_name(did)])? == [KeylistResult.Success] && update_keylist(m, BOTH, "mallory", [add_name(did)])? == [KeylistResult.Success]
+
+    let few = Config { max_recipient_keys: 2, ..BOTH }
+    assert update_keylist(m, few, "bob", [add_name("did:web:one.example"), add_name("did:web:two.example")])? == [KeylistResult.Success, .ServerError]
+    assert (try update_keylist(m, few, "bob", [add_name("a"), add_name("b"), add_name("c")])) is .Err(.TooLarge { .. })
+    assert (try update_keylist(m, BOTH, "nobody", [])) is .Err(.Refused { .. })
+}
+
+priv fn queues() needs { sql.Db, std.sys.Random } fails { Fault, sql.Error } {
+    let m = plasma.Tenant.root()
+    let few = Config { max_queued_messages: 3, max_queued_bytes: 100, ..BOTH }
+    for _ in 0..3 { let _ = queue_message(m, few, "c", ["did:web:x"], "0123456789")? }
+    let full = try queue_message(m, few, "c", ["did:web:x"], "0")
+    assert full is .Err(.QueueFull)
+    if full is .Err(e) { assert e.status() == 503 }
+    // Messages that were handed out still count, and other receivers have a queue of their own.
+    assert marrow.pickup.take(m, "c", .None, 10)?.len() == 3 && (try queue_message(m, few, "c", [], "0")).is_err()
+    let _ = queue_message(m, few, "d", [], "0")?
+    assert (try queue_message(m, few, "d", [], "x".repeat(100))) is .Err(.QueueFull)
+}
+
+priv fn play_records() needs { sql.Db, std.sys.Random, std.test.Asserts } fails { Fault, sql.Error, genome.Fault } {
+    keylists()?
+    queues()?
+}
+
+test "a key belongs to one receiver, and queues have an end" {
+    provide { std.sys.Host } {
+        let path = vial.sqlite([m.up.clone() for m in marrow.migrations()])?
+        provide { sql.sqlite.Open(path, trusted: true) } { play_records()? }
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } {
+                let _ = marrow.migrate()?
+                play_records()?
+            }
+        }
+    }
+}
+
+// Forwards
+
+/// Forwards for `next` around an envelope, sealed for the mediator.
+priv fn forwarded(routing: clot.Platelet, next: str, inner: std.json.Value) -> str needs { Bench } fails { Fault } {
+    let m = Message.new(FORWARD)?
+    m.set_text("to", next)
+    m.set("msg", inner)
+    pack_v1(tenant_a(), m.to_json(), [routing.clone()], .None)?
+}
+
+priv fn forwards() needs { Stage } fails { Fault, sql.Error, spleen.Fault, genome.Fault } {
+    let m = plasma.Tenant.root()
+    let keep = Config { is_mediator: true, message_forwarding_strategy: .QueueOnly, ..BOTH }
+    let send = Config { is_mediator: true, ..BOTH }
+    let keys = mediator_routing_keys(m)?
+    let routing = clot.Platelet.from_multikey(keys[0].routingKeyFingerprint) catch { _ => fail Fault.NoRecipient }
+    let mine = new_did(m, .V1, "https://mediator.example")?
+    connect(m, "far", mine, new_did(tenant_b(), .V1, "https://down.example")?, .V1)?
+    grant(m, "far")?
+    assert update_keylist(m, keep, "far", [add_name(VERKEY)])? == [KeylistResult.Success]
+    let sealed_text = genome.elements(member(vectors_v1()?, "rfc0019")?)[0].clone()
+
+    assert receive_http(keep, V1_MEDIA, forwarded(routing, VERKEY, sealed_text)?)?.is_none()
+    let kept = marrow.pickup.take(m, "far", .None, 10)?
+    assert kept.len() == 1 && json(kept[0].body)? == sealed_text
+
+    // One call takes off one layer, however many there are.
+    let deep = sealed_text.clone()
+    for _ in 0..6 { deep = json(forwarded(routing, VERKEY, deep)?)? }
+    let outer = forwarded(routing, VERKEY, deep)?
+    let _ = receive_http(keep, V1_MEDIA, outer)?
+    let next = marrow.pickup.take(m, "far", .None, 10)?
+    assert next.len() == 1 && json(next[0].body)? == deep
+
+    assert (try receive_http(keep, V1_MEDIA, forwarded(routing, "HKTAiYM8cE2kKC9KaNMZLYj4GS8uWCYMBxP2i1Y92zum", sealed_text)?)) is .Err(.NoRecipient)
+    assert (try receive_http(keep, V1_MEDIA, forwarded(routing, VERKEY, json("{\"@id\":\"12345678\",\"@type\":\"$PING\"}")?)?)) is .Err(.Malformed { .. })
+    let open = Message.new(FORWARD)?
+    open.set_text("to", VERKEY)
+    open.set("msg", sealed_text)
+    assert (try receive_http(keep, V1_MEDIA, open.to_json())) is .Err(.Refused { .. })
+    // Whoever is no mediator passes nothing on.
+    assert (try receive_http(BOTH, V1_MEDIA, forwarded(routing, VERKEY, sealed_text)?)) is .Err(.Problem { .. })
+    // A full queue is a reason to come back, and the message is not counted as handled.
+    let full = Config { max_queued_messages: 0, ..keep.clone() }
+    let again = forwarded(routing, VERKEY, sealed_text)?
+    assert (try receive_http(full, V1_MEDIA, again)) is .Err(.QueueFull)
+    let _ = receive_http(keep, V1_MEDIA, again)?
+    assert marrow.pickup.count(m, "far", .None)? == 1
+
+    // The receiver's own endpoint does not answer, so the message is kept.
+    let _ = receive_http(send, V1_MEDIA, forwarded(routing, VERKEY, sealed_text)?)?
+    assert work(send)? == ["done"] && marrow.pickup.count(m, "far", .None)? == 2
+}
+
+priv fn vectors_v1() -> std.json.Value needs { std.sys.Fs } fails { Fault } { vectors("didcomm-v1") catch { _ => fail malformed("no test data") } }
+
+test "forwards are taken apart one layer at a time, for receivers that are known" {
+    provide { std.sys.Host, std.Log.Null } {
+        let path = vial.sqlite([m.up.clone() for m in marrow.migrations()])?
+        provide { sql.sqlite.Open(path, trusted: true), vial.Keys.Memory(), Shelf([]), cannula.Cannula.Canned([.Fail(.Dropped)]), Protocols() } {
+            provide { genome.Registrars.Builtin() } { forwards()? }
+        }
+    }
+}
+
+// Sockets that we open
+
+priv fn agents_on_socket(version: Version) -> str needs { Stage } fails { Fault, sql.Error, spleen.Fault, genome.Fault } {
+    let alice = new_did(tenant_a(), version, QUEUE)?
+    let bob = new_did(tenant_b(), version, "wss://bob.example/didcomm")?
+    connect(tenant_a(), "ws", alice, bob, version)?
+    connect(tenant_b(), "sw", bob, alice, version)?
+    sealed(tenant_b(), "sw", message(RESPONSE)?)?
+}
+
+priv fn over_socket() needs { Stage, cannula.Recorded } fails { Fault, sql.Error } {
+    let ping = message(PING)?
+    let _ = post(tenant_a(), Outbound { message: ping.clone(), connection_id: .Some("ws") })?
+    assert work(BOTH)? == ["done"] && noted_for(tenant_a(), "ping_response")? == ["ws"]
+    // The frame that went out is what the other side reads from its socket, and it asks for an answer there.
+    let sent = cannula.Recorded.sent()
+    assert sent.len() == 1
+    let .Text(frame) = sent[0].clone() else { fail Fault.NoRecipient }
+    let session = Session.new(BOTH)
+    let answer = session.receive(frame)?
+    assert notes(tenant_b(), "ping")? == [ping.id()] && answer.is_some() && session.is_bound()
+    assert session.receive(frame)?.is_none()
+    assert (try session.receive("no message")).is_err() && session.is_bound()
+}
+
+test "messages and answers go over a WebSocket in both versions" {
+    for version in [Version.V1, .V2] {
+        provide { std.sys.Host, std.Log.Null } {
+            let path = vial.sqlite([m.up.clone() for m in marrow.migrations()])?
+            provide { sql.sqlite.Open(path, trusted: true), vial.Keys.Memory(), Shelf([]), Protocols() } {
+                let answer = ""
+                provide { genome.Registrars.Builtin(), cannula.Cannula.Canned([]) } { answer = agents_on_socket(version)? }
+                provide { genome.Registrars.Builtin(), cannula.Cannula.Canned([.Accept([.Message(.Text(answer))])]) } { over_socket()? }
+            }
+        }
+    }
+}
+
+// Replicas
+
+priv const REPLICAS: u64 = 12
+
+/// What one replica does. `.None` is a failure that no test here expects.
+priv fn act(pool: sql.pg.Pool, what: str, worker: u64, text: str) -> Option<str>
+    needs { spleen.Keys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log }
+{
+    provide { sql.pg.Pooled(pool), Shelf([]), cannula.Cannula.Canned([]) } {
+        provide { Protocols() } {
+            let m = plasma.Tenant.root()
+            let result = try {
+                match what {
+                    "keylist" => update_keylist(m, BOTH, "r$worker", [add_name(VERKEY)])?[0].text()
+                    "routing" => mediator_routing_keys(m)?[0].kmsKeyId.clone()
+                    "queue" => {
+                        let got = marrow.pickup.take(m, "q", .None, 1) catch { e => fail Fault.Database(e) }
+                        if got.is_empty() { "" } else { got[0].body.clone() }
+                    }
+                    _ => {
+                        let _ = receive_http(BOTH, V1_MEDIA, text)?
+                        "handled"
+                    }
+                }
+            }
+            match result {
+                .Ok(out) => .Some(out.clone())
+                // Another replica is at it, and the sender is told to try again.
+                .Err(.Conflict) => .Some("conflict")
+                .Err(_) => .None
+            }
+        }
+    }
+}
+
+priv fn all_act(pool: sql.pg.Pool, what: str, text: str) -> Vec<str>
+    needs { spleen.Keys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log, std.tasks.Tasks }
+{
+    let out: Vec<str> = []
+    for result in std.tasks.run_workers(REPLICAS, |w: u64| -> Option<str> { act(pool, what, w, text) }) {
+        assert result.is_some()
+        out.push((result ?? "").clone())
+    }
+    out
+}
+
+priv fn before_race() -> str needs { Stage } fails { Fault, sql.Error, spleen.Fault, genome.Fault } {
+    let m = plasma.Tenant.root()
+    for i in 0..REPLICAS {
+        grant(m, "r$i")?
+        let _ = marrow.pickup.add(m, "q", [], "message $i") catch { _ => fail Fault.Conflict }
+    }
+    let alice = new_did(tenant_a(), .V1, "https://alice.example")?
+    let bob = new_did(tenant_b(), .V1, "https://bob.example")?
+    connect(tenant_a(), "ab", alice, bob, .V1)?
+    connect(tenant_b(), "ba", bob, alice, .V1)?
+    sealed(tenant_a(), "ab", message(CHANGE)?)?
+}
+
+test "of many replicas, one registers, one makes the key, and each message is handled once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            provide { vial.Keys.Memory() } {
+                let text = ""
+                provide { sql.pg.Pooled(pool), Shelf([]), cannula.Cannula.Canned([]), Protocols() } {
+                    let _ = marrow.migrate()?
+                    provide { genome.Registrars.Builtin() } { text = before_race()? }
+                }
+                let lists = all_act(pool, "keylist", "")
+                assert lists.count({ r => r == "success" }) == 1 && lists.count({ r => r == "client_error" }) == REPLICAS - 1
+                let keys = all_act(pool, "routing", "")
+                assert keys.all({ k => k == keys[0] })
+                let got = all_act(pool, "queue", "")
+                for i in 0..REPLICAS { assert got.count({ g => g == "message $i" }) == 1 }
+                let _ = all_act(pool, "receive", text)
+                provide { sql.pg.Pooled(pool) } { assert notes(tenant_b(), "change")?.len() == 1 }
+            }
+        }
+    }
+}

@@ -1,0 +1,183 @@
+/// Two agents that can reach each other, for the tests of receiving and sending.
+namespace synapse
+
+/// What a test has before it has agents.
+bundle Bench0 = { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Poll, std.Log, std.test.Asserts }
+bundle Stage = { Bench, Wire, std.test.Asserts }
+
+const RESPONSE: str = "https://didcomm.org/trust_ping/1.0/ping_response"
+const CHANGE: str = "https://example.org/test/1.0/change"
+const LOOK: str = "https://example.org/test/1.0/look"
+const STORED: str = "https://example.org/test/1.0/stored-answer"
+const FAILS: str = "https://example.org/test/1.0/fails"
+const BUSY: str = "https://example.org/test/1.0/busy"
+
+/// What the other agent answers to a `POST`.
+priv fn carry(config: Config, request: cannula.Request) -> cannula.Response needs { Wire } {
+    let result = try receive_http(config, request.headers.get("Content-Type") ?? "", request.body)
+    let status: u16 = 200
+    let body = ""
+    match result {
+        .Ok(.Some(answer)) => { body = answer.body.clone() }
+        .Ok(.None) => {}
+        .Err(e) => { status = e.status() }
+    }
+    cannula.Response { status, headers: http.ClientHeaders.new(), body: std.bytes.of_str(body) }
+}
+
+/// Carries each `POST` to the other agent and brings its answer back. That agent has a connection of its own to the
+/// database, like another replica. Its own calls and all sockets are those of the layer around this one.
+layer OverSqlite(config: Config, path: str): cannula.Cannula
+    needs { cannula.Cannula, spleen.Keys, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    fn send(request: cannula.Request) -> cannula.Response fails { cannula.Fault } {
+        try {
+            provide { sql.sqlite.Open(path, trusted: true), Shelf([]) } { provide { Protocols() } { carry(config, request) } }
+        } catch { _ => fail cannula.Fault.Dropped }
+    }
+    fn open(request: cannula.Request) -> cannula.Socket fails { cannula.Fault } { cannula.Cannula.open(request)? }
+    fn transmit(mut socket: cannula.Socket, message: cannula.Message) fails { cannula.Fault } { cannula.Cannula.transmit(mut socket, message)? }
+    fn receive(mut socket: cannula.Socket, limit_ms: u64) -> Option<cannula.Incoming> fails { cannula.Fault } { cannula.Cannula.receive(mut socket, limit_ms)? }
+    fn close(move socket: cannula.Socket) { cannula.Cannula.close(move socket) }
+}
+
+/// The schema that `vial.postgres` made for the test.
+fn own_schema() -> str needs { sql.Db } fails { sql.Error } { sql"SELECT current_schema()".scalar<str>()? }
+
+priv fn open_pool(url: str, schema: str) -> sql.pg.Pool needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sql.Error, pg.Error } {
+    let config = pg.Config.from_url(url)?
+    config.options = "-c search_path=$schema"
+    sql.pg.Pool.open(sql.pg.PoolConfig { pg: config, max_size: 4 })?
+}
+
+priv fn close_pool(move pool: sql.pg.Pool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } { pool.close() }
+
+layer OverPostgres(config: Config, url: str, schema: str): cannula.Cannula
+    needs { cannula.Cannula, spleen.Keys, std.Log, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { sql.Error, pg.Error }
+{
+    let pool: sql.pg.Pool = open_pool(url, schema)?
+    defer close_pool(move pool)
+
+    fn send(request: cannula.Request) -> cannula.Response fails { cannula.Fault } {
+        provide { sql.pg.Pooled(pool), Shelf([]) } { provide { Protocols() } { carry(config, request) } }
+    }
+    fn open(request: cannula.Request) -> cannula.Socket fails { cannula.Fault } { cannula.Cannula.open(request)? }
+    fn transmit(mut socket: cannula.Socket, message: cannula.Message) fails { cannula.Fault } { cannula.Cannula.transmit(mut socket, message)? }
+    fn receive(mut socket: cannula.Socket, limit_ms: u64) -> Option<cannula.Incoming> fails { cannula.Fault } { cannula.Cannula.receive(mut socket, limit_ms)? }
+    fn close(move socket: cannula.Socket) { cannula.Cannula.close(move socket) }
+}
+
+/// Writes down what a handler saw, together with the mark that the message was handled.
+priv fn note(i: Inbound, topic: str) needs { sql.Db, std.sys.Random } fails { Fault } {
+    let who = if i.connection is .Some(own) { own.id.clone() } else { "nobody" }
+    let why: Option<Fault> = .None
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            provide { sql.InTx(tx.id()) } {
+                let done = try i.settle()
+                if done is .Err(e) {
+                    why = .Some(e.clone())
+                    fail sql.Error.Transaction
+                }
+                marrow.event.emit(i.tenant, topic, who, i.message.id())?
+            }
+        })?
+    } catch {
+        std.os.Errno { .. } => fail Fault.Conflict
+        e => fail why ?? Fault.Database(e)
+    }
+}
+
+/// The protocols of the tests.
+layer Protocols(): Handlers needs { sql.Db, std.sys.Random } {
+    fn handles(kind: MessageType) -> bool { kind.protocol.name == "trust_ping" || kind.protocol.name == "test" }
+    fn handle(inbound: Inbound) -> Option<Outbound> fails { Fault } {
+        let m = inbound.message
+        if m.is(PING) {
+            note(inbound, "ping")?
+            let out = Message.new(RESPONSE)?
+            out.set_thread_id(m.thread_id())
+            return .Some(Outbound { message: out })
+        }
+        if m.is(CHANGE) {
+            let _ = inbound.ready_connection()?
+            note(inbound, "change")?
+            return .None
+        }
+        if m.is(LOOK) {
+            let _ = inbound.ready_connection_unproven()?
+            note(inbound, "look")?
+            return .None
+        }
+        if m.is(STORED) {
+            let out = Message.new(RESPONSE)?
+            out.set_thread_id(m.thread_id())
+            return .Some(inbound.post(Outbound { message: out })?)
+        }
+        if m.is(FAILS) { fail Fault.Problem { code: "not-today", why: "come back tomorrow" } }
+        if m.is(BUSY) { fail Fault.Conflict }
+        let parts = m.kind().split("/")
+        note(inbound, parts[parts.len() - 1])?
+        .None
+    }
+    fn welcome(_inbound: Inbound) -> Option<str> fails { Fault } { .None }
+}
+
+/// The topics and message ids that a tenant's handlers wrote down.
+fn notes(tenant: plasma.Tenant, topic: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    [e.body.clone() for e in marrow.event.since(tenant, 0, 1_000)? if e.topic == topic]
+}
+
+/// The connection of each event with this topic.
+fn noted_for(tenant: plasma.Tenant, topic: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    [e.record_id.clone() for e in marrow.event.since(tenant, 0, 1_000)? if e.topic == topic]
+}
+
+/// Does all errands that wait, as `oath.work` will. The result is how each of them ended.
+fn work(config: Config) -> Vec<str> needs { Wire } fails { sql.Error } {
+    let out: Vec<str> = []
+    for _ in 0..50 {
+        let .Some(errand) = marrow.outbox.take(ERRANDS, 60_000)? else { break }
+        let done = try run_errand(config, errand)
+        out.push(match done { .Ok(_) => "done", .Err(.Undeliverable { why, .. }) => if why.starts_with("the endpoint answered") { why.clone() } else { "undeliverable" }, .Err(e) => e.name() })
+    }
+    out
+}
+
+/// A `did:peer:4` with a DIDComm v1 service.
+fn new_did_v1(tenant: plasma.Tenant, endpoint: str, routing: Vec<clot.Platelet> = []) -> str needs { Bench } fails { spleen.Fault, genome.Fault, Fault } {
+    let (key, made) = spleen.Keys.create(tenant, .None, .Ed25519, .SignAndAgree)?
+    let public = made ?? fail Fault.NoRecipient
+    let (document, keys) = genome.create_peer_did_document_from_services([genome.ResolvedDidCommService {
+        id: "#inline-0", service_endpoint: endpoint.clone(), recipient_keys: [genome.OwnKey { key: public, key_id: key.text() }], routing_keys: routing.clone(),
+    }])?
+    let done = genome.create(tenant, genome.CreateOptions { method: .Some("peer"), num_algo: .Some(4), did_document: .Some(document), keys })
+    route_did(tenant, done.did_state.did_document.clone() ?? fail malformed("the DID was not made: ${done.did_state.reason ?? ""}"))?
+    done.did_state.did.clone() ?? fail Fault.NoRecipient
+}
+
+fn new_did(tenant: plasma.Tenant, version: Version, endpoint: str) -> str needs { Bench } fails { spleen.Fault, genome.Fault, Fault } {
+    match version { .V1 => new_did_v1(tenant, endpoint)?, .V2 => new_agent(tenant, .X25519, endpoint)?.did }
+}
+
+/// Stores a finished connection of `ours` with `theirs`, as a protocol does at its end.
+fn connect(tenant: plasma.Tenant, id: str, ours: str, theirs: str, version: Version) needs { Bench } fails { Fault, sql.Error } {
+    let _ = remember_did(tenant, theirs)?
+    let _ = marrow.record.create(tenant, id, ConnectionRecord { state: COMPLETED, role: RESPONDER, did: .Some(ours.clone()), theirDid: .Some(theirs.clone()), didcommVersion: .Some(version) })?
+}
+
+fn message(kind: str) -> Message needs { std.sys.Random } fails { Fault } { Message.new(kind)? }
+
+/// Seals a message as the other side of a connection would, without sending it.
+fn sealed(tenant: plasma.Tenant, id: str, m: Message) -> str needs { Bench } fails { Fault } {
+    let own = find_connection(tenant, id)? ?? fail Fault.NoRecipient
+    let version = own.body.version()
+    let route = routes_of(tenant, own.body.theirDid ?? "", version)?[0].clone()
+    let direct = Route { routing: [], ..route }
+    let did = own.body.did ?? ""
+    let sender = (match version { .V1 => own_sender_v1(tenant, did)?, .V2 => own_sender_v2(tenant, did, direct.recipients)? }) ?? fail Fault.NoRecipient
+    pack_for(tenant, BOTH, m, version, direct, sender, .Some(own))?
+}
+
+fn media_of(version: Version) -> str { match version { .V1 => V1_MEDIA, .V2 => V2_ENCRYPTED_MEDIA } }

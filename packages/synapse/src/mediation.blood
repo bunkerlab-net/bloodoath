@@ -1,0 +1,272 @@
+/// What a mediator does: it knows whose keys and DIDs it answers for, takes forward messages apart, and keeps what
+/// can't be delivered now. The messages of Coordinate Mediation and Message Pickup are in `nerve`.
+namespace synapse
+
+pub const FORWARD: str = "https://didcomm.org/routing/1.0/forward"
+pub const FORWARD_V2: str = "https://didcomm.org/routing/2.0/forward"
+
+pub const MEDIATOR: str = "MEDIATOR"
+pub const RECIPIENT: str = "RECIPIENT"
+
+pub const MEDIATION_REQUESTED: str = "requested"
+pub const MEDIATION_GRANTED: str = "granted"
+pub const MEDIATION_DENIED: str = "denied"
+
+/// Credo's `DidCommMediationRecord`, of a mediator and of whoever has one.
+@derive(std.Json, Show)
+pub struct MediationRecord {
+    pub state: str,
+    pub role: str,
+    pub connectionId: str,
+    pub threadId: str,
+    pub endpoint: Option<str> = .None,
+    /// In base58, for version 1.
+    pub recipientKeys: Vec<str> = [],
+    pub routingKeys: Vec<str> = [],
+    pub routingDid: Option<str> = .None,
+    pub recipientDids: Vec<str> = [],
+    pub protocolVersion: Option<str> = .None,
+    pub pickupStrategy: Option<str> = .None,
+    pub tags: Vec<Label> = [],
+}
+
+impl marrow.record.Kept for MediationRecord {
+    fn kind() -> str { "MediationRecord" }
+    fn tags(m: Self) -> Vec<(str, str)> {
+        let out = [(t.name.clone(), t.value.clone()) for t in m.tags]
+        out.push(("state", m.state.clone()))
+        out.push(("role", m.role.clone()))
+        out.push(("connectionId", m.connectionId.clone()))
+        out.push(("threadId", m.threadId.clone()))
+        for key in m.recipientKeys { out.push(("recipientKeys", key.clone())) }
+        for did in m.recipientDids { out.push(("recipientDids", did.clone())) }
+        out
+    }
+    /// A key or DID belongs to whoever registered it first, whichever version they use. The database checks it, so two
+    /// replicas can't both give it away.
+    fn uniques(m: Self) -> Vec<(str, str)> {
+        if m.role != MEDIATOR { return [] }
+        let out: Vec<(str, str)> = []
+        for text in m.recipientKeys { put_name(mut out, text) }
+        for text in m.recipientDids { put_name(mut out, text) }
+        out
+    }
+}
+
+priv fn put_name(mut out: Vec<(str, str)>, text: str) {
+    let .Some(name) = recipient_name(text) else { return }
+    if !out.any({ o => o.1 == name }) { out.push(("recipient", name)) }
+}
+
+/// One name for a recipient, however it is written: the fingerprint of a key in base58 or in a `did:key`, or the short
+/// form of a DID.
+fn recipient_name(text: str) -> Option<str> {
+    if text.starts_with("did:") {
+        let .Some(own) = genome.parse_did(text) else { return .None }
+        return .Some(if own.method == "key" { own.id.clone() } else { genome.short_form_did(own.did) })
+    }
+    let read = try genome.verkey_public(text)
+    if read is .Ok(key) { .Some(key.to_multikey()) } else { .None }
+}
+
+// The keylist
+
+pub struct KeylistChange {
+    /// A key in base58, a `did:key` or another DID.
+    pub recipient: str,
+    pub is_removal: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+pub enum KeylistResult { Success, NoChange, ClientError, ServerError }
+
+pub fn KeylistResult.text(r: KeylistResult) -> str {
+    match r { .Success => "success", .NoChange => "no_change", .ClientError => "client_error", .ServerError => "server_error" }
+}
+
+/// The mediation that we grant to a connection.
+pub fn granted_to(tenant: plasma.Tenant, connection_id: str) -> marrow.record.Record<MediationRecord> needs { sql.Db } fails { Fault } {
+    let query = marrow.record.Query.All([.tag("connectionId", connection_id), .tag("role", MEDIATOR), .tag("state", MEDIATION_GRANTED)])
+    let all = marrow.record.search<MediationRecord>(tenant, query, marrow.record.Page { limit: .Some(1) }) catch { e => fail Fault.Database(e) }
+    if all.is_empty() { fail Fault.Refused { why: "the connection has no mediation" } }
+    all[0].clone()
+}
+
+/// Changes which keys and DIDs a receiver gets messages for, and answers each change in its order. A name that
+/// another receiver has is a `ClientError`, and more than the settings allow is a `ServerError`.
+pub fn update_keylist(tenant: plasma.Tenant, config: Config, connection_id: str, changes: [KeylistChange]) -> Vec<KeylistResult> needs { sql.Db } fails { Fault } {
+    if changes.len > config.max_recipient_keys { fail Fault.TooLarge { what: "the number of keylist updates" } }
+    // Another replica can register a name between the question and the answer. The next round sees it.
+    for _ in 0..5 {
+        let own = granted_to(tenant, connection_id)?
+        let out = [apply_change(tenant, config, own.id, mut own.body, change)? for change in changes]
+        if !out.any({ r => r == .Success }) { return out }
+        let is_saved = try {
+            marrow.record.save(tenant, mut own)?
+            true
+        } catch {
+            marrow.Conflict { .. } | sql.Error.UniqueViolation => false
+            e => fail Fault.Database(e)
+        }
+        if is_saved { return out }
+    }
+    fail Fault.Conflict
+}
+
+priv fn apply_change(tenant: plasma.Tenant, config: Config, id: str, mut own: MediationRecord, change: KeylistChange) -> KeylistResult needs { sql.Db } fails { Fault } {
+    let .Some(name) = recipient_name(change.recipient) else { return .ClientError }
+    let is_known = own.recipientKeys.any({ k => recipient_name(k) == .Some(name.clone()) }) || own.recipientDids.any({ d => recipient_name(d) == .Some(name.clone()) })
+    if change.is_removal {
+        if !is_known { return .NoChange }
+        own.recipientKeys.retain({ k => recipient_name(k) != .Some(name.clone()) })
+        own.recipientDids.retain({ d => recipient_name(d) != .Some(name.clone()) })
+        return .Success
+    }
+    // Credo answers so too when somebody adds a key again.
+    if is_known { return .Success }
+    if own.recipientKeys.len() + own.recipientDids.len() >= config.max_recipient_keys { return .ServerError }
+    let taken = marrow.record.find_unique<MediationRecord>(tenant, "recipient", name) catch { e => fail Fault.Database(e) }
+    if taken is .Some(other) { if other.id != id { return .ClientError } }
+    // Credo keeps a `did:key` of version 1 in base58, and only an Ed25519 key has that form.
+    let read = try Address { key: name.clone(), kid: .None }.verkey()
+    if read is .Ok(verkey) { own.recipientKeys.push(verkey.clone()) } else { own.recipientDids.push(genome.short_form_did(change.recipient)) }
+    .Success
+}
+
+/// The routing keys that a mediator gives to everybody, made on the first call. Two replicas that make one at the same
+/// time agree on the one that was stored first.
+pub fn mediator_routing_keys(tenant: plasma.Tenant) -> Vec<RoutingKey> needs { spleen.Keys, sql.Db, std.sys.Random } fails { Fault } {
+    let known = marrow.record.find<MediatorRoutingRecord>(tenant, MEDIATOR_ROUTING_RECORD_ID) catch { e => fail Fault.Database(e) }
+    if known is .Some(record) { return record.body.routingKeys.clone() }
+    let (key, made) = spleen.Keys.create(tenant, .None, .Ed25519, .SignAndAgree) catch { e => fail Fault.Key(e) }
+    let public = made ?? fail Fault.Key(.WrongPurpose)
+    let own = RoutingKey { routingKeyFingerprint: public.to_multikey(), kmsKeyId: key.text() }
+    if store_routing_key(tenant, own, public)? { return [own] }
+    let _ = spleen.Keys.delete(tenant, key) catch { e => fail Fault.Key(e) }
+    let other = marrow.record.find<MediatorRoutingRecord>(tenant, MEDIATOR_ROUTING_RECORD_ID) catch { e => fail Fault.Database(e) }
+    (other ?? fail Fault.Conflict).body.routingKeys.clone()
+}
+
+/// Stores the key together with its route, or nobody could find the tenant of a forward. `false` if there is a key.
+priv fn store_routing_key(tenant: plasma.Tenant, own: RoutingKey, public: clot.Platelet) -> bool needs { sql.Db, std.sys.Random } fails { Fault } {
+    let why: Option<Fault> = .None
+    let is_stored = try {
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            provide { sql.InTx(tx.id()) } {
+                let _ = marrow.record.create(tenant, MEDIATOR_ROUTING_RECORD_ID, MediatorRoutingRecord { routingKeys: [own.clone()] })?
+                let done = try route_key(tenant, public)
+                if done is .Err(e) {
+                    why = .Some(e.clone())
+                    fail sql.Error.Transaction
+                }
+            }
+        })?
+        true
+    } catch {
+        sql.Error.UniqueViolation => false
+        e => fail why ?? Fault.Database(e)
+    }
+    is_stored
+}
+
+// The queue
+@derive(sql.Row)
+priv struct Load { messages: i64, bytes: i64 }
+
+/// Keeps a sealed message until the receiver picks it up. Several replicas that add at the same moment can go over the
+/// limits by the messages that they hold, and no further.
+pub fn queue_message(tenant: plasma.Tenant, config: Config, connection_id: str, recipients: [str], body: str) -> str needs { sql.Db, std.sys.Random } fails { Fault } {
+    let load = sql"SELECT count(*) AS messages, COALESCE(SUM(LENGTH(body)), 0) AS bytes FROM oath_pickup WHERE tenant_id = ${tenant.id()} AND connection_id = $connection_id".query_opt<Load>() catch { e => fail Fault.Database(e) }
+    let (count, bytes) = if load is .Some(own) { (own.messages, own.bytes) } else { (0i64, 0i64) }
+    if count >= config.max_queued_messages || bytes + body.len().to_i64() > config.max_queued_bytes { fail Fault.QueueFull }
+    marrow.pickup.add(tenant, connection_id, recipients, body) catch {
+        std.os.Errno { .. } => fail Fault.Key(.Unavailable { why: "the system gave no random bytes" })
+        e => fail Fault.Database(e)
+    }
+}
+
+// Forwards
+
+/// The envelopes in a forward message, and who gets them.
+struct Forwarded { next: str, envelopes: Vec<str> }
+
+fn read_forward(m: Message, config: Config) -> Forwarded fails { Fault } {
+    let envelopes: Vec<str> = []
+    let next = ""
+    if m.is(FORWARD_V2) {
+        next = m.text("next") ?? fail malformed("a forward has no next")
+        for one in m.attachments()? {
+            let own = one.content_json()?
+            if !is_sealed(own) { fail malformed("a forward has something in it that is not encrypted") }
+            envelopes.push(own.encode())
+        }
+    } else {
+        next = m.text("to") ?? fail malformed("a forward has no to")
+        let own = m.get("msg") ?? fail malformed("a forward has no msg")
+        if !is_sealed(own) { fail malformed("a forward has something in it that is not encrypted") }
+        envelopes.push(own.encode())
+    }
+    if envelopes.is_empty() { fail malformed("a forward has nothing in it") }
+    if envelopes.any({ e => e.len() > config.max_message_bytes }) { fail Fault.TooLarge { what: "the forwarded message" } }
+    Forwarded { next, envelopes }
+}
+
+/// The largest number of messages in one forward of version 2.
+priv const MAX_FORWARDED: u64 = 10
+
+/// Hands the messages in a forward to their receiver. It opens nothing: only the receiver can. A forward in a forward
+/// is for another mediator, so each call takes off one layer.
+fn forward(tenant: plasma.Tenant, config: Config, m: Message) needs { sql.Db, std.sys.Random } fails { Fault } {
+    let own = read_forward(m, config)?
+    if own.envelopes.len() > MAX_FORWARDED { fail Fault.TooLarge { what: "the number of forwarded messages" } }
+    let name = recipient_name(own.next) ?? fail malformed("the receiver of a forward is no key and no DID")
+    let found = marrow.record.find_unique<MediationRecord>(tenant, "recipient", name) catch { e => fail Fault.Database(e) }
+    let .Some(record) = found else { fail Fault.NoRecipient }
+    if record.body.state != MEDIATION_GRANTED { fail Fault.NoRecipient }
+    let connection = find_connection(tenant, record.body.connectionId)? ?? fail Fault.NoRecipient
+    if !connection.body.is_ready() { fail Fault.NoRecipient }
+    let recipient = if own.next.starts_with("did:") { genome.short_form_did(own.next) } else { "did:key:$name" }
+    for envelope in own.envelopes {
+        if config.message_forwarding_strategy is .DirectDelivery {
+            put_errand(tenant, PACKAGE_ERRAND, std.json.encode(Package { connectionId: connection.id.clone(), recipient: recipient.clone(), body: envelope.clone() }), 0)?
+        } else {
+            let _ = queue_message(tenant, config, connection.id, [recipient.clone()], envelope)?
+        }
+    }
+}
+
+/// Wraps an envelope of version 1 once for each mediator on the way, the one next to the receiver first.
+fn wrap_v1(tenant: plasma.Tenant, config: Config, envelope: str, receiver: str, routing: [Address]) -> str needs { spleen.Keys, std.sys.Random } fails { Fault } {
+    let out = envelope.clone()
+    let next = receiver.clone()
+    for hop in routing {
+        let m = Message.new(FORWARD)?
+        m.set_text("to", next)
+        m.set("msg", read_value(out, std.u64.MAX)?)
+        out = pack_v1(tenant, m.wire_v1(config), [hop.platelet()?], .None)?
+        next = hop.verkey()?
+    }
+    out
+}
+
+/// The same for version 2. Each forward expires with the message.
+fn wrap_v2(config: Config, envelope: str, receiver: str, routing: [Address], expires: Option<i64>) -> str needs { std.sys.Random } fails { Fault } {
+    let out = envelope.clone()
+    let next = receiver.clone()
+    for hop in routing {
+        let kid = genome.parse_did(hop.kid ?? "") ?? fail malformed("a routing key has no DID URL")
+        let m = Message.new(FORWARD_V2)?
+        m.set_text("next", next)
+        let inner = std.json.object()
+        inner.push("json", read_value(out, std.u64.MAX)?)
+        let one = std.json.object()
+        one.push("@id", genome.text_value(new_id()?))
+        one.push("mime-type", genome.text_value(V2_ENCRYPTED_MEDIA))
+        one.push("data", inner.finish())
+        m.set("~attach", genome.list_value([one.finish()]))
+        if expires.is_some() { m.set_timing(Timing { expires_time: expires }) }
+        out = pack_anoncrypt(m.to_v2(Headers { to: [kid.did.clone()] }).encode(), [hop.clone()], config.v2_default_anoncrypt_content_encryption)?
+        next = genome.short_form_did(kid.did)
+    }
+    out
+}

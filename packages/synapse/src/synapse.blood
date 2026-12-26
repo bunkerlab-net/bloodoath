@@ -1,0 +1,169 @@
+/// The transport half of DIDComm, versions 1 and 2: messages, envelopes, receiving, sending, mediation and the
+/// queue. The protocols are in `nerve`, which adds them as a layer of [[Handlers]].
+///
+/// Everything from outside is untrusted until an envelope proves who sent it. No text here goes from a message
+/// into an error, except the type of a message that nobody handles.
+namespace synapse
+
+@derive(Eq, Show)
+pub enum Fault {
+    /// This is no DIDComm message, or it breaks a rule that every message follows.
+    Malformed { why: str },
+    /// More than the settings allow.
+    TooLarge { what: str },
+    /// The content type is not one of ours.
+    UnsupportedMedia,
+    /// A message of a version that the settings don't have.
+    VersionOff { version: Version },
+    /// The message is not for a key of ours.
+    NoRecipient,
+    /// It says no more, because the reason would help an attacker.
+    Undecryptable,
+    /// The envelope does not prove what the message claims.
+    Forged { why: str },
+    /// The sender said that the message is good until a time that is over.
+    Expired,
+    /// This message was handled before.
+    Repeated,
+    /// A handler refuses the message. If the sender is known, it gets a problem report with both texts.
+    Problem { code: str, why: str },
+    /// Something that the message needs is not in the state that it needs, or not there.
+    Refused { why: str },
+    NotFound { what: str },
+    /// The queue of the receiver is full.
+    QueueFull,
+    /// Nobody took the message. `is_final` says that trying again will not help.
+    Undeliverable { why: str, is_final: bool },
+    /// Somebody else changed the record. Start again from its new state.
+    Conflict,
+    Key(spleen.Fault),
+    Database(sql.Error),
+}
+
+/// Whether the same message can work a moment later. An application answers with a status of 503 then, so that
+/// the sender tries again.
+pub fn Fault.is_temporary(f: Fault) -> bool {
+    match f {
+        .Conflict | .Database(_) | .QueueFull => true
+        .Key(own) => own is .Unavailable { .. }
+        .Undeliverable { is_final, .. } => !is_final
+        _ => false
+    }
+}
+
+/// The HTTP status for a message that failed.
+pub fn Fault.status(f: Fault) -> u16 {
+    if f.is_temporary() { return 503 }
+    match f { .TooLarge { .. } => 413, .UnsupportedMedia => 415, _ => 400 }
+}
+
+/// The short name for logs. It has nothing from a message in it.
+pub fn Fault.name(f: Fault) -> str {
+    match f {
+        .Malformed { .. } => "malformed",
+        .TooLarge { .. } => "too_large",
+        .UnsupportedMedia => "unsupported_media",
+        .VersionOff { .. } => "version_off",
+        .NoRecipient => "no_recipient",
+        .Undecryptable => "undecryptable",
+        .Forged { .. } => "forged",
+        .Expired => "expired",
+        .Repeated => "repeated",
+        .Problem { .. } => "problem",
+        .Refused { .. } => "refused",
+        .NotFound { .. } => "not_found",
+        .QueueFull => "queue_full",
+        .Undeliverable { .. } => "undeliverable",
+        .Conflict => "conflict",
+        .Key(_) => "key",
+        .Database(_) => "database",
+    }
+}
+
+fn malformed(why: str) -> Fault { Fault.Malformed { why: why.clone() } }
+
+fn new_id() -> str needs { std.sys.Random } fails { Fault } {
+    plasma.new_id() catch { std.os.Errno { .. } => fail Fault.Key(.Unavailable { why: "the system gave no random bytes" }) }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Version { V1, V2 }
+
+pub fn Version.text(v: Version) -> str { match v { .V1 => "v1", .V2 => "v2" } }
+
+impl std.Json for Version {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(x.text(), mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Version fails { std.json.Bad } { version_of(std.Json.from_json(bytes, mut at)?, at)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Version fails { std.json.Bad } { version_of(std.Json.from_json_at(bytes, mut at, depth)?, at)? }
+    fn absent() -> Version fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "a version", found: .Missing } }
+}
+
+priv fn version_of(text: str, at: u64) -> Version fails { std.json.Bad } {
+    match text { "v1" => .V1, "v2" => .V2, _ => fail std.json.Bad { at, expected: "a version", found: .Other } }
+}
+
+/// What a mediator does with a message for somebody whose mediator it is.
+@derive(Copy, Eq, Show)
+pub enum Forwarding {
+    /// Keeps it until the receiver asks.
+    QueueOnly,
+    /// Keeps it, and whoever holds a socket of the receiver delivers it from there. See [[Session.collect]].
+    QueueAndLiveModeDelivery,
+    /// Sends it to the receiver's own endpoint. Without one, or if nobody answers there, it is kept.
+    DirectDelivery,
+}
+
+/// The endpoint of somebody who has none and picks messages up instead.
+pub const QUEUE: str = "didcomm:transport/queue"
+
+/// Credo's `DidCommModuleConfig`, with its names and defaults, and the limits.
+pub struct Config {
+    /// Where others reach this application, in order of preference. Without any, they queue their messages.
+    pub endpoints: Vec<str> = [],
+    /// Send the old prefix `did:sov:BzCbsNYhMrjHiqZDTUASHg;spec` with the messages that have it in Credo.
+    pub use_did_sov_prefix_where_allowed: bool = false,
+    /// Write keys as `did:key` in protocols and not in base58.
+    pub use_did_key_in_protocols: bool = true,
+    /// The content type of DIDComm v1 over HTTP.
+    pub didcomm_mime_type: str = V1_MEDIA,
+    pub didcomm_versions: Vec<Version> = [.V1],
+    /// The curve of new keys for DIDComm v2: X25519, P-256 or P-384.
+    pub v2_key_agreement_curve: spleen.KeyShape = .X25519,
+    /// How forwards of DIDComm v2 are encrypted: `A256CbcHs512`, `A256GCM` or `XC20P`.
+    pub v2_default_anoncrypt_content_encryption: clot.Cipher = .A256CbcHs512,
+    /// More recipients cost a lookup each before anybody knows who sent the message.
+    pub max_v1_envelope_recipients: u64 = 8,
+    pub max_v2_envelope_recipients: u64 = 8,
+    /// Credo's HTTP transport takes 5 MiB.
+    pub max_message_bytes: u64 = 5_242_880,
+    pub max_attachments: u64 = 100,
+    /// The largest attachment, after decoding.
+    pub max_attachment_bytes: u64 = 2_097_152,
+    /// Whether this application forwards messages for others.
+    pub is_mediator: bool = false,
+    pub message_forwarding_strategy: Forwarding = .DirectDelivery,
+    /// What one receiver can have in the queue, and the keys and DIDs that it can register.
+    pub max_queued_messages: i64 = 5_000,
+    pub max_queued_bytes: i64 = 52_428_800,
+    pub max_recipient_keys: u64 = 1_000,
+    /// How long to wait on a socket of ours for an answer that the message asks for.
+    pub reply_wait_ms: u64 = 10_000,
+}
+
+pub fn Config.has(c: Config, version: Version) -> bool { c.didcomm_versions.contains(version) }
+
+fn Config.demand(c: Config, version: Version) fails { Fault } { if !c.has(version) { fail Fault.VersionOff { version } } }
+
+pub const V0_MEDIA: str = "application/ssi-agent-wire"
+pub const V1_MEDIA: str = "application/didcomm-envelope-enc"
+pub const V2_ENCRYPTED_MEDIA: str = "application/didcomm-encrypted+json"
+pub const V2_SIGNED_MEDIA: str = "application/didcomm-signed+json"
+pub const V2_PLAIN_MEDIA: str = "application/didcomm-plain+json"
+
+/// A media type in small letters and without parameters. One without `/` is short for `application/...`
+/// (DIDComm v2.1, "IANA Media Types").
+fn media_type(text: str) -> str {
+    let end = text.find(";") catch { std.NotFound { .. } => text.len() }
+    let own = std.text.lower(text[0..end].clone().trim())
+    if own.contains("/") { own } else { "application/$own" }
+}

@@ -1,0 +1,299 @@
+/// Connections: the record, how a message finds its one, and what `from_prior` changes in it. `nerve` has the
+/// protocols that make connections.
+namespace synapse
+
+// The states of DID Exchange (Aries RFC 0023), as Credo stores them.
+pub const START: str = "start"
+pub const INVITATION_SENT: str = "invitation-sent"
+pub const INVITATION_RECEIVED: str = "invitation-received"
+pub const REQUEST_SENT: str = "request-sent"
+pub const REQUEST_RECEIVED: str = "request-received"
+pub const RESPONSE_SENT: str = "response-sent"
+pub const RESPONSE_RECEIVED: str = "response-received"
+pub const ABANDONED: str = "abandoned"
+pub const COMPLETED: str = "completed"
+
+pub const REQUESTER: str = "requester"
+pub const RESPONDER: str = "responder"
+
+/// Credo's `DidCommConnectionRecord`.
+@derive(std.Json, Show)
+pub struct ConnectionRecord {
+    pub state: str,
+    pub role: str,
+    pub did: Option<str> = .None,
+    pub theirDid: Option<str> = .None,
+    pub theirLabel: Option<str> = .None,
+    pub alias: Option<str> = .None,
+    pub autoAcceptConnection: Option<bool> = .None,
+    pub imageUrl: Option<str> = .None,
+    pub threadId: Option<str> = .None,
+    pub mediatorId: Option<str> = .None,
+    pub errorMessage: Option<str> = .None,
+    pub protocol: Option<str> = .None,
+    pub outOfBandId: Option<str> = .None,
+    pub invitationDid: Option<str> = .None,
+    pub connectionTypes: Vec<str> = [],
+    pub previousDids: Vec<str> = [],
+    pub previousTheirDids: Vec<str> = [],
+    /// Absent means version 1, as in a record that Credo 0.7.5 made.
+    pub didcommVersion: Option<Version> = .None,
+    /// The proof that our DID follows the one before, until the other side uses the new one.
+    pub fromPrior: Option<str> = .None,
+    /// The invitation that the next message answers, for DIDComm v2 without a handshake.
+    pub nextParentThreadId: Option<str> = .None,
+    /// What protocols keep with a connection, by their own names.
+    pub metadata: Vec<Label> = [],
+    pub tags: Vec<Label> = [],
+}
+
+/// A tag of the application, or something that a protocol keeps with a record.
+@derive(std.Json, Eq, Show)
+pub struct Label { pub name: str, pub value: str }
+
+pub fn ConnectionRecord.version(c: ConnectionRecord) -> Version { c.didcommVersion ?? .V1 }
+
+pub fn ConnectionRecord.is_ready(c: ConnectionRecord) -> bool { c.state == COMPLETED || c.state == RESPONSE_SENT }
+
+/// A `did:peer:4` is found by both of its forms.
+priv fn put_did(mut tags: Vec<(str, str)>, name: str, did: str) {
+    tags.push((name.clone(), did.clone()))
+    let short = genome.short_form_did(did)
+    if short != did { tags.push((name.clone(), short)) }
+}
+
+impl marrow.record.Kept for ConnectionRecord {
+    fn kind() -> str { "ConnectionRecord" }
+    fn tags(c: Self) -> Vec<(str, str)> {
+        let out = [(t.name.clone(), t.value.clone()) for t in c.tags]
+        out.push(("state", c.state.clone()))
+        out.push(("role", c.role.clone()))
+        for one in [("threadId", c.threadId.clone()), ("mediatorId", c.mediatorId.clone()), ("outOfBandId", c.outOfBandId.clone())] {
+            if one.1 is .Some(value) { out.push((one.0.clone(), value.clone())) }
+        }
+        for one in [("did", c.did.clone()), ("theirDid", c.theirDid.clone()), ("invitationDid", c.invitationDid.clone())] {
+            if one.1 is .Some(did) { put_did(mut out, one.0, did) }
+        }
+        for did in c.previousDids { put_did(mut out, "previousDids", did) }
+        for did in c.previousTheirDids { put_did(mut out, "previousTheirDids", did) }
+        for kind in c.connectionTypes { out.push(("connectionTypes", kind.clone())) }
+        if c.didcommVersion is .Some(version) { out.push(("didcommVersion", version.text())) }
+        // A list can name the same thing twice, and a tag is stored once.
+        let once: Vec<(str, str)> = []
+        for one in out { if !once.contains(one) { once.push(one.clone()) } }
+        once
+    }
+    fn uniques(_c: Self) -> Vec<(str, str)> { [] }
+}
+
+pub fn find_connection(tenant: plasma.Tenant, id: str) -> Option<marrow.record.Record<ConnectionRecord>> needs { sql.Db } fails { Fault } {
+    marrow.record.find<ConnectionRecord>(tenant, id) catch { e => fail Fault.Database(e) }
+}
+
+priv fn tagged(name: str, did: str) -> marrow.record.Query { marrow.record.Query.tag(name, genome.short_form_did(did)) }
+
+fn is_among(did: str, list: [str]) -> bool { list.any({ one => genome.is_same_did(one, did) }) }
+
+priv fn is_did(did: str, own: Option<str>) -> bool { if own is .Some(one) { genome.is_same_did(one, did) } else { false } }
+
+/// The connection between two DIDs, of which each may have been replaced since. The current DIDs win over old ones.
+/// If two connections fit equally well, nobody can say which one is meant, and there is none.
+pub fn find_by_dids(tenant: plasma.Tenant, ours: str, theirs: str) -> Option<marrow.record.Record<ConnectionRecord>> needs { sql.Db } fails { Fault } {
+    let query = marrow.record.Query.All([
+        .Any([tagged("did", ours), tagged("previousDids", ours)]),
+        .Any([tagged("theirDid", theirs), tagged("previousTheirDids", theirs)]),
+    ])
+    let all = marrow.record.search<ConnectionRecord>(tenant, query, marrow.record.Page { limit: .Some(20) }) catch { e => fail Fault.Database(e) }
+    let best: u64 = 4
+    let found: Vec<marrow.record.Record<ConnectionRecord>> = []
+    for one in all {
+        let rank = (if is_did(ours, one.body.did) { 0u64 } else { 1 }) + (if is_did(theirs, one.body.theirDid) { 0u64 } else { 2 })
+        if rank < best {
+            best = rank
+            found = []
+        }
+        if rank == best { found.push(one.clone()) }
+    }
+    if found.len() == 1 { .Some(found[0].clone()) } else { .None }
+}
+
+/// The connection of two keys, which the DIDs on both sides have. A key can be in several DIDs, so every pair is
+/// looked at.
+fn find_by_keys(tenant: plasma.Tenant, ours: clot.Platelet, theirs: clot.Platelet) -> Option<marrow.record.Record<ConnectionRecord>> needs { sql.Db } fails { Fault } {
+    let mine = dids_with(tenant, ours, .Created)?
+    let others = dids_with(tenant, theirs, .Received)?
+    let found: Vec<marrow.record.Record<ConnectionRecord>> = []
+    for our_did in mine {
+        for their_did in others {
+            if find_by_dids(tenant, our_did, their_did)? is .Some(one) { if !found.any({ f => f.id == one.id }) { found.push(one.clone()) } }
+        }
+    }
+    if found.len() == 1 { .Some(found[0].clone()) } else { .None }
+}
+
+priv fn dids_with(tenant: plasma.Tenant, key: clot.Platelet, role: genome.DidRole) -> Vec<str> needs { sql.Db } fails { Fault } {
+    let out: Vec<str> = []
+    let forms: Vec<clot.Platelet> = [key.clone()]
+    if key.kind() is .Ed25519 { if (try key.to_x25519()) is .Ok(turned) { forms.push(turned.clone()) } }
+    for form in forms {
+        for record in genome.find_all_dids_by_recipient_key(tenant, form) catch { e => fail Fault.Database(e) } {
+            if record.body.role == role && !out.contains(record.body.did) && out.len() < 20 { out.push(record.body.did.clone()) }
+        }
+    }
+    out
+}
+
+/// Remembers a DID of somebody else, so that messages from its keys are known. Call it before the connection names it.
+pub fn remember_did(tenant: plasma.Tenant, did: str) -> genome.DidDocument
+    needs { genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { Fault }
+{
+    let document = resolve_document(tenant, did)?
+    let known = genome.find_received_did(tenant, document.id()) catch { e => fail Fault.Database(e) }
+    if known.is_none() {
+        let keys = document.all_recipient_keys() catch { _ => fail malformed("the DID document names a key that it does not have") }
+        let _ = genome.store_received_did(tenant, document.id(), .Some(document.clone()), [k.to_multikey() for k in keys], genome.alternative_dids_for_peer_did(document.id())) catch {
+            genome.Fault.Invalid { .. } | genome.Fault.NotFound { .. } | genome.Fault.Unsupported { .. } => fail malformed("the DID can't be stored")
+            e => fail unique_or(e)
+        }
+    }
+    document
+}
+
+// DID rotation of version 2
+
+/// What a `from_prior` says: `iss` was replaced by `sub`, or by nothing.
+struct Succession { prior: str, next: Option<str> }
+
+/// The largest `from_prior`. The long form of a `did:peer:4` is in it up to three times.
+priv const MAX_FROM_PRIOR: u64 = 65_536
+
+/// Proves that `next` follows `prior`, which is a DID of ours. Without `next`, it ends the connection.
+pub fn make_from_prior(tenant: plasma.Tenant, prior: str, next: Option<str>) -> str
+    needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock } fails { Fault }
+{
+    let created = own_document(tenant, prior)? ?? fail Fault.NotFound { what: "our DID" }
+    for method in created.document.methods_by_purpose([.Authentication]) catch { _ => fail malformed("our DID document can't be read") } {
+        let .Some(name) = genome.kms_key_id_for(created.document.id(), method, created.keys) else { continue }
+        let .Some(key) = plasma.KeyRef.parse(name) else { continue }
+        let read = try genome.public_key_of(method)
+        let .Ok(public) = read else { continue }
+        let seal = seal_for(public)?
+        let did = created.document.id()
+        let kid = "$did${genome.relative_id(did, method.id)}"
+        let head = std.json.object()
+        head.push("alg", genome.text_value(seal.name()))
+        head.push("kid", genome.text_value(kid))
+        head.push("typ", genome.text_value("JWT"))
+        let body = std.json.object()
+        body.push("iss", genome.text_value(did))
+        if next is .Some(own) { body.push("sub", genome.text_value(own)) }
+        body.push("iat", json_number(plasma.now_s())?)
+        let text = "${base64url(head.finish().encode())}.${base64url(body.finish().encode())}"
+        let signature = spleen.Keys.sign(tenant, key, seal, text) catch { e => fail Fault.Key(e) }
+        return "$text.${base64url(signature)}"
+    }
+    fail Fault.NotFound { what: "a key that can sign for our DID" }
+}
+
+priv fn json_number(n: i64) -> std.json.Value fails { Fault } { read_value("$n", 32)? }
+
+/// Checks who signed it, and that it has nothing in it but what the specification names.
+fn read_from_prior(tenant: plasma.Tenant, text: str) -> Succession needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { Fault } {
+    if text.len() > MAX_FROM_PRIOR { fail Fault.TooLarge { what: "from_prior" } }
+    let parts = text.split(".")
+    if parts.len() != 3 { fail malformed("from_prior is no JWT") }
+    let head = read_value(read_base64(parts[0])?, MAX_FROM_PRIOR)?
+    let body = read_value(read_base64(parts[1])?, MAX_FROM_PRIOR)?
+    if !head.is_object() || !body.is_object() || present(head, "crit").is_some() { fail malformed("from_prior is no JWT") }
+    if text_in(head, "typ")? is .Some(typ) { if typ != "JWT" { fail malformed("from_prior has another typ") } }
+    for name in genome.member_names(body) { if name != "iss" && name != "sub" && name != "iat" { fail malformed("from_prior has a claim that does not belong there") } }
+    let iss = text_in(body, "iss")? ?? fail malformed("from_prior has no iss")
+    let stamp = present(body, "iat") ?? fail malformed("from_prior has no iat")
+    if stamp.as_f64().is_none() { fail malformed("from_prior has no iat") }
+    let seal = clot.Seal.from_name(text_in(head, "alg")? ?? "") ?? fail malformed("from_prior has an unknown algorithm")
+    let (did, key) = resolve_key(tenant, text_in(head, "kid")? ?? fail malformed("from_prior does not name its key"), .Authentication)?
+    if !genome.is_same_did(did, iss) { fail Fault.Forged { why: "from_prior is signed by another DID" } }
+    key.verify(seal, "${parts[0]}.${parts[1]}", read_base64(parts[2])?) catch { _ => fail Fault.Forged { why: "the signature of from_prior is wrong" } }
+    let next: Option<str> = .None
+    if text_in(body, "sub")? is .Some(sub) { next = .Some(resolve_document(tenant, sub)?.id()) }
+    Succession { prior: did, next }
+}
+
+/// What a succession did to a connection.
+enum Followed { Applied, Known, Ignored }
+
+/// Moves a connection to the new DID of the other side. Only the DID that sealed the message can take over, and only
+/// from the DID that the connection has now. The record is stored, together with the event.
+fn follow(tenant: plasma.Tenant, mut own: marrow.record.Record<ConnectionRecord>, succession: Succession, sender: Option<str>) -> Followed
+    needs { genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { Fault }
+{
+    let is_over = own.body.theirDid.is_none()
+    if is_among(succession.prior, own.body.previousTheirDids) {
+        let is_known = if succession.next is .Some(next) { is_did(next, own.body.theirDid) } else { is_over }
+        if is_known { return .Known }
+    }
+    let .Some(current) = own.body.theirDid.clone() else { return .Ignored }
+    let previous = own.body.state.clone()
+    if !genome.is_same_did(current, succession.prior) { return .Ignored }
+    if succession.next is .Some(next) {
+        let .Some(proven) = sender else { return .Ignored }
+        if !genome.is_same_did(proven, next) { return .Ignored }
+        let _ = remember_did(tenant, next)?
+        own.body.theirDid = .Some(next.clone())
+    } else {
+        // An end comes in an anonymous envelope, or from the DID that ends.
+        if sender is .Some(proven) { if !genome.is_same_did(proven, succession.prior) { return .Ignored } }
+        own.body.theirDid = .None
+        own.body.state = ABANDONED
+        own.body.errorMessage = .Some(HANGUP_BY_THEM)
+    }
+    if !is_among(current, own.body.previousTheirDids) { own.body.previousTheirDids.push(current.clone()) }
+    save_rotated(tenant, mut own, current, previous)?
+    .Applied
+}
+
+/// Credo's `DidCommConnectionEventTypes`.
+pub const CONNECTION_DID_ROTATED: str = "ConnectionDidRotated"
+pub const CONNECTION_STATE_CHANGED: str = "ConnectionStateChanged"
+
+/// Credo's `DidCommConnectionHangupReason`, which is the error message of a connection that somebody ended.
+pub const HANGUP_BY_US: str = "Connection hangup by us"
+pub const HANGUP_BY_THEM: str = "Connection hangup by other party"
+
+priv fn save_rotated(tenant: plasma.Tenant, mut own: marrow.record.Record<ConnectionRecord>, from: str, previous: str) needs { sql.Db, std.sys.Random } fails { Fault } {
+    let body = std.json.object()
+    body.push("connectionId", genome.text_value(own.id))
+    let change = std.json.object()
+    change.push("from", genome.text_value(from))
+    if own.body.theirDid is .Some(did) { change.push("to", genome.text_value(did)) }
+    body.push("theirDid", change.finish())
+    let text = body.finish().encode()
+    let ended = std.json.object()
+    ended.push("connectionId", genome.text_value(own.id))
+    ended.push("state", genome.text_value(own.body.state))
+    ended.push("previousState", genome.text_value(previous))
+    let end_text = ended.finish().encode()
+    own = try {
+        sql.tx_write(|mut tx: sql.Tx| -> marrow.record.Record<ConnectionRecord> {
+            provide { sql.InTx(tx.id()) } {
+                let next = own.clone()
+                marrow.record.save(tenant, mut next)?
+                marrow.event.emit(tenant, CONNECTION_DID_ROTATED, next.id, text)?
+                if next.body.state == ABANDONED { marrow.event.emit(tenant, CONNECTION_STATE_CHANGED, next.id, end_text)? }
+                next
+            }
+        })?
+    } catch {
+        marrow.Conflict { .. } => fail Fault.Conflict
+        std.os.Errno { .. } => fail Fault.Key(.Unavailable { why: "the system gave no random bytes" })
+        e => fail Fault.Database(e)
+    }
+}
+
+/// Stores a changed connection. Somebody else may have been faster.
+fn save_connection(tenant: plasma.Tenant, mut own: marrow.record.Record<ConnectionRecord>) needs { sql.Db } fails { Fault } {
+    marrow.record.save(tenant, mut own) catch {
+        marrow.Conflict { .. } => fail Fault.Conflict
+        e => fail Fault.Database(e)
+    }
+}

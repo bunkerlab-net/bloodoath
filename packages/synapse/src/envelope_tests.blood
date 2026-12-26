@@ -1,0 +1,264 @@
+/// Envelopes of both versions: published ones, our own, and damaged ones.
+namespace synapse
+
+priv fn read(tenant: plasma.Tenant, v: std.json.Value) -> std.json.Value needs { Bench } fails { Fault } {
+    match sort_letter(BOTH, v)? {
+        .SealedV1(sealed) => {
+            let opened = open_v1(tenant, sealed)?
+            read_value(opened.plain, opened.plain.len())?
+        }
+        .SealedV2(own) => open_v2(tenant, BOTH, own)?.plain
+        .SignedV2(own) => open_signed(tenant, own)?.0
+        .Plain(own) => own
+    }
+}
+
+// Version 1
+
+priv fn credo_v1() needs { Bench } fails { std.sys.IoError, Fault, spleen.Fault, std.Malformed, clot.Error } {
+    let tenant = tenant_a()
+    let seed = std.enc.hex_decode_vec("226e10dad834f65c4e2b4bed1c29db06908f225eaa27ca7ebe2b74258fd6f1eb")?
+    let secret = clot.Thrombin.from_jwk("{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"d\":\"${base64url(seed)}\",\"x\":\"m2lbHnBNuvMlBnJrV1tPKLc-Jdabzd_GWXs1Ft39U_4\"}")?
+    defer secret.wipe()
+    let key = spleen.Keys.import(tenant, .None, secret, .SignAndAgree)?
+    expect_key(tenant, key, spleen.Keys.public(tenant, key)? ?? fail Fault.NoRecipient)?
+    let all = genome.elements(member(vectors("didcomm-v1")?, "credo05")?)
+
+    let .SealedV1(first) = sort_letter(BOTH, all[0])? else { fail malformed("no envelope of version 1") }
+    let opened = open_v1(tenant, first)?
+    assert std.bytes.eq(opened.plain, r#"{"@type":"https://didcomm.org/connections/1.0"}"#) && opened.recipient.reference == key
+    let sender = opened.sender ?? fail Fault.NoRecipient
+    assert sender.equals(clot.Jwk.from_json(r#"{"kty":"OKP","crv":"Ed25519","x":"R0s2NusuG1Yth0izz5kNzd1_-vLb4m5sUoSUBVDOOcY"}"#)?.key)
+
+    let .SealedV1(second) = sort_letter(BOTH, all[1])? else { fail malformed("no envelope of version 1") }
+    let anonymous = open_v1(tenant, second)?
+    assert std.bytes.eq(anonymous.plain, r#"{"@type":"https://didcomm.org/another-protocol/1.0"}"#) && anonymous.sender.is_none()
+}
+
+test "envelopes that Credo 0.5 made are opened" {
+    provide { std.sys.Host } {
+        let path = vial.sqlite([m.up.clone() for m in marrow.migrations()])?
+        provide { sql.sqlite.Open(path, trusted: true), vial.Keys.Memory(), Shelf([]) } { provide { genome.Registrars.Builtin() } { credo_v1()? } }
+    }
+}
+
+priv fn rfc0019() needs { Bench } fails { std.sys.IoError, Fault, std.Malformed } {
+    // Aries RFC 0019 has no private keys for its examples, so nobody can open them.
+    let all = genome.elements(member(vectors("didcomm-v1")?, "rfc0019")?)
+    let wanted = [(true, ["GJ1SzoWzavQYfNL9XkaJdrQejfztN4XqdsiV4ct3LXKL", "HKTAiYM8cE2kKC9KaNMZLYj4GS8uWCYMBxP2i1Y92zum"]),
+        (false, ["GJ1SzoWzavQYfNL9XkaJdrQejfztN4XqdsiV4ct3LXKL", "2GXmuCN2JCxSqMRVftBHLxVJKSL5bXyzM8DsPzGqQoNj"])]
+    for i in 0..2 {
+        let .SealedV1(sealed) = sort_letter(BOTH, all[i])? else { fail malformed("no envelope of version 1") }
+        assert sealed.is_authcrypt == wanted[i].0 && [s.kid.clone() for s in sealed.seats] == wanted[i].1
+        assert (try open_v1(tenant_a(), sealed)) is .Err(.NoRecipient)
+    }
+}
+
+test "the examples of RFC 0019 are read, and are not for us" {
+    provide { std.sys.Host } {
+        let path = vial.sqlite([m.up.clone() for m in marrow.migrations()])?
+        provide { sql.sqlite.Open(path, trusted: true), vial.Keys.Memory(), Shelf([]) } { provide { genome.Registrars.Builtin() } { rfc0019()? } }
+    }
+}
+
+priv fn sealed_v1() needs { Bench } fails { Fault, spleen.Fault } {
+    let (a, b) = (tenant_a(), tenant_b())
+    let alice = new_verkey(a)?
+    let bob = new_verkey(b)?
+    let carol = new_verkey(b)?
+    let text = "{\"@id\":\"12345678\",\"@type\":\"$PING\"}"
+
+    let known = json(pack_v1(a, text, [carol.public.clone(), bob.public.clone()], .Some(alice.key))?)?
+    let .SealedV1(parts) = sort_letter(BOTH, known)? else { fail malformed("no envelope of version 1") }
+    let opened = open_v1(b, parts)?
+    assert std.bytes.eq(opened.plain, text) && opened.recipient.reference == carol.key
+    assert (opened.sender ?? fail Fault.NoRecipient).equals(alice.public) && tenant_of(.SealedV1(parts.clone()))? == b
+    let hidden = json(pack_v1(a, text, [bob.public.clone()], .None)?)?
+    assert read(b, hidden)? == json(text)?
+    // The sender's name is only for the recipient.
+    assert !known.encode().contains(verkey_of(alice.public)?)
+
+    // Another tenant has no such key, also if it sent the message.
+    assert (try read(a, known)) is .Err(.NoRecipient) && (try read(plasma.Tenant.root(), known)) is .Err(.NoRecipient)
+    for name in ["ciphertext", "tag", "iv"] {
+        for own in [known.clone(), hidden.clone()] {
+            assert (try read(b, with_member(own, name, genome.text_value(flipped(genome.member_text(own, name) ?? ""))))) is .Err(.Undecryptable)
+        }
+    }
+
+    // Each part of the header is changed.
+    let head = std.text.from_utf8(read_base64(genome.member_text(hidden, "protected") ?? "")?) catch { _ => fail malformed("no text") }
+    assert (try read(b, with_text(hidden, head, "Anoncrypt", "Authcrypt"))) is .Err(.Undecryptable)
+    assert (try read(b, with_text(hidden, head, "Anoncrypt", "None"))) is .Err(.Malformed { .. })
+    assert (try read(b, with_text(hidden, head, "xchacha20poly1305_ietf", "none"))) is .Err(.Malformed { .. })
+    assert (try read(b, with_text(hidden, head, "JWM/1.0", "JWM/1.1"))) is .Err(.Undecryptable)
+    assert (try read(b, with_text(hidden, head, verkey_of(bob.public)?, verkey_of(carol.public)?))) is .Err(.Undecryptable)
+    assert (try read(b, with_member(hidden, "protected", genome.text_value("e30")))) is .Err(.Malformed { .. })
+    assert (try read(b, with_member(hidden, "protected", genome.text_value("*")))) is .Err(.Malformed { .. })
+}
+
+test "envelopes of version 1 are made, opened, and refused when changed" {
+    provide { std.sys.Host } {
+        let path = vial.sqlite([m.up.clone() for m in marrow.migrations()])?
+        provide { sql.sqlite.Open(path, trusted: true), vial.Keys.Memory(), Shelf([]) } { provide { genome.Registrars.Builtin() } { sealed_v1()? } }
+    }
+}
+
+/// The envelope with a header that differs in one text.
+priv fn with_text(own: std.json.Value, head: str, from: str, to: str) -> std.json.Value { with_member(own, "protected", genome.text_value(base64url(head.replace(from, to)))) }
+
+priv fn with_head(own: std.json.Value, head: std.json.Value, name: str, value: str) -> std.json.Value {
+    with_member(own, "protected", genome.text_value(base64url(with_member(head, name, genome.text_value(value)).encode())))
+}
+
+priv fn crowd_v2(count: u64) -> std.json.Value fails { Fault } {
+    let head = base64url("{\"alg\":\"ECDH-ES+A256KW\",\"enc\":\"A256GCM\",\"typ\":\"$V2_ENCRYPTED_MEDIA\"}")
+    let one = r#"{"header":{"kid":"did:example:bob#1"},"encrypted_key":"AAAA"}"#
+    json("{\"protected\":\"$head\",\"iv\":\"AAAA\",\"ciphertext\":\"AAAA\",\"tag\":\"AAAA\",\"recipients\":[${std.text.join([one.clone() for _ in 0..count], ",")}]}")?
+}
+
+/// An envelope of version 1 with this many recipients.
+priv fn crowd(count: u64) -> std.json.Value fails { Fault } {
+    let one = r#"{"encrypted_key":"AAAA","header":{"kid":"GJ1SzoWzavQYfNL9XkaJdrQejfztN4XqdsiV4ct3LXKL"}}"#
+    let head = "{\"enc\":\"xchacha20poly1305_ietf\",\"typ\":\"JWM/1.0\",\"alg\":\"Anoncrypt\",\"recipients\":[${std.text.join([one.clone() for _ in 0..count], ",")}]}"
+    json("{\"protected\":\"${base64url(head)}\",\"iv\":\"AAAA\",\"ciphertext\":\"AAAA\",\"tag\":\"AAAA\"}")?
+}
+
+test "too many recipients are refused before any key is looked for" {
+    // `sort_letter` can't reach the database or the keys, so nothing was looked for. Credo 0.7.5 has no limit.
+    assert sort_letter(BOTH, crowd(8)?)? is .SealedV1(_)
+    for count in [9u64, 5_000] { assert (try sort_letter(BOTH, crowd(count)?)) is .Err(.TooLarge { .. }) }
+    assert sort_letter(Config { max_v1_envelope_recipients: 9 }, crowd(9)?)? is .SealedV1(_)
+    assert sort_letter(BOTH, crowd_v2(8)?)? is .SealedV2(_) && (try sort_letter(BOTH, crowd_v2(9)?)) is .Err(.TooLarge { .. }) && (try sort_letter(BOTH, crowd_v2(5_000)?)) is .Err(.TooLarge { .. })
+    // Without version 2 in the settings, its envelopes are refused, and the reverse.
+    assert (try sort_letter(Config {}, crowd_v2(1)?)) is .Err(.VersionOff { version: .V2 })
+    assert (try sort_letter(Config { didcomm_versions: [.V2] }, crowd(1)?)) is .Err(.VersionOff { version: .V1 })
+    assert (try sort_letter(Config {}, json(r#"{"payload":"e30","signatures":[]}"#)?)) is .Err(.VersionOff { version: .V2 })
+    for text in ["{}", "[]", "7", r#"{"protected":"e30"}"#, r#"{"id":"1"}"#] { assert (try sort_letter(BOTH, json(text)?)) is .Err(.Malformed { .. }) }
+}
+
+// Version 2
+
+priv fn published_v2() needs { Bench, std.test.Asserts } fails { std.sys.IoError, Fault, genome.Fault, spleen.Fault, std.Malformed, clot.Error, sql.Error, marrow.Conflict } {
+    let tenant = tenant_a()
+    become_bob(tenant)?
+    let spec = vectors("didcomm-v2.1")?
+    // What the examples have in them differs from the plaintext that the appendix prints: `http` and a `typ`.
+    let plain = json("{\"id\":\"1234567890\",\"typ\":\"$V2_PLAIN_MEDIA\",\"type\":\"http://example.com/protocols/lets_do_lunch/1.0/proposal\",\"from\":\"did:example:alice\",\"to\":[\"did:example:bob\"],\"created_time\":1516269022,\"expires_time\":1516385931,\"body\":{\"messagespecificattribute\":\"and its value\"}}")?
+    for list in ["signed", "encrypted"] {
+        for one in genome.elements(member(spec, list)?) { std.test.assert_eq(list, canon(read(tenant, one)?)?, canon(plain)?) }
+    }
+    for one in genome.elements(vectors("didcomm-v2-credo")?) {
+        std.test.assert_eq(genome.member_text(one, "name") ?? "", canon(read(tenant, member(one, "message")?)?)?, canon(member(one, "plaintext")?)?)
+    }
+    // Somebody else has no key for them.
+    assert (try read(tenant_b(), genome.elements(member(spec, "encrypted")?)[0])) is .Err(.NoRecipient)
+}
+
+test "the examples of the DIDComm v2.1 specification and of Credo are opened" {
+    provide { std.sys.Host } {
+        let path = vial.sqlite([m.up.clone() for m in marrow.migrations()])?
+        provide { sql.sqlite.Open(path, trusted: true), vial.Keys.Memory(), Shelf(example_documents()?) } { provide { genome.Registrars.Builtin() } { published_v2()? } }
+    }
+}
+
+priv fn round_v2(curve: spleen.KeyShape) needs { Bench } fails { Fault, spleen.Fault, genome.Fault } {
+    let (a, b) = (tenant_a(), tenant_b())
+    let alice = new_agent(a, curve)?
+    let bob = new_agent(b, curve)?
+    let plain = letter(.Some(alice.did.clone()), [bob.did.clone()])?
+    let text = plain.encode()
+
+    let known = json(pack_authcrypt(a, text, [bob.address()], alice.sender)?)?
+    let opened = open_v2(b, BOTH, known)?
+    assert opened.plain == plain && opened.sender_did == .Some(alice.did.clone()) && opened.recipient_did == .Some(bob.did.clone()) && !opened.is_signed
+    assert opened.sender == .Some(alice.address()) && tenant_of(.SealedV2(known.clone()))? == b
+
+    let signed = pack_signed(a, plain, alice.signer, alice.signer_kid)?
+    for cipher in [clot.Cipher.A256CbcHs512, .A256GCM, .XC20P] {
+        let hidden = open_v2(b, BOTH, json(pack_anoncrypt(text, [bob.address()], cipher)?)?)?
+        // Nobody proved the `from` in it.
+        assert hidden.plain == plain && hidden.sender_did.is_none() && hidden.sender.is_none()
+        let both = open_v2(b, BOTH, json(pack_anoncrypt(known.encode(), [bob.address()], cipher)?)?)?
+        assert both.plain == plain && both.sender_did == .Some(alice.did.clone())
+        let own = open_v2(b, BOTH, json(pack_anoncrypt(signed, [bob.address()], cipher)?)?)?
+        assert own.plain == plain && own.sender_did == .Some(alice.did.clone()) && own.is_signed && own.sender.is_none()
+    }
+    assert open_v2(b, BOTH, json(pack_authcrypt(a, signed, [bob.address()], alice.sender)?)?)?.is_signed
+    assert (try pack_anoncrypt(text, [bob.address()], .A128GCM)) is .Err(.Refused { .. })
+}
+
+test "envelopes of version 2 on each curve, in every nesting that is allowed" {
+    provide { std.sys.Host } {
+        let path = vial.sqlite([m.up.clone() for m in marrow.migrations()])?
+        provide { sql.sqlite.Open(path, trusted: true), vial.Keys.Memory(), Shelf([]) } {
+            provide { genome.Registrars.Builtin() } { for curve in [spleen.KeyShape.X25519, .P256, .P384] { round_v2(curve)? } }
+        }
+    }
+}
+
+priv fn refused_v2() needs { Bench } fails { Fault, spleen.Fault, genome.Fault } {
+    let (a, b) = (tenant_a(), tenant_b())
+    let alice = new_agent(a, .X25519)?
+    let mallory = new_agent(a, .X25519)?
+    let bob = new_agent(b, .X25519)?
+    let plain = letter(.Some(alice.did.clone()), [bob.did.clone()])?
+    let known = json(pack_authcrypt(a, plain.encode(), [bob.address()], alice.sender)?)?
+
+    for name in ["ciphertext", "tag", "iv"] {
+        assert (try open_v2(b, BOTH, with_member(known, name, genome.text_value(flipped(genome.member_text(known, name) ?? ""))))) is .Err(.Undecryptable)
+    }
+    // `apv` is compared before any key is used, and `apu` with `skid`.
+    let head = read_value(read_base64(genome.member_text(known, "protected") ?? "")?, 65_536)?
+    assert (try open_v2(b, BOTH, with_head(known, head, "apv", base64url(party_v(["did:example:x#1"]))))) is .Err(.Forged { .. })
+    assert (try open_v2(b, BOTH, with_head(known, head, "skid", mallory.address().kid ?? ""))) is .Err(.Forged { .. })
+    assert (try open_v2(b, BOTH, with_head(known, head, "typ", "x/y"))).is_err()
+
+    // Mallory says that she is Alice: in `from`, with Alice's key id, and with her own key on Alice's DID.
+    assert (try open_v2(b, BOTH, json(pack_authcrypt(a, plain.encode(), [bob.address()], mallory.sender)?)?)) is .Err(.Forged { .. })
+    let disguise = Sender { key_ref: mallory.sender.key_ref.clone(), address: alice.address() }
+    assert (try open_v2(b, BOTH, json(pack_authcrypt(a, plain.encode(), [bob.address()], disguise)?)?)) is .Err(.Undecryptable)
+    let foreign = Sender { key_ref: mallory.sender.key_ref.clone(), address: Address { kid: .Some("${alice.did}#key-9"), ..mallory.address() } }
+    assert (try open_v2(b, BOTH, json(pack_authcrypt(a, plain.encode(), [bob.address()], foreign)?)?)) is .Err(.Forged { .. })
+    // A key that may only sign is no key to encrypt with.
+    let wrong_use = Sender { key_ref: mallory.sender.key_ref.clone(), address: Address { kid: .Some(alice.signer_kid.clone()), ..mallory.address() } }
+    assert (try open_v2(b, BOTH, json(pack_authcrypt(a, plain.encode(), [bob.address()], wrong_use)?)?)) is .Err(.Forged { .. })
+    let nameless = letter(.None, [bob.did.clone()])?
+    assert (try open_v2(b, BOTH, json(pack_authcrypt(a, nameless.encode(), [bob.address()], alice.sender)?)?)) is .Err(.Forged { .. })
+
+    // Signatures: by somebody else, inside of somebody else's envelope, for somebody else, changed, or two.
+    assert (try pack_signed(a, plain, mallory.signer, mallory.signer_kid)) is .Err(.Forged { .. })
+    let own = letter(.Some(mallory.did.clone()), [bob.did.clone()])?
+    let signed = json(pack_signed(a, own, mallory.signer, mallory.signer_kid)?)?
+    assert open_signed(b, signed)?.1 == mallory.did
+    assert (try open_v2(b, BOTH, json(pack_authcrypt(a, signed.encode(), [bob.address()], alice.sender)?)?)) is .Err(.Forged { .. })
+    let elsewhere = pack_signed(a, letter(.Some(alice.did.clone()), [mallory.did.clone()])?, alice.signer, alice.signer_kid)?
+    assert (try open_v2(b, BOTH, json(pack_anoncrypt(elsewhere, [bob.address()], .XC20P)?)?)) is .Err(.Forged { .. })
+    let payload = with_member(signed, "payload", genome.text_value(base64url(plain.encode())))
+    assert (try open_signed(b, payload)) is .Err(.Forged { .. })
+    let one = genome.elements(member(signed, "signatures")?)[0].clone()
+    assert (try open_signed(b, with_member(signed, "signatures", genome.list_value([one.clone(), one.clone()])))) is .Err(.Malformed { .. })
+    assert (try open_signed(b, with_member(signed, "signatures", genome.list_value([])))) is .Err(.Malformed { .. })
+    let renamed = with_member(one, "header", json("{\"kid\":\"${alice.signer_kid}\"}")?)
+    assert (try open_signed(b, with_member(signed, "signatures", genome.list_value([renamed])))) is .Err(.Forged { .. })
+
+    // Envelopes in envelopes: only an anonymous one around one with a sender.
+    let twice = json(pack_authcrypt(a, known.encode(), [bob.address()], alice.sender)?)?
+    assert (try open_v2(b, BOTH, twice)) is .Err(.Malformed { .. })
+    let hidden = pack_anoncrypt(plain.encode(), [bob.address()], .XC20P)?
+    assert (try open_v2(b, BOTH, json(pack_anoncrypt(hidden, [bob.address()], .XC20P)?)?)) is .Err(.Malformed { .. })
+    let deep = known.encode()
+    for _ in 0..4 { deep = pack_anoncrypt(deep, [bob.address()], .XC20P)? }
+    assert (try open_v2(b, BOTH, json(deep)?)) is .Err(.Malformed { .. })
+
+    // The keys of two DIDs can't share an envelope.
+    assert (try pack_authcrypt(a, plain.encode(), [bob.address(), mallory.address()], alice.sender)) is .Err(.Refused { .. })
+    assert (try open_v2(a, BOTH, known)) is .Err(.NoRecipient)
+}
+
+test "envelopes of version 2 that lie or are damaged are refused" {
+    provide { std.sys.Host } {
+        let path = vial.sqlite([m.up.clone() for m in marrow.migrations()])?
+        provide { sql.sqlite.Open(path, trusted: true), vial.Keys.Memory(), Shelf([]) } { provide { genome.Registrars.Builtin() } { refused_v2()? } }
+    }
+}
