@@ -30,3 +30,20 @@ test "Miller-Rabin accepts the Mersenne prime and rejects its square" {
         assert !probable(p.times(p), 4)?
     }
 }
+
+test "CL squares and products agree with interleaved reduction" {
+    for bits in [63u64, 597, 2048, 2050, 2112] {
+        let ring = Ring.new(bit_at(bits).minus(small(159)))?
+        let last = ring.n.minus(small(1))
+        for x in [small(0), small(1), last, bit_at(bits - 1).plus(small(1))] {
+            let a = ring.enter(x)
+            for b in [a, last, ring.one] {
+                let expected = Int {}
+                let t: [u64; 34] = [0; 34]
+                mont(mut expected.w[0..ring.k], a.w, b.w, ring.n.w[0..ring.k], ring.inv, mut t)
+                assert ring.product(a, b).eq(expected)
+                if a.eq(b) { assert ring.square(a).eq(expected) }
+            }
+        }
+    }
+}
