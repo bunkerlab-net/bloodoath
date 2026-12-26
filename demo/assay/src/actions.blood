@@ -115,7 +115,9 @@ priv fn resolve(a: Actor, own: std.json.Value) -> std.json.Value needs { Acting 
 priv fn invite(a: Actor, own: std.json.Value) -> std.json.Value needs { Acting } fails { Failure } {
     let protocol = if text_in(own, "protocol") == .Some("connections") { nerve.CONNECTIONS } else { nerve.DID_EXCHANGE }
     try {
-        let made = nerve.create_invitation(a.tenant, a.config.didcomm, nerve.InvitationOptions { label: .Some("oath"), handshake_protocols: [protocol.clone()], version: .Some(.V1) })?
+        let mediator = text_in(own, "mediationId")
+        let routing: Option<nerve.Routing> = if mediator.is_some() { .Some(nerve.create_routing(a.tenant, a.config.didcomm, .V1, mediator)?) } else { .None }
+        let made = nerve.create_invitation(a.tenant, a.config.didcomm, nerve.InvitationOptions { label: .Some("oath"), handshake_protocols: [protocol.clone()], version: .Some(.V1), routing })?
         object([("url", said(made.body.invitation()?.to_url("https://oath.example", a.config.didcomm)?)), ("oobId", said(made.id))])
     } catch { e => fail of_synapse(e) }
 }
@@ -132,6 +134,25 @@ priv fn connections(a: Actor, own: std.json.Value) -> std.json.Value needs { Act
     genome.list_value([object([("id", said(one.id)), ("state", said(one.body.state)), ("theirLabel", said_if(one.body.theirLabel)), ("isReady", genome.bool_value(one.body.is_ready()))]) for one in all])
 }
 
+priv fn mediate(a: Actor, own: std.json.Value) -> std.json.Value needs { Acting } fails { Failure } {
+    let connection = need(own, "connectionId")?
+    let made = nerve.request_mediation(a.tenant, a.config.didcomm, connection) catch { e => fail of_synapse(e) }
+    object([("mediationId", said(made.id))])
+}
+
+priv fn mediation(a: Actor, own: std.json.Value) -> std.json.Value needs { Acting } fails { Failure } {
+    let id = need(own, "mediationId")?
+    let found = nerve.find_mediation(a.tenant, id) catch { e => fail of_synapse(e) }
+    object([("state", if found is .Some(one) { said(one.body.state) } else { .Null })])
+}
+
+priv fn pick_up(a: Actor, own: std.json.Value) -> std.json.Value needs { Acting } fails { Failure } {
+    let connection = need(own, "connectionId")?
+    let version: nerve.PickupVersion = if text_in(own, "version") == .Some("v1") { .V1 } else { .V2 }
+    let _ = nerve.pick_up(a.tenant, a.config.didcomm, connection, .Some(version)) catch { e => fail of_synapse(e) }
+    object([])
+}
+
 priv fn write(a: Actor, own: std.json.Value) -> std.json.Value needs { Acting } fails { Failure } {
     let (connection, text) = (need(own, "connectionId")?, need(own, "text")?)
     let _ = nerve.send_basic_message(a.tenant, connection, text) catch { e => fail of_synapse(e) }
@@ -146,7 +167,7 @@ priv fn messages(a: Actor, own: std.json.Value) -> std.json.Value needs { Acting
 
 priv fn act(a: Actor, name: str, own: std.json.Value) -> std.json.Value needs { Acting } fails { Failure } {
     match name {
-        "about" => object([("did", said(a.did)), ("didUrl", said(a.kid)), ("certificate", said(a.chain[0].to_pem()))])
+        "about" => object([("did", said(a.did)), ("didUrl", said(a.kid)), ("certificate", said(a.chain[0].to_pem())), ("showsJsonLd", genome.bool_value(true))])
         "offer" => offer(a, own)?
         "issuance" => issuance(a, own)?
         "receive" => receive(a, own)?
@@ -157,6 +178,9 @@ priv fn act(a: Actor, name: str, own: std.json.Value) -> std.json.Value needs { 
         "invite" => invite(a, own)?
         "join" => join(a, own)?
         "connections" => connections(a, own)?
+        "mediate" => mediate(a, own)?
+        "mediation" => mediation(a, own)?
+        "pickUp" => pick_up(a, own)?
         "write" => write(a, own)?
         "messages" => messages(a, own)?
         _ => fail Failure { why: "no action $name" }

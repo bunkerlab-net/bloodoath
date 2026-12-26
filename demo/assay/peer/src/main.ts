@@ -18,6 +18,8 @@ const actions = {
     did: peer.identity.did,
     didUrl: peer.identity.didUrl,
     certificate: peer.identity.certificate.toString('pem'),
+    // Credo 0.7.5 leaves an empty `id` in each presentation, which its JSON-LD library refuses.
+    showsJsonLd: false,
   }),
 
   /** Offers a credential, and says how to get it. */
@@ -64,10 +66,11 @@ const actions = {
     return { document: didDocument?.toJSON() ?? null, error: didResolutionMetadata.error, message: didResolutionMetadata.message }
   },
 
-  /** Invites somebody to a connection. */
-  invite: async (peer: Peer, own: { protocol?: 'did-exchange' | 'connections' }) => {
-    const { oob } = peer.agent.didcomm
+  /** Invites somebody to a connection, whose messages come through a mediator if there is one. */
+  invite: async (peer: Peer, own: { protocol?: 'did-exchange' | 'connections'; mediationId?: string }) => {
+    const { mediationRecipient, oob } = peer.agent.didcomm
     const record = await oob.createInvitation({
+      routing: own.mediationId ? await mediationRecipient.getRouting({ mediatorId: own.mediationId }) : undefined,
       handshakeProtocols: [own.protocol === 'connections' ? DidCommHandshakeProtocol.Connections : DidCommHandshakeProtocol.DidExchange],
     })
     return { url: record.outOfBandInvitation.toUrl({ domain: 'https://peer.example' }), oobId: record.id }
@@ -81,6 +84,20 @@ const actions = {
     const { connections } = peer.agent.didcomm
     const found = own.oobId ? await connections.findAllByOutOfBandId(own.oobId) : await connections.getAll()
     return found.map(({ id, state, theirLabel, isReady }) => ({ id, state, theirLabel, isReady }))
+  },
+  /** Asks the other end of a connection to be our mediator. */
+  mediate: async (peer: Peer, own: { connectionId: string }) => {
+    const connection = await peer.agent.didcomm.connections.getById(own.connectionId)
+    return { mediationId: (await peer.agent.didcomm.mediationRecipient.requestMediation(connection)).id }
+  },
+  mediation: async (peer: Peer, own: { mediationId: string }) => {
+    const found = (await peer.agent.didcomm.mediationRecipient.getMediators()).find((one) => one.id === own.mediationId)
+    return { state: found?.state }
+  },
+  /** Asks the mediator for the messages that wait there. */
+  pickUp: async (peer: Peer, own: { connectionId: string; version: 'v1' | 'v2' }) => {
+    await peer.agent.didcomm.messagePickup.pickupMessages({ connectionId: own.connectionId, protocolVersion: own.version, awaitCompletion: false })
+    return {}
   },
   write: async (peer: Peer, own: { connectionId: string; text: string }) => {
     await peer.agent.didcomm.basicMessages.sendMessage(own.connectionId, own.text)

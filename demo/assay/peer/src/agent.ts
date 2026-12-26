@@ -1,5 +1,6 @@
 // One Credo agent that can be an issuer, a wallet, a verifier and a DIDComm agent. It trusts every certificate, because
 // the tests check the other side's trust.
+import { randomUUID } from 'node:crypto'
 import { AnonCredsModule } from '@credo-ts/anoncreds'
 import {
   Agent,
@@ -8,7 +9,6 @@ import {
   DidJwk,
   DidKey,
   DidsModule,
-  JsonTransformer,
   Kms,
   LogLevel,
   MdocRecord,
@@ -46,6 +46,11 @@ const DAY = 86_400_000
 
 const proofs = { jwt: { proof_signing_alg_values_supported: ['ES256', 'EdDSA'] } }
 const w3cTypes: [string, ...string[]] = ['VerifiableCredential', 'UniversityDegreeCredential']
+/** What the words of the JSON-LD degree mean. Without it, its signature would not cover them. */
+const w3cContext = [
+  'https://www.w3.org/2018/credentials/v1',
+  { UniversityDegreeCredential: 'https://peer.example/terms#UniversityDegreeCredential', degree: 'https://peer.example/terms#degree' },
+]
 
 /** What the issuer offers. The names say the format. */
 export const CONFIGURATIONS = {
@@ -81,6 +86,16 @@ export const CONFIGURATIONS = {
     credential_definition: { type: w3cTypes },
     proof_types_supported: proofs,
   },
+  'json-ld': {
+    format: Format.LdpVc,
+    scope: 'degree-json-ld',
+    cryptographic_binding_methods_supported: ['did:key', 'did:jwk'],
+    credential_signing_alg_values_supported: ['Ed25519Signature2018'],
+    // OpenID4VCI in Credo knows only URLs here. The credential has the other terms.
+    credential_definition: { '@context': ['https://www.w3.org/2018/credentials/v1'], type: w3cTypes },
+    // Credo's wallet looks for the name of a signature suite here, and others for that of an algorithm.
+    proof_types_supported: { jwt: { proof_signing_alg_values_supported: ['EdDSA', 'Ed25519Signature2018'] } },
+  },
 } satisfies OpenId4VciCredentialConfigurationsSupportedWithFormats
 
 type Identity = { did: string; didUrl: string; certificate: X509Certificate }
@@ -115,19 +130,23 @@ const mapper =
           }
         }),
       }
-    if (credentialConfiguration.format === Format.JwtVcJson)
+    if (credentialConfiguration.format === Format.JwtVcJson || credentialConfiguration.format === Format.LdpVc)
       return {
         type: 'credentials',
-        format: ClaimFormat.JwtVc,
+        format: credentialConfiguration.format === Format.LdpVc ? ClaimFormat.LdpVc : ClaimFormat.JwtVc,
         credentials: holderBinding.keys.map((holder) => {
           if (holder.method !== 'did') throw new Error('a W3C credential is bound to a DID')
           return {
             verificationMethod: didUrl,
+            // Credo can't sign JSON-LD without `id` and `expirationDate`.
             credential: new W3cCredential({
+              id: `urn:uuid:${randomUUID()}`,
+              context: credentialConfiguration.format === Format.LdpVc ? w3cContext : undefined,
               type: w3cTypes,
               issuer: new W3cIssuer({ id: did }),
               issuanceDate: w3cDate(Date.now()),
-              credentialSubject: JsonTransformer.fromJSON({ id: parseDid(holder.didUrl).did, degree: 'bachelor' }, W3cCredentialSubject),
+              expirationDate: w3cDate(Date.now() + 30 * DAY),
+              credentialSubject: new W3cCredentialSubject({ id: parseDid(holder.didUrl).did, claims: { degree: 'bachelor' } }),
             }),
           }
         }),
@@ -169,6 +188,7 @@ export async function startAgent(app: Express, url: string): Promise<Peer> {
           outbound: [new DidCommHttpOutboundTransport(), new DidCommWsOutboundTransport()],
         },
         connections: { autoAcceptConnections: true },
+        mediator: { autoAcceptMediationRequests: true },
       }),
     },
   })

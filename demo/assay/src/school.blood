@@ -32,8 +32,15 @@ priv const CONFIGURATIONS: str = """
       "proof_types_supported":{"jwt":{"proof_signing_alg_values_supported":["ES256"]}}},
      "jwt":{"format":"jwt_vc_json","scope":"degree-jwt","cryptographic_binding_methods_supported":["did:key","did:jwk"],
       "credential_signing_alg_values_supported":["EdDSA","ES256"],"credential_definition":{"type":["VerifiableCredential","UniversityDegreeCredential"]},
-      "proof_types_supported":{"jwt":{"proof_signing_alg_values_supported":["ES256","EdDSA"]}}}}
+      "proof_types_supported":{"jwt":{"proof_signing_alg_values_supported":["ES256","EdDSA"]}}},
+     "json-ld":{"format":"ldp_vc","scope":"degree-json-ld","cryptographic_binding_methods_supported":["did:key","did:jwk"],
+      "credential_signing_alg_values_supported":["Ed25519Signature2018"],
+      "credential_definition":{"@context":["https://www.w3.org/2018/credentials/v1"],"type":["VerifiableCredential","UniversityDegreeCredential"]},
+      "proof_types_supported":{"jwt":{"proof_signing_alg_values_supported":["EdDSA","Ed25519Signature2018"]}}}}
     """
+
+/// What the words of the JSON-LD degree mean. Without it, its signature would not cover them.
+priv const TERMS: str = ",{\"UniversityDegreeCredential\":\"https://peer.example/terms#UniversityDegreeCredential\",\"degree\":\"https://peer.example/terms#degree\"}"
 
 /// A new `did:key`, and its key as a DID URL.
 fn new_did(tenant: plasma.Tenant, shape: spleen.KeyShape) -> (str, str) needs { genome.Registrars } fails { vein.Error } {
@@ -60,6 +67,8 @@ fn begin(url: str) -> Actor needs { Marrow, genome.Resolvers, genome.Registrars 
     config.issuer.allows_http = true
     config.verifier.allows_http = true
     config.didcomm.auto_accept_connections = true
+    config.didcomm.wire.is_mediator = true
+    config.didcomm.auto_accept_mediation_requests = true
     let tenant = plasma.Tenant.random()?
     let (did, kid) = new_did(tenant, .Ed25519)?
     let (key, public) = spleen.Keys.create(tenant, .None, .P256, .Sign)?
@@ -85,8 +94,9 @@ priv fn draft_for(a: Actor, configuration: std.json.Value, key: vein.vci.BoundKe
     }
     let .Did { did_url, .. } = key else { fail vein.Error.Refused { why: "a W3C credential is bound to a DID" } }
     let subject = (genome.parse_did(did_url) ?? fail vein.Error.Malformed { what: "the DID of the holder" }).did.clone()
+    let terms = if vein.says(configuration, "format", "ldp_vc") { TERMS } else { "" }
     let credential = tissue.Credential.parse("""
-        {"@context":["https://www.w3.org/2018/credentials/v1"],"type":["VerifiableCredential","UniversityDegreeCredential"],"issuer":"${a.did}",
+        {"@context":["https://www.w3.org/2018/credentials/v1"$terms],"type":["VerifiableCredential","UniversityDegreeCredential"],"issuer":"${a.did}",
          "issuanceDate":"${plasma.iso_time(now_ms - 1_000)}","credentialSubject":{"id":"$subject","degree":"bachelor"}}
         """) catch { e => fail vein.Error.Refused { why: "the credential can't be read: $e" } };
     .W3c { credential, verification_method: a.kid.clone(), holder: .None, frame: .None }

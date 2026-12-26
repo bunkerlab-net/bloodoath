@@ -59,7 +59,7 @@ An errand that failed for good counts in `examine().lost_errands` for 7 days. Th
 | `/oid4vci/...` | Issuers. Change it with `config.issuer.base_url` |
 | `/.well-known/openid-credential-issuer/...`, `/.well-known/oauth-authorization-server/...` | The metadata of issuers. These are at the root of the host, also if `public_url` has a path |
 | `/oid4vp/...` | Verifiers. Change it with `config.verifier.base_url` |
-| `/didcomm` | `POST` for DIDComm messages. For WebSockets, open a `nerve.Socket` for each |
+| `/didcomm` | `POST` for DIDComm messages. For WebSockets, open a `nerve.Socket` for each, and add their `wss://` URL to `config.didcomm.wire.endpoints` |
 | `/tails/<hash>` | Tails files. Give `config.tails_url()` to `antibody.register_revocation_registry` |
 
 The files of `did:webvh` DIDs, and the AnonCreds objects beside them, are wherever their DID says. So pass every `GET`
