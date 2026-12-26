@@ -1,0 +1,86 @@
+/// The API without a server. The passkeys themselves are tested in `antigen`, so these people get their sessions
+/// straight from the database.
+namespace heart
+
+priv const SITE: str = "https://demo.example"
+
+priv fn site() -> antigen.Config { antigen.Config.new(SITE) ?? antigen.Config { origin: "", rp_id: "" } }
+
+/// Adds a person whose session token is their name.
+priv fn person(name: str, role: antigen.account.Role) needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    antigen.account.create(name, name, name, marrow.tenant.create(name)?, role)?
+    antigen.account.open_session(std.enc.base64_str(std.crypto.sha256(name), .UrlNoPad), name, 60_000)?
+}
+
+/// Asks as `who`, from our own page.
+priv fn ask(who: str, action: Action, body: str) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.Log } {
+    answer(site(), Call { action, cookie: "a=b; oath_session=$who", origin: .Some(SITE), content_type: .Some("application/json"), body: std.bytes.of_str(body) })
+}
+
+priv fn text_of(r: http.Response) -> str { std.text.from_utf8_lossy(r.body.as_bytes()) }
+
+/// The status and the name of the problem.
+priv fn verdict(r: http.Response) -> str {
+    let name = try { std.json.Cursor.new(r.body.as_bytes()).field("error")?.as_str()? } catch { std.json.Bad { .. } => "" }
+    "${r.status} $name"
+}
+
+test "each action has one route, and only one of them is a GET" {
+    let all = routes()
+    let paths = Set.new<str>()
+    for route in all { assert route.path.starts_with("/demo/api/") && paths.insert(route.path.clone()) }
+    assert all.filter({ route => route.method is .Get }).len() == 1
+}
+
+test "the API lets each person do what they may, and nothing for a page of somebody else" {
+    provide { std.sys.Host, std.Log.Null, sql.sqlite.Memory } {
+        let _ = marrow.migrate()?
+        let _ = antigen.migrate()?
+        person("ann", .Admin)?
+        person("bob", .User)?
+
+        let me = ask("bob", .Me, "")
+        assert me.status == 200 && text_of(me).contains("\"username\":\"bob\"") && text_of(me).contains("\"is_this\":true") && me.header("Cache-Control") == .Some("no-store")
+        // The hash of a token is nobody's business.
+        assert !text_of(me).contains(std.enc.base64_str(std.crypto.sha256("bob"), .UrlNoPad))
+        let nobody = ask("eve", .Me, "")
+        assert verdict(nobody) == "401 signed_out" && (nobody.header("Set-Cookie") ?? "").contains("Max-Age=0")
+
+        for call in [
+            Call { action: .Leave, cookie: "oath_session=bob" },
+            Call { action: .Leave, cookie: "oath_session=bob", origin: .Some("https://evil.example"), content_type: .Some("application/json") },
+            Call { action: .Leave, cookie: "oath_session=bob", origin: .Some(SITE), content_type: .Some("text/plain"), body: std.bytes.of_str("{}") },
+        ] { assert verdict(answer(site(), call)) == "403 foreign_request" }
+
+        // Whoever is not signed in gets no further than the door.
+        for route in routes() {
+            let is_door = route.action is .SignUpStart | .ReturnStart | .SignUpFinish | .SignInStart | .SignInFinish | .Link
+            let got = verdict(ask("eve", route.action, "{}"))
+            assert if route.action is .SignInStart { got == "200 " } else if is_door { got == "400 bad_request" } else { got == "401 signed_out" }
+        }
+        for action in [Action.People, .PersonDisable, .PersonEnable, .PersonRole, .PersonSignOut, .PersonRemove, .Invite, .InviteBack] {
+            assert verdict(ask("bob", action, "{\"id\":\"ann\",\"is_admin\":true}")) == "403 forbidden"
+        }
+        for body in ["{", "[]", "7", "{\"username\":7}", "\"${"x".repeat(140_000)}\""] { assert verdict(ask("", .SignUpStart, body)) == "400 bad_request" }
+
+        assert ask("", .SignUpStart, "{\"username\":\"carl\"}").status == 200 && verdict(ask("", .SignUpStart, "{\"username\":\"bob\"}")) == "409 username_taken"
+        assert verdict(ask("", .Link, "{\"code\":\"x\"}")) == "410 bad_link" && verdict(ask("", .SignInFinish, "{\"answer\":{}}")) == "401 bad_passkey"
+
+        let people = ask("ann", .People, "{\"text\":\"b\"}")
+        assert text_of(people).contains("bob") && !text_of(people).contains("ann")
+        let made = ask("ann", .InviteBack, "{\"id\":\"bob\"}")
+        let link = std.json.Cursor.new(made.body.as_bytes()).field("link")?.as_str()?
+        assert link.starts_with("$SITE/#enroll=")
+        assert text_of(ask("", .Link, "{\"code\":\"${link.split("#enroll=")[1]}\"}")) == "{\"username\":\"bob\",\"is_admin\":false}"
+        assert verdict(ask("ann", .PersonDisable, "{\"id\":\"ann\"}")) == "409 last_admin" && verdict(ask("ann", .PersonDisable, "{\"id\":\"zoe\"}")) == "404 not_found"
+        assert ask("ann", .PersonRole, "{\"id\":\"bob\",\"is_admin\":true}").status == 204 && verdict(ask("ann", .PersonRole, "{\"id\":\"bob\"}")) == "400 bad_request"
+        // Bob is an administrator from this moment on.
+        assert ask("bob", .PersonDisable, "{\"id\":\"ann\"}").status == 204 && verdict(ask("ann", .Me, "")) == "401 signed_out"
+
+        let out = ask("bob", .SignOut, "{}")
+        assert out.status == 204 && (out.header("Set-Cookie") ?? "").contains("Max-Age=0") && verdict(ask("bob", .Me, "")) == "401 signed_out"
+        // A database that fails is no reason to tell more.
+        let _ = sql"DROP TABLE session".exec()?
+        assert verdict(ask("bob", .Me, "")) == "503 unavailable" && !text_of(ask("bob", .Me, "")).contains("session")
+    }
+}

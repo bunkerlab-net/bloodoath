@@ -1,4 +1,5 @@
-/// The database for the background tasks. Blood does not let threads share `sql.Db`, so each use has its own.
+/// The database for the background tasks and the workers. Blood does not let threads share `sql.Db`, so each use has
+/// its own.
 namespace heart
 
 pub shareable service Store {
@@ -9,6 +10,10 @@ pub shareable service Store {
     fn count_lost() -> i64 fails { sql.Error }
     /// Removes some of what has expired, and returns how many rows went.
     fn sweep() -> i64 fails { sql.Error }
+    /// Does an errand that waits, and returns whether there was one.
+    fn work() -> bool fails { sql.Error }
+    /// Answers a call of the frontend.
+    fn attend(site: antigen.Config, call: Call) -> http.Response
 }
 
 priv const SWEEP_BATCH: i64 = 500
@@ -32,15 +37,27 @@ fn prepare_file(path: str) needs { std.sys.Fs, std.sys.Clock } fails { Arrest } 
     } catch { e => fail arrest("could not open the SQLite file $path: $e") }
 }
 
-pub layer Store.Sqlite(path: str): Store needs { std.sys.Fs, std.sys.Clock } {
+priv fn sweep_all() -> i64 needs { sql.Db } fails { sql.Error } { marrow.sweep.run(SWEEP_BATCH)? + antigen.account.sweep(SWEEP_BATCH)? }
+
+priv fn work_one() -> bool needs { spleen.Keys, sql.Db } fails { sql.Error } {
+    let .Some(errand) = marrow.outbox.take([antigen.WALLET_ERRAND], antigen.ERRAND_TTL_MS)? else { return false }
+    antigen.work(errand)?
+    true
+}
+
+pub layer Store.Sqlite(path: str): Store needs { spleen.Keys, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn migrate() -> u64 fails { sql.Error } { provide { sql.sqlite.Open(path, trusted: true) } { marrow.migrate()? + antigen.migrate()? } }
     fn count_lost() -> i64 fails { sql.Error } { provide { sql.sqlite.Open(path, trusted: true) } { marrow.outbox.count_lost()? } }
-    fn sweep() -> i64 fails { sql.Error } { provide { sql.sqlite.Open(path, trusted: true) } { marrow.sweep.run(SWEEP_BATCH)? } }
+    fn sweep() -> i64 fails { sql.Error } { provide { sql.sqlite.Open(path, trusted: true) } { sweep_all()? } }
+    fn work() -> bool fails { sql.Error } { provide { sql.sqlite.Open(path, trusted: true) } { work_one()? } }
+    fn attend(site: antigen.Config, call: Call) -> http.Response {
+        try { provide { sql.sqlite.Open(path, trusted: true) } { answer(site, call) } } catch { _ => unavailable() }
+    }
 }
 
 /// `url` is for the migrations of Oath, which take a connection of their own without a time limit.
 pub layer Store.Postgres(url: str, pool: sql.pg.Pool): Store
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, marrow.SocketOptions }
+    needs { spleen.Keys, std.Log, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, marrow.SocketOptions }
 {
     fn migrate() -> u64 fails { sql.Error } {
         let applied = marrow.migrate_postgres(url)?
@@ -50,6 +67,12 @@ pub layer Store.Postgres(url: str, pool: sql.pg.Pool): Store
         provide { marrow.Tourniquet.Net(READ_TIMEOUT_MS), marrow.Tourniquet.Poll(READ_TIMEOUT_MS), sql.pg.Pooled(pool) } { marrow.outbox.count_lost()? }
     }
     fn sweep() -> i64 fails { sql.Error } {
-        provide { marrow.Tourniquet.Net(READ_TIMEOUT_MS), marrow.Tourniquet.Poll(READ_TIMEOUT_MS), sql.pg.Pooled(pool) } { marrow.sweep.run(SWEEP_BATCH)? }
+        provide { marrow.Tourniquet.Net(READ_TIMEOUT_MS), marrow.Tourniquet.Poll(READ_TIMEOUT_MS), sql.pg.Pooled(pool) } { sweep_all()? }
+    }
+    fn work() -> bool fails { sql.Error } {
+        provide { marrow.Tourniquet.Net(READ_TIMEOUT_MS), marrow.Tourniquet.Poll(READ_TIMEOUT_MS), sql.pg.Pooled(pool) } { work_one()? }
+    }
+    fn attend(site: antigen.Config, call: Call) -> http.Response {
+        provide { marrow.Tourniquet.Net(READ_TIMEOUT_MS), marrow.Tourniquet.Poll(READ_TIMEOUT_MS), sql.pg.Pooled(pool) } { answer(site, call) }
     }
 }

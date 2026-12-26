@@ -22,10 +22,21 @@ fn serve_asset(asset: view Asset, held: Option<str>) -> http.Response {
 
 priv const NO_BODY: http.RoutePolicy = http.RoutePolicy { body_plan: http.BodyPlan.Discard }
 
-/// The public port.
-pub layer PublicValves(assets: Vec<Asset>): http.Exchange needs { pulse.Vitals, std.sys.Clock } {
+/// The routes of the API have numbers from here on, and those of the frontend's files are below.
+priv const API: u32 = 1_000
+
+/// The method and path of a route, or `None` for a request that matched none.
+priv fn label_of(assets: Vec<Asset>, api: Vec<Route>, route_id: u32) -> Option<(str, str)> {
+    if route_id == http.NO_ROUTE { return .None }
+    if route_id >= API { return if api.get_view((route_id - API).to_u64()) is .Some(route) { .Some((route.method.name(), route.path.clone())) } else { .None } }
+    if assets.get_view(route_id.to_u64()) is .Some(asset) { .Some(("GET", asset.path.clone())) } else { .None }
+}
+
+/// The public port. Workers answer the API, see [[Capillaries]].
+pub layer PublicValves(assets: Vec<Asset>, api: Vec<Route>): http.Exchange needs { pulse.Vitals, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         for i in 0..assets.len() { b.add(.Get, assets[i].path, i.to_u32(), NO_BODY)? }
+        for i in 0..api.len() { b.add(api[i].method, api[i].path, API + i.to_u32(), http.RoutePolicy { body_plan: http.BodyPlan.Worker { max_bytes: .Some(MAX_CALL) } })? }
     }
 
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
@@ -42,9 +53,23 @@ pub layer PublicValves(assets: Vec<Asset>): http.Exchange needs { pulse.Vitals, 
 
     fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
         let elapsed = std.sys.Clock.now().saturating_sub(meta.start_ns)
-        let route: str = if meta.route_id == http.NO_ROUTE { "UNMATCHED" } else if assets.get_view(meta.route_id.to_u64()) is .Some(asset) { asset.path.clone() } else { "UNMATCHED" }
-        // A stranger chooses the method, so an unmatched one must not become a label.
-        pulse.Vitals.request_finished(if route == "UNMATCHED" { "UNKNOWN" } else { "GET" }, route, head.status, elapsed)
+        // A stranger chooses the method and the path, so those of no route must not become a label.
+        let (method, path) = label_of(assets, api, meta.route_id) ?? ("UNKNOWN", "UNMATCHED")
+        pulse.Vitals.request_finished(method, path, head.status, elapsed)
+    }
+}
+
+/// Answers the API on a worker thread, which may wait for the database.
+pub layer Capillaries(site: antigen.Config, api: Vec<Route>): http.WorkerHandler needs { Store, pulse.Vitals } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id < API { return http.Outcome.Reply(refuse(404)) }
+        let .Some(route) = api.get_view((meta.route_id - API).to_u64()) else { return http.Outcome.Reply(refuse(404)) }
+        // The tables may not exist yet.
+        if !pulse.Vitals.is_started() { return http.Outcome.Reply(unavailable()) }
+        http.Outcome.Reply(Store.attend(site, Call {
+            action: route.action, cookie: req.header("Cookie") ?? "", origin: req.header("Origin"), content_type: req.header("Content-Type"),
+            body: std.slice.to_vec(req.body_bytes()),
+        }))
     }
 }
 

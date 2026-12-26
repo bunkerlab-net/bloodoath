@@ -51,6 +51,8 @@ pub struct Config {
     pub database: Database,
     pub outbound: cannula.Config,
     pub openbao: spleen.Config,
+    /// `OATH_PUBLIC_URL` as passkeys and cookies need it.
+    pub site: antigen.Config,
     pub http_port: u16,
     pub management_port: u16,
     pub assets_dir: Option<str>,
@@ -123,9 +125,11 @@ priv fn read_hosts() -> Vec<str> needs { std.sys.Env } {
 
 pub fn Config.from_env() -> Config needs { std.sys.Env } fails { Arrest } {
     refuse_unknown_names()?
+    let public_url = required("OATH_PUBLIC_URL")?
     let config = Config {
         database: read_database()?,
-        outbound: cannula.Config { private_hosts: read_hosts(), public_url: .Some(required("OATH_PUBLIC_URL")?), self_url: text("OATH_SELF_URL") },
+        outbound: cannula.Config { private_hosts: read_hosts(), public_url: .Some(public_url.clone()), self_url: text("OATH_SELF_URL") },
+        site: antigen.Config.new(public_url) ?? fail arrest("OATH_PUBLIC_URL must be an http or https URL"),
         openbao: spleen.Config { url: required("OATH_BAO_URL")?, login: read_login()? },
         http_port: port("OATH_HTTP_PORT")?,
         management_port: port("OATH_MANAGEMENT_PORT")?,

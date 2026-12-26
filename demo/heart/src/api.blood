@@ -1,0 +1,198 @@
+/// The frontend's API for accounts: JSON in, JSON out, below `/demo/api/`. `antigen` decides everything here.
+///
+/// [[answer]] knows no server, so tests call it directly. Workers run it, because it waits for the database.
+namespace heart
+
+@derive(Copy, Eq, Show)
+pub enum Action {
+    Me, SignUpStart, ReturnStart, SignUpFinish, SignInStart, SignInFinish, SignOut, SignOutElsewhere, Leave, Link,
+    PasskeyStart, PasskeyFinish, PasskeyRename, PasskeyRemove,
+    People, PersonDisable, PersonEnable, PersonRole, PersonSignOut, PersonRemove, Invite, InviteBack,
+}
+
+pub struct Route { pub method: http.Method, pub path: str, pub action: Action }
+
+priv fn post(path: str, action: Action) -> Route { Route { method: .Post, path: "/demo/api/$path", action } }
+
+/// Whatever changes something, or has a code in it that belongs into no log, is a `POST`.
+pub fn routes() -> Vec<Route> {
+    [
+        Route { method: .Get, path: "/demo/api/me", action: .Me },
+        post("sign-up/start", .SignUpStart), post("return/start", .ReturnStart), post("sign-up/finish", .SignUpFinish),
+        post("sign-in/start", .SignInStart), post("sign-in/finish", .SignInFinish), post("sign-out", .SignOut),
+        post("sign-out-elsewhere", .SignOutElsewhere), post("leave", .Leave), post("link", .Link),
+        post("passkeys/start", .PasskeyStart), post("passkeys/finish", .PasskeyFinish), post("passkeys/rename", .PasskeyRename), post("passkeys/remove", .PasskeyRemove),
+        post("people", .People), post("people/disable", .PersonDisable), post("people/enable", .PersonEnable), post("people/role", .PersonRole),
+        post("people/sign-out", .PersonSignOut), post("people/remove", .PersonRemove), post("people/invite", .Invite), post("people/invite-back", .InviteBack),
+    ]
+}
+
+/// What a request says, as far as this API reads it.
+pub struct Call {
+    pub action: Action,
+    pub cookie: str = "",
+    pub origin: Option<str> = .None,
+    pub content_type: Option<str> = .None,
+    pub body: Vec<u8> = [],
+}
+
+/// The most bytes of a request.
+pub const MAX_CALL: u64 = 131_072
+
+/// Every member that some action reads. Each one checks that it has its own.
+@derive(std.Json)
+priv struct Wish {
+    username: Option<str>,
+    name: Option<str>,
+    code: Option<str>,
+    id: Option<str>,
+    label: Option<str>,
+    text: Option<str>,
+    offset: Option<i64>,
+    is_admin: Option<bool>,
+    /// What the browser's passkey functions returned.
+    answer: Option<std.json.Value>,
+}
+
+/// Something in the request is missing or has another type.
+priv struct BadCall {}
+
+priv fn need(own: Option<str>) -> str fails { BadCall } { if own is .Some(text) { text.clone() } else { fail BadCall {} } }
+
+priv fn Wish.answer_bytes(w: Wish) -> Vec<u8> fails { BadCall } {
+    let .Some(answer) = w.answer else { fail BadCall {} }
+    std.bytes.of_str(answer.encode())
+}
+
+@derive(std.Json)
+priv struct Person { id: str, username: str, name: str, is_admin: bool, is_disabled: bool, created_at: i64 }
+
+priv fn Person.of(a: antigen.account.Account) -> Person {
+    Person { id: a.id.clone(), username: a.username.clone(), name: a.display_name.clone(), is_admin: a.role is .Admin, is_disabled: a.is_disabled, created_at: a.created_at }
+}
+
+@derive(std.Json)
+priv struct Key { id: str, label: str, created_at: i64, used_at: i64, has_backup: bool }
+
+@derive(std.Json)
+priv struct Visit { created_at: i64, seen_at: i64, is_this: bool }
+
+@derive(std.Json)
+priv struct Myself { person: Person, passkeys: Vec<Key>, sessions: Vec<Visit> }
+
+@derive(std.Json)
+priv struct Persons { people: Vec<Person> }
+
+@derive(std.Json)
+priv struct Invitation { username: Option<str>, is_admin: bool }
+
+@derive(std.Json)
+priv struct NewLink { link: str }
+
+@derive(std.Json)
+priv struct Problem { error: str, message: str }
+
+/// Nobody may keep an answer, because it is about one person.
+priv fn sealed(move r: http.Response) -> http.Response { r.with_header("Cache-Control", "no-store").with_header("X-Content-Type-Options", "nosniff") }
+
+priv fn say<T: std.Json>(value: T) -> http.Response { sealed(http.Response.json(200, value)) }
+
+/// JSON that `antigen` has written already.
+priv fn pass_on(json: str) -> http.Response { sealed(http.Response.text(200, json.clone()).with_content_type("application/json")) }
+
+priv fn done() -> http.Response { sealed(http.Response.empty(204)) }
+
+priv fn problem(status: u16, error: str, message: str) -> http.Response { sealed(http.Response.json(status, Problem { error: error.clone(), message: message.clone() })) }
+
+fn unavailable() -> http.Response { problem(503, "unavailable", "The server can't do this now. Try again.") }
+
+priv fn refused(why: antigen.Refusal) -> http.Response {
+    let (status, name): (u16, str) = match why {
+        .Forbidden => (403, "forbidden"), .Disabled => (403, "disabled"), .NotFound => (404, "not_found"),
+        .UsernameTaken => (409, "username_taken"), .PasskeyTaken => (409, "passkey_taken"), .LastAdmin => (409, "last_admin"), .LastPasskey => (409, "last_passkey"),
+        .TooLate => (410, "too_late"), .BadLink => (410, "bad_link"),
+        .BadUsername => (400, "bad_username"), .BadName => (400, "bad_name"),
+        .UnknownPasskey => (401, "unknown_passkey"), .BadPasskey { .. } => (401, "bad_passkey"),
+    }
+    problem(status, name, why.text())
+}
+
+/// Answers a call. The caller learns of a failure of the database only that there was one, and the log gets its kind.
+pub fn answer(site: antigen.Config, call: Call) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.Log } {
+    if !(call.action is .Me) && !site.is_own_request(call.origin, call.content_type) { return problem(403, "foreign_request", "This request does not come from the page of this server.") }
+    try { act(site, call)? } catch {
+        antigen.Refused { why } => refused(why)
+        BadCall {} => problem(400, "bad_request", "The request is incomplete.")
+        std.os.Errno { .. } => problem(500, "internal", "The server could not do this. Try again.")
+        e => {
+            let kind = "$e"
+            std.Log.warn("the database did not do what a request needs", [.Str("error.type", kind)])
+            unavailable()
+        }
+    }
+}
+
+/// What nobody needs to be signed in for, and then the rest.
+priv fn act(site: antigen.Config, call: Call) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, antigen.Refused, BadCall } {
+    if call.body.len() > MAX_CALL { fail BadCall {} }
+    let text: Vec<u8> = if call.body.is_empty() { std.bytes.of_str("{}") } else { call.body.clone() }
+    let wish = std.json.decode_bytes<Wish>(text) catch { _ => fail BadCall {} }
+    let token = antigen.token_in(call.cookie) ?? ""
+    match call.action {
+        .SignUpStart => return pass_on(antigen.begin_sign_up(site, need(wish.username)?, wish.name ?? "", wish.code)?)
+        .ReturnStart => return pass_on(antigen.begin_return(site, need(wish.code)?)?)
+        .SignInStart => return pass_on(antigen.begin_sign_in(site)?)
+        .SignUpFinish => return let_in(site, token, antigen.finish_sign_up(site, wish.answer_bytes()?, need(wish.label)?)?)?
+        .SignInFinish => return let_in(site, token, antigen.finish_sign_in(site, wish.answer_bytes()?)?)?
+        .Link => {
+            let link = antigen.read_link(need(wish.code)?)?
+            return say(Invitation { username: link.username.clone(), is_admin: link.role is .Admin })
+        }
+        _ => {}
+    }
+    let .Some(person) = antigen.enter(token)? else {
+        return problem(401, "signed_out", "Sign in first.").with_header("Set-Cookie", site.no_cookie())
+    }
+    act_as(site, call.action, wish, token, person)?
+}
+
+/// Sets the cookie. A session that this browser had before ends.
+priv fn let_in(site: antigen.Config, old: str, entered: antigen.Entered) -> http.Response needs { sql.Db } fails { sql.Error } {
+    if antigen.enter(old)? is .Some(before) { antigen.sign_out(old, before)? }
+    done().with_header("Set-Cookie", site.cookie(entered.token))
+}
+
+priv fn act_as(site: antigen.Config, action: Action, wish: Wish, token: str, person: antigen.account.Account) -> http.Response
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, antigen.Refused, BadCall }
+{
+    match action {
+        .Me => return say(Myself {
+            person: Person.of(person),
+            passkeys: [Key { id: k.id.clone(), label: k.label.clone(), created_at: k.created_at, used_at: k.used_at, has_backup: k.can_have_backup } for k in antigen.account.passkeys(person.id)?],
+            sessions: [Visit { created_at: s.created_at, seen_at: s.seen_at, is_this: antigen.is_same_session(s, token) } for s in antigen.account.sessions(person.id)?],
+        })
+        .SignOut => { antigen.sign_out(token, person)?; return done().with_header("Set-Cookie", site.no_cookie()) }
+        .Leave => { antigen.leave(person)?; return done().with_header("Set-Cookie", site.no_cookie()) }
+        .PasskeyStart => return pass_on(antigen.begin_passkey(site, person)?)
+        .People => {
+            let found = antigen.people(person, wish.text ?? "", 50, wish.offset ?? 0)?
+            return say(Persons { people: [Person.of(own) for own in found] })
+        }
+        .Invite => return say(NewLink { link: antigen.invite(site, person, if wish.is_admin ?? false { .Admin } else { .User })? })
+        .InviteBack => return say(NewLink { link: antigen.invite_back(site, person, need(wish.id)?)? })
+        .SignOutElsewhere => antigen.sign_out_elsewhere(token, person)?
+        .PasskeyFinish => { let _ = antigen.finish_passkey(site, person, wish.answer_bytes()?, need(wish.label)?)? }
+        .PasskeyRename => antigen.rename_passkey(person, need(wish.id)?, need(wish.label)?)?
+        .PasskeyRemove => antigen.remove_passkey(person, need(wish.id)?)?
+        .PersonDisable => antigen.set_disabled(person, need(wish.id)?, true)?
+        .PersonEnable => antigen.set_disabled(person, need(wish.id)?, false)?
+        .PersonRole => {
+            let is_admin = wish.is_admin ?? fail BadCall {}
+            antigen.set_role(person, need(wish.id)?, if is_admin { .Admin } else { .User })?
+        }
+        .PersonSignOut => antigen.sign_out_person(person, need(wish.id)?)?
+        .PersonRemove => antigen.remove_person(person, need(wish.id)?)?
+        .SignUpStart | .ReturnStart | .SignUpFinish | .SignInStart | .SignInFinish | .Link => fail BadCall {}
+    }
+    done()
+}
