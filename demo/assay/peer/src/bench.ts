@@ -6,6 +6,7 @@
 import { execFileSync } from 'node:child_process'
 import { writeFileSync } from 'node:fs'
 import { cpus, release } from 'node:os'
+import { compare, median, rateOf, show } from './stats.ts'
 
 const [titer, results, ...chosen] = process.argv.slice(2)
 if (!titer || !results) throw new Error('usage: node src/bench.ts TITER RESULTS.json [OPERATION...]')
@@ -24,15 +25,11 @@ const sides = {
   credo: (operation: string) => run([process.execPath, 'src/titer.ts', operation, `${warm}`, `${time}`, INPUTS]),
 }
 
-const median = (all: number[]) => all.toSorted((a, b) => a - b)[Math.floor(all.length / 2)] ?? Number.NaN
-
 /** What the runs of one side say together. The spread is that of the rate between rounds. */
 const sum = (runs: Run[]) => {
   const rates = runs.map((one) => (one.count / one.elapsed_ns) * 1e9)
   return {
-    per_second: median(rates),
-    slowest: Math.min(...rates),
-    fastest: Math.max(...rates),
+    ...rateOf(rates),
     p50_us: median(runs.map((one) => one.p50_ns)) / 1000,
     p95_us: median(runs.map((one) => one.p95_ns)) / 1000,
     p99_us: median(runs.map((one) => one.p99_ns)) / 1000,
@@ -43,15 +40,6 @@ const sum = (runs: Run[]) => {
 }
 
 type Sum = ReturnType<typeof sum>
-
-/** No difference, if the rounds of the two sides overlap. */
-const compare = (oath: Sum, credo: Sum) => {
-  if (oath.slowest <= credo.fastest && credo.slowest <= oath.fastest) return 'no difference'
-  const ratio = oath.per_second / credo.per_second
-  return ratio > 1 ? `Bloodoath ${ratio.toFixed(1)}x` : `Credo ${(1 / ratio).toFixed(1)}x`
-}
-
-const show = (value: number) => (value >= 100 ? value.toFixed(0) : value.toPrecision(3))
 
 const operations = chosen.length > 0 ? chosen : execFileSync(titer, ['list'], { encoding: 'utf8' }).trim().split('\n')
 const rows: { operation: string; oath: Sum; credo: Sum; faster: string }[] = []

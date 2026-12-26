@@ -73,9 +73,34 @@ These rows are from a second run on the same day, with the same settings.
 messages. Its users have Askar for that, which is native code. The test peer does it with `tweetnacl` in JavaScript instead, and that
 is half of the measured time.
 
+## Whole flows over HTTP
+
+`scripts/bench.sh --flows` starts the two servers of the interop test, and the same small wallet drives both.
+
+- `issue`: an offer, the token, a nonce and the credential, with OpenID4VCI 1.0. The credential is an SD-JWT VC.
+- `present`: a request with DCQL, and the answer with two claims, with OpenID4VP 1.0 and `direct_post`.
+
+16 flows are open at any time. The times are from the first request of a flow to its last answer.
+
+| Flow | Cores | Bloodoath, per second | Credo, per second | Faster | p95, Bloodoath / Credo (ms) | CPU time per flow, Bloodoath / Credo (ms) | Peak memory, Bloodoath / Credo (MB) |
+| --- | --: | --: | --: | --- | --: | --: | --: |
+| `issue` | 1 | 110 | 117 | Credo 1.1x | 164 / 154 | 8.97 / 8.41 | 40 / 458 |
+| `issue` | 4 | 162 | 306 | Credo 1.9x | 109 / 62.9 | 10 / 12.9 | 40 / 1533 |
+| `present` | 1 | 168 | 146 | Bloodoath 1.1x | 110 / 124 | 5.9 / 6.75 | 40.8 / 384 |
+| `present` | 4 | 234 | 415 | Credo 1.8x | 77 / 45.7 | 6.53 / 9.52 | 41.3 / 1371 |
+
+Measured on 2026-12-26 on the machine above, in 5 rounds with 5 seconds of warm-up and 10 seconds of measuring. The servers had
+the slower cores 4 to 7, and the wallet had others, which were at most a quarter busy.
+
+**The two sides don't store in the same way.** Bloodoath writes each step to a SQLite file. Credo keeps its records in the memory of
+the process, because it has no storage of its own for Node without Askar or a database server.
+
+On four cores, Credo is four processes that share nothing, because Node runs JavaScript on one thread. A wallet has to
+stay with its process. Bloodoath is one process with one database, and used about 1.6 of the four cores: its requests wait for the
+single SQLite connection. A server with several replicas uses PostgreSQL, which these rows don't measure.
+
 ## What is not measured yet
 
 - An application as deployed, with PostgreSQL and OpenBao on both sides.
-- Whole flows over HTTP, and several cores.
 - Issuing AnonCreds credentials, and making their keys.
 - DIDComm v2.

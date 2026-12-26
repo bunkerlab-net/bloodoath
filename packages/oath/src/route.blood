@@ -38,7 +38,11 @@ pub fn answer(config: Config, call: vein.Call) -> Option<Reply> needs { Body } {
     cannula.Budget.begin(config.request_limit_ms)
     defer cannula.Budget.end()
     let made: Option<vein.Reply> = if vein.vci.answer(config.issuer, call) is .Some(own) { .Some(own.clone()) } else { vein.vp.answer(config.verifier, call) }
-    if made is .Some(own) { return .Some(Reply { status: own.status, headers: own.headers.clone(), body: std.bytes.of_str(own.body) }) }
+    if made is .Some(own) {
+        // The other side only gets to know that something failed.
+        if own.status >= 500 && own.detail is .Some(why) { std.Log.warn("could not answer a request", [.Str("url.path", call.path.clone()), .Str("why", why.clone())]) }
+        return .Some(Reply { status: own.status, headers: own.headers.clone(), body: std.bytes.of_str(own.body) })
+    }
     let (origin, folder) = split_url(config.public_url)
     if call.method == "POST" && call.path == "$folder${config.didcomm_path}" { return .Some(take_message(config, call)) }
     if call.method != "GET" { return .None }

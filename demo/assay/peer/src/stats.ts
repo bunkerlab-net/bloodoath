@@ -1,0 +1,17 @@
+// How the benchmarks sum up their rounds.
+
+export const median = (all: number[]) => all.toSorted((a, b) => a - b)[Math.floor(all.length / 2)] ?? Number.NaN
+
+type Rate = { per_second: number; slowest: number; fastest: number }
+
+/** The rate of several rounds, with its spread. */
+export const rateOf = (rates: number[]): Rate => ({ per_second: median(rates), slowest: Math.min(...rates), fastest: Math.max(...rates) })
+
+/** No difference, if the rounds of the two sides overlap. */
+export const compare = (oath: Rate, credo: Rate) => {
+  if (oath.slowest <= credo.fastest && credo.slowest <= oath.fastest) return 'no difference'
+  const ratio = oath.per_second / credo.per_second
+  return ratio > 1 ? `Bloodoath ${ratio.toFixed(1)}x` : `Credo ${(1 / ratio).toFixed(1)}x`
+}
+
+export const show = (value: number) => (value >= 100 ? value.toFixed(0) : value.toPrecision(3))
