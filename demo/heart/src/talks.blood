@@ -9,6 +9,15 @@ priv struct ConnectionViews { connections: Vec<ConnectionView> }
 priv struct Link { link: str }
 
 priv const MAX_CONNECTIONS: u64 = 100
+/// Invitations that a person can make in a day, and connections with one office. Each makes keys, which stay.
+priv const MAX_INVITATIONS: u64 = 50
+priv const MAX_MOVES: u64 = 10
+
+/// Counts something that a person may do only so often in a day.
+priv fn may_do(tenant: plasma.Tenant, what: str, most: u64) -> bool needs { sql.Db } fails { sql.Error } {
+    for i in 0..most { if marrow.once.put(tenant, "demo-today", "$what $i", "", DAY_MS)? { return true } }
+    false
+}
 
 priv fn version_named(name: str) -> synapse.Version fails { BadCall } { match name { "v1" => .V1, "v2" => .V2, _ => fail BadCall {} } }
 
@@ -66,10 +75,10 @@ priv fn all_offices(tenant: plasma.Tenant) -> http.Response needs { sql.Db } fai
 priv fn connect_office(agent: oath.Config, tenant: plasma.Tenant, name: str, office: str, version: synapse.Version) -> http.Response needs { synapse.Tools } fails { sql.Error, synapse.Fault, BadCall } {
     if office != FABER && office != ACME { fail BadCall {} }
     let .Some(own) = find_office(office)? else { return unavailable() }
-    if office_line(tenant, office)? is .Some(old) {
-        if old.body.version() == version { return done() }
-        nerve.delete_connection(tenant, agent.didcomm, old.id)?
-    }
+    let old = office_line(tenant, office)?
+    if old is .Some(line) && line.body.version() == version { return done() }
+    if !may_do(tenant, office, MAX_MOVES)? { return problem(429, "too_many", "You have connected with this office $MAX_MOVES times today. Try again tomorrow.") }
+    if old is .Some(line) { nerve.delete_connection(tenant, agent.didcomm, line.id)? }
     let made = nerve.create_invitation(own.tenant, agent.didcomm, invitation_options(office_name(office), version, .None))?
     let line = nerve.receive_invitation(tenant, agent.didcomm, made.body.invitation()?, nerve.AcceptOptions { label: name.clone(), alias: .Some(office_alias(office)) })?.connection
     // Version 2 has no handshake, so the office learns of the connection from the first message.
@@ -167,6 +176,7 @@ fn about_talks(agent: oath.Config, tenant: plasma.Tenant, name: str, action: Act
         .ConnectionInvite | .ConnectionAccept => {
             if nerve.find_connections(tenant)?.len() >= MAX_CONNECTIONS { return problem(409, "too_many", "End some of your $MAX_CONNECTIONS connections first.") }
             if action is .ConnectionInvite {
+                if !may_do(tenant, "invite", MAX_INVITATIONS)? { return problem(429, "too_many", "You have made $MAX_INVITATIONS invitations today. Try again tomorrow.") }
                 let made = nerve.create_invitation(tenant, config, invitation_options(name, version_named(wish.version ?? "v1")?, wish.protocol))?
                 return say(Link { link: made.body.invitation()?.to_url(agent.public_url, config)? })
             }

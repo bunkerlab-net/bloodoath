@@ -65,14 +65,29 @@ pub layer PublicValves(assets: Vec<Asset>, api: Vec<Route>): http.Exchange needs
     }
 }
 
+/// Lets only so many requests for Oath in at once.
+pub struct Turnstile { most: u64, inside: std.sync.Atomic<u64> }
+
+pub fn Turnstile.new(most: u64) -> Turnstile { Turnstile { most, inside: std.sync.Atomic.new(0u64) } }
+
+fn Turnstile.enter(t: Turnstile) -> bool {
+    if t.inside.fetch_add(1, .AcqRel) < t.most { return true }
+    t.leave()
+    false
+}
+
+fn Turnstile.leave(t: Turnstile) { let _ = t.inside.fetch_sub(1, .AcqRel) }
+
 /// Answers the API and Oath's requests on a worker thread, which may wait for the database.
-pub layer Capillaries(site: antigen.Config, agent: oath.Config, api: Vec<Route>): http.WorkerHandler needs { Store, pulse.Vitals } {
+pub layer Capillaries(site: antigen.Config, agent: oath.Config, api: Vec<Route>, turnstile: Turnstile): http.WorkerHandler needs { Store, pulse.Vitals } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         // The tables may not exist yet.
         if !pulse.Vitals.is_started() { return http.Outcome.Reply(unavailable()) }
         if meta.route_id < API {
-            let call = call_for_oath(req)
-            return http.Outcome.Reply(if call is .Some(own) { Store.serve(agent, own) } else { refuse(404) })
+            let .Some(call) = call_for_oath(req) else { return http.Outcome.Reply(refuse(404)) }
+            if !turnstile.enter() { return http.Outcome.Reply(unavailable().with_header("Retry-After", "1")) }
+            defer turnstile.leave()
+            return http.Outcome.Reply(Store.serve(agent, call))
         }
         let .Some(route) = api.get_view((meta.route_id - API).to_u64()) else { return http.Outcome.Reply(refuse(404)) }
         http.Outcome.Reply(Store.attend(site, agent, Call {

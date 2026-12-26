@@ -119,13 +119,17 @@ priv fn work_regularly(halt: Halt, agent: oath.Config, lane: oath.Lane) needs { 
     }
 }
 
-/// Threads that answer the API, if this host allows so many.
-priv const WORKERS: u64 = 8
+/// Threads that answer requests, if this host allows so many.
+priv const WORKERS: u64 = 12
+/// How many of them are always left for the API of the page. A request for Oath can wait long for a server that a stranger
+/// chose.
+priv const KEPT_FREE: u64 = 4
 /// Requests that may wait for one of them. More get status 503.
 priv const QUEUED: u64 = 128
 
-priv fn open_workers() -> http.WorkerPool needs { std.tasks.Tasks } fails { Arrest } {
-    let workers = std.num.max(std.num.min(WORKERS, http.WorkerPool.max_workers()), 1)
+priv fn worker_count() -> u64 needs { std.tasks.Tasks } { std.num.max(std.num.min(WORKERS, http.WorkerPool.max_workers()), 1) }
+
+priv fn open_workers(workers: u64) -> http.WorkerPool needs { std.tasks.Tasks } fails { Arrest } {
     let offload = http.OffloadOptions { max_in_flight: workers + QUEUED, retry_after_secs: .Some(1) }
     http.WorkerPool.new(http.WorkerConfig { offload, workers }) catch { http.WorkerLimitExceeded { .. } => fail arrest("this host allows no worker threads") }
 }
@@ -169,13 +173,13 @@ priv fn Listener.close(move l: Listener) needs { std.sys.Net } {
 }
 
 /// Serves the public port together with its workers, which end after the last request. Returns why it stopped, or `""`.
-priv fn serve_public(listener: Listener, pool: http.WorkerPool, site: antigen.Config, agent: oath.Config, assets: Vec<Asset>) -> str
+priv fn serve_public(listener: Listener, pool: http.WorkerPool, turnstile: Turnstile, site: antigen.Config, agent: oath.Config, assets: Vec<Asset>) -> str
     needs { Store, pulse.Vitals, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
     let api = routes()
     provide { http.SseHub.None, http.WorkerLane.FromPool(pool) } {
         scope {
-            let working = fork { provide { Capillaries(site, agent, api) } { pool.run() } }
+            let working = fork { provide { Capillaries(site, agent, api, turnstile) } { pool.run() } }
             let fault = provide { PublicValves(assets, api) } { listener.run() }
             pool.close()
             working.join_ok()
@@ -212,8 +216,10 @@ pub fn circulate(config: Config, assets: Vec<Asset>)
     defer public.close()
     let management = Listener.bind(config.management_port, 1_000)?
     defer management.close()
-    let pool = open_workers()?
+    let workers = worker_count()
+    let pool = open_workers(workers)?
     defer pool.release()
+    let turnstile = Turnstile.new(std.num.max(workers.saturating_sub(KEPT_FREE), 1))
     let halt = Halt.new()
     defer Halt.close(move halt)
     let doomed = Halt.new()
@@ -228,7 +234,7 @@ pub fn circulate(config: Config, assets: Vec<Asset>)
         let sweeping = fork { sweep_regularly(halt) }
         let working = fork { work_regularly(halt, config.agent, .Quick) }
         let labouring = fork { work_regularly(halt, config.agent, .Long) }
-        let serving = fork { serve_public(public, pool, config.site, config.agent, assets) }
+        let serving = fork { serve_public(public, pool, turnstile, config.site, config.agent, assets) }
         std.Log.info("serving", [.Uint("server.port", public.handle.port().to_u64()), .Uint("oath.management.port", management.handle.port().to_u64())])
 
         while !management.handle.is_done() && !public.handle.is_done() && !doomed.is_requested() {

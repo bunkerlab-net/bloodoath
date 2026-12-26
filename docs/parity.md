@@ -6,7 +6,8 @@ The README of each package lists what it refuses although Credo 0.7.5 accepts it
 Every function takes the tenant where Credo has an agent context. Constructors and `config` are left out, because Oath has
 layers and values in their place.
 
-Still missing here: credentials and proofs over DIDComm, and the ledger packages, which Oath leaves out.
+The ledger packages `indy-vdr`, `cheqd` and `hedera` are left out. Below each table is where the demo shows these functions, or
+why it does not.
 
 ## Records and tenants
 
@@ -25,6 +26,8 @@ Still missing here: credentials and proofs over DIDComm, and the ledger packages
 | `TenantsApi.deleteTenantById` | `spleen.Keys.clear`, then `marrow.tenant.delete` |
 | `TenantsApi.updateTenantStorage`, `getTenantsWithOutdatedStorage` | None. All tenants share one schema, which `marrow.migrate` brings up to date |
 
+Demo: every account is a tenant with its own records. The offices are two more.
+
 ## Keys
 
 | Credo | Oath |
@@ -39,6 +42,9 @@ Still missing here: credentials and proofs over DIDComm, and the ledger packages
 | `KeyManagementApi.encrypt`, `decrypt` | `spleen.Keys.encrypt`, `decrypt`, and `agree` for a key agreement |
 | `KeyManagementApi.randomBytes` | `std.sys.Random.bytes` |
 | `KeyManagementApi.supportedBackendsForOperation` | None. OpenBao is the only backend. `spleen.place` says which engine a key goes to |
+
+Demo: each DID, credential and connection makes a key. The page "DIDs" says which ones never leave OpenBao. Importing a
+key and encrypting with a shared one are for programs only.
 
 ## DIDs
 
@@ -55,11 +61,14 @@ Still missing here: credentials and proofs over DIDComm, and the ledger packages
 | `DidsApi.supportedResolverMethods`, `supportedRegistrarMethods` | None. The methods are fixed, and the README of `genome` lists them |
 | `WebVhApi.resolveResource` | `genome.resolve_resource` |
 
+Demo: the page "DIDs" creates `key`, `jwk`, `peer` and `webvh`, changes and ends a `webvh`, and resolves any DID. Importing
+a DID needs its private keys, so no page offers it.
+
 ## SD-JWT VC and status lists
 
 | Credo | Oath |
 | --- | --- |
-| `SdJwtVcApi.sign` | `serum.issue` |
+| `SdJwtVcApi.sign` | `serum.sign` |
 | `SdJwtVcApi.present` | `serum.SdJwtVc.present` |
 | `SdJwtVcApi.verify` | `serum.verify` |
 | `SdJwtVcApi.fetchTypeMetadata` | `serum.SdJwtVc.fetch_type_metadata`, or `serum.fetch_type_metadata` without a credential |
@@ -68,6 +77,8 @@ Still missing here: credentials and proofs over DIDComm, and the ledger packages
 | `TokenStatusListApi.createTokenStatusList` | `serum.create_status_list` |
 | `TokenStatusListApi.updateTokenStatusList` | `serum.update_status_list` |
 | `TokenStatusListApi.fetchTokenStatusList` | `serum.fetch_status_list` |
+
+Demo: the university degree and the transcript of records. Revoke one at Faber's desk, and check its status in the wallet.
 
 ## Mobile documents
 
@@ -83,6 +94,9 @@ Still missing here: credentials and proofs over DIDComm, and the ledger packages
 | `MdocApi.deleteVerificationSessionById` | `capsid.delete_dc_api_session`, which also deletes the session's key |
 | `MdocApi.resolveDcApiRequest` | `capsid.resolve_dc_api_request` |
 | `MdocApi.createDcApiResponse` | `capsid.Resolved.respond` |
+
+Demo: the driving licence, over OpenID4VP. The functions for the Digital Credentials API need a wallet of the operating
+system, so the demo does not show them. `packages/capsid` tests them.
 
 ## W3C credentials
 
@@ -104,6 +118,9 @@ Still missing here: credentials and proofs over DIDComm, and the ledger packages
 A function of Credo that ends in `OrThrow` and one that gives a result are one function here, because a caller of Blood
 chooses with `?` or `try`.
 
+Demo: the library card (JWT), the course badge (JSON-LD) and the alumni membership (version 2.0 as an SD-JWT). Data
+Integrity has no page of its own.
+
 ## X.509
 
 | Credo | Oath |
@@ -115,6 +132,9 @@ chooses with `?` or `try`.
 | `X509Api.validateCertificateChain` | `serum.validate_chain`, or `clot.check_chain` without revocation |
 | `X509Api.checkCertificateRevocation` | `serum.standing` |
 | `X509Api.fetchCertificateRevocationList` | `serum.fetch_revocation_list` |
+
+Demo: Faber signs the driving licence with a certificate. Requests for certificates and revocation lists are for
+authorities, and the demo has none.
 
 ## AnonCreds
 
@@ -135,6 +155,8 @@ chooses with `?` or `try`.
 | `AnonCredsApi.getCredential` | `antibody.get_credential` |
 | `AnonCredsApi.getCredentials` | `antibody.get_credentials` |
 
+Demo: the student card. Acme gets a proof that its holder is over 18, without the date of birth. Revoke it at Faber's desk.
+
 ## OpenID4VP
 
 | Credo | Oath |
@@ -152,6 +174,8 @@ chooses with `?` or `try`.
 | `OpenId4VcHolderApi.resolveOpenId4VpAuthorizationRequest` | `vein.vp.resolve` |
 | `OpenId4VcHolderApi.acceptOpenId4VpAuthorizationRequest` | `vein.vp.accept` |
 | `OpenId4VcHolderApi.selectCredentialsForDcqlRequest`, `selectCredentialsForPresentationExchangeRequest` | `vein.vp.Matches.select` |
+
+Demo: every question at Acme's desk, with DCQL or Presentation Exchange.
 
 ## OpenID4VCI
 
@@ -178,6 +202,10 @@ chooses with `?` or `try`.
 | `OpenId4VcHolderApi.requestCredentials` | `vein.vci.request_credentials` |
 | `OpenId4VcHolderApi.requestDeferredCredentials` | `vein.vci.request_deferred` |
 | `OpenId4VcHolderApi.sendNotification` | `vein.vci.notify` |
+
+Demo: every offer at Faber's desk by link, also with a transaction code, with approval later, and after a presentation. The
+wallet tells Faber when a credential was accepted or removed. Refreshing a token and rotating the key for access tokens
+have no page.
 
 ## DIDComm
 
@@ -226,6 +254,43 @@ query is a `marrow.record.Query` on the tag with this name.
 | `DidCommDiscoverFeaturesApi.discloseFeatures` | `nerve.disclose_features` |
 | `DidCommDiscoverFeaturesApi.getService` | The parameter `protocol_version` of both |
 
+Demo: the page "Connections", with both versions of DIDComm.
+
+## Credentials and proofs over DIDComm
+
+| Credo | Oath |
+| --- | --- |
+| `DidCommCredentialsApi.proposeCredential` | `nerve.propose_credential` |
+| `DidCommCredentialsApi.offerCredential` | `nerve.offer_credential` |
+| `DidCommCredentialsApi.createOffer` | `nerve.create_credential_offer` |
+| `DidCommCredentialsApi.acceptProposal`, `negotiateProposal` | `nerve.accept_credential_proposal`, `negotiate_credential_proposal` |
+| `DidCommCredentialsApi.acceptOffer`, `negotiateOffer`, `declineOffer` | `nerve.accept_credential_offer`, `negotiate_credential_offer`, `decline_credential_offer` |
+| `DidCommCredentialsApi.acceptRequest` | `nerve.accept_credential_request` |
+| `DidCommCredentialsApi.acceptCredential` | `nerve.accept_credential` |
+| `DidCommCredentialsApi.sendRevocationNotification` | `nerve.send_revocation_notification` |
+| `DidCommCredentialsApi.sendProblemReport` | `nerve.send_credential_problem` |
+| `DidCommCredentialsApi.getFormatData`, and those that find one message | `nerve.credential_format_data` |
+| `DidCommCredentialsApi.getAll`, `findAllByQuery` | `nerve.find_credential_exchanges` |
+| `DidCommCredentialsApi.getById`, `findById` | `nerve.find_credential_exchange` |
+| `DidCommCredentialsApi.deleteById` | `nerve.delete_credential_exchange` |
+| `DidCommCredentialsApi.update` | None. Only the protocol changes an exchange |
+| `DidCommProofsApi.proposeProof`, `createProofProposal` | `nerve.propose_proof`, `create_proof_proposal` |
+| `DidCommProofsApi.requestProof`, `createRequest` | `nerve.request_proof`, `create_proof_request` |
+| `DidCommProofsApi.acceptProposal`, `negotiateProposal` | `nerve.accept_proof_proposal`, `negotiate_proof_proposal` |
+| `DidCommProofsApi.acceptRequest`, `negotiateRequest`, `declineRequest` | `nerve.accept_proof_request`, `negotiate_proof_request`, `decline_proof_request` |
+| `DidCommProofsApi.acceptPresentation` | `nerve.accept_presentation` |
+| `DidCommProofsApi.selectCredentialsForRequest`, `getCredentialsForRequest` | `nerve.ProofCandidates.select`, `nerve.proof_candidates` |
+| `DidCommProofsApi.sendProblemReport` | `nerve.send_proof_problem` |
+| `DidCommProofsApi.getFormatData`, and those that find one message | `nerve.proof_format_data` |
+| `DidCommProofsApi.getAll`, `findAllByQuery` | `nerve.find_proof_exchanges` |
+| `DidCommProofsApi.getById`, `findById` | `nerve.find_proof_exchange` |
+| `DidCommProofsApi.getByThreadAndConnectionId`, `getByParentThreadAndConnectionId` | `nerve.find_proof_exchanges` with the tags `threadId` or `parentThreadId`, and `connectionId` |
+| `DidCommProofsApi.deleteById` | `nerve.delete_proof_exchange` |
+| `DidCommProofsApi.update` | None. Only the protocol changes an exchange |
+
+Demo: Faber offers the degree, the transcript and the student card over a connection, and Acme asks for them. The inbox of
+the wallet has both. Proposals and other terms than those of the offer have no page.
+
 ## Mediation and pickup
 
 | Credo | Oath |
@@ -249,6 +314,8 @@ query is a `marrow.record.Query` on the tag with this name.
 | `DidCommMessagePickupApi.getLiveModeSession` | `nerve.Socket.is_live`, for the socket that the caller holds |
 | `DidCommMessagePickupApi.setLiveDeliveryMode` | `nerve.pick_up_live` |
 
+Demo: "Request mediation" in a connection. The demo's server has an address of its own, so it has nothing to pick up.
+
 ## Menus, questions and calls
 
 | Credo | Oath |
@@ -264,3 +331,5 @@ query is a `marrow.record.Query` on the tag with this name.
 | `QuestionAnswerApi.findById` | `nerve.find_question` |
 | `DrpcApi.sendRequest` | `nerve.send_drpc_request`, then the event `DrpcResponseStateChanged` |
 | `DrpcApi.recvRequest` | The event `DrpcRequestStateChanged`, then `nerve.send_drpc_response` |
+
+Demo: the talk of a connection with version 1.

@@ -205,6 +205,8 @@ priv fn check_refusals() needs { Marrow, std.test.Asserts } {
         assert no_from("ann", action, own) == "404 not_found"
     }
     assert !is_adult("2008-12-27", "2026-12-26T00:00:00Z") && is_adult("2008-12-26", "2026-12-26T00:00:00Z") && !is_adult("", "2026-12-26T00:00:00Z")
+    // A name that somebody chose never stands alone.
+    std.test.assert_eq_str("stranger", stranger("nobody.example", .Some("Acme")), "nobody.example, who goes by \"Acme\"")
     assert adult_since(1_798_243_200_000) == 20_081_226
     assert is_date("2026-12-26") && !is_date("2026-13-01") && !is_date("26.12.2026")
 }
@@ -251,6 +253,14 @@ priv fn check_talks() needs { Marrow, std.test.Asserts } {
         let offices = well("eve", .Offices, "{}")
         std.test.assert_eq_str("office", "${get(offices, "offices.0.name")} ${get(offices, "offices.0.connection.version")} ${get(offices, "offices.1.connection")}", "Faber College $version null")
     }
+    // Nobody can make keys without end.
+    let answers: Vec<str> = []
+    for i in 0..20 {
+        let version = if i % 2 == 0 { "v1" } else { "v2" }
+        answers.push("${at("eve", .OfficeConnect, "{\"office\":\"faber\",\"version\":\"$version\"}").0}")
+    }
+    // Two were made above. Then those that would change something are refused, from the eleventh of the day on.
+    assert answers[0] == "204" && answers.contains("429")
 }
 
 priv fn person_of(name: str) needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {

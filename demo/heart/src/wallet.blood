@@ -185,15 +185,26 @@ priv fn configuration_format(own: std.json.Value) -> str {
     }
 }
 
-priv fn issuer_title(m: vein.vci.IssuerMetadata) -> str { display_name(m.issuer) ?? m.url() }
+/// The name of whoever is known, and otherwise the address, because everybody can call themselves Faber.
+priv fn issuer_title(agent: oath.Config, m: vein.vci.IssuerMetadata) -> str {
+    let url = m.url()
+    if url.starts_with("${agent.public_url}/") { return display_name(m.issuer) ?? url }
+    stranger(url, display_name(m.issuer))
+}
 
-priv fn offer_seen(own: vein.vci.ResolvedOffer) -> OfferSeen {
+/// Somebody unknown, with the name that they gave themselves.
+fn stranger(id: str, name: Option<str>) -> str {
+    let short = if id.len() > 48 && id.starts_with("did:") { "${id[..32].clone()}..." } else { id.clone() }
+    if name is .Some(own) { "$short, who goes by \"$own\"" } else { short }
+}
+
+priv fn offer_seen(agent: oath.Config, own: vein.vci.ResolvedOffer) -> OfferSeen {
     let code: Option<CodeView> = if own.tx_code() is .Some(it) {
         .Some(CodeView { length: if it.get_view("length") is .Some(n) { n.as_u64() ?? 0 } else { 0 }, is_numeric: genome.member_text(it, "input_mode") != .Some("text"), description: genome.member_text(it, "description") })
     } else { .None }
     let grants = if own.offer.get_view("grants") is .Some(it) { it.to_owned() } else { genome.empty_object() }
     OfferSeen {
-        issuer: issuer_title(own.metadata), code, asks_first: grants.get_view(PRE_AUTHORIZED).is_none(),
+        issuer: issuer_title(agent, own.metadata), code, asks_first: grants.get_view(PRE_AUTHORIZED).is_none(),
         credentials: [OfferedView { title: configuration_title(one.1), format: configuration_format(one.1) } for one in own.configurations()],
     }
 }
@@ -250,8 +261,10 @@ fn request_seen(tenant: plasma.Tenant, own: vein.vp.Resolved) -> RequestSeen nee
         }
     }
     let name: Option<str> = if own.payload.get_view("client_metadata") is .Some(notes) { genome.member_text(notes.to_owned(), "client_name") } else { .None }
+    // A signature proves who has the key, and only the offices are known here.
     let known = issuer_name(own.client.identifier)?
-    RequestSeen { verifier: if known == own.client.identifier { name ?? known } else { known }, is_verified: own.signed.is_some(), purpose, asks, can_answer: own.matches.can_be_satisfied() }
+    let is_office = known != own.client.identifier
+    RequestSeen { verifier: if is_office { known } else { stranger(own.client.identifier, name) }, is_verified: is_office && own.signed.is_some(), purpose, asks, can_answer: own.matches.can_be_satisfied() }
 }
 
 priv fn resolve_request(agent: oath.Config, tenant: plasma.Tenant, text: str) -> vein.vp.Resolved needs { Purse } fails { vein.Error } {
@@ -263,7 +276,7 @@ priv fn resolve_request(agent: oath.Config, tenant: plasma.Tenant, text: str) ->
 
 priv fn read_text(agent: oath.Config, tenant: plasma.Tenant, text: str) -> http.Response needs { Purse } fails { sql.Error, vein.Error, synapse.Fault } {
     match kind_of(text) {
-        .Offer => say(SeenOffer { kind: "offer", offer: offer_seen(vein.vci.resolve_offer(tenant, buying(agent), text)?) })
+        .Offer => say(SeenOffer { kind: "offer", offer: offer_seen(agent, vein.vci.resolve_offer(tenant, buying(agent), text)?) })
         .Request => say(SeenRequest { kind: "request", request: request_seen(tenant, resolve_request(agent, tenant, text)?)? })
         .Invitation => {
             let own = nerve.Invitation.from_url(text, agent.didcomm)?
@@ -302,7 +315,7 @@ priv fn keep(agent: oath.Config, tenant: plasma.Tenant, metadata: vein.vci.Issue
         if card_of(tenant, shelf, id, now_ms)? is .Some(card) { cards.push(card) }
     }
     for one in got.deferred {
-        let _ = marrow.record.create(tenant, plasma.new_id()?, WaitingRecord { title: configuration_title(one.configuration), issuer: issuer_title(metadata), metadata: metadata.clone(), tokens: got.tokens.clone(), deferred: one.clone() })?
+        let _ = marrow.record.create(tenant, plasma.new_id()?, WaitingRecord { title: configuration_title(one.configuration), issuer: issuer_title(agent, metadata), metadata: metadata.clone(), tokens: got.tokens.clone(), deferred: one.clone() })?
     }
     say(Gained { cards, waiting: got.deferred.len() })
 }
@@ -321,7 +334,7 @@ priv fn accept_offer(agent: oath.Config, tenant: plasma.Tenant, wish: Wish) -> h
     let wallet = buying(agent)
     if wish.step is .Some(step) { return accept_after_showing(agent, tenant, step, wish.picks ?? [])? }
     let resolved = vein.vci.resolve_offer(tenant, wallet, need(wish.text)?)?
-    if !offer_seen(resolved).asks_first {
+    if !offer_seen(agent, resolved).asks_first {
         let tokens = vein.vci.request_token(tenant, wallet, resolved, .PreAuthorized { tx_code: wish.code.clone() }, .None, .None)?
         return keep(agent, tenant, resolved.metadata, vein.vci.request_credentials(tenant, wallet, resolved, tokens, vein.vci.CredentialWish {})?)?
     }

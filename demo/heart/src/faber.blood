@@ -187,6 +187,8 @@ struct OfferRecord {
     isDeferred: bool = false,
     isApproved: bool = false,
     isRevoked: bool = false,
+    /// It stays for a day, so that making and removing offers does not use up the status lists.
+    isRemoved: bool = false,
     /// The session of OpenID4VCI, or empty.
     sessionId: str,
     /// The exchange, if the offer went over a connection.
@@ -253,7 +255,7 @@ fn faber_offer(agent: oath.Config, tenant: plasma.Tenant, owner: str, wish: Wish
     if !ways_for(course).contains(way) { fail BadCall {} }
     let claims = read_claims(course, wish.claims ?? genome.empty_object())?
     let .Some(office) = find_office(FABER)? else { return unavailable() }
-    if marrow.record.count<OfferRecord>(office.tenant, .tag("owner", owner))? >= MAX_OFFERS { return problem(409, "too_many", "Remove some of your $MAX_OFFERS offers first.") }
+    if count_offers(office, owner)? >= MAX_OFFERS { return problem(409, "too_many", "You have $MAX_OFFERS offers, with those that you removed today. Remove some, and try again tomorrow.") }
     let place: Option<u64> = if course.can_be_revoked && course.format != ANONCREDS {
         let list = marrow.record.change<ListRecord>(office.tenant, list_of(course), |mut own| -> () { own.next += 1 })?
         if list.body.next > PLACES { return unavailable() };
@@ -281,6 +283,17 @@ fn faber_offer(agent: oath.Config, tenant: plasma.Tenant, owner: str, wish: Wish
 
 /// Each keeps a session and a place in a list.
 const MAX_OFFERS: u64 = 200
+priv const DAY_MS: i64 = 86_400_000
+
+/// Forgets the offers that this person removed more than a day ago, and counts the others.
+priv fn count_offers(office: Office, owner: str) -> u64 needs { sql.Db } fails { sql.Error } {
+    let since = marrow.database_time()? - DAY_MS
+    let count: u64 = 0
+    for own in marrow.record.search<OfferRecord>(office.tenant, .tag("owner", owner), marrow.record.Page {})? {
+        if own.body.isRemoved && own.created_at < since { let _ = marrow.record.delete<OfferRecord>(office.tenant, own.id)? } else { count += 1 }
+    }
+    count
+}
 
 @derive(std.Json)
 priv struct OfferView {
@@ -313,6 +326,7 @@ fn faber_offers(owner: str) -> http.Response needs { sql.Db } fails { sql.Error,
     let now_ms = marrow.database_time()?
     let out: Vec<OfferView> = []
     for own in marrow.record.search<OfferRecord>(office.tenant, .tag("owner", owner), marrow.record.Page {})? {
+        if own.body.isRemoved { continue }
         let is_sent = own.body.way == "didcomm"
         let (state, message) = if is_sent { sent_offer_state(office, own.body)? } else {
             let session = vein.vci.find_session(office.tenant, own.body.sessionId)?
@@ -333,7 +347,7 @@ fn faber_offers(owner: str) -> http.Response needs { sql.Db } fails { sql.Error,
 /// The offer, if it is this person's.
 priv fn own_offer(office: Office, owner: str, id: str) -> Option<marrow.record.Record<OfferRecord>> needs { sql.Db } fails { sql.Error } {
     let found = marrow.record.find<OfferRecord>(office.tenant, id)?
-    if found is .Some(own) && own.body.owner == owner { .Some(own.clone()) } else { .None }
+    if found is .Some(own) && own.body.owner == owner && !own.body.isRemoved { .Some(own.clone()) } else { .None }
 }
 
 fn faber_change(agent: oath.Config, owner: str, action: Action, id: str) -> http.Response needs { oath.Body } fails { sql.Error, std.os.Errno, vein.Error, synapse.Fault } {
@@ -354,7 +368,7 @@ fn faber_change(agent: oath.Config, owner: str, action: Action, id: str) -> http
         }
         _ => {
             if own.body.exchange is .Some(exchange) { nerve.delete_credential_exchange(office.tenant, exchange, false)? } else { let _ = vein.vci.delete_session(office.tenant, own.body.sessionId, false)? }
-            let _ = marrow.record.delete<OfferRecord>(office.tenant, id)?
+            let _ = marrow.record.change<OfferRecord>(office.tenant, id, |mut it| -> () { it.isRemoved = true; it.claims = genome.empty_object(); it.link = .None; it.code = .None })?
         }
     }
     done()
