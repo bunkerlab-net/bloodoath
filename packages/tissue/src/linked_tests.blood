@@ -5,7 +5,7 @@ priv fn why_value(c: Cast, value: std.json.Value) -> str needs { Contexts, Graft
     why_credential(verify_credential_text(c.tenant, value.encode(), VerifyOptions { moment: at(NOW) })?)
 }
 
-priv fn suite_2020(c: Cast) needs { Contexts, Grafts, spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, sql.Error, std.json.Bad } {
+priv fn suite_2020(c: Cast) needs { Contexts, Grafts, spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, sql.Error } {
     let issuer = person_2020(c.tenant, "issuer")?
     let holder = person_2020(c.tenant, "holder")?
     let own = issue_as(c, .LdpVc, issuer, holder.did)?
@@ -29,7 +29,7 @@ priv fn suite_2020(c: Cast) needs { Contexts, Grafts, spleen.Keys, genome.Resolv
     assert !why_value(c, with_in(value, ["proof", "type"], text_value("Ed25519Signature2018")))?.is_empty()
 }
 
-priv fn suite_2018(c: Cast) needs { Contexts, Grafts, spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, sql.Error, std.json.Bad } {
+priv fn suite_2018(c: Cast) needs { Contexts, Grafts, spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, sql.Error } {
     let value = issue_as(c, .LdpVc, c.issuer, "")?.to_value()
     let jws = text_in(value, ["proof", "jws"])
     let signature = jws.split(".")[2].clone()
@@ -48,7 +48,7 @@ priv fn suite_2018(c: Cast) needs { Contexts, Grafts, spleen.Keys, genome.Resolv
 }
 
 /// Credo 0.7.5 and its 0.8.0 alpha accept an ended credential whose last day has another name.
-priv fn renamed(c: Cast) needs { Contexts, Grafts, spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, sql.Error, std.json.Bad } {
+priv fn renamed(c: Cast) needs { Contexts, Grafts, spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.test.Asserts } fails { Error, sql.Error, std.json.Bad } {
     let base = with(claims_v1(c.issuer.did, "")?.to_value(), "credentialStatus", json("{\"id\":\"https://status.example/1\",\"type\":\"https://status.example/Type\"}")?)
     let ended = raw_linked(c, c.issuer, with(base, "expirationDate", text_value("2025-01-01T00:00:00Z")), .AssertionMethod)?
     assert_says("ended", why_value(c, ended)?, "no longer valid")
