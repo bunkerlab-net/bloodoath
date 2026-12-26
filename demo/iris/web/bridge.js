@@ -117,3 +117,13 @@ surface.addEventListener('touchmove', e => {
   }))
   touch = next
 })
+
+// The host keeps Enter to itself while a text field has the focus. Give it to the page as from any other control, so
+// that a field can submit its form.
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Enter' || e.target.tagName !== 'INPUT' || e.isComposing || e.repeat || e.shiftKey || e.ctrlKey || e.altKey || e.metaKey) return
+  const controls = e.target.closest('#access, #access-overlay')
+  if (!controls) return
+  e.preventDefault()
+  controls.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }))
+})

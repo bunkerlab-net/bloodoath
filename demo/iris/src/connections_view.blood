@@ -24,8 +24,8 @@ priv fn invitation(s: Model, mut v: ui.View<Msg>) {
 }
 
 priv fn questions(s: Model, mut v: ui.View<Msg>) {
-    field(s, mut v, "question", "Question")
-    field(s, mut v, "choices", "Answers, separated by commas")
+    field(s, mut v, "question", "Question", .Some(.Talk("connections/ask")))
+    field(s, mut v, "choices", "Answers, separated by commas", .Some(.Talk("connections/ask")))
     action(mut v, "Send question", .Talk("connections/ask"))
     let questions = s.list("connections/talk", "questions")
     for i in 0..questions.len {
@@ -69,8 +69,8 @@ priv fn menu(s: Model, mut v: ui.View<Msg>, id: str) {
 priv fn remote_calls(s: Model, mut v: ui.View<Msg>) {
     body(mut v, "Ask the other wallet to run a named operation and return its result.")
     note(mut v, "DRPC. For example, call echo with {\"text\":\"Hello\"}.")
-    field(s, mut v, "method", "Method")
-    field(s, mut v, "params", "Arguments (JSON)")
+    field(s, mut v, "method", "Method", .Some(.Talk("connections/call")))
+    field(s, mut v, "params", "Arguments (JSON)", .Some(.Talk("connections/call")))
     action(mut v, "Send call", .Talk("connections/call"))
     let calls = s.list("connections/talk", "calls")
     for i in 0..calls.len {
@@ -83,8 +83,9 @@ priv fn remote_calls(s: Model, mut v: ui.View<Msg>) {
             if item.get_view("result") is .Some(result) && result.is_str() { body(mut v, "Result: ${text(item, "result")}") }
             else if yes(item, "is_mine") { note(mut v, "Waiting for a result.") }
             else {
-                field(s, mut v, "reply-$id", numbered("Result", i, calls.len))
-                secondary(mut v, numbered("Return result", i, calls.len), .Send("connections/call/answer", "{\"id\":${q(id)},\"text\":${q(s.field("reply-$id"))}}"))
+                let result = "{\"id\":${q(id)},\"text\":${q(s.field("reply-$id"))}}"
+                field(s, mut v, "reply-$id", numbered("Result", i, calls.len), .Some(.Send("connections/call/answer", result.clone())))
+                secondary(mut v, numbered("Return result", i, calls.len), .Send("connections/call/answer", move result))
             }
         }
     }
@@ -115,7 +116,7 @@ priv fn conversation(s: Model, mut v: ui.View<Msg>, peer: std.json.Value) {
             danger(s, mut v, "end", "End connection", "Stop exchanging messages with $name?", .Send("connections/end", by_id(id)))
         }
         _ => {
-            field(s, mut v, "message", "Message")
+            field(s, mut v, "message", "Message", .Some(.Talk("connections/write")))
             action(mut v, "Send message", .Talk("connections/write"))
             let items = s.list("connections/talk", "messages")
             if items.len == 0 { note(mut v, "Send a message to start the conversation.") }
@@ -145,8 +146,9 @@ fn connections(s: Model, mut v: ui.View<Msg>) {
     }
     body(mut v, "Exchange private messages with another wallet over DIDComm.")
     action(mut v, "Invite someone", .Choose("mode", "invite"))
-    field(s, mut v, "invite", "Invitation link")
-    secondary(mut v, "Accept invitation", .Send("connections/accept", "{\"text\":${q(s.field("invite"))}}"))
+    let accepted = "{\"text\":${q(s.field("invite"))}}"
+    field(s, mut v, "invite", "Invitation link", .Some(.Send("connections/accept", accepted.clone())))
+    secondary(mut v, "Accept invitation", .Send("connections/accept", move accepted))
     gap(mut v, 8.0)
     heading(mut v, "Conversations")
     if items.len == 0 { note(mut v, "Invite someone or paste a link to connect.") }

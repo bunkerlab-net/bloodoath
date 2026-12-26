@@ -46,7 +46,7 @@ priv fn make_did(s: Model, mut v: ui.View<Msg>) {
         }
     }
     if method == "webvh" {
-        field(s, mut v, "path", "Public name")
+        field(s, mut v, "path", "Public name", .Some(.CreateDid))
         note(mut v, "Use up to 40 lowercase letters, digits or hyphens. Changes stay in a public log.")
     } else if method == "peer" {
         note(mut v, "Variant 0 uses one key. Variants 2 and 4 include a separate encryption key.")
@@ -81,10 +81,11 @@ priv fn document(s: Model, mut v: ui.View<Msg>) {
             note(mut v, if yes(key, "is_sealed") { "Never leaves OpenBao" } else { "Read from OpenBao for each use" })
         }
         if did.starts_with("did:webvh:") && !yes(item, "is_deactivated") {
-            field(s, mut v, "website", "Website address")
-            note(mut v, "Clear the address to remove the website from the public document.")
             let url = if s.field("website").is_empty() { "null" } else { q(s.field("website")) }
-            action(mut v, "Update website", .Send("dids/change", "{\"id\":${q(did)},\"url\":$url}"))
+            let change = "{\"id\":${q(did)},\"url\":$url}"
+            field(s, mut v, "website", "Website address", .Some(.Send("dids/change", change.clone())))
+            note(mut v, "Clear the address to remove the website from the public document.")
+            action(mut v, "Update website", .Send("dids/change", move change))
             danger(s, mut v, did.to_owned(), "Deactivate DID", "This permanently ends this identifier.", .Send("dids/end", by_id(did)))
         }
     }
@@ -97,7 +98,7 @@ fn dids(s: Model, mut v: ui.View<Msg>) {
     if s.field("mode") == "make" { make_did(s, mut v); return }
     heading(mut v, "Look up public keys")
     body(mut v, "Paste a decentralised identifier (DID) to see its document. You can also look up did:web addresses.")
-    field(s, mut v, "resolve", "DID to look up")
+    field(s, mut v, "resolve", "DID to look up", .Some(.Send("dids/resolve", by_id(s.field("resolve")))))
     secondary(mut v, "Look up DID", .Send("dids/resolve", by_id(s.field("resolve"))))
     gap(mut v, 8.0)
     heading(mut v, "Your identifiers")
