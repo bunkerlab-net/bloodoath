@@ -1,0 +1,251 @@
+/// Restrictions: which credentials may answer a part of a request. As `utils/query.rs` and the checks in
+/// `services/verifier.rs` of anoncreds-rs.
+namespace antibody
+
+/// How many conditions one restriction can have. Each costs a holder a part of a database query.
+priv const MAX_CONDITIONS: u64 = 400
+
+/// The language of restrictions (WQL). `$gt`, `$like` and the like can be written, but nothing ever fulfills them.
+pub enum Condition {
+    All(Vec<Condition>),
+    Any(Vec<Condition>),
+    Not(Box<Condition>),
+    Is { tag: str, value: str },
+    IsNot { tag: str, value: str },
+    In { tag: str, values: Vec<str> },
+    Unsupported,
+}
+
+/// The restriction with the JSON it came as, so that it is passed on unchanged.
+pub struct Restriction { priv json: std.json.Value, priv condition: Condition }
+
+priv fn text_of(v: std.json.Value, name: str) -> str fails { Fault } {
+    v.as_str() ?? fail invalid("$name must be used with a string")
+}
+
+priv fn parse_object(v: std.json.Value, mut budget: u64) -> Condition fails { Fault } {
+    let parts: Vec<Condition> = []
+    for key in genome.member_names(v) {
+        let .Some(value) = v.get_view(key) else { continue }
+        if parse_member(key, value.to_owned(), mut budget)? is .Some(part) { parts.push(part.clone()) }
+    }
+    if parts.len() == 1 { parts[0].clone() } else { .All(parts) }
+}
+
+priv fn parse_list(v: std.json.Value, name: str, mut budget: u64) -> Vec<Condition> fails { Fault } {
+    if !v.is_array() { fail invalid("$name must be array of JSON objects") }
+    let out: Vec<Condition> = []
+    for item in genome.elements(v) {
+        if !item.is_object() { fail invalid("operator must be array of JSON objects") }
+        out.push(parse_object(item, mut budget)?)
+    }
+    out
+}
+
+priv fn parse_member(key: str, value: std.json.Value, mut budget: u64) -> Option<Condition> fails { Fault } {
+    if budget == 0 { fail invalid("a restriction has too many conditions") }
+    budget -= 1
+    if key == "$$and" {
+        let parts = parse_list(value, key, mut budget)?
+        return if parts.is_empty() { .None } else { .Some(.All(parts)) }
+    }
+    if key == "$$or" {
+        let parts = parse_list(value, key, mut budget)?
+        return if parts.is_empty() { .None } else { .Some(.Any(parts)) }
+    }
+    if key == "$$not" {
+        if !value.is_object() { fail invalid("$$not must be JSON object") }
+        return .Some(.Not(Box.new(parse_object(value, mut budget)?)))
+    }
+    if key == "$$exist" { return .Some(.Unsupported) }
+    if value.as_str() is .Some(text) { return .Some(.Is { tag: key.clone(), value: text }) }
+    let names = genome.member_names(value)
+    if names.len() != 1 { fail invalid("value must be JSON object of length 1") }
+    let operator = names[0]
+    let .Some(operand) = value.get_view(operator) else { fail invalid("Unsupported value") }
+    if operator == "$$neq" { return .Some(.IsNot { tag: key.clone(), value: text_of(operand, operator)? }) }
+    if operator == "$$in" {
+        if !operand.is_array() { fail invalid("$$in must be used with array of strings") }
+        let values: Vec<str> = []
+        for item in genome.elements(operand) {
+            if budget == 0 { fail invalid("a restriction has too many conditions") }
+            budget -= 1
+            values.push(text_of(item, operator)?)
+        }
+        return .Some(.In { tag: key.clone(), values })
+    }
+    if has(["$$gt", "$$gte", "$$lt", "$$lte", "$$like"], operator) {
+        let _ = text_of(operand, operator)?
+        return .Some(.Unsupported)
+    }
+    fail invalid("Unknown operator")
+}
+
+/// Reads a restriction: an object of WQL, or the old array, of which one element must hold.
+pub fn Restriction.of(v: std.json.Value) -> Restriction fails { Fault } {
+    let budget = MAX_CONDITIONS
+    if v.is_object() { return Restriction { json: v.clone(), condition: parse_object(v, mut budget)? } }
+    if !v.is_array() { fail invalid("Restriction must be either object or array") }
+    let parts: Vec<Condition> = []
+    for item in genome.elements(v) {
+        if !item.is_object() { fail invalid("Restriction is invalid") }
+        let kept = std.json.object()
+        let is_empty = true
+        for key in genome.member_names(item) {
+            if item.get_view(key) is .Some(value) {
+                if !value.is_null() { kept.push(key, value.to_owned()); is_empty = false }
+            }
+        }
+        // An element without a condition does not count, as in anoncreds-rs.
+        if !is_empty { parts.push(parse_object(kept.finish(), mut budget)?) }
+    }
+    let condition: Condition = if parts.is_empty() { .All([]) } else if parts.len() == 1 { parts[0].clone() } else { .Any(parts) }
+    Restriction { json: v.clone(), condition }
+}
+
+/// Without any condition, so that the holder may answer without a credential.
+pub fn Restriction.is_free(r: Restriction) -> bool {
+    match r.condition { .All(parts) | .Any(parts) => parts.is_empty(), _ => false }
+}
+
+impl std.Json for Restriction {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(x.json, mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Restriction fails { std.json.Bad } {
+        let value: std.json.Value = std.Json.from_json(bytes, mut at)?
+        Restriction.of(value) catch { _ => fail std.json.Bad { at, field: .None, expected: "a restriction", found: .Other } }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Restriction fails { std.json.Bad } {
+        let value: std.json.Value = std.Json.from_json_at(bytes, mut at, depth)?
+        Restriction.of(value) catch { _ => fail std.json.Bad { at, field: .None, expected: "a restriction", found: .Other } }
+    }
+    fn absent() -> Restriction fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "a restriction", found: .Missing }
+    }
+}
+
+/// What a verifier knows about the credential behind a part of a proof.
+struct Facts {
+    schema_id: str,
+    schema: Schema,
+    cred_def_id: str,
+    issuer_id: str,
+    rev_reg_id: Option<str>,
+    /// Attributes that the proof reveals, by the name in the request. `None` is a name that stays hidden.
+    revealed: Map<str, Option<str>>,
+}
+
+/// The attribute name in `attr::<name>::<what>`.
+priv fn attribute_in(tag: str, what: str) -> Option<str> {
+    let end = "::$what"
+    if !tag.starts_with("attr::") || !tag.ends_with(end) || tag.len() <= 6 + end.len() { return .None }
+    let name = tag[6..tag.len() - end.len()].clone()
+    if name.contains(":") { .None } else { .Some(name) }
+}
+
+/// Whether one condition holds. Different from anoncreds-rs, a value of an attribute that the proof doesn't reveal
+/// is not taken for true, and a marker asks whether the schema has the attribute.
+priv fn Facts.has(f: Facts, tag: str, value: str) -> bool {
+    match tag {
+        "schema_id" => f.schema_id == value
+        "schema_issuer_id" => f.schema.issuer_id == value
+        // The old tags are for the old identifiers only.
+        "schema_issuer_did" => f.schema.issuer_id == value && is_legacy_did(value)
+        "schema_name" => f.schema.name == value
+        "schema_version" => f.schema.version == value
+        "cred_def_id" => f.cred_def_id == value
+        "issuer_id" => f.issuer_id == value
+        "issuer_did" => f.issuer_id == value && is_legacy_did(value)
+        "rev_reg_id" => f.rev_reg_id == .Some(value.clone())
+        _ => {
+            if attribute_in(tag, "value") is .Some(name) {
+                if f.revealed.get_view(name) is .Some(found) { return found.to_owned() == .Some(value.clone()) }
+                return false
+            }
+            let .Some(name) = attribute_in(tag, "marker") else { return false }
+            value != "1" || f.schema.attr_names.any({ a => common_name(a) == common_name(name) })
+        }
+    }
+}
+
+priv fn is_legacy_did(text: str) -> bool { is_unqualified_did(text) && !text.starts_with("did:") }
+
+priv fn Condition.holds(c: Condition, facts: Facts) -> bool {
+    match c {
+        .All(parts) => parts.all({ p => p.holds(facts) })
+        .Any(parts) => parts.any({ p => p.holds(facts) })
+        .Not(inner) => !inner.view().holds(facts)
+        .Is { tag, value } => facts.has(tag, value)
+        .IsNot { tag, value } => !facts.has(tag, value)
+        .In { tag, values } => values.any({ v => facts.has(tag, v) })
+        .Unsupported => false
+    }
+}
+
+/// Whether the credential fulfills the restriction.
+fn Restriction.holds(r: Restriction, facts: Facts) -> bool { r.condition.holds(facts) }
+
+priv fn Condition.names(c: Condition, mut out: Set<str>) {
+    match c {
+        .All(parts) | .Any(parts) => for p in parts { p.names(mut out) }
+        .Not(inner) => inner.view().names(mut out)
+        .Is { tag, .. } | .IsNot { tag, .. } | .In { tag, .. } => { let _ = out.insert(tag.clone()) }
+        .Unsupported => {}
+    }
+}
+
+/// The tags that a restriction uses.
+fn Restriction.names(r: Restriction, mut out: Set<str>) { r.condition.names(mut out) }
+
+fn Restriction.is_unqualified(r: Restriction) -> bool { r.condition.is_unqualified() }
+
+/// The JSON it came as.
+pub fn Restriction.json(r: Restriction) -> std.json.Value { r.json.clone() }
+
+/// Whether anything asks with an identifier of the old form.
+priv fn Condition.is_unqualified(c: Condition) -> bool {
+    match c {
+        .All(parts) | .Any(parts) => parts.any({ p => p.is_unqualified() })
+        .Not(inner) => inner.view().is_unqualified()
+        .Is { tag, value } | .IsNot { tag, value } => is_identifier_tag(tag) && is_unqualified(value)
+        .In { tag, values } => is_identifier_tag(tag) && values.any({ v => is_unqualified(v) })
+        .Unsupported => false
+    }
+}
+
+priv fn is_identifier_tag(tag: str) -> bool {
+    has(["cred_def_id", "schema_id", "issuer_did", "issuer_id", "schema_issuer_did", "schema_issuer_id", "rev_reg_id"], tag)
+}
+
+/// The query that finds the holder's credentials for a restriction.
+fn Restriction.search(r: Restriction) -> marrow.record.Query { r.condition.search() }
+
+priv fn Condition.search(c: Condition) -> marrow.record.Query {
+    match c {
+        .All(parts) => .All([p.search() for p in parts])
+        // An empty choice restricts nothing.
+        .Any(parts) => .Any([p.search() for p in parts])
+        .Not(inner) => .Not(Box.new(inner.view().search()))
+        .Is { tag, value } => tag_query(tag, value)
+        .IsNot { tag, value } => .Not(Box.new(tag_query(tag, value)))
+        .In { tag, values } => if values.is_empty() { nothing() } else { .Any([tag_query(tag, v) for v in values]) }
+        .Unsupported => nothing()
+    }
+}
+
+priv fn nothing() -> marrow.record.Query { .Not(Box.new(marrow.record.Query.Every)) }
+
+priv fn tag_query(tag: str, value: str) -> marrow.record.Query {
+    if attribute_in(tag, "value") is .Some(name) { return value_tag(name, value) }
+    if attribute_in(tag, "marker") is .Some(name) { return if value == "1" { marker_tag(name) } else { .Every } }
+    let name = match tag {
+        "schema_id" => "schemaId"
+        "schema_issuer_id" | "schema_issuer_did" => "schemaIssuerId"
+        "schema_name" => "schemaName"
+        "schema_version" => "schemaVersion"
+        "cred_def_id" => "credentialDefinitionId"
+        "issuer_id" | "issuer_did" => "issuerId"
+        "rev_reg_id" => "revocationRegistryId"
+        _ => return nothing()
+    }
+    id_query(name, value)
+}

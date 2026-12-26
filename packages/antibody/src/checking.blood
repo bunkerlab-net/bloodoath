@@ -1,0 +1,66 @@
+/// The verifier: fetches what the registries say about a presentation, and checks it, as `AnonCredsRsVerifierService`
+/// and `getRevocationRegistriesForProof`.
+namespace antibody
+
+/// The starts of all intervals in a request.
+priv fn starts_of(request: ProofRequest) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let all: Vec<Option<Interval>> = [request.non_revoked]
+    for a in request.requested_attributes.values_view() { all.push(a.non_revoked) }
+    for p in request.requested_predicates.values_view() { all.push(p.non_revoked) }
+    for one in all {
+        if one is .Some(interval) { if interval.from is .Some(from) { if !out.contains(from) { out.push(from) } } }
+    }
+    out
+}
+
+/// Everything that is published about these credentials.
+///
+/// A holder shows the status list that was current, and it may be older than the start of the interval. The registry
+/// knows if it was still the current one then. Credo compares only the first restriction that names the credential.
+/// Here every start in the request counts.
+priv fn published_for(tenant: plasma.Tenant, request: ProofRequest, identifiers: [Identifier]) -> Published needs { Registries, sql.Db } fails { sql.Error, Fault } {
+    if identifiers.len > request.requested_attributes.len() + request.requested_predicates.len() { fail rejected("the presentation has more credentials than the request has parts") }
+    let out = Published {}
+    for id in identifiers {
+        if !out.schemas.contains(id.schema_id) { out.schemas.insert(id.schema_id.clone(), fetch_schema(tenant, id.schema_id)?) }
+        if !out.definitions.contains(id.cred_def_id) { out.definitions.insert(id.cred_def_id.clone(), fetch_credential_definition(tenant, id.cred_def_id)?) }
+        let .Some(rev_reg_id) = id.rev_reg_id else { continue }
+        let .Some(timestamp) = id.timestamp else { continue }
+        let registry = if out.registries.get_view(rev_reg_id) is .Some(known) { known.to_owned() } else { fetch_revocation_registry_definition(tenant, rev_reg_id)? }
+        let list = fetch_revocation_status_list(tenant, rev_reg_id, registry, timestamp)?
+        // The holder must name the time of the list itself, and not one in between, so that both use the same list.
+        if list.timestamp != .Some(timestamp) { fail rejected("the revocation registry $rev_reg_id has no status list from $timestamp") }
+        out.registries.insert(rev_reg_id.clone(), registry.clone())
+        out.add_list(rev_reg_id, list)?
+        for from in starts_of(request) {
+            if from <= timestamp || out.accepted.any({ a => a.rev_reg_id == rev_reg_id && a.from == from && a.timestamp == timestamp }) { continue }
+            let then = fetch_revocation_status_list(tenant, rev_reg_id, registry, from)?
+            if then.timestamp == .Some(timestamp) { out.accepted.push(Accepted { rev_reg_id: rev_reg_id.clone(), from, timestamp }) }
+        }
+    }
+    out
+}
+
+/// Checks the answer to a request, as `verifyProof`. If it returns, everything holds. [[Fault.Unavailable]] says nothing
+/// about the presentation, and any other fault means that it proves nothing.
+///
+/// The caller compares the request with the one that it sent, and lets each nonce be used once.
+pub fn verify_proof(tenant: plasma.Tenant, request: ProofRequest, presentation: Presentation) needs { Registries, sql.Db } fails { sql.Error, Fault } {
+    request.check()?
+    verify_presentation(presentation, request, published_for(tenant, request, presentation.identifiers)?)?
+}
+
+/// Checks an answer in the W3C form, as `verifyW3cPresentation`. Returns the referents of the attributes that the holder
+/// proved to have and did not reveal.
+pub fn verify_w3c_proof(tenant: plasma.Tenant, request: ProofRequest, document: std.json.Value) -> Vec<str> needs { Registries, sql.Db } fails { sql.Error, Fault } {
+    request.check()?
+    let identifiers: Vec<Identifier> = []
+    let listed = member(document, "verifiableCredential")
+    let documents: Vec<std.json.Value> = if listed.is_array() { genome.elements(listed) } else { [listed.clone()] }
+    for one in documents {
+        let about = w3c_details(one)?
+        identifiers.push(Identifier { schema_id: about.schema_id.clone(), cred_def_id: about.cred_def_id.clone(), rev_reg_id: about.rev_reg_id.clone(), timestamp: about.timestamp })
+    }
+    verify_w3c_presentation(document, request, published_for(tenant, request, identifiers)?)?
+}

@@ -1,0 +1,85 @@
+/// Finding credentials without any calculation, on both databases: the cases `getCredentialsForProofRequest` and
+/// `getCredentials` of Credo's `AnonCredsRsHolderService.test.ts`, and `sortRequestedCredentialsMatches.test.ts`.
+namespace antibody
+
+/// Stores a credential as it is, without a valid signature.
+priv fn put_credential(tenant: plasma.Tenant, r: Recorded, id: str, schema_name: str, version: str, definition: str, values: [(str, str)]) needs { sql.Db } fails { sql.Error } {
+    let credential = r.person.stored.clone()
+    credential.values = credential_values(values)
+    credential.cred_def_id = definition.clone()
+    let record = AnonCredsCredentialRecord {
+        credential, credential_revocation_id: .Some("3"), link_secret_id: "secret", method_name: "webvh", issuer_id: RECORDED_ISSUER,
+        schema_name: schema_name.clone(), schema_version: version.clone(), schema_issuer_id: RECORDED_ISSUER,
+    }
+    let _ = marrow.record.create<AnonCredsCredentialRecord>(tenant, id, move record)?
+}
+
+/// The ids that answer a referent, in order.
+priv fn found_ids(tenant: plasma.Tenant, request: ProofRequest, referent: str) -> str needs { sql.Db } fails { sql.Error, Fault } {
+    let ids = [i.credential_id.clone() for i in credentials_for_referent(tenant, request, referent)?]
+    ids.sort()
+    std.text.join(ids, " ")
+}
+
+priv fn search_cases() needs { sql.Db, std.sys.Fs, std.test.Asserts } fails { sql.Error, Fault, std.sys.IoError, std.Malformed } {
+    let r = recorded()?
+    let tenant = stage_tenant()
+    let picture = "x".repeat(20_000)
+    put_credential(tenant, r, "a", "person", "1.0", "did:example:def/a", [("name", "Alice"), ("age", "28"), ("height", "180")])?
+    put_credential(tenant, r, "b", "person", "2.0", "did:example:def/b", [("name", "Bob"), ("age", "17")])?
+    put_credential(tenant, r, "c", "it's \"odd\" %_", "1.0", "did:example:def/c", [("name", "Alice"), ("picture", picture.clone()), ("zero", "a\0b")])?
+    let long = "did:example:${"d".repeat(3_000)}"
+    put_credential(tenant, r, "d", "long", "1.0", long, [("only", "")])?
+
+    let request = read<ProofRequest>("""
+        {"nonce":"1","name":"r","version":"1.0","requested_attributes":{
+          "free":{"name":"name"},
+          "schema":{"name":"name","restrictions":[{"schema_name":"person","schema_version":"1.0"}]},
+          "either":{"name":"name","restrictions":[{"schema_version":"2.0"},{"cred_def_id":"did:example:def/c"}]},
+          "group":{"names":["name","height"],"restrictions":[{"cred_def_id":"did:example:def/a","schema_id":"${recorded_id("person-schema")}"}]},
+          "value":{"name":"name","restrictions":[{"attr::name::value":"Alice","attr::age::marker":"1"}]},
+          "odd":{"name":"name","restrictions":[{"schema_name":"it's \\"odd\\" %_"}]},
+          "pattern":{"name":"name","restrictions":[{"schema_name":"%"}]},
+          "picture":{"name":"picture","restrictions":[{"attr::picture::value":"$picture"}]},
+          "zero":{"name":"zero","restrictions":[{"attr::zero::value":"a\\u0000b"}]},
+          "long":{"name":"only","restrictions":[{"cred_def_id":"$long"}]},
+          "not":{"name":"name","restrictions":{"$$and":[{"schema_name":"person"},{"$$not":{"schema_version":"1.0"}}]}},
+          "missing":{"name":"phone"}},
+         "requested_predicates":{"adult":{"name":"age","p_type":">=","p_value":18,"restrictions":[{"issuer_id":"$RECORDED_ISSUER"}]}}}
+        """)?
+    for case in [
+        ("free", "a b c"), ("schema", "a"), ("either", "b c"), ("group", "a"), ("value", "a"), ("odd", "c"), ("pattern", ""), ("picture", "c"), ("zero", "c"), ("long", "d"), ("not", "b"),
+        ("missing", ""), ("adult", "a b"),
+    ] { std.test.assert_eq(case.0, found_ids(tenant, request, case.0)?, case.1) }
+    let other = plasma.Tenant.parse("00000000000000000000000000000002") ?? tenant
+    assert found_ids(other, request, "free")? == ""
+    assert get_credential(tenant, "c")?.attributes.lookup("picture") == .Some(picture.clone())
+    assert get_credentials(tenant, CredentialFilter {}, marrow.record.Page { limit: .Some(3) })?.len() == 3
+}
+
+test "credentials are found by what a request asks for" {
+    provide { std.sys.Host } {
+        let path = vial.sqlite([m.up.clone() for m in marrow.migrations()])?
+        provide { sql.sqlite.Open(path, trusted: true) } { search_cases()? }
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { let _ = marrow.migrate()?; search_cases()? }
+        }
+    }
+}
+
+priv fn a_match(id: str, revoked: Option<bool>, updated_at: i64) -> CredentialMatch {
+    let info = CredentialInfo {
+        credential_id: id.clone(), attributes: Map.new<str, str>(), schema_id: "", credential_definition_id: "", revocation_registry_id: .None, credential_revocation_id: .None,
+        method_name: "", link_secret_id: "", created_at: 0, updated_at,
+    }
+    CredentialMatch { info, revoked }
+}
+
+test "matches come in Credo's order" {
+    let all = [a_match("5", .Some(true), 9), a_match("2", .None, 1), a_match("4", .Some(false), 2), a_match("1", .None, 3), a_match("3", .Some(false), 8), a_match("6", .Some(true), 4)]
+    let list: Vec<CredentialMatch> = all.to_vec()
+    sort_matches(mut list)
+    assert [m.info.credential_id.clone() for m in list] == ["1", "2", "3", "4", "5", "6"]
+}

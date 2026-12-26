@@ -1,0 +1,46 @@
+/// AnonCreds above the mathematics: the objects of anoncreds-rs 0.2.3, the services of Credo 0.7.5 for issuers,
+/// holders and verifiers, and the registries that publish schemas and definitions.
+namespace antibody
+
+/// Why something failed. The texts hold public names and identifiers, never a secret or an attribute value.
+@derive(Eq, Show)
+pub enum Fault {
+    /// An object that is damaged, or that does not fit the others.
+    Invalid { why: str },
+    NotFound { why: str },
+    /// The calculation says no: a proof or a signature that is not valid.
+    Rejected { why: str },
+    /// The revocation registry has no free index left.
+    Full { why: str },
+    /// Others changed the same thing at the same time, too often. Try again.
+    Busy { why: str },
+    /// The key service or a registry did not answer. Try again later.
+    Unavailable { why: str },
+}
+
+pub fn Fault.why(f: Fault) -> str {
+    match f {
+        .Invalid { why } | .NotFound { why } | .Rejected { why } | .Full { why } | .Busy { why } | .Unavailable { why } => why.clone()
+    }
+}
+
+fn invalid(why: str) -> Fault { Fault.Invalid { why: why.clone() } }
+fn rejected(why: str) -> Fault { Fault.Rejected { why: why.clone() } }
+fn missing(why: str) -> Fault { Fault.NotFound { why: why.clone() } }
+
+fn no_random() -> Fault { Fault.Unavailable { why: "the system gave no random bytes" } }
+
+fn math_fault(e: hemoglobin.Error, what: str) -> Fault {
+    match e {
+        .Random => no_random()
+        .Invalid | .Rejected => rejected(what)
+    }
+}
+
+fn key_fault(e: spleen.Fault, what: str) -> Fault {
+    match e {
+        .NotFound => missing("the key service has no $what")
+        .Unavailable { why } => Fault.Unavailable { why: "the key service does not answer: $why" }
+        _ => invalid("the key service refused the $what")
+    }
+}

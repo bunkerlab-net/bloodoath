@@ -1,0 +1,426 @@
+/// The holder: link secrets, requests, stored credentials, choosing among them, and proofs, as the holder's part of
+/// Credo's `AnonCredsApi` and `AnonCredsRsHolderService`.
+namespace antibody
+
+// Link secrets
+
+/// Makes a link secret and returns its name. The first one becomes the default.
+pub fn create_link_secret(tenant: plasma.Tenant, link_secret_id: Option<str>, set_as_default: bool) -> str needs { spleen.Keys, sql.Db, std.sys.Random } fails { sql.Error, Fault } {
+    let link = hemoglobin.LinkSecret.new() catch { e => fail math_fault(e, "the link secret could not be made") }
+    defer link.wipe()
+    store_link_secret(tenant, link_secret_id, link, set_as_default)?
+}
+
+/// Stores a link secret that was made elsewhere, as Credo's `storeLinkSecret`. See [[link_secret_of]].
+pub fn store_link_secret(tenant: plasma.Tenant, link_secret_id: Option<str>, link: hemoglobin.LinkSecret, set_as_default: bool) -> str
+    needs { spleen.Keys, sql.Db, std.sys.Random } fails { sql.Error, Fault }
+{
+    let name = if link_secret_id is .Some(given) { given.clone() } else { fresh_id()? }
+    let sealed = link.encode()
+    defer sealed.wipe()
+    let key_id = "link-secret-${fresh_id()?}"
+    let key = spleen.Keys.keep(tenant, .Some(key_id), sealed) catch { e => fail key_fault(e, "link secret") }
+    let is_stored = false
+    // Nobody ever used the secret if its record could not be stored.
+    defer { if !is_stored { forget_key(tenant, key) catch { _ => {} } } }
+    for _ in 0..TRIES {
+        if marrow.record.find_unique<AnonCredsLinkSecretRecord>(tenant, "linkSecretId", tag_text(name))?.is_some() { fail invalid("there is a link secret with the id $name") }
+        let made = add_link_secret(tenant, fresh_id()?, name, key.text(), set_as_default) catch {
+            // Another link secret became the default at the same time, or got the name.
+            sql.Error.UniqueViolation => false
+            _ => ?
+        }
+        if made { is_stored = true; return name }
+    }
+    fail Fault.Busy { why: "the link secrets are changed too often" }
+}
+
+priv fn add_link_secret(tenant: plasma.Tenant, record_id: str, name: str, key: str, set_as_default: bool) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            let old = marrow.record.find_unique<AnonCredsLinkSecretRecord>(tenant, "isDefault", "true")?
+            if old is .Some(before) {
+                if set_as_default { let _ = marrow.record.change<AnonCredsLinkSecretRecord>(tenant, before.id, |mut r: AnonCredsLinkSecretRecord| -> () { r.is_default = false })? }
+            }
+            let record = AnonCredsLinkSecretRecord { link_secret_id: name.clone(), key: key.clone(), is_default: set_as_default || old.is_none() }
+            let _ = marrow.record.create<AnonCredsLinkSecretRecord>(tenant, record_id, move record)?
+        }
+    })?
+    true
+}
+
+/// The names of our link secrets, the newest first.
+pub fn get_link_secret_ids(tenant: plasma.Tenant) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let all = marrow.record.search<AnonCredsLinkSecretRecord>(tenant, .Every, marrow.record.Page {})?
+    [r.body.link_secret_id.clone() for r in all]
+}
+
+/// The link secret with this name, which the caller wipes.
+priv fn open_link_secret(tenant: plasma.Tenant, name: str) -> hemoglobin.LinkSecret needs { spleen.Keys, sql.Db } fails { sql.Error, Fault } {
+    let found = marrow.record.find_unique<AnonCredsLinkSecretRecord>(tenant, "linkSecretId", tag_text(name))?
+    let .Some(record) = found else { fail missing("there is no link secret with the id $name") }
+    let key = key_of(.Some(record.body.key.clone()))?
+    let sealed = spleen.Keys.reveal(tenant, key) catch { e => fail key_fault(e, "link secret") }
+    defer sealed.wipe()
+    hemoglobin.LinkSecret.decode(sealed) catch { _ => fail invalid("the stored link secret is damaged") }
+}
+
+/// The name of the link secret to use.
+priv fn choose_link_secret(tenant: plasma.Tenant, wanted: Option<str>, auto_create: bool) -> str needs { spleen.Keys, sql.Db, std.sys.Random } fails { sql.Error, Fault } {
+    if wanted is .Some(name) { return name.clone() }
+    if marrow.record.find_unique<AnonCredsLinkSecretRecord>(tenant, "isDefault", "true")? is .Some(record) { return record.body.link_secret_id.clone() }
+    if !auto_create { fail missing("No link secret provided to createCredentialRequest and no default link secret has been found") }
+    // If two replicas do this at once, each uses its own, and one of them is the default.
+    create_link_secret(tenant, .None, false)?
+}
+
+// Requests and credentials
+
+pub struct RequestOptions {
+    /// The default link secret, unless this names another.
+    pub link_secret_id: Option<str> = .None,
+    /// Send a text that looks like an old DID instead of `entropy`. Only with unqualified identifiers.
+    pub use_legacy_prover_did: bool = false,
+    /// Make a link secret if there is none, as Credo's `autoCreateLinkSecret`.
+    pub auto_create_link_secret: bool = true,
+}
+
+/// Answers an offer. Keep the metadata for [[store_credential]].
+pub fn create_credential_request(tenant: plasma.Tenant, offer: CredentialOffer, options: RequestOptions) -> (CredentialRequest, CredentialRequestMetadata)
+    needs { Registries, spleen.Keys, sql.Db, std.sys.Random } fails { sql.Error, Fault }
+{
+    if options.use_legacy_prover_did && !is_unqualified(offer.cred_def_id) { fail invalid("Cannot use legacy prover_did with non-legacy identifiers") }
+    let definition = fetch_credential_definition(tenant, offer.cred_def_id)?
+    let name = choose_link_secret(tenant, options.link_secret_id, options.auto_create_link_secret)?
+    let link = open_link_secret(tenant, name)?
+    defer link.wipe()
+    new_request(definition, link, name, offer, options.use_legacy_prover_did)?
+}
+
+/// Checks a credential from an issuer and stores it. Returns its id.
+pub fn store_credential(tenant: plasma.Tenant, credential: Credential, metadata: CredentialRequestMetadata) -> str
+    needs { Registries, spleen.Keys, sql.Db, std.sys.Random } fails { sql.Error, Fault }
+{
+    let definition = fetch_credential_definition(tenant, credential.cred_def_id)?
+    if !is_same_id(definition.schema_id, credential.schema_id) { fail invalid("the credential names another schema than its credential definition") }
+    let schema = fetch_schema(tenant, credential.schema_id)?
+    let names: Vec<str> = []
+    for name in credential.values.keys_view() { names.push(name.clone()) }
+    ensure_attributes_match(schema, names)?
+    let registry: Option<RevocationRegistryDefinition> = if credential.rev_reg_id is .Some(id) { .Some(fetch_revocation_registry_definition(tenant, id)?) } else { .None }
+    let link = open_link_secret(tenant, metadata.link_secret_name)?
+    defer link.wipe()
+    let done = process_credential(credential, metadata, link, definition, registry)?
+    let issuer_id = definition.issuer_id.clone()
+    let schema_issuer_id = schema.issuer_id.clone()
+    // An old identifier does not name its ledger. The registry knows which one it is, and the record says it, as in Credo.
+    let network = genome.member_text(get_credential_definition(tenant, credential.cred_def_id, ResolutionOptions {})?.metadata, "didIndyNamespace") ?? ""
+    if is_unqualified(credential.cred_def_id) && !network.is_empty() {
+        done.schema_id = to_qualified(done.schema_id, network)?
+        done.cred_def_id = to_qualified(done.cred_def_id, network)?
+        if done.rev_reg_id is .Some(old) { done.rev_reg_id = .Some(to_qualified(old, network)?) }
+        if is_unqualified_did(issuer_id) { issuer_id = to_qualified(issuer_id, network)? }
+        if is_unqualified_did(schema_issuer_id) { schema_issuer_id = to_qualified(schema_issuer_id, network)? }
+    }
+    let revocation_id: Option<str> = if done.revocation_index() is .Some(index) { .Some("$index") } else { .None }
+    let id = fresh_id()?
+    let record = AnonCredsCredentialRecord {
+        credential: done, credential_revocation_id: revocation_id, link_secret_id: metadata.link_secret_name.clone(), method_name: method_of(issuer_id)?,
+        issuer_id, schema_name: schema.name.clone(), schema_version: schema.version.clone(), schema_issuer_id,
+    }
+    let _ = marrow.record.create<AnonCredsCredentialRecord>(tenant, id, move record)?
+    id
+}
+
+/// [[store_credential]] for a credential in the W3C form.
+pub fn store_w3c_credential(tenant: plasma.Tenant, document: std.json.Value, metadata: CredentialRequestMetadata) -> str
+    needs { Registries, spleen.Keys, sql.Db, std.sys.Random } fails { sql.Error, Fault }
+{
+    let credential = credential_from_w3c(document)?
+    let definition = fetch_credential_definition(tenant, credential.cred_def_id)?
+    if !says(document, "issuer", definition.issuer_id) { fail invalid("the credential has another issuer than its credential definition") }
+    store_credential(tenant, credential, metadata)?
+}
+
+/// What an application shows of a credential.
+pub struct CredentialInfo {
+    pub credential_id: str,
+    pub attributes: Map<str, str>,
+    pub schema_id: str,
+    pub credential_definition_id: str,
+    pub revocation_registry_id: Option<str>,
+    pub credential_revocation_id: Option<str>,
+    pub method_name: str,
+    pub link_secret_id: str,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+priv fn in_form(id: str, unqualified: bool) -> str { if unqualified { to_unqualified(id) ?? id.clone() } else { id.clone() } }
+
+priv fn info_of(record: marrow.record.Record<AnonCredsCredentialRecord>, unqualified: bool) -> CredentialInfo {
+    let own = record.body
+    let attributes = Map.new<str, str>()
+    for name in own.credential.values.keys_view() { if own.credential.values.get_view(name) is .Some(value) { attributes.insert(name.clone(), value.raw.clone()) } }
+    CredentialInfo {
+        credential_id: record.id.clone(), attributes, schema_id: in_form(own.credential.schema_id, unqualified), credential_definition_id: in_form(own.credential.cred_def_id, unqualified),
+        revocation_registry_id: if own.credential.rev_reg_id is .Some(id) { .Some(in_form(id, unqualified)) } else { .None },
+        credential_revocation_id: own.credential_revocation_id.clone(), method_name: own.method_name.clone(), link_secret_id: own.link_secret_id.clone(),
+        created_at: record.created_at, updated_at: record.updated_at,
+    }
+}
+
+priv fn credential_record(tenant: plasma.Tenant, id: str) -> marrow.record.Record<AnonCredsCredentialRecord> needs { sql.Db } fails { sql.Error, Fault } {
+    marrow.record.find<AnonCredsCredentialRecord>(tenant, id)? ?? fail missing("there is no credential with the id $id")
+}
+
+pub fn get_credential(tenant: plasma.Tenant, id: str) -> CredentialInfo needs { sql.Db } fails { sql.Error, Fault } { info_of(credential_record(tenant, id)?, false) }
+
+/// The credential itself, with its signature. [[credential_to_w3c]] gives it the W3C form.
+pub fn get_raw_credential(tenant: plasma.Tenant, id: str) -> Credential needs { sql.Db } fails { sql.Error, Fault } { credential_record(tenant, id)?.body.credential.clone() }
+
+pub fn delete_credential(tenant: plasma.Tenant, id: str) -> bool needs { sql.Db } fails { sql.Error } { marrow.record.delete<AnonCredsCredentialRecord>(tenant, id)? }
+
+/// What [[get_credentials]] looks for. Identifiers may be unqualified.
+pub struct CredentialFilter {
+    pub credential_definition_id: Option<str> = .None,
+    pub schema_id: Option<str> = .None,
+    pub schema_issuer_id: Option<str> = .None,
+    pub schema_name: Option<str> = .None,
+    pub schema_version: Option<str> = .None,
+    pub issuer_id: Option<str> = .None,
+    pub method_name: Option<str> = .None,
+}
+
+pub fn get_credentials(tenant: plasma.Tenant, filter: CredentialFilter, page: marrow.record.Page) -> Vec<CredentialInfo> needs { sql.Db } fails { sql.Error } {
+    let parts: Vec<marrow.record.Query> = []
+    if filter.credential_definition_id is .Some(id) { parts.push(id_query(CREDENTIAL_DEFINITION_ID, id)) }
+    if filter.schema_id is .Some(id) { parts.push(id_query(SCHEMA_ID, id)) }
+    if filter.schema_issuer_id is .Some(id) { parts.push(id_query("schemaIssuerId", id)) }
+    if filter.issuer_id is .Some(id) { parts.push(id_query("issuerId", id)) }
+    if filter.schema_name is .Some(name) { parts.push(marrow.record.Query.tag("schemaName", tag_text(name))) }
+    if filter.schema_version is .Some(version) { parts.push(marrow.record.Query.tag("schemaVersion", tag_text(version))) }
+    if filter.method_name is .Some(name) { parts.push(marrow.record.Query.tag("methodName", name)) }
+    let found = marrow.record.search<AnonCredsCredentialRecord>(tenant, .All(parts), page)?
+    [info_of(r, false) for r in found]
+}
+
+// Choosing credentials
+
+/// A credential that can answer one part of a request.
+pub struct CredentialMatch {
+    pub info: CredentialInfo,
+    /// If the request wants a proof that the credential is not revoked: whether it is, and the time of that status.
+    pub revoked: Option<bool> = .None,
+    pub timestamp: Option<u64> = .None,
+}
+
+/// The matches for each part of a request, by referent.
+pub struct CredentialsForRequest { pub attributes: Vec<(str, Vec<CredentialMatch>)>, pub predicates: Vec<(str, Vec<CredentialMatch>)> }
+
+/// The credentials that have the attributes and meet the restrictions of one referent, as `getCredentialsForProofRequest`.
+/// Whether they meet a predicate, and whether they are revoked, is not looked at.
+pub fn credentials_for_referent(tenant: plasma.Tenant, request: ProofRequest, referent: str) -> Vec<CredentialInfo> needs { sql.Db } fails { sql.Error, Fault } {
+    let names: Vec<str> = []
+    let restrictions: Option<Restriction> = .None
+    match request.find(referent)? {
+        .Attribute(a) => { names = a.all_names(); restrictions = a.restrictions.clone() }
+        .Predicate(p) => { names.push(p.name.clone()); restrictions = p.restrictions.clone() }
+    }
+    let parts: Vec<marrow.record.Query> = [marker_tag(name) for name in names]
+    if restrictions is .Some(r) { parts.push(r.search()) }
+    let found = marrow.record.search<AnonCredsCredentialRecord>(tenant, .All(parts), marrow.record.Page {})?
+    let is_old = request.uses_unqualified()
+    [info_of(r, is_old) for r in found]
+}
+
+/// The order in which Credo offers them: those without a revocation status, then those that are not revoked, then the
+/// revoked ones. Inside of a group, the one that changed last comes first.
+fn sort_matches(mut matches: Vec<CredentialMatch>) {
+    matches.sort_by_key({ m => -m.info.updated_at })
+    matches.sort_by_key({ m => if m.revoked is .Some(is_revoked) { if is_revoked { 2u8 } else { 1u8 } } else { 0u8 } })
+}
+
+/// The status lists that one request needs. Many credentials share a registry, and it is asked once.
+priv struct Statuses { lists: Map<str, RevocationStatusList> }
+
+priv fn status_at(tenant: plasma.Tenant, mut statuses: Statuses, rev_reg_id: str, timestamp: u64) -> RevocationStatusList needs { Registries, sql.Db } fails { sql.Error, Fault } {
+    let key = "$timestamp $rev_reg_id"
+    if statuses.lists.get_view(key) is .Some(found) { return found.to_owned() }
+    let registry = fetch_revocation_registry_definition(tenant, rev_reg_id)?
+    let list = fetch_revocation_status_list(tenant, rev_reg_id, registry, timestamp)?
+    statuses.lists.insert(key, list.clone())
+    list
+}
+
+priv fn matches_for(tenant: plasma.Tenant, request: ProofRequest, referent: str, own: Option<Interval>, only_usable: bool, mut statuses: Statuses) -> Vec<CredentialMatch>
+    needs { Registries, sql.Db } fails { sql.Error, Fault }
+{
+    let out: Vec<CredentialMatch> = []
+    let interval = if own.is_some() { own } else { request.non_revoked }
+    for info in credentials_for_referent(tenant, request, referent)? {
+        let one = CredentialMatch { info: info.clone() }
+        if interval is .Some(wanted) && info.revocation_registry_id is .Some(rev_reg_id) && info.credential_revocation_id is .Some(text) {
+            let list = status_at(tenant, mut statuses, rev_reg_id, wanted.ensure_best_practice()?)?
+            let index = std.num.parse_u64(text) catch { _ => fail invalid("the stored credential has a damaged revocation index") }
+            let .Some(status) = list.revocation_list.get_view(index) else { fail invalid("the revocation status list does not have the credential") }
+            one.revoked = .Some(status == 1)
+            one.timestamp = list.timestamp
+        }
+        if !only_usable || !(one.revoked ?? false) { out.push(one) }
+    }
+    sort_matches(mut out)
+    out
+}
+
+/// What the holder has for each part of a request, as `getCredentialsForAnonCredsProofRequest`. With `only_usable`,
+/// revoked credentials are left out where the request asks for that status.
+pub fn credentials_for_request(tenant: plasma.Tenant, request: ProofRequest, only_usable: bool) -> CredentialsForRequest needs { Registries, sql.Db } fails { sql.Error, Fault } {
+    request.check()?
+    let statuses = Statuses { lists: Map.new<str, RevocationStatusList>() }
+    let out = CredentialsForRequest { attributes: [], predicates: [] }
+    for referent in request.requested_attributes.keys_view() {
+        let .Some(asked) = request.requested_attributes.get_view(referent) else { continue }
+        out.attributes.push((referent.clone(), matches_for(tenant, request, referent, asked.non_revoked, only_usable, mut statuses)?))
+    }
+    for referent in request.requested_predicates.keys_view() {
+        let .Some(asked) = request.requested_predicates.get_view(referent) else { continue }
+        out.predicates.push((referent.clone(), matches_for(tenant, request, referent, asked.non_revoked, only_usable, mut statuses)?))
+    }
+    out
+}
+
+/// The credential that answers one referent.
+pub struct Chosen {
+    pub credential_id: str,
+    /// Whether to reveal an attribute. Not for predicates.
+    pub is_revealed: bool = true,
+    /// The time of the revocation status, from [[CredentialMatch]]. Without it, the end of the interval counts.
+    pub timestamp: Option<u64> = .None,
+}
+
+/// What the holder answers, by referent.
+pub struct Selection {
+    pub attributes: Vec<(str, Chosen)> = [],
+    pub predicates: Vec<(str, Chosen)> = [],
+    /// Values that the holder claims without a credential.
+    pub self_attested: Map<str, str> = Map.new<str, str>(),
+}
+
+/// Takes the first match for each part, and reveals all attributes, as Credo's `selectCredentialsForProofRequest`.
+pub fn select_credentials(found: CredentialsForRequest) -> Selection fails { Fault } {
+    let out = Selection {}
+    for one in found.attributes {
+        if one.1.is_empty() { fail missing("Unable to automatically select requested attributes.") }
+        out.attributes.push((one.0.clone(), Chosen { credential_id: one.1[0].info.credential_id.clone(), timestamp: one.1[0].timestamp }))
+    }
+    for one in found.predicates {
+        if one.1.is_empty() { fail missing("Unable to automatically select requested predicates.") }
+        out.predicates.push((one.0.clone(), Chosen { credential_id: one.1[0].info.credential_id.clone(), timestamp: one.1[0].timestamp }))
+    }
+    out
+}
+
+/// One credential of a proof, with the referents that it answers.
+priv struct Entry { credential_id: str, at: Option<u64>, attributes: Vec<(str, bool)>, predicates: Vec<str> }
+
+/// The time of the status list that a referent needs, or nothing if it needs none.
+priv fn status_time(request: ProofRequest, own: Option<Interval>, chosen: Chosen) -> Option<u64> fails { Fault } {
+    let interval = if own.is_some() { own } else { request.non_revoked }
+    let .Some(wanted) = interval else { return .None }
+    let to = wanted.ensure_best_practice()?
+    .Some(chosen.timestamp ?? to)
+}
+
+priv fn entry_for(mut entries: Vec<Entry>, chosen: Chosen, at: Option<u64>) -> u64 {
+    for i in 0..entries.len() { if entries[i].credential_id == chosen.credential_id && entries[i].at == at { return i } }
+    entries.push(Entry { credential_id: chosen.credential_id.clone(), at, attributes: [], predicates: [] })
+    entries.len() - 1
+}
+
+/// Referents that one credential answers with one status share a part of the proof.
+priv fn entries_of(request: ProofRequest, selection: Selection) -> Vec<Entry> fails { Fault } {
+    let out: Vec<Entry> = []
+    for one in selection.attributes {
+        let .Some(asked) = request.requested_attributes.get_view(one.0) else { fail invalid("Requested Attribute ${one.0} not found in request") }
+        let place = entry_for(mut out, one.1, status_time(request, asked.non_revoked, one.1)?)
+        out[place].attributes.push((one.0.clone(), one.1.is_revealed))
+    }
+    for one in selection.predicates {
+        let .Some(asked) = request.requested_predicates.get_view(one.0) else { fail invalid("Requested Predicate ${one.0} not found in request") }
+        let place = entry_for(mut out, one.1, status_time(request, asked.non_revoked, one.1)?)
+        out[place].predicates.push(one.0.clone())
+    }
+    out
+}
+
+/// A stored credential with all that the proof needs from the registries.
+priv fn prepare(tenant: plasma.Tenant, request: ProofRequest, entry: Entry, credential: Credential) -> Shown
+    needs { Registries, cannula.Cannula, sql.Db } fails { sql.Error, Fault }
+{
+    let own = credential.clone()
+    if request.uses_unqualified() {
+        own.schema_id = in_form(own.schema_id, true)
+        own.cred_def_id = in_form(own.cred_def_id, true)
+        if own.rev_reg_id is .Some(id) { own.rev_reg_id = .Some(in_form(id, true)) }
+    }
+    let definition = fetch_credential_definition(tenant, credential.cred_def_id)?
+    let out = Shown { credential: own, schema: fetch_schema(tenant, credential.schema_id)?, definition, attributes: entry.attributes.clone(), predicates: entry.predicates.clone() }
+    let .Some(at) = entry.at else { return out }
+    let .Some(rev_reg_id) = credential.rev_reg_id else { return out }
+    let .Some(index) = credential.revocation_index() else { return out }
+    let registry = fetch_revocation_registry_definition(tenant, rev_reg_id)?
+    let list = fetch_revocation_status_list(tenant, rev_reg_id, registry, at)?
+    // anoncreds-rs makes a proof that no verifier accepts.
+    let .Some(status) = list.revocation_list.get_view(index.to_u64()) else { fail invalid("the revocation status list does not have the credential") }
+    if status != 0 { fail rejected("the credential ${entry.credential_id} is revoked") }
+    let state = revocation_state(rev_reg_id, registry, list, index, fetch_tails(registry)?)?
+    out.registry = .Some(registry)
+    out.state = .Some(state)
+    out
+}
+
+/// Loads the chosen credentials. All must have the same link secret.
+priv fn prepare_all(tenant: plasma.Tenant, request: ProofRequest, entries: [Entry]) -> (Vec<Shown>, str) needs { Registries, cannula.Cannula, sql.Db } fails { sql.Error, Fault } {
+    let out: Vec<Shown> = []
+    let secret: Option<str> = .None
+    for entry in entries {
+        let record = credential_record(tenant, entry.credential_id)?
+        if secret is .Some(name) { if name != record.body.link_secret_id { fail invalid("All credentials in a Proof should have been issued using the same Link Secret") } }
+        secret = .Some(record.body.link_secret_id.clone())
+        out.push(prepare(tenant, request, entry, record.body.credential)?)
+    }
+    (out, secret ?? fail invalid("No credential mapping presented"))
+}
+
+/// Answers a request with stored credentials, as `createProof`.
+pub fn create_proof(tenant: plasma.Tenant, request: ProofRequest, selection: Selection) -> Presentation
+    needs { Registries, cannula.Cannula, spleen.Keys, sql.Db, std.sys.Random } fails { sql.Error, Fault }
+{
+    request.check()?
+    let (shown, name) = prepare_all(tenant, request, entries_of(request, selection)?)?
+    let link = open_link_secret(tenant, name)?
+    defer link.wipe()
+    create_presentation(request, shown, selection.self_attested, link)?
+}
+
+/// [[create_proof]] in the W3C form, as `createW3cPresentation`.
+pub fn create_w3c_proof(tenant: plasma.Tenant, request: ProofRequest, selection: Selection, version: W3cVersion) -> std.json.Value
+    needs { Registries, cannula.Cannula, spleen.Keys, sql.Db, std.sys.Random } fails { sql.Error, Fault }
+{
+    if !selection.self_attested.is_empty() { fail invalid("a presentation in the W3C form can't have self-attested attributes") }
+    present_w3c(tenant, request, entries_of(request, selection)?, version)?
+}
+
+/// Presents the credentials in the order of the entries.
+priv fn present_w3c(tenant: plasma.Tenant, request: ProofRequest, entries: [Entry], version: W3cVersion) -> std.json.Value
+    needs { Registries, cannula.Cannula, spleen.Keys, sql.Db, std.sys.Random } fails { sql.Error, Fault }
+{
+    request.check()?
+    let (shown, name) = prepare_all(tenant, request, entries)?
+    let documents: Vec<ShownW3c> = []
+    for one in shown { documents.push(ShownW3c { document: credential_to_w3c(one.credential, one.definition.issuer_id, version, 0)?, shown: one.clone() }) }
+    let link = open_link_secret(tenant, name)?
+    defer link.wipe()
+    create_w3c_presentation(request, documents, link, version)?
+}

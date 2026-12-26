@@ -1,0 +1,250 @@
+/// What a verifier asks for, and the helpers of Credo for requests.
+namespace antibody
+
+/// Attributes and predicates of a request together. Each one costs a holder a query.
+priv const MAX_REFERENTS: u64 = 300
+/// Names in all groups together.
+priv const MAX_NAMES: u64 = 2_000
+
+/// When a credential must not have been revoked, in seconds since 1970.
+@derive(std.Json, Eq, Copy)
+pub struct Interval {
+    @std.Json(omit_empty: true) pub from: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub to: Option<u64> = .None,
+}
+
+@derive(std.Json)
+pub struct RequestedAttribute {
+    /// One name, or `names`, which one credential must have together.
+    @std.Json(omit_empty: true) pub name: Option<str> = .None,
+    @std.Json(omit_empty: true) pub names: Option<Vec<str>> = .None,
+    @std.Json(omit_empty: true) pub restrictions: Option<Restriction> = .None,
+    @std.Json(omit_empty: true) pub non_revoked: Option<Interval> = .None,
+}
+
+@derive(std.Json)
+pub struct RequestedPredicate {
+    pub name: str,
+    /// `>=`, `>`, `<=` or `<`.
+    pub p_type: str,
+    pub p_value: i32,
+    @std.Json(omit_empty: true) pub restrictions: Option<Restriction> = .None,
+    @std.Json(omit_empty: true) pub non_revoked: Option<Interval> = .None,
+}
+
+/// A presentation request, which Credo calls a proof request.
+@derive(std.Json)
+pub struct ProofRequest {
+    pub name: str,
+    pub version: str,
+    pub nonce: Nonce,
+    pub requested_attributes: Map<str, RequestedAttribute> = Map.new<str, RequestedAttribute>(),
+    pub requested_predicates: Map<str, RequestedPredicate> = Map.new<str, RequestedPredicate>(),
+    @std.Json(omit_empty: true) pub non_revoked: Option<Interval> = .None,
+    @std.Json(omit_empty: true) pub ver: Option<str> = .None,
+}
+
+/// Reads a request from outside and checks it.
+pub fn ProofRequest.parse(text: str) -> ProofRequest fails { Fault } {
+    let request = read<ProofRequest>(text)?
+    request.check()?
+    request
+}
+
+/// Fails for a request that nobody can answer, or that would cost too much.
+pub fn ProofRequest.check(r: ProofRequest) fails { Fault } {
+    let count = r.requested_attributes.len() + r.requested_predicates.len()
+    if count == 0 { fail invalid("both `requested_attributes` and `requested_predicates` are empty") }
+    if count > MAX_REFERENTS { fail invalid("the request asks for too many attributes") }
+    if r.ver is .Some(ver) { if ver != "1.0" && ver != "2.0" { fail invalid("unknown version of a request") } }
+    let names: u64 = 0
+    let tags = Set.new<str>()
+    for a in r.requested_attributes.values_view() {
+        let has_name = if a.name is .Some(name) { !name.is_empty() } else { false }
+        let group = a.group()
+        if has_name == !group.is_empty() { fail invalid("a requested attribute needs either `name` or `names`") }
+        names += group.len()
+        if a.restrictions is .Some(restriction) { restriction.names(mut tags) }
+    }
+    if names > MAX_NAMES { fail invalid("the request asks for too many attributes") }
+    for p in r.requested_predicates.values_view() {
+        if p.name.is_empty() { fail invalid("a requested predicate needs a name") }
+        let _ = predicate_type(p.p_type)?
+        if p.restrictions is .Some(restriction) { restriction.names(mut tags) }
+    }
+    // As anoncreds-rs: the old names of these tags are for old requests, and nobody mixes them.
+    for pair in [("issuer_id", "issuer_did"), ("schema_issuer_id", "schema_issuer_did")] {
+        if tags.contains(pair.0) && tags.contains(pair.1) { fail invalid("Presentation request contains restriction for `${pair.0}` (new) and `${pair.1}` (legacy)") }
+    }
+}
+
+priv fn RequestedAttribute.group(a: RequestedAttribute) -> Vec<str> { if a.names is .Some(names) { names.clone() } else { [] } }
+
+/// The names of a requested attribute, one or several.
+pub fn RequestedAttribute.all_names(a: RequestedAttribute) -> Vec<str> {
+    if a.name is .Some(name) { [name.clone()] } else { a.group() }
+}
+
+fn predicate_type(text: str) -> str fails { Fault } {
+    match text {
+        ">=" => "GE"
+        "<=" => "LE"
+        ">" => "GT"
+        "<" => "LT"
+        _ => fail invalid("a predicate must be one of >=, >, <= and <")
+    }
+}
+
+/// Which part of a request a referent is.
+pub enum Requested { Attribute(RequestedAttribute), Predicate(RequestedPredicate) }
+
+pub fn ProofRequest.find(r: ProofRequest, referent: str) -> Requested fails { Fault } {
+    if r.requested_attributes.get_view(referent) is .Some(a) { return .Attribute(a.to_owned()) }
+    if r.requested_predicates.get_view(referent) is .Some(p) { return .Predicate(p.to_owned()) }
+    fail missing("Referent not found in proof request")
+}
+
+/// The latest start and the earliest end of two intervals.
+fn Interval.narrow(a: Interval, b: Interval) -> Interval {
+    let from = if a.from.is_none() { b.from } else if b.from.is_none() { a.from } else { Option.Some(std.num.max(a.from ?? 0, b.from ?? 0)) }
+    let to = if a.to.is_none() { b.to } else if b.to.is_none() { a.to } else { Option.Some(std.num.min(a.to ?? 0, b.to ?? 0)) }
+    Interval { from, to }
+}
+
+/// The interval for one credential that answers these referents: the narrowest of their own ones, or else the one
+/// of the whole request.
+fn ProofRequest.interval_for(r: ProofRequest, attributes: [str], predicates: [str]) -> Option<Interval> {
+    let out: Option<Interval> = .None
+    let own: Vec<Option<Interval>> = []
+    for referent in attributes { if r.requested_attributes.get_view(referent) is .Some(a) { own.push(a.non_revoked) } }
+    for referent in predicates { if r.requested_predicates.get_view(referent) is .Some(p) { own.push(p.non_revoked) } }
+    for one in own {
+        if one is .Some(interval) { out = .Some(if out is .Some(before) { before.narrow(interval) } else { interval }) }
+    }
+    if out.is_some() { out } else { r.non_revoked }
+}
+
+/// Aries RFC 0441: an interval needs an end, and a start only makes sense if it is the same. As Credo's
+/// `assertBestPracticeRevocationInterval`.
+pub fn Interval.ensure_best_practice(i: Interval) -> u64 fails { Fault } {
+    let to = i.to ?? 0
+    if to == 0 { fail invalid("Presentation requests proof of non-revocation with no 'to' value specified") }
+    if i.from is .Some(from) {
+        if from != to { fail invalid("Presentation requests proof of non-revocation with an interval from: '$from' that does not match the interval to: '$to', as specified in Aries RFC 0441") }
+    }
+    to
+}
+
+/// Whether the request uses the old identifiers of Indy, so that the presentation must too.
+pub fn ProofRequest.uses_unqualified(r: ProofRequest) -> bool {
+    for a in r.requested_attributes.values_view() { if a.restrictions is .Some(x) { if x.is_unqualified() { return true } } }
+    for p in r.requested_predicates.values_view() { if p.restrictions is .Some(x) { if x.is_unqualified() { return true } } }
+    false
+}
+
+/// Fails if an attribute is asked for by value and in a predicate, as Credo's `assertNoDuplicateGroupsNamesInProofRequest`.
+pub fn ProofRequest.ensure_distinct_names(r: ProofRequest) fails { Fault } {
+    let names = Set.new<str>()
+    for a in r.requested_attributes.values_view() { for name in a.all_names() { let _ = names.insert(name.clone()) } }
+    let twice: Vec<str> = []
+    for p in r.requested_predicates.values_view() { if names.contains(p.name) && !twice.contains(p.name) { twice.push(p.name.clone()) } }
+    if !twice.is_empty() { fail invalid("The proof request contains duplicate predicates and attributes: ${std.text.join(twice, ",")}") }
+}
+
+// Comparing two requests, as `areAnonCredsProofRequestsEqual`
+
+priv fn is_same_interval(a: Option<Interval>, b: Option<Interval>) -> bool { (a ?? Interval {}) == (b ?? Interval {}) }
+
+/// The elements of a restriction, each as canonical text, in order.
+priv fn restriction_texts(r: Option<Restriction>) -> Vec<str> {
+    let .Some(found) = r else { return [] }
+    let json = found.json()
+    let parts: Vec<std.json.Value> = if json.is_array() { genome.elements(json) } else { [json.clone()] }
+    let out: Vec<str> = []
+    for part in parts { out.push(genome.canonical(part) catch { _ => part.encode() }) }
+    out.sort()
+    out
+}
+
+priv fn is_same_names(a: RequestedAttribute, b: RequestedAttribute) -> bool {
+    let one = a.group()
+    let two = b.group()
+    one.sort()
+    two.sort()
+    for i in 1..one.len() { if one[i] == one[i - 1] { return false } }
+    a.name == b.name && one == two
+}
+
+/// Whether two requests ask for the same thing. The names of the referents, the name, the version and the nonce
+/// don't count, and neither does any order. Credo 0.7.5 overlooks a restriction that only the second one has.
+pub fn is_same_request(a: ProofRequest, b: ProofRequest) -> bool {
+    if !is_same_interval(a.non_revoked, b.non_revoked) { return false }
+    if a.requested_attributes.len() != b.requested_attributes.len() || a.requested_predicates.len() != b.requested_predicates.len() { return false }
+    let used = Set.new<str>()
+    for x in a.requested_attributes.values_view() {
+        let wanted = restriction_texts(x.restrictions)
+        let found = for key in b.requested_attributes.keys_view() {
+            let .Some(y) = b.requested_attributes.get_view(key) else { continue }
+            if !used.contains(key) && is_same_names(x, y) && is_same_interval(x.non_revoked, y.non_revoked) && restriction_texts(y.restrictions) == wanted {
+                break Option.Some(key.clone())
+            }
+        } else { Option<str>.None }
+        let .Some(key) = found else { return false }
+        let _ = used.insert(key)
+    }
+    used.clear()
+    for x in a.requested_predicates.values_view() {
+        let wanted = restriction_texts(x.restrictions)
+        let found = for key in b.requested_predicates.keys_view() {
+            let .Some(y) = b.requested_predicates.get_view(key) else { continue }
+            if !used.contains(key) && x.name == y.name && x.p_type == y.p_type && x.p_value == y.p_value &&
+                is_same_interval(x.non_revoked, y.non_revoked) && restriction_texts(y.restrictions) == wanted { break Option.Some(key.clone()) }
+        } else { Option<str>.None }
+        let .Some(key) = found else { return false }
+        let _ = used.insert(key)
+    }
+    true
+}
+
+/// An attribute that a holder proposes to show.
+pub struct ProposedAttribute { pub name: str, pub cred_def_id: Option<str> = .None, pub referent: Option<str> = .None }
+
+/// A predicate that a holder proposes to prove.
+pub struct ProposedPredicate { pub name: str, pub cred_def_id: str, pub p_type: str, pub p_value: i32 }
+
+priv fn by_definition(cred_def_id: Option<str>) -> Option<Restriction> fails { Fault } {
+    let .Some(id) = cred_def_id else { return .None }
+    let one = std.json.object()
+    one.push("cred_def_id", genome.text_value(id))
+    .Some(Restriction.of(genome.list_value([one.finish()]))?)
+}
+
+priv fn new_referent() -> str needs { std.sys.Random } fails { Fault } { plasma.new_id() catch { std.os.Errno { .. } => fail no_random() } }
+
+/// The request that a proposal leads to, as Credo's `createRequestFromPreview`. Attributes with the same referent
+/// form a group.
+pub fn request_from_preview(name: str, version: str, nonce: Nonce, attributes: [ProposedAttribute], predicates: [ProposedPredicate], non_revoked: Option<Interval>)
+    -> ProofRequest needs { std.sys.Random } fails { Fault }
+{
+    let out = ProofRequest { name: name.clone(), version: version.clone(), nonce: nonce.clone(), non_revoked }
+    for a in attributes {
+        let referent: str = if a.referent is .Some(given) { given.clone() } else { new_referent()? }
+        if out.requested_attributes.get_view(referent) is .Some(found) {
+            let group = found.to_owned()
+            let names = group.all_names()
+            names.push(a.name.clone())
+            group.name = .None
+            group.names = .Some(names)
+            out.requested_attributes.insert(referent, group)
+        } else {
+            out.requested_attributes.insert(referent, RequestedAttribute { name: .Some(a.name.clone()), restrictions: by_definition(a.cred_def_id)? })
+        }
+    }
+    for p in predicates {
+        let _ = predicate_type(p.p_type)?
+        out.requested_predicates.insert(new_referent()?, RequestedPredicate {
+            name: p.name.clone(), p_type: p.p_type.clone(), p_value: p.p_value, restrictions: by_definition(.Some(p.cred_def_id.clone()))?,
+        })
+    }
+    out
+}

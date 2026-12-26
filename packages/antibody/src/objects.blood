@@ -1,0 +1,224 @@
+/// The objects that parties exchange and publish, with the JSON of anoncreds-rs 0.2.3.
+namespace antibody
+
+/// Offers, requests, credentials, definitions and presentations. A definition with 125 attributes has about 100 KB.
+pub const OBJECT_LIMITS: genome.Limits = genome.Limits { bytes: 4_194_304, values: 400_000, depth: 32 }
+
+/// How many credentials a registry can have. `hemoglobin` keeps the tails file in memory.
+pub const MAX_CREDENTIALS: u32 = 100_000
+
+/// Reads an object from outside. Its size and depth are checked before anything is built.
+pub fn read<T: std.Json>(text: str) -> T fails { Fault } {
+    genome.check_limits(text, OBJECT_LIMITS) catch { e => fail invalid(e.why()) }
+    std.json.decode<T>(text) catch { e => fail invalid("the JSON is not the expected object: ${e.expected}") }
+}
+
+/// The same for a value that was parsed before.
+pub fn read_value<T: std.Json>(value: std.json.Value) -> T fails { Fault } { read<T>(value.encode())? }
+
+pub fn write_value<T: std.Json>(object: T) -> std.json.Value {
+    std.json.Value.parse(std.json.encode(object)) catch { _ => .Null }
+}
+
+/// A number of up to 80 bits, as text. anoncreds-rs also reads a JSON number.
+@derive(Eq)
+pub struct Nonce { pub text: str }
+
+pub fn Nonce.new() -> Nonce needs { std.sys.Random } fails { Fault } {
+    Nonce { text: hemoglobin.nonce() catch { _ => fail no_random() } }
+}
+
+priv fn nonce_of(v: std.json.Value) -> Option<Nonce> {
+    let text = match v {
+        .Str { value } => value.clone()
+        _ => if v.as_u64() is .Some(n) { "$n" } else { return .None }
+    }
+    if text.is_empty() || text.len() > 64 || !is_digits(text) { return .None }
+    .Some(Nonce { text })
+}
+
+impl std.Json for Nonce {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(x.text, mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Nonce fails { std.json.Bad } {
+        let value: std.json.Value = std.Json.from_json(bytes, mut at)?
+        nonce_of(value) ?? fail std.json.Bad { at, field: .None, expected: "a nonce", found: .Other }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Nonce fails { std.json.Bad } {
+        let value: std.json.Value = std.Json.from_json_at(bytes, mut at, depth)?
+        nonce_of(value) ?? fail std.json.Bad { at, field: .None, expected: "a nonce", found: .Other }
+    }
+    fn absent() -> Nonce fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "a nonce", found: .Missing }
+    }
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct Schema {
+    pub name: str,
+    pub version: str,
+    pub attr_names: Vec<str>,
+    pub issuer_id: str,
+}
+
+@derive(std.Json)
+pub struct CredentialDefinitionValue {
+    pub primary: hemoglobin.PrimaryKey,
+    @std.Json(omit_empty: true) pub revocation: Option<hemoglobin.RevocationKey> = .None,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CredentialDefinition {
+    pub schema_id: str,
+    /// Always `CL`.
+    @std.Json(rename: "type") pub kind: str,
+    pub tag: str,
+    pub value: CredentialDefinitionValue,
+    pub issuer_id: str,
+}
+
+/// The public key in the form that `hemoglobin` takes.
+pub fn CredentialDefinition.key(d: CredentialDefinition) -> hemoglobin.PublicKey {
+    hemoglobin.PublicKey { p_key: d.value.primary.clone(), r_key: d.value.revocation.clone() }
+}
+
+pub fn CredentialDefinition.is_revocable(d: CredentialDefinition) -> bool { d.value.revocation.is_some() }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RegistryPublicKeys { pub accum_key: hemoglobin.RegistryKey }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RevocationRegistryDefinitionValue {
+    pub max_cred_num: u32,
+    pub public_keys: RegistryPublicKeys,
+    pub tails_hash: str,
+    pub tails_location: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RevocationRegistryDefinition {
+    pub issuer_id: str,
+    /// Always `CL_ACCUM`.
+    pub revoc_def_type: str,
+    pub tag: str,
+    pub cred_def_id: str,
+    pub value: RevocationRegistryDefinitionValue,
+}
+
+/// Which credentials of a registry are revoked: position `i` belongs to the credential with the index `i`.
+/// Position 0 belongs to nobody, and the highest index of a registry has no position, so nobody gets it.
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct RevocationStatusList {
+    @std.Json(omit_empty: true) pub rev_reg_def_id: Option<str> = .None,
+    pub issuer_id: str,
+    /// 1 is revoked and 0 is not.
+    pub revocation_list: Vec<u8>,
+    @std.Json(omit_empty: true, alias: "accum") pub current_accumulator: Option<str> = .None,
+    /// Seconds since 1970.
+    @std.Json(omit_empty: true) pub timestamp: Option<u64> = .None,
+}
+
+pub fn RevocationStatusList.registry(l: RevocationStatusList) -> hemoglobin.Registry fails { Fault } {
+    let .Some(accum) = l.current_accumulator else { fail invalid("the revocation status list has no accumulator") }
+    hemoglobin.Registry { accum: accum.clone() }
+}
+
+@derive(std.Json)
+pub struct CredentialOffer {
+    pub schema_id: str,
+    pub cred_def_id: str,
+    pub key_correctness_proof: hemoglobin.KeyProof,
+    pub nonce: Nonce,
+    @std.Json(omit_empty: true) pub method_name: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct CredentialRequest {
+    @std.Json(omit_empty: true) pub entropy: Option<str> = .None,
+    /// Only with unqualified identifiers, instead of `entropy`.
+    @std.Json(omit_empty: true) pub prover_did: Option<str> = .None,
+    pub cred_def_id: str,
+    pub blinded_ms: hemoglobin.Blinded,
+    pub blinded_ms_correctness_proof: hemoglobin.BlindProof,
+    pub nonce: Nonce,
+}
+
+@derive(std.Json)
+pub struct BlindingData { pub v_prime: str, pub vr_prime: Option<str> }
+
+/// What the holder keeps until the credential comes. The blinding data don't reveal the link secret, but
+/// whoever has them can recognize the holder, so they belong in the holder's records only.
+@derive(std.Json)
+pub struct CredentialRequestMetadata {
+    pub link_secret_blinding_data: BlindingData,
+    pub nonce: Nonce,
+    pub link_secret_name: str,
+}
+
+/// An attribute as the user sees it, and the number that is signed.
+@derive(std.Json, Eq)
+pub struct AttributeValue { pub raw: str, pub encoded: str }
+
+@derive(std.Json)
+pub struct Credential {
+    pub schema_id: str,
+    pub cred_def_id: str,
+    pub rev_reg_id: Option<str> = .None,
+    pub values: Map<str, AttributeValue>,
+    pub signature: hemoglobin.Signature,
+    pub signature_correctness_proof: hemoglobin.SignatureProof,
+    pub rev_reg: Option<hemoglobin.Registry> = .None,
+    pub witness: Option<hemoglobin.Witness> = .None,
+}
+
+/// The index of the credential in its revocation registry.
+pub fn Credential.revocation_index(c: Credential) -> Option<u32> {
+    if c.signature.r_credential is .Some(r) { .Some(r.i) } else { .None }
+}
+
+@derive(std.Json, Eq, Copy)
+pub struct SubProofReferent { pub sub_proof_index: u32 }
+
+@derive(std.Json, Eq)
+pub struct RevealedAttribute { pub sub_proof_index: u32, pub raw: str, pub encoded: str }
+
+@derive(std.Json)
+pub struct RevealedGroup { pub sub_proof_index: u32, pub values: Map<str, AttributeValue> }
+
+@derive(std.Json)
+pub struct RequestedProof {
+    pub revealed_attrs: Map<str, RevealedAttribute>,
+    @std.Json(omit_empty: true) pub revealed_attr_groups: Map<str, RevealedGroup> = Map.new<str, RevealedGroup>(),
+    pub self_attested_attrs: Map<str, str> = Map.new<str, str>(),
+    pub unrevealed_attrs: Map<str, SubProofReferent> = Map.new<str, SubProofReferent>(),
+    pub predicates: Map<str, SubProofReferent> = Map.new<str, SubProofReferent>(),
+}
+
+/// Which credential a part of the proof is about.
+@derive(std.Json, Eq)
+pub struct Identifier {
+    pub schema_id: str,
+    pub cred_def_id: str,
+    pub rev_reg_id: Option<str> = .None,
+    pub timestamp: Option<u64> = .None,
+}
+
+@derive(std.Json)
+pub struct Presentation {
+    pub proof: hemoglobin.Proof,
+    pub requested_proof: RequestedProof,
+    pub identifiers: Vec<Identifier>,
+}
+
+/// What the holder needs to show that a credential was not revoked at `timestamp`.
+@derive(std.Json)
+pub struct RevocationState {
+    pub witness: hemoglobin.Witness,
+    pub rev_reg: hemoglobin.Registry,
+    pub timestamp: u64,
+}

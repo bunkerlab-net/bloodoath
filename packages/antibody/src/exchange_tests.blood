@@ -1,0 +1,103 @@
+/// Presentation Exchange with AnonCreds, after Credo's `data-integrity-flow-anoncreds-pex.test.ts`.
+namespace antibody
+
+priv fn definition_of(fields: str, statuses: str) -> receptor.pex.Definition fails { receptor.Fault } {
+    receptor.pex.parse_text("{\"id\":\"d\",\"name\":\"Age Verification\",\"input_descriptors\":[{\"id\":\"one\",\"name\":\"n\",\"purpose\":\"p\",\"constraints\":{\"fields\":$fields$statuses}}]}", receptor.Limits {})?
+}
+
+priv fn submission_of(path: str, times: u64) -> receptor.pex.Submission {
+    let map: Vec<receptor.pex.Descriptor> = []
+    for _ in 0..times { map.push(receptor.pex.Descriptor { id: "one", format: "ldp_vc", path: path.clone() }) }
+    receptor.pex.Submission { id: "s", definition_id: "d", descriptor_map: map }
+}
+
+priv const FIELDS: str = "[{\"path\":[\"$$.credentialSubject.sex\"]},{\"path\":[\"$$.issuer\"]},{\"path\":[\"$$.credentialSubject.height\"],\"predicate\":\"preferred\",\"filter\":{\"type\":\"number\",\"minimum\":150,\"exclusiveMaximum\":200}}]"
+
+test "a definition becomes a request" {
+    let r = provide { std.sys.Host } { recorded()? }
+    let documents = [r.person.w3c, r.job.w3c]
+    let plan = exchange_of(definition_of(FIELDS, ",\"statuses\":{\"active\":{\"directive\":\"required\"}}")?, submission_of("$$.verifiableCredential[0]", 1), documents, "challenge", 77)?
+    // The SHA-256 of `challenge` as a decimal number, calculated with Node.
+    std.test.assert_eq("nonce", plan.request.nonce.text, "20721664104589466987")
+    assert plan.request.name == "Age Verification" && plan.attributes == [["one_attribute"], []] && plan.predicates == [["one_predicate_0", "one_predicate_1"], []]
+    let .Some(shown) = plan.request.requested_attributes.get_view("one_attribute") else { assert false; return }
+    assert shown.names == .Some(["sex"]) && shown.non_revoked == .Some(Interval { from: .Some(77), to: .Some(77) })
+    let .Some(tall) = plan.request.requested_predicates.get_view("one_predicate_0") else { assert false; return }
+    let .Some(small) = plan.request.requested_predicates.get_view("one_predicate_1") else { assert false; return }
+    assert tall.name == "height" && tall.p_type == ">=" && tall.p_value == 150 && small.p_type == "<" && small.p_value == 200
+}
+
+test "definitions that AnonCreds can't answer are refused" {
+    let r = provide { std.sys.Host } { recorded()? }
+    let documents = [r.job.w3c, r.person.w3c]
+    let good = submission_of("$$.verifiableCredential[0]", 1)
+    let one = "[{\"path\":[\"$$.credentialSubject.salary\"]"
+    for case in [
+        ("$one}]", ",\"statuses\":{\"active\":{\"directive\":\"required\"}}", "must be revocable but are not"),
+        ("$one}]", ",\"statuses\":{\"active\":{\"directive\":\"disallowed\"}}", "Unsupported status directive"),
+        ("$one}]", ",\"statuses\":{\"revoked\":{\"directive\":\"required\"}}", "Unsupported status directive"),
+        ("$one,\"predicate\":\"required\",\"filter\":{\"type\":\"number\",\"multipleOf\":3}}]", "", "Unsupported predicate filter property 'multipleOf'"),
+        ("$one,\"predicate\":\"required\",\"filter\":{\"type\":\"number\",\"minimum\":1.5}}]", "", "whole number"),
+        ("$one,\"predicate\":\"required\",\"filter\":{\"type\":\"number\",\"minimum\":3000000000}}]", "", "32 bits"),
+    ] {
+        assert plan_refusal(definition_of(case.0, case.1)?, good, documents).contains(case.2)
+    }
+    let plain = definition_of("$one}]", "")?
+    assert plan_refusal(plain, good, documents) == ""
+    assert plan_refusal(plain, submission_of("$$.verifiableCredential[0]", 2), documents).contains("twice")
+    for path in ["$$.verifiableCredential[2]", "$$.verifiableCredential[*]", "$$.verifiableCredential", "$$", "$$..id", "x", ""] { assert plan_refusal(plain, submission_of(path, 1), documents) != "" }
+    let stranger = receptor.pex.Submission { id: "s", definition_id: "d", descriptor_map: [receptor.pex.Descriptor { id: "two", format: "ldp_vc", path: "$$.verifiableCredential[0]" }] }
+    assert plan_refusal(plain, stranger, documents).contains("Descriptor with id two not found")
+}
+
+priv fn plan_refusal(definition: receptor.pex.Definition, submission: receptor.pex.Submission, documents: [std.json.Value]) -> str {
+    try { let _ = exchange_of(definition, submission, documents, "c", 77)?; "" } catch { e => e.why() }
+}
+
+priv fn exchange_flow(cred_def_id: str, rev_reg_id: str) needs { Registries, cannula.Cannula, spleen.Keys, sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { sql.Error, Fault, receptor.Fault }
+{
+    let tenant = stage_tenant()
+    let offer = create_credential_offer(tenant, cred_def_id)?
+    let (request, metadata) = create_credential_request(tenant, offer, RequestOptions {})?
+    let values = credential_values([("First Name", "Alex"), ("age", "28"), ("sex", "female"), ("height", "175")])
+    let issued = create_credential(tenant, offer, request, values, .Some(RevocationPlace { rev_reg_id: rev_reg_id.clone() }))?
+    let id = store_credential(tenant, issued.credential, metadata)?
+    let definition = definition_of(FIELDS, ",\"statuses\":{\"active\":{\"directive\":\"required\"}}")?
+    let submission = submission_of("$$.verifiableCredential[0]", 1)
+    let document = create_presentation_for_definition(tenant, definition, submission, [id.clone()], "c1")?
+    verify_presentation_for_definition(tenant, definition, submission, document, "c1")?
+    std.test.assert_eq("other challenge", exchange_refusal(tenant, definition, submission, document, "c2")?, "the presentation is for another request")
+    // Another limit than the one that was proved.
+    let taller = definition_of(FIELDS.replace("150", "160"), "")?
+    assert exchange_refusal(tenant, taller, submission, document, "c1")? != ""
+    // More than what was shown.
+    let curious = definition_of(FIELDS.replace("$$.issuer", "$$.credentialSubject.age"), "")?
+    assert exchange_refusal(tenant, curious, submission, document, "c1")? != ""
+}
+
+priv fn exchange_refusal(tenant: plasma.Tenant, definition: receptor.pex.Definition, submission: receptor.pex.Submission, document: std.json.Value, challenge: str) -> str
+    needs { Registries, sql.Db, std.sys.Clock } fails { sql.Error }
+{
+    try { verify_presentation_for_definition(tenant, definition, submission, document, challenge)?; "" } catch {
+        Fault.Invalid { why } | Fault.NotFound { why } | Fault.Rejected { why } | Fault.Full { why } | Fault.Busy { why } | Fault.Unavailable { why } => why
+        _ => ?
+    }
+}
+
+@tag("slow")
+test "a definition is answered and checked" {
+    provide { std.sys.Host } {
+        let tenant = stage_tenant()
+        let path = vial.sqlite([m.up.clone() for m in marrow.migrations()])?
+        provide { vial.Keys.Memory(), cannula.Cannula.Canned([]), sql.sqlite.Open(path, trusted: true) } {
+            seed_did(tenant)?
+            provide { genome.Resolvers.Builtin(genome.Config {}) } {
+                provide { Registries.WebVh() } {
+                    let definition = seed_definition(tenant, recorded()?, "person")?
+                    exchange_flow(definition, seed_registry(tenant, definition, 4)?)?
+                }
+            }
+        }
+    }
+}

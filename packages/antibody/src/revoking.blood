@@ -1,0 +1,326 @@
+/// Revocation registries of ours: making them, giving out their indexes, and revoking. Then the tails files.
+///
+/// The database decides what replicas do at the same moment. An index is a record that can exist once. The status
+/// list is one record, and whoever changes it must have read its last version.
+namespace antibody
+
+/// How long the errand waits that publishes a status list. Usually [[revoke]] has published it by then.
+priv const PUBLISH_DELAY_MS: i64 = 30_000
+
+/// How long the errand waits that looks whether a new registry was finished. That takes seconds, because the
+/// calculations come before.
+priv const CHECK_DELAY_MS: i64 = 900_000
+
+/// A revocation registry to make.
+pub struct NewRevocationRegistry {
+    pub issuer_id: str,
+    /// A definition of ours, with revocation.
+    pub cred_def_id: str,
+    pub tag: str,
+    /// How many places it has. The first and the last can't be used, so there is room for two credentials less.
+    pub max_cred_num: u32,
+    /// Where the application serves tails files, such as `https://example.com/tails`. The hash of the file follows.
+    pub tails_url: str,
+    /// What the registry understands, a JSON object.
+    pub options: std.json.Value,
+}
+
+/// Makes a revocation registry with its tails file and first status list, and publishes both, as Credo's
+/// `registerRevocationRegistryDefinition` and `registerRevocationStatusList`.
+///
+/// The tails file needs two points of a curve for each place, so a large registry takes long.
+pub fn register_revocation_registry(tenant: plasma.Tenant, wanted: NewRevocationRegistry) -> Registered
+    needs { Registries, spleen.Keys, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, Fault }
+{
+    let .Some(info) = Registries.describe(wanted.issuer_id) else {
+        return Registered.failed("Unable to register revocation registry definition. No registry found for issuerId ${wanted.issuer_id}")
+    }
+    let own = own_definition(tenant, wanted.cred_def_id)?
+    let .Some(definition) = own.body.credential_definition else { fail missing("the credential definition is ${own.body.state}") }
+    if definition.issuer_id != wanted.issuer_id { fail invalid("the credential definition has another issuer") }
+    let made = NewRegistry.make(definition, wanted.cred_def_id, wanted.tag, wanted.max_cred_num)?
+    defer made.wipe()
+
+    // The record comes before the key, so that no key is without a record. If this replica dies before the end, the
+    // errand removes both.
+    let private_id = fresh_id()?
+    let key = kv_key("revocation-registry-$private_id")?
+    let private_record = AnonCredsRevocationRegistryDefinitionPrivateRecord {
+        credential_definition_id: wanted.cred_def_id.clone(), state: RegistryState.Created.text(), key: key.text(), next_index: 1, end_index: wanted.max_cred_num - 1,
+    }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            let _ = marrow.record.create<AnonCredsRevocationRegistryDefinitionPrivateRecord>(tenant, private_id, private_record.clone())?
+            let _ = marrow.outbox.put(tenant, REGISTRY_ERRAND, "$private_id ${key.text()}", CHECK_DELAY_MS)?
+        }
+    })?
+    let is_done = false
+    defer { if !is_done { forget_registry(tenant, private_id, key) } }
+    let sealed = made.secret.encode()
+    defer sealed.wipe()
+    let _ = spleen.Keys.keep(tenant, .Some(key.id.clone()), sealed) catch { e => fail key_fault(e, "private key of the revocation registry") }
+
+    let registry = made.definition.clone()
+    let hash = marrow.tails.put(made.tails)?
+    registry.value.tails_location = plasma.join_uri(wanted.tails_url, [hash])
+    let result = Registries.register_revocation_registry_definition(tenant, registry, wanted.options)?
+    if result.state != .Finished { return result }
+    let .Some(id) = result.id else { fail invalid("the registry gave the revocation registry no identifier") }
+    let list = first_status_list(id, registry, made.accumulator)
+    list.timestamp = .Some(now_seconds())
+    let public_record = AnonCredsRevocationRegistryDefinitionRecord {
+        revocation_registry_definition_id: id.clone(), revocation_registry_definition: registry, method_name: info.method_name.clone(), metadata: result.metadata.clone(),
+    }
+    let list_record = AnonCredsRevocationStatusListRecord { revocation_registry_definition_id: id.clone(), list, published: 0, options: wanted.options.clone() }
+    store_registry(tenant, private_id, public_record, list_record)?
+    is_done = true
+    let _ = publish_now(tenant, id)?
+    result
+}
+
+priv fn now_seconds() -> u64 needs { std.sys.Clock } { (plasma.now_ms() / 1_000).to_u64() }
+
+/// Removes what an attempt that failed has left. If that fails too, the errand does it later.
+priv fn forget_registry(tenant: plasma.Tenant, private_id: str, key: plasma.KeyRef) needs { spleen.Keys, sql.Db } {
+    try {
+        forget_key(tenant, key)?
+        let _ = marrow.record.delete<AnonCredsRevocationRegistryDefinitionPrivateRecord>(tenant, private_id)?
+    } catch { _ => {} }
+}
+
+/// Removes a registry that nobody finished, and its key. Safe to repeat. The record goes first, so if somebody finishes
+/// the registry at this moment, only one of the two succeeds.
+fn check_registry(tenant: plasma.Tenant, private_id: str, key: plasma.KeyRef) needs { spleen.Keys, sql.Db } fails { sql.Error, Fault } {
+    if marrow.record.find<AnonCredsRevocationRegistryDefinitionPrivateRecord>(tenant, private_id)? is .Some(record) {
+        if record.body.state != RegistryState.Created.text() { return }
+        try {
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                provide { sql.InTx(tx.id()) } {
+                    // This fails if the record has changed since.
+                    let own = record.clone()
+                    marrow.record.save<AnonCredsRevocationRegistryDefinitionPrivateRecord>(tenant, mut own)?
+                    let _ = marrow.record.delete<AnonCredsRevocationRegistryDefinitionPrivateRecord>(tenant, private_id)?
+                }
+            })?
+        } catch {
+            marrow.Conflict { .. } => fail Fault.Busy { why: "the revocation registry was changed at the same time" }
+            _ => ?
+        }
+    }
+    forget_key(tenant, key)?
+}
+
+/// Everything about a registry that was published becomes visible at once.
+priv fn store_registry(tenant: plasma.Tenant, private_id: str, registry: AnonCredsRevocationRegistryDefinitionRecord, list: AnonCredsRevocationStatusListRecord)
+    needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, Fault }
+{
+    let registry_record_id = fresh_id()?
+    let list_record_id = fresh_id()?
+    let id = registry.revocation_registry_definition_id.clone()
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            let _ = marrow.record.create<AnonCredsRevocationRegistryDefinitionRecord>(tenant, registry_record_id, registry.clone())?
+            let _ = marrow.record.create<AnonCredsRevocationStatusListRecord>(tenant, list_record_id, list.clone())?
+            let _ = marrow.record.change<AnonCredsRevocationRegistryDefinitionPrivateRecord>(tenant, private_id, |mut r: AnonCredsRevocationRegistryDefinitionPrivateRecord| -> () {
+                r.revocation_registry_definition_id = .Some(id.clone())
+                r.state = RegistryState.Active.text()
+            })?
+            let _ = marrow.outbox.put(tenant, STATUS_LIST_ERRAND, id, PUBLISH_DELAY_MS)?
+        }
+    })?
+}
+
+/// Our revocation registries that match. The tags are `revocationRegistryDefinitionId`, `credentialDefinitionId` and
+/// `methodName`.
+pub fn get_created_revocation_registries(tenant: plasma.Tenant, query: marrow.record.Query, page: marrow.record.Page)
+    -> Vec<marrow.record.Record<AnonCredsRevocationRegistryDefinitionRecord>> needs { sql.Db } fails { sql.Error }
+{
+    marrow.record.search<AnonCredsRevocationRegistryDefinitionRecord>(tenant, query, page)?
+}
+
+priv fn own_registry(tenant: plasma.Tenant, id: str) -> AnonCredsRevocationRegistryDefinitionRecord needs { sql.Db } fails { sql.Error, Fault } {
+    let found = marrow.record.find_one<AnonCredsRevocationRegistryDefinitionRecord>(tenant, id_query(REVOCATION_REGISTRY_ID, id))?
+    let .Some(record) = found else { fail missing("the revocation registry $id is not ours") }
+    record.body.clone()
+}
+
+priv fn own_private(tenant: plasma.Tenant, id: str) -> marrow.record.Record<AnonCredsRevocationRegistryDefinitionPrivateRecord> needs { sql.Db } fails { sql.Error, Fault } {
+    let found = marrow.record.find_one<AnonCredsRevocationRegistryDefinitionPrivateRecord>(tenant, id_query(REVOCATION_REGISTRY_ID, id))?
+    found ?? fail missing("the revocation registry $id is not ours")
+}
+
+priv fn own_list(tenant: plasma.Tenant, id: str) -> marrow.record.Record<AnonCredsRevocationStatusListRecord> needs { sql.Db } fails { sql.Error, Fault } {
+    let found = marrow.record.find_unique<AnonCredsRevocationStatusListRecord>(tenant, REVOCATION_REGISTRY_ID, tag_text(id))?
+    found ?? fail missing("the revocation registry $id has no status list here")
+}
+
+/// The private key of a registry of ours, which the caller wipes.
+fn registry_secret(tenant: plasma.Tenant, id: str) -> hemoglobin.RegistrySecret needs { spleen.Keys, sql.Db } fails { sql.Error, Fault } {
+    let record = own_private(tenant, id)?
+    let name = key_of(.Some(record.body.key.clone()))?
+    let sealed = spleen.Keys.reveal(tenant, name) catch { e => fail key_fault(e, "private key of the revocation registry") }
+    defer sealed.wipe()
+    hemoglobin.RegistrySecret.decode(sealed) catch { _ => fail invalid("the stored key is damaged") }
+}
+
+// Indexes
+
+/// Marks an index as taken. `false` if somebody has it.
+priv fn mark_index(tenant: plasma.Tenant, rev_reg_id: str, index: u32, request: Option<str>) -> bool needs { sql.Db, std.sys.Random } fails { sql.Error, Fault } {
+    let record = AnonCredsRevocationIndexRecord { revocation_registry_definition_id: rev_reg_id.clone(), index, request: request.clone() }
+    try {
+        let _ = marrow.record.create<AnonCredsRevocationIndexRecord>(tenant, fresh_id()?, move record)?
+        true
+    } catch {
+        sql.Error.UniqueViolation => false
+        _ => ?
+    }
+}
+
+/// Takes the next free index. Two callers can get the same number from the counter's record only if one of them loses
+/// its change, and [[mark_index]] would still stop the second.
+priv fn next_index(tenant: plasma.Tenant, rev_reg_id: str, request: Option<str>) -> u32 needs { sql.Db, std.sys.Random } fails { sql.Error, Fault } {
+    let private = own_private(tenant, rev_reg_id)?
+    let end = private.body.end_index
+    for _ in 0..end {
+        let changed = marrow.record.change<AnonCredsRevocationRegistryDefinitionPrivateRecord>(tenant, private.id, |mut r: AnonCredsRevocationRegistryDefinitionPrivateRecord| -> () {
+            if r.next_index < r.end_index { r.next_index += 1 } else { r.state = RegistryState.Full.text() }
+        })?
+        if changed.body.state == RegistryState.Full.text() { fail Fault.Full { why: "the revocation registry $rev_reg_id has no free index" } }
+        let index = changed.body.next_index - 1
+        // Somebody may have chosen this one.
+        if mark_index(tenant, rev_reg_id, index, request)? { return index }
+    }
+    fail Fault.Full { why: "the revocation registry $rev_reg_id has no free index" }
+}
+
+/// Reserves an index, for instance to name it in an offer. Give it to [[create_credential]] later.
+pub fn reserve_revocation_index(tenant: plasma.Tenant, rev_reg_id: str) -> u32 needs { sql.Db, std.sys.Random } fails { sql.Error, Fault } {
+    next_index(tenant, own_registry(tenant, rev_reg_id)?.revocation_registry_definition_id, .None)?
+}
+
+/// Gives an index that the caller chose to a credential request. The same request can have it again, so that a
+/// caller can repeat what failed after this. Another request can't.
+priv fn claim_index(tenant: plasma.Tenant, rev_reg_id: str, index: u32, request: str) needs { sql.Db, std.sys.Random } fails { sql.Error, Fault } {
+    if index == 0 || index >= own_private(tenant, rev_reg_id)?.body.end_index { fail invalid("the revocation registry $rev_reg_id can't use the index $index") }
+    if mark_index(tenant, rev_reg_id, index, .Some(request.clone()))? { return }
+    let .Some(record) = marrow.record.find_unique<AnonCredsRevocationIndexRecord>(tenant, "index", index_text(rev_reg_id, index))? else {
+        fail Fault.Busy { why: "the index $index of the revocation registry was changed at the same time" }
+    }
+    let now = marrow.record.change<AnonCredsRevocationIndexRecord>(tenant, record.id, |mut r: AnonCredsRevocationIndexRecord| -> () { if r.request.is_none() { r.request = .Some(request.clone()) } })?
+    if now.body.request != .Some(request.clone()) { fail invalid("the index $index of the revocation registry $rev_reg_id belongs to another credential") }
+}
+
+/// The place of a new credential in a registry of ours. The request's nonce names the request.
+fn claim_slot(tenant: plasma.Tenant, place: RevocationPlace, nonce: Nonce) -> Slot needs { sql.Db, std.sys.Random } fails { sql.Error, Fault } {
+    let own = own_registry(tenant, place.rev_reg_id)?
+    let id = own.revocation_registry_definition_id.clone()
+    let is_old = is_unqualified(place.rev_reg_id)
+    let index = if place.index is .Some(chosen) { claim_index(tenant, id, chosen, nonce.text)?; chosen } else { next_index(tenant, id, .Some(nonce.text.clone()))? }
+    let registry = if is_old { own.revocation_registry_definition.unqualified() } else { own.revocation_registry_definition.clone() }
+    Slot { rev_reg_id: place.rev_reg_id.clone(), registry, list: own_list(tenant, id)?.body.list.clone(), index }
+}
+
+// Revoking
+
+/// What came of a revocation.
+pub struct Revoked {
+    pub list: RevocationStatusList,
+    /// Whether the registry has the list. If not, an errand goes on trying.
+    pub is_published: bool,
+}
+
+/// Revokes credentials by their indexes, and takes revocations back, as `updateRevocationStatusList`. An index that has
+/// the wanted state already is left out.
+///
+/// The change is stored first, together with the errand that publishes it, and then published at once.
+pub fn revoke(tenant: plasma.Tenant, rev_reg_id: str, revoked: [u32], restored: [u32]) -> Revoked
+    needs { Registries, spleen.Keys, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, Fault }
+{
+    let own = own_registry(tenant, rev_reg_id)?
+    let id = own.revocation_registry_definition_id.clone()
+    let registry = own.revocation_registry_definition.clone()
+    let definition = own_definition(tenant, registry.cred_def_id)?
+    let .Some(published) = definition.body.credential_definition else { fail missing("the credential definition is ${definition.body.state}") }
+    let .Some(key) = published.value.revocation else { fail invalid("the credential definition does not support revocation") }
+    let secret = registry_secret(tenant, id)?
+    defer secret.wipe()
+    for _ in 0..TRIES {
+        let stored = own_list(tenant, id)?
+        let next = stored.body.list.change(registry, key, secret, restored, revoked)?
+        if next.revocation_list == stored.body.list.revocation_list { return Revoked { list: next, is_published: publish_now(tenant, id)? } }
+        // Two lists never have the same time. Otherwise a proof about that second would fit one of them only.
+        next.timestamp = .Some(std.num.max(now_seconds(), (stored.body.list.timestamp ?? 0) + 1))
+        let changed = stored
+        changed.body.list = next.clone()
+        let is_saved = try { save_list(tenant, changed)?; true } catch {
+            marrow.Conflict { .. } => false
+            _ => ?
+        }
+        if is_saved { return Revoked { list: next, is_published: publish_now(tenant, id)? } }
+    }
+    fail Fault.Busy { why: "the revocation registry $rev_reg_id is changed too often" }
+}
+
+priv fn save_list(tenant: plasma.Tenant, record: marrow.record.Record<AnonCredsRevocationStatusListRecord>)
+    needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, marrow.Conflict }
+{
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            let own = record.clone()
+            marrow.record.save<AnonCredsRevocationStatusListRecord>(tenant, mut own)?
+            let _ = marrow.outbox.put(tenant, STATUS_LIST_ERRAND, record.body.revocation_registry_definition_id, PUBLISH_DELAY_MS)?
+        }
+    })?
+}
+
+/// Publishes the current list of a registry of ours, unless the registry has it. Safe to repeat. A list that was
+/// replaced before anybody published it is left out, because the newer one says more.
+fn publish_status_list(tenant: plasma.Tenant, rev_reg_id: str) -> Registered needs { Registries, sql.Db } fails { sql.Error, Fault } {
+    let stored = own_list(tenant, rev_reg_id)?
+    let at = stored.body.list.timestamp ?? 0
+    if stored.body.published >= at { return Registered.finished(rev_reg_id) }
+    let result = Registries.register_revocation_status_list(tenant, stored.body.list, stored.body.options)?
+    if result.state == .Failed { fail rejected("the registry refused the revocation status list: ${result.reason ?? "no reason"}") }
+    if result.state == .Finished {
+        let _ = marrow.record.change<AnonCredsRevocationStatusListRecord>(tenant, stored.id, |mut r: AnonCredsRevocationStatusListRecord| -> () { r.published = std.num.max(r.published, at) })?
+    }
+    result
+}
+
+/// [[publish_status_list]] at once. `false` leaves it to the errand.
+priv fn publish_now(tenant: plasma.Tenant, rev_reg_id: str) -> bool needs { Registries, sql.Db } fails { sql.Error } {
+    try { publish_status_list(tenant, rev_reg_id)?.state == .Finished } catch {
+        Fault.Invalid { .. } | Fault.NotFound { .. } | Fault.Rejected { .. } | Fault.Full { .. } | Fault.Busy { .. } | Fault.Unavailable { .. } => false
+        _ => ?
+    }
+}
+
+/// The current status list of a registry of ours, published or not.
+pub fn own_status_list(tenant: plasma.Tenant, rev_reg_id: str) -> RevocationStatusList needs { sql.Db } fails { sql.Error, Fault } {
+    own_list(tenant, own_registry(tenant, rev_reg_id)?.revocation_registry_definition_id)?.body.list.clone()
+}
+
+// Tails files
+
+/// The tails file of a registry: from the database, or from where the registry says. Its hash and size are checked
+/// before it is used or stored. Serve the files of `marrow.tails.find` under the `tails_url` of the registries.
+///
+/// The largest file, for 100,000 places, has 25.6 MB. It must arrive within `cannula.Config.total_timeout_ms`.
+pub fn fetch_tails(registry: RevocationRegistryDefinition) -> Vec<u8> needs { cannula.Cannula, sql.Db } fails { sql.Error, Fault } {
+    if registry.value.max_cred_num > MAX_CREDENTIALS { fail invalid("the revocation registry is too large") }
+    let stored = marrow.tails.find(registry.value.tails_hash)?
+    if stored is .Some(file) {
+        check_tails(registry, file)?
+        return file.clone()
+    }
+    let request = cannula.Request.get(registry.value.tails_location).at_most(tails_size(registry.value.max_cred_num))
+    let answer = cannula.Cannula.send(request) catch {
+        cannula.Fault.TooLarge { .. } => fail invalid("the tails file is larger than its registry says")
+        e => fail Fault.Unavailable { why: "the tails file could not be fetched: ${e.name()}" }
+    }
+    if !answer.is_ok() { fail Fault.Unavailable { why: "the tails file could not be fetched: status ${answer.status}" } }
+    check_tails(registry, answer.body)?
+    let _ = marrow.tails.put(answer.body)?
+    answer.body.clone()
+}

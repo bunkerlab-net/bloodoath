@@ -1,0 +1,212 @@
+/// Checking presentations. The rules are those of `services/verifier.rs` of anoncreds-rs 0.2.3, and these, which it
+/// lacks. Without them a holder can cheat:
+///
+/// - The proof must be about the predicates of the request. anoncreds-rs takes the holder's word for them, so a
+///   proof of `age >= 1` answers a request for `age >= 18`.
+/// - A credential that can be revoked must name its registry when the request has an interval.
+/// - The registry must belong to the credential definition. Otherwise a holder could publish one where nobody is
+///   revoked.
+/// - The schema must be the one of the credential definition.
+/// - The value that people read must fit the number that was signed.
+namespace antibody
+
+/// The start of an interval may lie after the revocation status, if that status was still the current one then.
+/// Whoever says so must have asked the registry.
+@derive(Eq)
+pub struct Accepted { pub rev_reg_id: str, pub from: u64, pub timestamp: u64 }
+
+/// What the registries say about the credentials of a presentation. The verifier must get it from there, and never
+/// from the holder. The keys are the identifiers in the presentation.
+pub struct Published {
+    pub schemas: Map<str, Schema> = Map.new<str, Schema>(),
+    pub definitions: Map<str, CredentialDefinition> = Map.new<str, CredentialDefinition>(),
+    pub registries: Map<str, RevocationRegistryDefinition> = Map.new<str, RevocationRegistryDefinition>(),
+    /// By registry, and then by the timestamp in the presentation.
+    pub lists: Map<str, Map<u64, RevocationStatusList>> = Map.new<str, Map<u64, RevocationStatusList>>(),
+    pub accepted: Vec<Accepted> = [],
+}
+
+/// Adds a list with its own identifier and timestamp.
+pub fn Published.add_list(mut p: Published, rev_reg_id: str, list: RevocationStatusList) fails { Fault } {
+    let .Some(timestamp) = list.timestamp else { fail invalid("RevStatusList missing timestamp") }
+    let lists: Map<u64, RevocationStatusList> = if p.lists.get_view(rev_reg_id) is .Some(found) { found.to_owned() } else { Map.new<u64, RevocationStatusList>() }
+    lists.insert(timestamp, list.clone())
+    p.lists.insert(rev_reg_id.clone(), lists)
+}
+
+fn Published.schema(p: Published, id: str) -> Schema fails { Fault } {
+    let .Some(found) = p.schemas.get_view(id) else { fail missing("Schema not provided for ID: $id") }
+    found.to_owned()
+}
+
+fn Published.definition(p: Published, id: str) -> CredentialDefinition fails { Fault } {
+    let .Some(found) = p.definitions.get_view(id) else { fail missing("Credential Definition not provided for ID: $id") }
+    found.to_owned()
+}
+
+/// One credential of a presentation, with the part of the request that it has to prove.
+struct Part { identifier: Identifier, asked: hemoglobin.Request, interval: Option<Interval> }
+
+/// Fails unless the revocation status is from the right time.
+fn check_time(interval: Interval, rev_reg_id: str, timestamp: u64, accepted: [Accepted]) fails { Fault } {
+    if interval.to is .Some(to) { if timestamp > to { fail rejected("Invalid timestamp") } }
+    if interval.from is .Some(from) {
+        if timestamp < from && !accepted.any({ a => a.rev_reg_id == rev_reg_id && a.from == from && a.timestamp == timestamp }) { fail rejected("Invalid timestamp") }
+    }
+}
+
+/// Whether the credential proves its revocation status, when somebody asks for it.
+fn check_interval(definition: CredentialDefinition, identifier: Identifier, interval: Option<Interval>, accepted: [Accepted]) fails { Fault } {
+    let .Some(wanted) = interval else { return }
+    // Nobody can revoke such a credential, so there is nothing to prove.
+    if !definition.is_revocable() { return }
+    let .Some(rev_reg_id) = identifier.rev_reg_id else { fail rejected("the presentation does not name the revocation registry of a credential") }
+    let .Some(timestamp) = identifier.timestamp else { fail rejected("Identifier timestamp not found for revocation check") }
+    check_time(wanted, rev_reg_id, timestamp, accepted)?
+}
+
+/// The statement that the proof of one credential must fulfill.
+priv fn statement_of(part: Part, published: Published) -> hemoglobin.Statement fails { Fault } {
+    let id = part.identifier
+    let schema = published.schema(id.schema_id)?
+    let definition = published.definition(id.cred_def_id)?
+    if !is_same_id(definition.schema_id, id.schema_id) { fail rejected("the presentation names another schema than the credential definition ${id.cred_def_id}") }
+    check_interval(definition, id, part.interval, published.accepted)?
+    let out = hemoglobin.Statement { schema: schema_names(schema), non_credential: other_names(), key: definition.key(), request: part.asked.clone() }
+    let .Some(timestamp) = id.timestamp else { return out }
+    let .Some(rev_reg_id) = id.rev_reg_id else { fail rejected("a revocation status without a registry") }
+    let .Some(registry) = published.registries.get_view(rev_reg_id) else { fail missing("Revocation Registry Definition not provided for ID: $rev_reg_id") }
+    if !is_same_id(registry.cred_def_id, id.cred_def_id) || !is_same_id(registry.issuer_id, definition.issuer_id) {
+        fail rejected("the revocation registry $rev_reg_id does not belong to the credential definition")
+    }
+    let .Some(lists) = published.lists.get_view(rev_reg_id) else { fail missing("Revocation Registry not provided for ID: $rev_reg_id") }
+    let .Some(list) = lists.get_view(timestamp) else { fail missing("Revocation Registry not provided for ID and timestamp: $rev_reg_id, $timestamp") }
+    list.check(rev_reg_id, registry)?
+    if list.timestamp != .Some(timestamp) { fail rejected("the revocation status list has another timestamp than the presentation says") }
+    out.registry = .Some(list.registry()?)
+    out.accumulator_key = .Some(registry.value.public_keys.accum_key.clone())
+    out
+}
+
+/// Checks the proof of all credentials together.
+fn check_proof(parts: [Part], proof: hemoglobin.Proof, nonce: str, published: Published) fails { Fault } {
+    if parts.len == 0 || parts.len != proof.proofs.len() { fail rejected("the presentation has another number of proofs than of credentials") }
+    let statements: Vec<hemoglobin.Statement> = []
+    for part in parts { statements.push(statement_of(part, published)?) }
+    hemoglobin.verify(statements, [LINK], proof, nonce) catch { _ => fail rejected("the proof is not valid") }
+}
+
+priv fn part_index(index: u32, count: u64) -> u64 fails { Fault } {
+    if index.to_u64() >= count { fail rejected("Identifier not found for index: $index") }
+    index.to_u64()
+}
+
+/// The value must be the one that was signed, both for people and for the calculation.
+fn check_revealed(sub: hemoglobin.SubProof, name: str, value: AttributeValue) fails { Fault } {
+    let .Some(signed) = sub.primary_proof.eq_proof.revealed_attrs.get_view(common_name(name)) else { fail rejected("Attribute with name \"$name\" not found in CryptoProof") }
+    if signed != value.encoded { fail rejected("Encoded Values for \"$name\" are different in RequestedProof and CryptoProof") }
+    if !value.is_encoded() { fail rejected("the value of \"$name\" does not fit its encoding") }
+}
+
+/// Which referents each credential answers.
+priv struct Answers { revealed: Vec<str>, hidden: Vec<str>, predicates: Vec<str> }
+
+/// Reads which credential answers which part, and fails unless every part has exactly one answer.
+priv fn answers_of(presentation: Presentation, request: ProofRequest) -> Vec<Answers> fails { Fault } {
+    let count = presentation.identifiers.len()
+    let proof = presentation.requested_proof
+    if count > 64 { fail rejected("the presentation has too many credentials") }
+    let given = proof.revealed_attrs.len() + proof.revealed_attr_groups.len() + proof.unrevealed_attrs.len() + proof.self_attested_attrs.len()
+    if given != request.requested_attributes.len() { fail rejected("Requested attributes do not correspond to received") }
+    if proof.predicates.len() != request.requested_predicates.len() { fail rejected("Requested predicates do not correspond to received") }
+    let out: Vec<Answers> = []
+    for _ in 0..count { out.push(Answers { revealed: [], hidden: [], predicates: [] }) }
+    for referent in request.requested_attributes.keys_view() {
+        let .Some(asked) = request.requested_attributes.get_view(referent) else { continue }
+        if proof.revealed_attrs.get_view(referent) is .Some(found) {
+            if asked.name.is_none() { fail rejected("the group '$referent' has a single value") }
+            out[part_index(found.sub_proof_index, count)?].revealed.push(referent.clone())
+        } else if proof.revealed_attr_groups.get_view(referent) is .Some(found) {
+            if asked.name.is_some() || found.values.len() != asked.all_names().len() { fail rejected("Proof Revealed Attr Group does not match Proof Request Attribute Group") }
+            out[part_index(found.sub_proof_index, count)?].revealed.push(referent.clone())
+        } else if proof.unrevealed_attrs.get_view(referent) is .Some(found) {
+            out[part_index(found.sub_proof_index, count)?].hidden.push(referent.clone())
+        } else if proof.self_attested_attrs.contains(referent) {
+            let is_free = if asked.restrictions is .Some(r) { r.is_free() } else { true }
+            if !is_free { fail rejected("the attribute '$referent' needs a credential, and the holder only claims it") }
+        } else {
+            fail rejected("Requested attributes do not correspond to received")
+        }
+    }
+    for referent in request.requested_predicates.keys_view() {
+        let .Some(found) = proof.predicates.get_view(referent) else { fail rejected("Requested predicates do not correspond to received") }
+        out[part_index(found.sub_proof_index, count)?].predicates.push(referent.clone())
+    }
+    out
+}
+
+/// Checks the revealed values of one credential, and returns them by the names of the request.
+priv fn revealed_values(presentation: Presentation, request: ProofRequest, answers: Answers, sub: hemoglobin.SubProof) -> Map<str, Option<str>> fails { Fault } {
+    let out = Map.new<str, Option<str>>()
+    let proof = presentation.requested_proof
+    for referent in answers.revealed {
+        let .Some(asked) = request.requested_attributes.get_view(referent) else { continue }
+        for name in asked.all_names() {
+            let value = if proof.revealed_attrs.get_view(referent) is .Some(one) {
+                AttributeValue { raw: one.raw.clone(), encoded: one.encoded.clone() }
+            } else {
+                let .Some(group) = proof.revealed_attr_groups.get_view(referent) else { continue }
+                let .Some(one) = group.values.get_view(name) else { fail rejected("Proof Revealed Attr Group does not match Proof Request Attribute Group") }
+                one.to_owned()
+            }
+            check_revealed(sub, name, value)?
+            out.insert(name.clone(), .Some(value.raw.clone()))
+        }
+    }
+    out
+}
+
+/// The attributes that a credential answers, revealed or not.
+priv fn Answers.attributes(a: Answers) -> Vec<str> {
+    let out = a.revealed.clone()
+    for referent in a.hidden { out.push(referent.clone()) }
+    out
+}
+
+/// The restrictions of the parts that one credential answers.
+priv fn check_restrictions(request: ProofRequest, answers: Answers, facts: Facts) fails { Fault } {
+    for referent in answers.attributes() {
+        let .Some(asked) = request.requested_attributes.get_view(referent) else { continue }
+        if asked.restrictions is .Some(r) { if !r.holds(facts) { fail rejected("Requested restriction validation failed for the attribute '$referent'") } }
+    }
+    for referent in answers.predicates {
+        let .Some(asked) = request.requested_predicates.get_view(referent) else { continue }
+        if asked.restrictions is .Some(r) { if !r.holds(facts) { fail rejected("Requested restriction validation failed for the predicate '$referent'") } }
+    }
+}
+
+fn facts_of(id: Identifier, published: Published, revealed: Map<str, Option<str>>) -> Facts fails { Fault } {
+    let schema = published.schema(id.schema_id)?
+    let definition = published.definition(id.cred_def_id)?
+    Facts { schema_id: id.schema_id.clone(), schema, cred_def_id: id.cred_def_id.clone(), issuer_id: definition.issuer_id.clone(), rev_reg_id: id.rev_reg_id.clone(), revealed: revealed.clone() }
+}
+
+/// Checks a presentation. It is valid if this does not fail.
+///
+/// An attribute that the holder keeps hidden is in `unrevealed_attrs`, and one without a credential in
+/// `self_attested_attrs`. Both are valid answers, so look there before you rely on a value.
+pub fn verify_presentation(presentation: Presentation, request: ProofRequest, published: Published) fails { Fault } {
+    request.check()?
+    let answers = answers_of(presentation, request)?
+    if presentation.proof.proofs.len() != presentation.identifiers.len() { fail rejected("the presentation has another number of proofs than of credentials") }
+    let parts: Vec<Part> = []
+    for i in 0..answers.len() {
+        let id = presentation.identifiers[i]
+        let one = answers[i]
+        let revealed = revealed_values(presentation, request, one, presentation.proof.proofs[i])?
+        check_restrictions(request, one, facts_of(id, published, revealed)?)?
+        let interval = request.interval_for(one.attributes(), one.predicates)
+        parts.push(Part { identifier: id.clone(), asked: asked_of(request, one.revealed, one.predicates)?, interval })
+    }
+    check_proof(parts, presentation.proof, request.nonce.text, published)?
+}

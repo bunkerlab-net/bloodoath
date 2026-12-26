@@ -1,0 +1,244 @@
+/// What is stored. Kinds and tags have the names of Credo's record classes. Where a record of Credo has a private key,
+/// the one here has its name in the key service.
+///
+/// Credo spreads a credential definition of ours over three records. Here it is one, so that its private key and its
+/// proof can't get lost separately.
+namespace antibody
+
+const SCHEMA_ID: str = "schemaId"
+const CREDENTIAL_DEFINITION_ID: str = "credentialDefinitionId"
+const REVOCATION_REGISTRY_ID: str = "revocationRegistryDefinitionId"
+const RESOURCE_ID: str = "resourceId"
+
+/// A schema that we published.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AnonCredsSchemaRecord { pub schema_id: str, pub schema: Schema, pub method_name: str }
+
+impl marrow.record.Kept for AnonCredsSchemaRecord {
+    fn kind() -> str { "AnonCredsSchemaRecord" }
+    fn tags(x: Self) -> Vec<(str, str)> {
+        let tags: Vec<(str, str)> = [("schemaName", tag_text(x.schema.name)), ("schemaVersion", tag_text(x.schema.version)), ("methodName", x.method_name.clone())]
+        push_id(mut tags, SCHEMA_ID, x.schema_id)
+        push_id(mut tags, "issuerId", x.schema.issuer_id)
+        tags
+    }
+    fn uniques(x: Self) -> Vec<(str, str)> { [(SCHEMA_ID, tag_text(x.schema_id))] }
+}
+
+/// Where a credential definition of ours stands.
+@derive(Copy, Eq, Show)
+pub enum DefinitionState {
+    /// Its job makes the key, or publishes the definition.
+    Generating,
+    /// The registry waits for something. See [[retry_credential_definition]].
+    Waiting,
+    Ready,
+    /// `reason` says why.
+    Failed,
+}
+
+pub fn DefinitionState.text(s: DefinitionState) -> str {
+    match s { .Generating => "generating", .Waiting => "waiting", .Ready => "ready", .Failed => "failed" }
+}
+
+/// A credential definition of ours, from the moment that somebody asked for it.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AnonCredsCredentialDefinitionRecord {
+    /// The text of a [[DefinitionState]].
+    pub state: str,
+    @std.Json(omit_empty: true) pub reason: Option<str> = .None,
+    pub issuer_id: str,
+    pub schema_id: str,
+    pub tag: str,
+    pub support_revocation: bool,
+    pub method_name: str,
+    /// The schema, while the job needs it.
+    @std.Json(omit_empty: true) pub schema: Option<Schema> = .None,
+    /// What the caller tells the registry.
+    pub options: std.json.Value,
+    /// The key service's name of the private key. It is here before the key exists.
+    @std.Json(omit_empty: true) pub key: Option<str> = .None,
+    @std.Json(omit_empty: true) pub credential_definition_id: Option<str> = .None,
+    @std.Json(omit_empty: true) pub credential_definition: Option<CredentialDefinition> = .None,
+    @std.Json(omit_empty: true) pub key_correctness_proof: Option<hemoglobin.KeyProof> = .None,
+    pub metadata: std.json.Value,
+}
+
+pub fn AnonCredsCredentialDefinitionRecord.is(r: AnonCredsCredentialDefinitionRecord, state: DefinitionState) -> bool { r.state == state.text() }
+
+impl marrow.record.Kept for AnonCredsCredentialDefinitionRecord {
+    fn kind() -> str { "AnonCredsCredentialDefinitionRecord" }
+    fn tags(x: Self) -> Vec<(str, str)> {
+        let tags: Vec<(str, str)> = [("state", x.state.clone()), ("tag", tag_text(x.tag)), ("methodName", x.method_name.clone())]
+        push_id(mut tags, SCHEMA_ID, x.schema_id)
+        push_id(mut tags, "issuerId", x.issuer_id)
+        if x.credential_definition_id is .Some(id) { push_id(mut tags, CREDENTIAL_DEFINITION_ID, id) }
+        tags
+    }
+    fn uniques(x: Self) -> Vec<(str, str)> {
+        if x.credential_definition_id is .Some(id) { [(CREDENTIAL_DEFINITION_ID, tag_text(id))] } else { [] }
+    }
+}
+
+/// A revocation registry of ours, as it is published.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AnonCredsRevocationRegistryDefinitionRecord {
+    pub revocation_registry_definition_id: str,
+    pub revocation_registry_definition: RevocationRegistryDefinition,
+    pub method_name: str,
+    pub metadata: std.json.Value,
+}
+
+impl marrow.record.Kept for AnonCredsRevocationRegistryDefinitionRecord {
+    fn kind() -> str { "AnonCredsRevocationRegistryDefinitionRecord" }
+    fn tags(x: Self) -> Vec<(str, str)> {
+        let tags: Vec<(str, str)> = [("methodName", x.method_name.clone())]
+        push_id(mut tags, REVOCATION_REGISTRY_ID, x.revocation_registry_definition_id)
+        push_id(mut tags, CREDENTIAL_DEFINITION_ID, x.revocation_registry_definition.cred_def_id)
+        tags
+    }
+    fn uniques(x: Self) -> Vec<(str, str)> { [(REVOCATION_REGISTRY_ID, tag_text(x.revocation_registry_definition_id))] }
+}
+
+/// How far a registry is used, as Credo's `AnonCredsRevocationRegistryState`.
+@derive(Copy, Eq, Show)
+pub enum RegistryState {
+    /// It has a key, and is not published yet.
+    Created,
+    Active,
+    Full,
+}
+
+pub fn RegistryState.text(s: RegistryState) -> str { match s { .Created => "created", .Active => "active", .Full => "full" } }
+
+/// The private side of a revocation registry of ours.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AnonCredsRevocationRegistryDefinitionPrivateRecord {
+    /// Unknown until the registry is published.
+    @std.Json(omit_empty: true) pub revocation_registry_definition_id: Option<str> = .None,
+    pub credential_definition_id: str,
+    /// The text of a [[RegistryState]].
+    pub state: str,
+    /// The key service's name of the private key.
+    pub key: str,
+    /// All indexes below were given out. It never goes back.
+    pub next_index: u32,
+    /// This index and those above don't exist.
+    pub end_index: u32,
+}
+
+impl marrow.record.Kept for AnonCredsRevocationRegistryDefinitionPrivateRecord {
+    fn kind() -> str { "AnonCredsRevocationRegistryDefinitionPrivateRecord" }
+    fn tags(x: Self) -> Vec<(str, str)> {
+        let tags: Vec<(str, str)> = [("state", x.state.clone())]
+        push_id(mut tags, CREDENTIAL_DEFINITION_ID, x.credential_definition_id)
+        if x.revocation_registry_definition_id is .Some(id) { push_id(mut tags, REVOCATION_REGISTRY_ID, id) }
+        tags
+    }
+    fn uniques(x: Self) -> Vec<(str, str)> {
+        if x.revocation_registry_definition_id is .Some(id) { [(REVOCATION_REGISTRY_ID, tag_text(id))] } else { [] }
+    }
+}
+
+/// The current status list of a registry of ours. Each revocation changes this record, so its version decides
+/// whose turn it is. Credo reads the last list from the registry, where two revocations at once lose one.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AnonCredsRevocationStatusListRecord {
+    pub revocation_registry_definition_id: str,
+    pub list: RevocationStatusList,
+    /// The timestamp of the newest list that is in the registry, or 0.
+    pub published: u64,
+    /// What the caller tells the registry.
+    pub options: std.json.Value,
+}
+
+impl marrow.record.Kept for AnonCredsRevocationStatusListRecord {
+    fn kind() -> str { "AnonCredsRevocationStatusListRecord" }
+    fn tags(_x: Self) -> Vec<(str, str)> { [] }
+    fn uniques(x: Self) -> Vec<(str, str)> { [(REVOCATION_REGISTRY_ID, tag_text(x.revocation_registry_definition_id))] }
+}
+
+/// An index of a revocation registry that somebody has. The database lets each index exist once.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AnonCredsRevocationIndexRecord {
+    pub revocation_registry_definition_id: str,
+    pub index: u32,
+    /// Which credential request got a credential with the index. `None` as long as it is only reserved.
+    @std.Json(omit_empty: true) pub request: Option<str> = .None,
+}
+
+fn index_text(rev_reg_id: str, index: u32) -> str { "${std.enc.hex_str(std.crypto.sha256(rev_reg_id))}#$index" }
+
+impl marrow.record.Kept for AnonCredsRevocationIndexRecord {
+    fn kind() -> str { "AnonCredsRevocationIndexRecord" }
+    fn tags(_x: Self) -> Vec<(str, str)> { [] }
+    fn uniques(x: Self) -> Vec<(str, str)> { [("index", index_text(x.revocation_registry_definition_id, x.index))] }
+}
+
+/// The name of a link secret. The secret itself is in the key service.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AnonCredsLinkSecretRecord { pub link_secret_id: str, pub key: str, pub is_default: bool }
+
+impl marrow.record.Kept for AnonCredsLinkSecretRecord {
+    fn kind() -> str { "AnonCredsLinkSecretRecord" }
+    fn tags(x: Self) -> Vec<(str, str)> { [("linkSecretId", tag_text(x.link_secret_id)), ("isDefault", if x.is_default { "true" } else { "false" })] }
+    fn uniques(x: Self) -> Vec<(str, str)> {
+        let own = ("linkSecretId", tag_text(x.link_secret_id))
+        if x.is_default { [own, ("isDefault", "true")] } else { [own] }
+    }
+}
+
+/// A credential of the holder. Credo 0.7.5 stores new credentials in the W3C form in a `W3cCredentialRecord`, and
+/// reads this kind too. The signature is the same in both, and [[credential_to_w3c]] makes the other one.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AnonCredsCredentialRecord {
+    pub credential: Credential,
+    @std.Json(omit_empty: true) pub credential_revocation_id: Option<str> = .None,
+    pub link_secret_id: str,
+    pub method_name: str,
+    pub issuer_id: str,
+    pub schema_name: str,
+    pub schema_version: str,
+    pub schema_issuer_id: str,
+}
+
+impl marrow.record.Kept for AnonCredsCredentialRecord {
+    fn kind() -> str { "AnonCredsCredentialRecord" }
+    fn tags(x: Self) -> Vec<(str, str)> {
+        let tags: Vec<(str, str)> = [
+            ("linkSecretId", tag_text(x.link_secret_id)), ("methodName", x.method_name.clone()),
+            ("schemaName", tag_text(x.schema_name)), ("schemaVersion", tag_text(x.schema_version)),
+        ]
+        push_id(mut tags, "issuerId", x.issuer_id)
+        push_id(mut tags, "schemaIssuerId", x.schema_issuer_id)
+        push_id(mut tags, SCHEMA_ID, x.credential.schema_id)
+        push_id(mut tags, CREDENTIAL_DEFINITION_ID, x.credential.cred_def_id)
+        if x.credential.rev_reg_id is .Some(id) { push_id(mut tags, "revocationRegistryId", id) }
+        if x.credential_revocation_id is .Some(id) { tags.push(("credentialRevocationId", id.clone())) }
+        push_attributes(mut tags, x.credential.values)
+        tags
+    }
+    fn uniques(_x: Self) -> Vec<(str, str)> { [] }
+}
+
+/// An attested resource of a `did:webvh` of ours, for the application to serve.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct WebVhAttestedResourceRecord { pub resource_id: str, pub did: str, pub resource: std.json.Value }
+
+impl marrow.record.Kept for WebVhAttestedResourceRecord {
+    fn kind() -> str { "WebVhAttestedResourceRecord" }
+    fn tags(x: Self) -> Vec<(str, str)> { [("did", tag_text(x.did))] }
+    fn uniques(x: Self) -> Vec<(str, str)> { [(RESOURCE_ID, tag_text(x.resource_id))] }
+}
+
+/// A new identifier for a record.
+fn fresh_id() -> str needs { std.sys.Random } fails { Fault } { plasma.new_id() catch { std.os.Errno { .. } => fail no_random() } }

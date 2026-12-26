@@ -1,0 +1,58 @@
+/// An issuer with a hosted `did:webvh`, and the keys that anoncreds-rs made, so that no test looks for safe primes.
+namespace antibody
+
+fn stage_tenant() -> plasma.Tenant { plasma.Tenant.parse("00000000000000000000000000000001") ?? plasma.Tenant.root() }
+
+/// Stores the DID of the recorded issuer as ours, with a new signing key, at its own place on the web.
+fn seed_did(tenant: plasma.Tenant) needs { spleen.Keys, sql.Db, std.sys.Random } fails { sql.Error, genome.Fault, Fault } {
+    let (key, public) = spleen.Keys.create(tenant, .None, .Ed25519, .Sign) catch { e => fail key_fault(e, "key of the issuer") }
+    let .Some(shown) = public else { fail missing("no public key") }
+    let document = genome.DidDocument.new(RECORDED_ISSUER)
+    document.add_verification_method(genome.VerificationMethod.multikey("$RECORDED_ISSUER#key-1", RECORDED_ISSUER, shown))
+    document.add_reference(.AssertionMethod, "$RECORDED_ISSUER#key-1")
+    let _ = genome.store_created_did(tenant, RECORDED_ISSUER, .Some(document), [genome.DidDocumentKey { kms_key_id: key.text(), relative_id: "#key-1" }], [])?
+    let route = genome.HostedDidRecord { location: "issuer.example", tenantId: tenant.id(), did: RECORDED_ISSUER }
+    let _ = marrow.record.create<genome.HostedDidRecord>(plasma.Tenant.root(), fresh_id()?, move route)?
+}
+
+/// The recorded key of `person` or `job`.
+fn recorded_keys(r: Recorded, name: str) -> KeySet fails { Fault } {
+    let .Some(key) = r.keys.get_view(recorded_id("$name-definition")) else { fail missing("no key") }
+    let .Some(proof) = key.proof else { fail missing("no proof") }
+    KeySet { public: r.definition("$name-definition")?.key(), proof: proof.clone(), private: r.private("$name-definition")? }
+}
+
+fn no_options() -> std.json.Value { genome.empty_object() }
+
+/// Publishes a recorded schema and asks for its definition. Returns the record of the definition.
+fn seed_wish(tenant: plasma.Tenant, r: Recorded, name: str) -> marrow.record.Record<AnonCredsCredentialDefinitionRecord>
+    needs { Registries, sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, Fault }
+{
+    let published = register_schema(tenant, r.schema("$name-schema")?, no_options())?
+    let schema_id = published.id ?? fail invalid("no schema")
+    create_credential_definition(tenant, NewDefinition {
+        issuer_id: RECORDED_ISSUER, schema_id, tag: name.clone(), support_revocation: name == "person", options: no_options(),
+    })?
+}
+
+/// A definition that is ready, with the recorded key. The job finds that key, as after a crash.
+fn seed_definition(tenant: plasma.Tenant, r: Recorded, name: str) -> str
+    needs { Registries, spleen.Keys, sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, Fault }
+{
+    let wish = seed_wish(tenant, r, name)?
+    let stored = adopt_keys(tenant, key_of(wish.body.key)?, recorded_keys(r, name)?)?
+    stored.wipe()
+    let errand = marrow.outbox.take([DEFINITION_ERRAND], 60_000)? ?? fail missing("no errand")
+    work(errand)?
+    let done = find_credential_definition(tenant, wish.id)? ?? fail missing("no record")
+    done.body.credential_definition_id ?? fail invalid("the definition is ${done.body.state}: ${done.body.reason ?? ""}")
+}
+
+fn seed_registry(tenant: plasma.Tenant, cred_def_id: str, max: u32) -> str
+    needs { Registries, spleen.Keys, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, Fault }
+{
+    let done = register_revocation_registry(tenant, NewRevocationRegistry {
+        issuer_id: RECORDED_ISSUER, cred_def_id: cred_def_id.clone(), tag: "0", max_cred_num: max, tails_url: "https://issuer.example/tails", options: no_options(),
+    })?
+    done.id ?? fail invalid(done.reason ?? "no registry")
+}

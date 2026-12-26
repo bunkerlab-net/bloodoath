@@ -1,0 +1,349 @@
+/// Issuer, holder and verifier together, on both databases, and the job of a definition that goes wrong. The cases are
+/// those of Credo's `anoncreds-rs/__tests__/AnonCredsRsServices.test.ts` and `anoncreds.test.ts`.
+namespace antibody
+
+priv fn person() -> Map<str, AttributeValue> { credential_values([("First Name", "Alex"), ("age", "28"), ("sex", "female"), ("height", "175")]) }
+
+/// Why a presentation is refused, or "".
+priv fn proof_refusal(tenant: plasma.Tenant, request: ProofRequest, presentation: Presentation) -> str needs { Registries, sql.Db } fails { sql.Error } {
+    try { verify_proof(tenant, request, presentation)?; "" } catch {
+        Fault.Invalid { why } | Fault.NotFound { why } | Fault.Rejected { why } | Fault.Full { why } | Fault.Busy { why } | Fault.Unavailable { why } => why
+        _ => ?
+    }
+}
+
+priv fn request_at(cred_def_id: str, at: Option<u64>) -> ProofRequest needs { std.sys.Random } fails { Fault, std.json.Bad } {
+    let restriction = Restriction.of(std.json.Value.parse("[{\"cred_def_id\":\"$cred_def_id\"}]")?)?
+    let out = ProofRequest { name: "r", version: "1.0", nonce: Nonce.new()?, requested_attributes: Map.new<str, RequestedAttribute>(), requested_predicates: Map.new<str, RequestedPredicate>() }
+    out.requested_attributes.insert("name", RequestedAttribute { name: .Some("First Name"), restrictions: .Some(restriction.clone()) })
+    out.requested_predicates.insert("adult", RequestedPredicate { name: "age", p_type: ">=", p_value: 18, restrictions: .Some(restriction) })
+    if at is .Some(time) { out.non_revoked = .Some(Interval { from: .Some(time), to: .Some(time) }) }
+    out
+}
+
+/// From the offer to the wallet. Returns the id in the wallet and the index in the registry.
+priv fn issue(tenant: plasma.Tenant, cred_def_id: str, place: Option<RevocationPlace>) -> (str, u32)
+    needs { Registries, spleen.Keys, sql.Db, std.sys.Random } fails { sql.Error, Fault }
+{
+    let offer = create_credential_offer(tenant, cred_def_id)?
+    let (request, metadata) = create_credential_request(tenant, offer, RequestOptions {})?
+    let issued = create_credential(tenant, offer, request, person(), place)?
+    (store_credential(tenant, issued.credential, metadata)?, issued.credential_revocation_id ?? 0)
+}
+
+priv fn whole_life(cred_def_id: str, rev_reg_id: str) needs { Registries, cannula.Cannula, spleen.Keys, sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { sql.Error, std.os.Errno, Fault, std.json.Bad }
+{
+    let tenant = stage_tenant()
+    let (first, index) = issue(tenant, cred_def_id, .Some(RevocationPlace { rev_reg_id: rev_reg_id.clone() }))?
+    assert index == 1
+    let info = get_credential(tenant, first)?
+    assert info.attributes.lookup("First Name") == .Some("Alex") && info.credential_revocation_id == .Some("1") && info.method_name == "webvh"
+    assert info.revocation_registry_id == .Some(rev_reg_id.clone()) && get_link_secret_ids(tenant)? == [info.link_secret_id.clone()]
+
+    // The status of now.
+    let now = own_status_list(tenant, rev_reg_id)?.timestamp ?? 0
+    let request = request_at(cred_def_id, .Some(now))?
+    let found = credentials_for_request(tenant, request, true)?
+    assert found.attributes.len() == 1 && found.attributes[0].1.len() == 1 && found.attributes[0].1[0].revoked == .Some(false)
+    let presentation = create_proof(tenant, request, select_credentials(found)?)?
+    assert presentation.identifiers[0].timestamp == .Some(now) && presentation.identifiers.len() == 1
+    std.test.assert_eq("valid", proof_refusal(tenant, request, presentation)?, "")
+
+    // The interval starts after the list, and the list is still the current one.
+    let later = request.clone()
+    later.non_revoked = .Some(Interval { from: .Some(now + 50), to: .Some(now + 50) })
+    std.test.assert_eq("later", proof_refusal(tenant, later, presentation)?, "")
+    // The list is newer than the interval allows.
+    let earlier = request.clone()
+    earlier.non_revoked = .Some(Interval { from: .Some(now - 50), to: .Some(now - 50) })
+    std.test.assert_eq("earlier", proof_refusal(tenant, earlier, presentation)?, "Invalid timestamp")
+    // A time at which no list begins.
+    let invented = presentation.clone()
+    invented.identifiers[0].timestamp = .Some(now + 1)
+    assert proof_refusal(tenant, later, invented)?.contains("has no status list from")
+
+    let gone = revoke(tenant, rev_reg_id, [index], [])?
+    assert gone.is_published && gone.list.revocation_list[1] == 1
+    let after = gone.list.timestamp ?? 0
+    assert after > now
+    // The old list is not the current one any more at the start of this interval.
+    let fresh = request.clone()
+    fresh.non_revoked = .Some(Interval { from: .Some(after), to: .Some(after) })
+    std.test.assert_eq("revoked", proof_refusal(tenant, fresh, presentation)?, "Invalid timestamp")
+    assert credentials_for_request(tenant, fresh, true)?.attributes[0].1.is_empty()
+    let all = credentials_for_request(tenant, fresh, false)?
+    assert all.attributes[0].1[0].revoked == .Some(true)
+    let refused = try { let _ = create_proof(tenant, fresh, select_credentials(all)?)?; "" } catch { Fault.Rejected { why } => why, _ => ? }
+    assert refused.contains("is revoked")
+    // About the time before, the credential still proves that it was good.
+    assert proof_refusal(tenant, request, create_proof(tenant, request, select_credentials(credentials_for_request(tenant, request, true)?)?)?)? == ""
+
+    // Taking it back.
+    let back = revoke(tenant, rev_reg_id, [], [index])?
+    assert back.is_published && back.list.revocation_list[1] == 0
+    let again = request.clone()
+    let restored = back.list.timestamp ?? 0
+    again.non_revoked = .Some(Interval { from: .Some(restored), to: .Some(restored) })
+    assert proof_refusal(tenant, again, create_proof(tenant, again, select_credentials(credentials_for_request(tenant, again, true)?)?)?)? == ""
+
+    // The same in the W3C form.
+    let selection = select_credentials(credentials_for_request(tenant, again, true)?)?
+    let document = create_w3c_proof(tenant, again, selection, .V2_0)?
+    assert verify_w3c_proof(tenant, again, document)?.is_empty()
+
+    assert delete_credential(tenant, first)? && !delete_credential(tenant, first)? && get_credentials(tenant, CredentialFilter {}, marrow.record.Page {})?.is_empty()
+}
+
+priv fn on_stage(life: bool) needs { sql.Db, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { sql.Error, std.os.Errno, genome.Fault, Fault, std.sys.IoError, std.Malformed, std.json.Bad }
+{
+    let tenant = stage_tenant()
+    provide { vial.Keys.Memory(), cannula.Cannula.Canned([]) } {
+        seed_did(tenant)?
+        provide { genome.Resolvers.Builtin(genome.Config {}) } {
+            provide { Registries.WebVh() } {
+                if life {
+                    let definition = seed_definition(tenant, recorded()?, "person")?
+                    whole_life(definition, seed_registry(tenant, definition, 4)?)?
+                } else { wallet_rules(seed_definition(tenant, recorded()?, "job")?)? }
+            }
+        }
+    }
+}
+
+@tag("slow")
+test "a credential from the offer to its revocation" {
+    provide { std.sys.Host } {
+        let path = vial.sqlite([m.up.clone() for m in marrow.migrations()])?
+        provide { sql.sqlite.Open(path, trusted: true) } { on_stage(true)? }
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { let _ = marrow.migrate()?; on_stage(true)? }
+        }
+    }
+}
+
+/// Without revocation: link secrets, filters, and what may not be mixed.
+priv fn wallet_rules(cred_def_id: str) needs { Registries, cannula.Cannula, spleen.Keys, sql.Db, std.sys.Random, std.test.Asserts } fails { sql.Error, Fault, std.json.Bad } {
+    let tenant = stage_tenant()
+    let other = plasma.Tenant.parse("00000000000000000000000000000002") ?? tenant
+    let values = credential_values([("employer", "Sanguinius"), ("salary", "-40")])
+
+    // Without a link secret, and without leave to make one.
+    let offer = create_credential_offer(tenant, cred_def_id)?
+    assert (try { let _ = create_credential_request(tenant, offer, RequestOptions { auto_create_link_secret: false })?; "" } catch { Fault.NotFound { why } => why, _ => ? }).contains("No link secret provided")
+    assert create_link_secret(tenant, .Some("first"), false)? == "first"
+    assert create_link_secret(tenant, .Some("second"), true)? == "second"
+    assert (try { create_link_secret(tenant, .Some("first"), false)? } catch { Fault.Invalid { why } => why, _ => ? }).contains("there is a link secret")
+    assert get_link_secret_ids(other)?.is_empty()
+
+    let ids: Vec<str> = []
+    let secrets: Vec<Option<str>> = [.None, .Some("first")]
+    for name in secrets {
+        let (request, metadata) = create_credential_request(tenant, offer, RequestOptions { link_secret_id: name.clone() })?
+        // `second` became the default.
+        assert metadata.link_secret_name == (name ?? "second")
+        let issued = create_credential(tenant, offer, request, values, .None)?.credential
+        // Somebody else's metadata don't fit.
+        let wrong = metadata.clone()
+        wrong.nonce = Nonce { text: "1" }
+        assert (try { let _ = store_credential(tenant, issued, wrong)?; "" } catch { Fault.Rejected { why } => why, _ => ? }) != ""
+        ids.push(store_credential(tenant, issued, metadata)?)
+    }
+    let request = ProofRequest { name: "r", version: "1", nonce: Nonce.new()?, requested_attributes: Map.new<str, RequestedAttribute>(), requested_predicates: Map.new<str, RequestedPredicate>() }
+    request.requested_attributes.insert("a", RequestedAttribute { name: .Some("employer") })
+    request.requested_attributes.insert("claim", RequestedAttribute { name: .Some("phone") })
+    request.requested_predicates.insert("p", RequestedPredicate { name: "salary", p_type: "<", p_value: 0 })
+    let mixed = Selection { attributes: [("a", Chosen { credential_id: ids[0].clone() })], predicates: [("p", Chosen { credential_id: ids[1].clone() })] }
+    mixed.self_attested.insert("claim", "555")
+    assert (try { let _ = create_proof(tenant, request, mixed)?; "" } catch { Fault.Invalid { why } => why, _ => ? }).contains("same Link Secret")
+    let good = Selection { attributes: [("a", Chosen { credential_id: ids[0].clone() })], predicates: [("p", Chosen { credential_id: ids[0].clone() })], self_attested: mixed.self_attested.clone() }
+    let presentation = create_proof(tenant, request, good)?
+    std.test.assert_eq("valid", proof_refusal(tenant, request, presentation)?, "")
+    let again = request.clone()
+    again.nonce = Nonce { text: "7" }
+    std.test.assert_eq("nonce", proof_refusal(tenant, again, presentation)?, "the proof is not valid")
+    // The salary is not above 0, and the holder can't say otherwise.
+    let rich = request.clone()
+    rich.requested_predicates.insert("p", RequestedPredicate { name: "salary", p_type: ">", p_value: 0 })
+    assert (try { let _ = create_proof(tenant, rich, good)?; "" } catch { Fault.Rejected { why } => why, _ => ? }).contains("can't prove")
+
+    // Finding credentials.
+    let page = marrow.record.Page {}
+    for filter in [CredentialFilter {}, CredentialFilter { credential_definition_id: .Some(cred_def_id.clone()) }, CredentialFilter { schema_name: .Some("job"), schema_version: .Some("2.1"), issuer_id: .Some(RECORDED_ISSUER), schema_issuer_id: .Some(RECORDED_ISSUER), method_name: .Some("webvh") }] {
+        assert get_credentials(tenant, filter, page)?.len() == 2
+    }
+    assert get_credentials(tenant, CredentialFilter { schema_name: .Some("person") }, page)?.is_empty() && get_credentials(other, CredentialFilter {}, page)?.is_empty()
+    for case in [("[{\"attr::employer::value\":\"Sanguinius\"}]", 2u64), ("[{\"attr::employer::value\":\"Horus\"}]", 0), ("[{\"attr::employer::marker\":\"1\"}]", 2), ("[{\"schema_name\":\"person\"},{\"schema_version\":\"2.1\"}]", 2), ("[{\"cred_def_id\":\"x\"}]", 0)] {
+        let asked = request.clone()
+        asked.requested_attributes.insert("a", RequestedAttribute { name: .Some("employer"), restrictions: .Some(Restriction.of(std.json.Value.parse(case.0)?)?) })
+        assert credentials_for_referent(tenant, asked, "a")?.len() == case.1
+    }
+    assert credentials_for_referent(tenant, request, "claim")?.is_empty()
+    assert (try { let _ = credentials_for_referent(tenant, request, "nothing")?; "" } catch { Fault.NotFound { why } => why, _ => ? }) == "Referent not found in proof request"
+    // The definition has no revocation.
+    assert (try { let _ = create_credential(tenant, offer, create_credential_request(tenant, offer, RequestOptions {})?.0, values, .Some(RevocationPlace { rev_reg_id: "none" }))?; "" } catch { Fault.NotFound { why } => why, _ => ? }).contains("is not ours")
+}
+
+@tag("slow")
+test "the rules of the wallet" {
+    provide { std.sys.Host } {
+        let path = vial.sqlite([m.up.clone() for m in marrow.migrations()])?
+        provide { sql.sqlite.Open(path, trusted: true) } { on_stage(false)? }
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { let _ = marrow.migrate()?; on_stage(false)? }
+        }
+    }
+}
+
+// The job when something goes wrong
+
+/// A registry that answers `mood` to a credential definition, and leaves the rest to `did:webvh`.
+service Moody { fn none() }
+
+layer Moody.With(mood: str): Registries needs { Registries } {
+    fn describe(identifier: str) -> Option<RegistryInfo> { Registries.describe(identifier) }
+    fn get_schema(tenant: plasma.Tenant, id: str) -> Found<Schema> fails { sql.Error } { Registries.get_schema(tenant, id)? }
+    fn get_credential_definition(tenant: plasma.Tenant, id: str) -> Found<CredentialDefinition> fails { sql.Error } { Registries.get_credential_definition(tenant, id)? }
+    fn get_revocation_registry_definition(tenant: plasma.Tenant, id: str) -> Found<RevocationRegistryDefinition> fails { sql.Error } { Registries.get_revocation_registry_definition(tenant, id)? }
+    fn get_revocation_status_list(tenant: plasma.Tenant, id: str, timestamp: u64) -> Found<RevocationStatusList> fails { sql.Error } { Registries.get_revocation_status_list(tenant, id, timestamp)? }
+    fn register_schema(tenant: plasma.Tenant, schema: Schema, options: std.json.Value) -> Registered fails { sql.Error, Fault } { Registries.register_schema(tenant, schema, options)? }
+    fn register_credential_definition(_tenant: plasma.Tenant, _definition: CredentialDefinition, _options: std.json.Value) -> Registered fails { sql.Error, Fault } {
+        match mood {
+            "refuses" => Registered.failed("the ledger said no")
+            "waits" => { let out = Registered.finished("x"); out.state = .Wait; out }
+            _ => fail Fault.Unavailable { why: "the ledger sleeps" }
+        }
+    }
+    fn register_revocation_registry_definition(tenant: plasma.Tenant, registry: RevocationRegistryDefinition, options: std.json.Value) -> Registered fails { sql.Error, Fault } { Registries.register_revocation_registry_definition(tenant, registry, options)? }
+    fn register_revocation_status_list(tenant: plasma.Tenant, list: RevocationStatusList, options: std.json.Value) -> Registered fails { sql.Error, Fault } { Registries.register_revocation_status_list(tenant, list, options)? }
+}
+
+/// Whether the key service has the key of an attempt.
+priv fn has_key(tenant: plasma.Tenant, name: Option<str>) -> bool needs { spleen.Keys } fails { Fault } {
+    match move stored_keys(tenant, key_of(name)?)? { .Some(keys) => { keys.wipe(); true }, .None => false }
+}
+
+priv fn put_key(tenant: plasma.Tenant, name: Option<str>) needs { spleen.Keys, std.sys.Fs } fails { Fault, std.sys.IoError, std.Malformed } {
+    let stored = adopt_keys(tenant, key_of(name)?, recorded_keys(recorded()?, "job")?)?
+    stored.wipe()
+}
+
+priv fn record_now(tenant: plasma.Tenant, id: str) -> marrow.record.Record<AnonCredsCredentialDefinitionRecord> needs { sql.Db } fails { sql.Error, Fault } {
+    find_credential_definition(tenant, id)? ?? fail missing("no record")
+}
+
+priv fn next_errand() -> marrow.outbox.Errand needs { sql.Db } fails { sql.Error, Fault } { marrow.outbox.take([DEFINITION_ERRAND], 60_000)? ?? fail missing("no errand") }
+
+test "a key job that goes wrong leaves no key without a record" {
+    provide { std.sys.Host } {
+        let r = recorded()?
+        let tenant = stage_tenant()
+        let path = vial.sqlite([m.up.clone() for m in marrow.migrations()])?
+        provide { vial.Keys.Memory(), cannula.Cannula.Canned([]), sql.sqlite.Open(path, trusted: true) } {
+            seed_did(tenant)?
+            provide { genome.Resolvers.Builtin(genome.Config {}) } {
+                provide { Registries.WebVh() } {
+                    let wish = seed_wish(tenant, r, "job")?
+                    assert wish.body.is(.Generating) && wish.body.credential_definition_id.is_none() && !has_key(tenant, wish.body.key)?
+                    put_key(tenant, wish.body.key)?
+
+                    // The registry refuses: the record says why, and the key is gone.
+                    provide { Moody.With("refuses") } { work(next_errand()?)? }
+                    let failed = record_now(tenant, wish.id)?
+                    assert failed.body.is(.Failed) && failed.body.reason == .Some("the ledger said no") && !has_key(tenant, wish.body.key)?
+
+                    // The next attempt has a key of another name, so that nobody deletes it by mistake.
+                    retry_credential_definition(tenant, wish.id, no_options())?
+                    let second = record_now(tenant, wish.id)?
+                    assert second.body.is(.Generating) && second.body.key != wish.body.key && second.body.reason.is_none()
+                    put_key(tenant, second.body.key)?
+                    // An errand of the first attempt that comes late touches the old key only.
+                    put_key(tenant, wish.body.key)?
+                    let late = marrow.outbox.Errand { id: "late", tenant_id: tenant.id(), kind: DEFINITION_ERRAND, body: "${wish.id} ${wish.body.key ?? ""}", attempts: 1 }
+                    work(late)?
+                    assert !has_key(tenant, wish.body.key)? && has_key(tenant, second.body.key)? && record_now(tenant, wish.id)?.version == second.version
+
+                    // The registry does not answer: the errand waits, and after the last attempt the job is given up.
+                    let errand = next_errand()?
+                    provide { Moody.With("sleeps") } { work(errand)? }
+                    assert record_now(tenant, wish.id)?.body.is(.Generating) && has_key(tenant, second.body.key)?
+                    let last = errand.clone()
+                    last.attempts = 6
+                    provide { Moody.With("sleeps") } { work(last)? }
+                    assert record_now(tenant, wish.id)?.body.is(.Failed) && !has_key(tenant, second.body.key)?
+
+                    // The registry needs time: the key stays, and the same key goes on later.
+                    retry_credential_definition(tenant, wish.id, no_options())?
+                    let third = record_now(tenant, wish.id)?
+                    put_key(tenant, third.body.key)?
+                    provide { Moody.With("waits") } { work(next_errand()?)? }
+                    assert record_now(tenant, wish.id)?.body.is(.Waiting) && has_key(tenant, third.body.key)?
+                    assert (try { let _ = create_credential_offer(tenant, "x")?; "" } catch { Fault.NotFound { why } => why, _ => ? }).contains("not found")
+                    retry_credential_definition(tenant, wish.id, no_options())?
+                    assert record_now(tenant, wish.id)?.body.key == third.body.key
+                    work(next_errand()?)?
+                    let done = record_now(tenant, wish.id)?
+                    assert done.body.is(.Ready) && has_key(tenant, done.body.key)? && done.body.schema.is_none()
+                    assert (try { retry_credential_definition(tenant, wish.id, no_options())?; "" } catch { Fault.Invalid { why } => why, _ => ? }) == "the credential definition is ready"
+
+                    // Deleted while a worker makes the key.
+                    let doomed = seed_wish(tenant, r, "job")?
+                    assert delete_credential_definition(tenant, doomed.id)? && !delete_credential_definition(tenant, doomed.id)?
+                    put_key(tenant, doomed.body.key)?
+                    work(next_errand()?)?
+                    assert !has_key(tenant, doomed.body.key)?
+                    assert delete_credential_definition(tenant, wish.id)? && !has_key(tenant, done.body.key)?
+
+                    // Damaged errands, and those of others, do no harm.
+                    for kind in [DEFINITION_ERRAND, REGISTRY_ERRAND] {
+                        for body in ["", "a", "a b", "a b c", "a k:b"] { work(marrow.outbox.Errand { id: "e", tenant_id: tenant.id(), kind: kind.clone(), body: body.clone(), attempts: 6 })? }
+                    }
+                    work(marrow.outbox.Errand { id: "e", tenant_id: "?", kind: "other", body: "", attempts: 1 })?
+                }
+            }
+        }
+    }
+}
+
+priv fn holds_registry_key(tenant: plasma.Tenant, key: plasma.KeyRef) -> bool needs { spleen.Keys } fails { spleen.Fault } {
+    try { let secret = spleen.Keys.reveal(tenant, key)?; secret.wipe(); true } catch {
+        spleen.Fault.NotFound => false
+        _ => ?
+    }
+}
+
+test "a revocation registry that nobody finished is removed with its key" {
+    provide { std.sys.Host } {
+        let tenant = stage_tenant()
+        let path = vial.sqlite([m.up.clone() for m in marrow.migrations()])?
+        provide { vial.Keys.Memory(), cannula.Cannula.Canned([]), sql.sqlite.Open(path, trusted: true) } {
+            seed_did(tenant)?
+            provide { genome.Resolvers.Builtin(genome.Config {}) } {
+                provide { Registries.WebVh() } {
+                    let rev_reg_id = seed_registry(tenant, seed_definition(tenant, recorded()?, "person")?, 4)?
+                    // It is not due yet, so it is read here and not taken.
+                    let errand = sql"SELECT id, tenant_id, kind, body, attempts FROM oath_outbox WHERE kind = $REGISTRY_ERRAND".query_opt<marrow.outbox.Errand>()? ?? fail missing("no errand")
+                    let (private_id, key) = read_key_errand(errand.body)?
+
+                    // A finished registry stays as it is.
+                    work(errand)?
+                    let kept = marrow.record.find<AnonCredsRevocationRegistryDefinitionPrivateRecord>(tenant, private_id)? ?? fail missing("no record")
+                    assert kept.body.state == "active" && kept.body.revocation_registry_definition_id == .Some(rev_reg_id.clone())
+                    assert holds_registry_key(tenant, key)?
+                    assert sql"SELECT count(*) FROM oath_outbox WHERE kind = $REGISTRY_ERRAND".scalar<i64>()? == 0
+
+                    // This is what a replica leaves that died before the end.
+                    let _ = marrow.record.change<AnonCredsRevocationRegistryDefinitionPrivateRecord>(tenant, private_id, |mut r: AnonCredsRevocationRegistryDefinitionPrivateRecord| -> () { r.state = "created" })?
+                    work(errand)?
+                    assert marrow.record.find<AnonCredsRevocationRegistryDefinitionPrivateRecord>(tenant, private_id)?.is_none() && !holds_registry_key(tenant, key)?
+                    work(errand)?
+                }
+            }
+        }
+    }
+}

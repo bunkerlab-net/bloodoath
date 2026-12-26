@@ -1,0 +1,126 @@
+/// The W3C form, with documents of anoncreds-rs 0.2.3.
+namespace antibody
+
+fn w3c_verdict(document: std.json.Value, request: ProofRequest, published: Published) -> str {
+    try { let _ = verify_w3c_presentation(document, request, published)?; "" } catch { e => e.why() }
+}
+
+/// The document with a member of its first credential replaced.
+priv fn with_member(document: std.json.Value, name: str, value: std.json.Value) -> std.json.Value {
+    let .Some(list) = document.get_view("verifiableCredential") else { return document.clone() }
+    let all = genome.elements(list)
+    let first = all[0].clone()
+    genome.put_member(mut first, name, value)
+    all[0] = first
+    let out = document.clone()
+    genome.put_member(mut out, "verifiableCredential", genome.list_value(all))
+    out
+}
+
+test "a W3C presentation of the Rust library is valid, and a changed one is not" {
+    let r = provide { std.sys.Host } { recorded()? }
+    let published = r.published()?
+    let hidden = verify_w3c_presentation(r.presentation_small_w3c, r.asked_small, published)?
+    assert hidden.is_empty()
+
+    // anoncreds-rs accepts another value, because it takes the attribute for a hidden one.
+    let free = r.asked_small.clone()
+    free.requested_attributes.insert("employer", RequestedAttribute { name: .Some("employer") })
+    std.test.assert_eq("value", w3c_verdict(with_member(r.presentation_small_w3c, "credentialSubject", std.json.Value.parse("{\"employer\":\"Horus\",\"salary\":true}")?), free, published),
+        "Encoded Values for \"employer\" are different in RequestedProof and CryptoProof")
+    assert w3c_verdict(with_member(r.presentation_small_w3c, "credentialSubject", std.json.Value.parse("{\"employer\":\"Sanguinius\",\"salary\":true,\"age\":true}")?), free, published).contains("proves nothing about 'age'")
+
+    let poorer = r.asked_small.clone()
+    poorer.requested_predicates.insert("poor", RequestedPredicate { name: "salary", p_type: "<", p_value: -100 })
+    std.test.assert_eq("predicate", w3c_verdict(r.presentation_small_w3c, poorer, published), "Presentation does not contain predicate salary")
+    let again = r.asked_small.clone()
+    again.nonce = Nonce { text: "5" }
+    std.test.assert_eq("nonce", w3c_verdict(r.presentation_small_w3c, again, published), "the presentation is for another request")
+    std.test.assert_eq("issuer", w3c_verdict(with_member(r.presentation_small_w3c, "issuer", genome.text_value("did:example:other")), r.asked_small, published), "Inconsistent issuer ID")
+    assert w3c_verdict(with_member(r.presentation_small_w3c, "name", genome.text_value("x")), r.asked_small, published).contains("unknown field")
+    assert w3c_verdict(with_member(r.presentation_small_w3c, "type", genome.texts_value(["Other"])), r.asked_small, published).contains("credential type")
+    assert w3c_verdict(with_member(r.presentation_small_w3c, "@context", genome.texts_value(["https://www.w3.org/ns/credentials/v2"])), r.asked_small, published).contains("vocabulary")
+}
+
+test "the verifier learns which values stay hidden" {
+    let r = provide { std.sys.Host } { recorded()? }
+    let published = r.published()?
+    let free = r.asked_small.clone()
+    free.requested_attributes.insert("employer", RequestedAttribute { name: .Some("employer") })
+    // A holder who leaves the value out keeps it hidden, and the verifier learns that.
+    let quiet = with_member(r.presentation_small_w3c, "credentialSubject", std.json.Value.parse("{\"salary\":true}")?)
+    assert verify_w3c_presentation(quiet, free, published)? == ["employer"]
+    // Then it can't fulfill a restriction on the value.
+    assert w3c_verdict(quiet, r.asked_small, published).contains("does not contain attribute employer")
+}
+
+test "the challenge does not replace the nonce of the proof" {
+    let r = provide { std.sys.Host } { recorded()? }
+    let again = r.asked_small.clone()
+    again.nonce = Nonce { text: "5" }
+    let .Some(found) = r.presentation_small_w3c.get_view("proof") else { assert false; return }
+    let proof = found.to_owned()
+    genome.put_member(mut proof, "challenge", genome.text_value("5"))
+    let forged = r.presentation_small_w3c.clone()
+    genome.put_member(mut forged, "proof", proof)
+    std.test.assert_eq("forged", w3c_verdict(forged, again, r.published()?), "the proof is not valid")
+}
+
+@tag("slow")
+test "a W3C presentation with revocation is valid" {
+    let r = provide { std.sys.Host } { recorded()? }
+    std.test.assert_eq("w3c", w3c_verdict(r.presentation_w3c, r.asked_w3c, r.published()?), "")
+}
+
+test "a W3C presentation must prove its revocation status" {
+    let r = provide { std.sys.Host } { recorded()? }
+    let late = r.asked_w3c.clone()
+    late.non_revoked = .Some(Interval { from: .Some(1600), to: .Some(1600) })
+    std.test.assert_eq("late", w3c_verdict(r.presentation_w3c, late, r.published()?), "Presentation does not contain attribute sex")
+}
+
+/// The text of a point has a counter of AMCL before each coordinate, 1 or 2, which says nothing about the point and
+/// is not in the bytes of the W3C form.
+priv fn without_carry(json: str) -> str { json.replace(" 2 ", " 1 ").replace("\"2 ", "\"1 ") }
+
+test "credentials change their form and back" {
+    let r = provide { std.sys.Host } { recorded()? }
+    for one in [r.person.clone(), r.job.clone()] {
+        let issuer = RECORDED_ISSUER
+        // From the Rust library, and back from what this package writes.
+        let legacy = credential_from_w3c(one.w3c)?
+        ensure_values_match(legacy.values, one.stored.values)?
+        assert legacy.cred_def_id == one.stored.cred_def_id && legacy.rev_reg_id == one.stored.rev_reg_id
+        for version in [W3cVersion.V1_1, .V2_0] {
+            let document = credential_to_w3c(one.stored, issuer, version, 1_700_000_000_000)?
+            assert (genome.member_text(document, "issuanceDate") == .Some("2023-11-14T22:13:20.000Z")) == (version == .V1_1)
+            let back = credential_from_w3c(document)?
+            assert without_carry(std.json.encode(back)) == without_carry(std.json.encode(one.stored))
+        }
+    }
+    let details = w3c_details(r.person.w3c)?
+    assert details.rev_reg_index == .Some(3) && details.rev_reg_id == .Some(recorded_id("person-registry")) && details.timestamp.is_none()
+    let .Some(list) = r.presentation_w3c.get_view("verifiableCredential") else { assert false; return }
+    let shown = w3c_details(genome.elements(list)[0])?
+    assert shown.timestamp == .Some(1500) && shown.rev_reg_index.is_none() && shown.schema_id == recorded_id("person-schema")
+    // An encoding that nobody can calculate has no W3C form.
+    let odd = r.job.stored.clone()
+    odd.values.insert("salary", AttributeValue { raw: "forty", encoded: "40" })
+    assert (try credential_to_w3c(odd, RECORDED_ISSUER, .V1_1, 0)).is_err()
+}
+
+test "a W3C credential of the Rust library can be processed" {
+    provide { std.sys.Host } {
+        let r = recorded()?
+        let link = r.link()?
+        defer link.wipe()
+        let issued = r.person.w3c_issued ?? fail invalid("no credential")
+        let done = process_w3c_credential(issued, r.person.metadata, link, r.definition("person-definition")?, .Some(r.registry()?))?
+        // The issuer signed twice for one request, so only the processed W3C credential of the library is the same.
+        assert std.json.encode(credential_from_w3c(done)?) == std.json.encode(credential_from_w3c(r.person.w3c)?)
+        assert genome.member_text(done, "issuanceDate") == genome.member_text(issued, "issuanceDate")
+        let other = issued.clone()
+        genome.put_member(mut other, "issuer", genome.text_value("did:example:other"))
+        assert (try process_w3c_credential(other, r.person.metadata, link, r.definition("person-definition")?, .Some(r.registry()?))).is_err()
+    }
+}

@@ -1,0 +1,210 @@
+/// Many writers at the same moment, each on a connection of its own: threads on one SQLite file, and replicas on
+/// PostgreSQL. All share one key service, as replicas do.
+namespace antibody
+
+priv const WRITERS: u64 = 8
+/// Usable indexes are 1 to 6.
+priv const PLACES: u32 = 8
+
+/// The only registry of the test.
+priv fn the_registry(tenant: plasma.Tenant) -> str needs { sql.Db } fails { sql.Error, Fault } {
+    let all = get_created_revocation_registries(tenant, .Every, marrow.record.Page {})?
+    if all.len() != 1 { fail invalid("there are ${all.len()} registries") }
+    all[0].body.revocation_registry_definition_id.clone()
+}
+
+/// What one writer does. The number is what it got, or 0 if somebody else was faster.
+priv fn act(what: str, writer: u64) -> u64
+    needs { Registries, spleen.Keys, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { sql.Error, std.os.Errno, genome.Fault, std.sys.IoError, std.Malformed, Fault }
+{
+    let tenant = stage_tenant()
+    match what {
+        "seed" => {
+            seed_did(tenant)?
+            let definition = seed_definition(tenant, recorded()?, "person")?
+            let _ = seed_registry(tenant, definition, PLACES)?
+            1
+        }
+        "wish" => { seed_did(tenant)?; let _ = seed_wish(tenant, recorded()?, "person")?; 1 }
+        "reserve" => {
+            let index = reserve_revocation_index(tenant, the_registry(tenant)?) catch {
+                Fault.Full { .. } => return 0
+                _ => ?
+            }
+            index.to_u64()
+        }
+        "choose" => {
+            claim_index(tenant, the_registry(tenant)?, 3, "$writer") catch {
+                Fault.Invalid { .. } => return 0
+                _ => ?
+            }
+            1
+        }
+        "revoke" => {
+            // Two writers revoke what somebody else revokes too.
+            let done = revoke(tenant, the_registry(tenant)?, [(writer % 6).to_u32() + 1], [])?
+            if done.list.revocation_list[writer % 6 + 1] == 1 { 1 } else { 0 }
+        }
+        "job" => {
+            // Each writer has made a key of its own. The two recorded ones stand for them.
+            let record = get_created_credential_definitions(tenant, .Every, marrow.record.Page {})?[0].clone()
+            let key = key_of(record.body.key)?
+            let name = if writer % 2 == 0 { "person" } else { "job" }
+            finish_definition(tenant, record.id, key, adopt_keys(tenant, key, recorded_keys(recorded()?, name)?)?)?
+            1
+        }
+        "judge revoke" => { judge_revocations()?; 1 }
+        "judge job" => { judge_job()?; 1 }
+        _ => 1
+    }
+}
+
+priv fn act_with(what: str, writer: u64) -> u64
+    needs { spleen.Keys, cannula.Cannula, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { sql.Error, std.os.Errno, genome.Fault, std.sys.IoError, std.Malformed, Fault }
+{
+    provide { genome.Resolvers.Builtin(genome.Config {}) } { provide { Registries.WebVh() } { act(what, writer)? } }
+}
+
+/// `None` is a failure, which no test here expects. It is printed.
+priv fn act_safely(what: str, writer: u64) -> Option<u64> needs { spleen.Keys, cannula.Cannula, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    try { .Some(act_with(what, writer)?) } catch {
+        Fault.Invalid { why } | Fault.NotFound { why } | Fault.Rejected { why } | Fault.Full { why } | Fault.Busy { why } | Fault.Unavailable { why } => { let _ = dbg("$what $writer: $why"); .None }
+        sql.Error.Busy => { let _ = dbg("$what $writer: the database is busy"); .None }
+        _ => { let _ = dbg("$what $writer: another failure"); .None }
+    }
+}
+
+priv fn act_on_file(path: str, what: str, writer: u64) -> Option<u64> needs { spleen.Keys, cannula.Cannula, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try { provide { sql.sqlite.Open(path, trusted: true) } { act_safely(what, writer) } } catch { _ => { let _ = dbg("the file can't be opened"); .None } }
+}
+
+priv fn act_on_server(pool: sql.pg.Pool, what: str, writer: u64) -> Option<u64>
+    needs { spleen.Keys, cannula.Cannula, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    provide { sql.pg.Pooled(pool) } { act_safely(what, writer) }
+}
+
+priv fn sorted(results: Vec<Option<u64>>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for result in results { assert result.is_some(); out.push(result ?? 0) }
+    out.sort()
+    out
+}
+
+priv fn compete_on_file(first: str, what: str) needs { spleen.Keys, cannula.Cannula, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { sql.Error, std.sys.IoError, std.os.Errno }
+{
+    let path = vial.sqlite([m.up.clone() for m in marrow.migrations()])?
+    assert act_on_file(path, first, 0) == .Some(1)
+    judge(what, sorted(std.tasks.run_workers(WRITERS, |w: u64| -> Option<u64> { act_on_file(path, what, w) })))
+    assert act_on_file(path, "judge $what", 0) == .Some(1)
+}
+
+priv fn compete_on_server(pool: sql.pg.Pool, first: str, what: str)
+    needs { spleen.Keys, cannula.Cannula, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+{
+    assert act_on_server(pool, first, 0) == .Some(1)
+    judge(what, sorted(std.tasks.run_workers(WRITERS, |w: u64| -> Option<u64> { act_on_server(pool, what, w) })))
+    assert act_on_server(pool, "judge $what", 0) == .Some(1)
+}
+
+/// Every revocation counts, the accumulator fits the list, and the registry shows it.
+priv fn judge_revocations() needs { Registries, spleen.Keys, sql.Db } fails { sql.Error, Fault } {
+    let tenant = stage_tenant()
+    let id = the_registry(tenant)?
+    let own = own_status_list(tenant, id)?
+    assert own.revocation_list == [0, 1, 1, 1, 1, 1, 1, 0]
+    let registry = fetch_revocation_registry_definition(tenant, id)?
+    let shown = fetch_revocation_status_list(tenant, id, registry, own.timestamp ?? 0)?
+    assert shown == own
+    // Before the writers came, nobody was revoked. One change from there gives the same accumulator.
+    let first = fetch_revocation_status_list(tenant, id, registry, 0) catch { _ => first_of(tenant, id, registry, own.timestamp ?? 0)? }
+    let definition = fetch_credential_definition(tenant, registry.cred_def_id)?
+    let .Some(key) = definition.value.revocation else { fail missing("no key") }
+    let secret = registry_secret(tenant, id)?
+    defer secret.wipe()
+    let direct = first.change(registry, key, secret, [], [1, 2, 3, 4, 5, 6])?
+    let one = (direct.current_accumulator ?? "").split(" ")
+    let two = (own.current_accumulator ?? "").split(" ")
+    // Without the counters of AMCL, which depend on the way there.
+    for i in 0..6u64 { assert one[2 * i + 1] == two[2 * i + 1] }
+}
+
+/// The oldest list that the registry links to.
+priv fn first_of(tenant: plasma.Tenant, id: str, registry: RevocationRegistryDefinition, newest: u64) -> RevocationStatusList needs { Registries, sql.Db } fails { sql.Error, Fault } {
+    for back in 0..600u64 {
+        let list = fetch_revocation_status_list(tenant, id, registry, newest - back)?
+        if list.revocation_list.all({ x => x == 0 }) { return list }
+    }
+    fail missing("no first list")
+}
+
+/// The definition is ready, and its public key belongs to the one private key that is stored.
+priv fn judge_job() needs { Registries, spleen.Keys, sql.Db, std.sys.Random } fails { sql.Error, Fault } {
+    let tenant = stage_tenant()
+    let all = get_created_credential_definitions(tenant, .Every, marrow.record.Page {})?
+    assert all.len() == 1 && all[0].body.is(.Ready)
+    let .Some(definition) = all[0].body.credential_definition else { fail missing("no definition") }
+    match move stored_keys(tenant, key_of(all[0].body.key)?)? {
+        .Some(keys) => {
+            let public = std.json.encode(keys.public)
+            keys.wipe()
+            assert public == std.json.encode(definition.key())
+        }
+        .None => fail missing("no private key")
+    }
+    // The errand is still there, as after a crash. Doing it changes nothing.
+    let errand = marrow.outbox.take([DEFINITION_ERRAND], 60_000)? ?? fail missing("no errand")
+    work(errand)?
+    assert marrow.outbox.take([DEFINITION_ERRAND], 60_000)?.is_none()
+    assert get_created_credential_definitions(tenant, marrow.record.Query.tag("state", "ready"), marrow.record.Page {})?[0].version == all[0].version
+}
+
+priv fn judge(what: str, got: Vec<u64>) {
+    match what {
+        // Six indexes for eight writers, and none of them twice.
+        "reserve" => { assert got == [0, 0, 1, 2, 3, 4, 5, 6] }
+        "choose" => { assert got == [0, 0, 0, 0, 0, 0, 0, 1] }
+        _ => { assert got == [1, 1, 1, 1, 1, 1, 1, 1] }
+    }
+}
+
+test "writers at the same time never get one index twice" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for what in ["reserve", "choose"] { provide { vial.Keys.Memory(), cannula.Cannula.Canned([]) } { compete_on_file("seed", what)? } }
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { let _ = marrow.migrate()? }
+            provide { vial.Keys.Memory(), cannula.Cannula.Canned([]) } {
+                compete_on_server(pool, "seed", "reserve")
+                // All indexes are reserved now, also the one that somebody chooses.
+                compete_on_server(pool, "nothing", "choose")
+            }
+        }
+    }
+}
+
+test "writers at the same time lose no revocation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { vial.Keys.Memory(), cannula.Cannula.Canned([]) } { compete_on_file("seed", "revoke")? }
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { let _ = marrow.migrate()? }
+            provide { vial.Keys.Memory(), cannula.Cannula.Canned([]) } { compete_on_server(pool, "seed", "revoke") }
+        }
+    }
+}
+
+test "one key job done by many ends in one key" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { vial.Keys.Memory(), cannula.Cannula.Canned([]) } { compete_on_file("wish", "job")? }
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { let _ = marrow.migrate()? }
+            provide { vial.Keys.Memory(), cannula.Cannula.Canned([]) } { compete_on_server(pool, "wish", "job") }
+        }
+    }
+}

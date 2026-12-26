@@ -1,0 +1,430 @@
+/// The registry of `did:webvh`, as Credo's `WebVhAnonCredsRegistry`. An object is an attested resource: a file below the
+/// DID, whose name is the hash of its content, with a proof by a key of the DID.
+///
+/// Credo gives the signed resource back, and the application has to publish it. Here it is stored as well, and
+/// [[find_attested_resource]] gives the application the file for a URL.
+namespace antibody
+
+priv const WEBVH: str = "did:webvh:"
+priv const SUITE: str = "eddsa-jcs-2022"
+priv const RESOURCES: str = "/resources/"
+priv const CONTEXTS: [str; 2] = ["https://identity.foundation/did-attested-resources/context/v0.1", "https://w3id.org/security/data-integrity/v2"]
+priv const STATUS_LIST_TYPE: str = "anonCredsStatusList"
+
+/// How often somebody who changes a resource starts again because another replica was faster.
+priv const TRIES: u64 = 20
+
+/// The DID and the name of the file in the id of a resource.
+@derive(Eq)
+pub struct ResourceId { pub did: str, pub name: str }
+
+/// Reads `did:webvh:<SCID>:<domain>/resources/<hash>`.
+pub fn parse_resource_id(id: str) -> Option<ResourceId> {
+    if id.len() > MAX_ID || !id.starts_with(WEBVH) { return .None }
+    let parts = id.split("/")
+    if parts.len() != 3 || parts[0].len() == WEBVH.len() || parts[1] != "resources" || parts[2].is_empty() { return .None }
+    if id.contains("?") || id.contains("#") { return .None }
+    .Some(ResourceId { did: parts[0].clone(), name: parts[2].clone() })
+}
+
+/// The name of a content: the multibase of the multihash of its canonical form.
+pub fn resource_name(content: std.json.Value) -> str fails { Fault } {
+    let text = genome.canonical(content) catch { _ => fail invalid("the content of a resource has no canonical form") }
+    plasma.multibase(plasma.multihash(text, .Sha256))
+}
+
+/// A resource that was checked, or one of ours.
+priv struct Attested { content: std.json.Value, metadata: std.json.Value, links: Vec<std.json.Value> }
+
+priv fn member(v: std.json.Value, name: str) -> std.json.Value { if v.get_view(name) is .Some(found) { found.to_owned() } else { .Null } }
+
+priv fn did_part(url: str) -> str { if genome.parse_did(url) is .Some(parsed) { parsed.did.clone() } else { url.clone() } }
+
+/// The document without its proof, with the contexts that the proof covers.
+priv fn proved_document(resource: std.json.Value, proof: std.json.Value) -> std.json.Value fails { Fault } {
+    let document = resource.clone()
+    genome.remove_member(mut document, "proof")
+    if proof.get_view("@context") is .Some(covered) {
+        let given = member(resource, "@context")
+        let all: Vec<std.json.Value> = if given.is_array() { genome.elements(given) } else { [given.clone()] }
+        let first: Vec<std.json.Value> = if covered.is_array() { genome.elements(covered) } else { [covered.to_owned()] }
+        if first.len() > all.len() { fail rejected("Resolved resource proof is invalid.") }
+        for i in 0..first.len() { if first[i].encode() != all[i].encode() { fail rejected("Resolved resource proof is invalid.") } }
+        genome.put_member(mut document, "@context", covered.to_owned())
+    }
+    document
+}
+
+/// Checks the proof: made with this suite, for this purpose, by a key that the DID allows for it.
+priv fn check_resource_proof(tenant: plasma.Tenant, resource: std.json.Value, proof: std.json.Value) needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+    let bad = rejected("Resolved resource proof is invalid.")
+    // An agent of Credo 0.7.5 also takes other suites that are registered with it. The specification allows this one.
+    if !says(proof, "type", "DataIntegrityProof") || !says(proof, "cryptosuite", SUITE) || !says(proof, "proofPurpose", "assertionMethod") { fail bad }
+    let now = plasma.now_ms()
+    for name in ["created", "expires"] {
+        if proof.get_view(name) is .Some(_) {
+            let at = genome.webvh.parse_version_time(genome.member_text(proof, name) ?? "") ?? fail bad
+            if name == "expires" && at <= now { fail rejected("the proof of the resource has expired") }
+        }
+    }
+    let method_id = genome.member_text(proof, "verificationMethod") ?? fail bad
+    let value = genome.member_text(proof, "proofValue") ?? fail bad
+    let signature = plasma.multibase_decode(value) catch { std.Malformed { .. } => fail bad }
+    if signature.len() != 64 { fail bad }
+    let unsigned = proved_document(resource, proof)?
+    let input = genome.webvh.signing_input(proof, unsigned) catch { genome.webvh.Rejected { .. } => fail bad }
+    let document = genome.resolve_did_document(tenant, did_part(method_id)) catch {
+        genome.Fault.Invalid { why } => fail rejected("the DID of the issuer does not resolve: $why")
+        genome.Fault.NotFound { why } => fail rejected("the DID of the issuer does not resolve: $why")
+        genome.Fault.Unsupported { why } => fail rejected("the DID of the issuer does not resolve: $why")
+        e => fail e
+    }
+    let method = document.dereference_key(method_id, [genome.Relationship.AssertionMethod]) catch { _ => fail bad }
+    let key = genome.public_key_of(method) catch { _ => fail bad }
+    if !(key.kind() is .Ed25519) { fail bad }
+    key.verify(.EdDSA, input, signature) catch { _ => fail bad }
+}
+
+priv fn is_attested(v: std.json.Value) -> bool {
+    let kind = member(v, "type")
+    let is_marked = if kind.is_array() { genome.elements(kind).any({ t => (t.as_str() ?? "") == "AttestedResource" }) } else { says(v, "type", "AttestedResource") }
+    let metadata = v.get_view("metadata")
+    let links = v.get_view("links")
+    is_marked && genome.member_text(v, "id").is_some() && member(v, "content").is_object() && member(v, "proof").is_object()
+        && (metadata.is_none() || member(v, "metadata").is_object()) && (links.is_none() || member(v, "links").is_array())
+}
+
+/// Checks everything about a resource that came from outside, in the order of Credo.
+priv fn check_resource(tenant: plasma.Tenant, id: str, text: str) -> Attested needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+    let .Some(parts) = parse_resource_id(id) else { fail invalid("Could not extract DID from resource ID: $id") }
+    let resource = genome.read_json(text, OBJECT_LIMITS) catch { e => fail invalid("Failed to parse resource data for $id: ${e.why()}") }
+    if !is_attested(resource) { fail invalid("Missing AttestedResource type.") }
+    let proof = member(resource, "proof")
+    let content = member(resource, "content")
+    let signer = did_part(genome.member_text(proof, "verificationMethod") ?? "")
+    if signer != parts.did { fail rejected("Proof verification method DID mismatch for $id. Expected: ${parts.did}, Actual: $signer") }
+    let issuer = genome.member_text(content, "issuerId") ?? "undefined"
+    if issuer != parts.did { fail rejected("Issuer ID mismatch for $id. Expected: ${parts.did}, Actual: $issuer") }
+    let own_id = genome.member_text(resource, "id") ?? ""
+    if own_id != id { fail rejected("ID mismatch $own_id != $id") }
+    let name = resource_name(content)?
+    if name != parts.name { fail rejected("Content hash mismatch for $id. Expected: ${parts.name}, Actual: $name") }
+    check_resource_proof(tenant, resource, proof)?
+    let metadata = member(resource, "metadata")
+    Attested { content, metadata: if metadata.is_object() { metadata } else { genome.empty_object() }, links: genome.elements(member(resource, "links")) }
+}
+
+priv fn stored_resource(tenant: plasma.Tenant, id: str) -> Option<marrow.record.Record<WebVhAttestedResourceRecord>> needs { sql.Db } fails { sql.Error } {
+    marrow.record.find_unique<WebVhAttestedResourceRecord>(tenant, RESOURCE_ID, tag_text(id))?
+}
+
+/// The resource with this id, if a tenant of this database hosts it.
+priv fn hosted_text(parts: ResourceId, id: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let location = genome.webvh.location_of(parts.did) catch { genome.webvh.Rejected { .. } => return .None }
+    let hosted = genome.hosted_at(location.key())?
+    let .Some(owner) = hosted else { return .None }
+    if owner.did != parts.did { return .None }
+    let own = stored_resource(owner.tenant, id)?
+    if own is .Some(found) { .Some(found.body.resource.encode()) } else { .None }
+}
+
+/// Fetches a resource, or reads it from this database if it is ours, and checks it.
+priv fn resolve_attested(tenant: plasma.Tenant, id: str, what: str) -> Attested needs { genome.Resolvers, cannula.Cannula, sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+    let .Some(parts) = parse_resource_id(id) else { fail invalid("Invalid $what ID: $id") }
+    let hosted = hosted_text(parts, id)?
+    if hosted is .Some(text) { return check_resource(tenant, id, text)? }
+    let resource = genome.resolve_resource(id) catch {
+        genome.webvh.Rejected { why, .. } => fail missing("Resource $id could not be resolved or is missing data. Error: $why")
+    }
+    check_resource(tenant, id, resource.content)?
+}
+
+priv fn read_content<T: std.Json>(content: std.json.Value, what: str) -> T fails { Fault } {
+    read_value<T>(content) catch { _ => fail invalid("Resolved resource content is not a valid $what.") }
+}
+
+priv fn read_schema(tenant: plasma.Tenant, id: str) -> (Schema, std.json.Value) needs { genome.Resolvers, cannula.Cannula, sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+    let found = resolve_attested(tenant, id, "schema")?
+    let schema = read_content<Schema>(found.content, "schema")?
+    (schema, found.metadata.clone())
+}
+
+priv fn read_definition(tenant: plasma.Tenant, id: str) -> (CredentialDefinition, std.json.Value) needs { genome.Resolvers, cannula.Cannula, sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+    let found = resolve_attested(tenant, id, "credential definition")?
+    let definition = read_content<CredentialDefinition>(found.content, "credential definition")?
+    // Credo writes `CL` whatever is there.
+    if definition.kind != "CL" { fail invalid("Resolved resource content is not a valid credential definition.") }
+    (definition, found.metadata.clone())
+}
+
+priv fn read_registry(tenant: plasma.Tenant, id: str) -> (RevocationRegistryDefinition, std.json.Value, Vec<std.json.Value>)
+    needs { genome.Resolvers, cannula.Cannula, sql.Db, std.sys.Clock } fails { sql.Error, Fault }
+{
+    let found = resolve_attested(tenant, id, "revocation registry definition")?
+    let registry = read_content<RevocationRegistryDefinition>(found.content, "revocation registry definition")?
+    if registry.revoc_def_type != "CL_ACCUM" { fail invalid("Resolved resource content is not a valid revocation registry definition.") }
+    (registry, found.metadata.clone(), found.links.clone())
+}
+
+/// The link to the list that was current at a time: the last one in the order of time that is not younger.
+priv fn current_link(links: [std.json.Value], timestamp: u64) -> Option<(str, u64)> {
+    let best: Option<(str, u64)> = .None
+    for link in links {
+        let .Some(at) = member(link, "timestamp").as_u64() else { continue }
+        let .Some(id) = genome.member_text(link, "id") else { continue }
+        if at > timestamp { continue }
+        let is_newer = if best is .Some(so_far) { at >= so_far.1 } else { true }
+        if is_newer { best = .Some((id, at)) }
+    }
+    best
+}
+
+priv fn read_list(tenant: plasma.Tenant, rev_reg_id: str, timestamp: u64) -> (RevocationStatusList, std.json.Value)
+    needs { genome.Resolvers, cannula.Cannula, sql.Db, std.sys.Clock } fails { sql.Error, Fault }
+{
+    let (_, _, links) = read_registry(tenant, rev_reg_id)?
+    // 0.7.5 answers with the newest list when all of them are younger than the time asked for.
+    let .Some(link) = current_link(links, timestamp) else { fail missing("No revocation entries found.") }
+    let found = resolve_attested(tenant, link.0, "revocation status list entry")?
+    let list = read_content<RevocationStatusList>(found.content, "revocation status list")?
+    if list.rev_reg_def_id != .Some(rev_reg_id.clone()) { fail rejected("the revocation status list belongs to another registry") }
+    // The list itself does not say when it is from. The registry's signed links do.
+    list.timestamp = .Some(link.1)
+    (list, found.metadata.clone())
+}
+
+@derive(Copy)
+priv enum Wanted { Schema, Definition, Registry, List(u64) }
+
+/// What one lookup gave. Only the wanted object is there, or none and the reason.
+priv struct Lookup {
+    schema: Option<Schema> = .None, definition: Option<CredentialDefinition> = .None,
+    registry: Option<RevocationRegistryDefinition> = .None, list: Option<RevocationStatusList> = .None,
+    metadata: std.json.Value, why: str = "",
+}
+
+/// Whatever is wrong with a resource is an answer and no failure, as in Credo.
+priv fn look_up(tenant: plasma.Tenant, id: str, wanted: Wanted) -> Lookup needs { genome.Resolvers, cannula.Cannula, sql.Db, std.sys.Clock } fails { sql.Error } {
+    try {
+        match wanted {
+            .Schema => { let (schema, metadata) = read_schema(tenant, id)?; Lookup { schema: .Some(schema), metadata } }
+            .Definition => { let (definition, metadata) = read_definition(tenant, id)?; Lookup { definition: .Some(definition), metadata } }
+            .Registry => { let (registry, metadata, _) = read_registry(tenant, id)?; Lookup { registry: .Some(registry), metadata } }
+            .List(at) => { let (list, metadata) = read_list(tenant, id, at)?; Lookup { list: .Some(list), metadata } }
+        }
+    } catch {
+        Fault.Invalid { why } | Fault.NotFound { why } | Fault.Rejected { why } | Fault.Full { why } | Fault.Busy { why } | Fault.Unavailable { why } =>
+            Lookup { metadata: genome.empty_object(), why }
+        _ => ?
+    }
+}
+
+// Publishing
+
+/// The key that signs the resources of a DID.
+priv struct ResourceSigner { method_id: str, key: plasma.KeyRef }
+
+priv fn absolute_id(did: str, id: str) -> str { if id.starts_with("did:") { id.clone() } else { "$did$id" } }
+
+priv fn is_ed25519(method: genome.VerificationMethod) -> bool {
+    let key = genome.public_key_of(method) catch { _ => return false }
+    key.kind() is .Ed25519
+}
+
+/// Chooses the signing key as Credo 0.8 does: allowed for assertions, Ed25519 whatever the type of its method, and
+/// one that we have, found by its whole id. A method of type `Multikey` comes first. 0.7.5 compares only the end of the
+/// ids, so the key of `#key-1` would sign for `#my-key-1`.
+priv fn resource_signer(tenant: plasma.Tenant, issuer: str, explicit: Option<str>) -> ResourceSigner needs { sql.Db } fails { sql.Error, Fault } {
+    let .Some(stored) = genome.find_created_did(tenant, issuer)? else { fail missing("No DID found for issuer $issuer") }
+    let .Some(document) = stored.body.document else { fail missing("No did document stored on the did record for issuer $issuer") }
+    let allowed = [genome.Relationship.AssertionMethod]
+    let candidates: Vec<genome.VerificationMethod> = []
+    if explicit is .Some(wanted) {
+        let method = document.dereference_key(wanted, allowed) catch {
+            _ => fail invalid("Verification method '$wanted' is not authorized for 'assertionMethod' in the did document of issuer $issuer")
+        }
+        if !is_ed25519(method) { fail invalid("Verification method '$wanted' is not an Ed25519 key, which '$SUITE' requires") }
+        candidates.push(method)
+    } else {
+        let methods = document.methods_by_purpose(allowed) catch { _ => fail invalid("the did document of issuer $issuer names a method that it does not have") }
+        for is_multikey in [true, false] {
+            for method in methods { if (method.kind == genome.MULTIKEY) == is_multikey && is_ed25519(method) { candidates.push(method.clone()) } }
+        }
+        if candidates.is_empty() { fail invalid("No Ed25519 verification method authorized for 'assertionMethod' found in the did document of issuer $issuer") }
+    }
+    for method in candidates {
+        let .Some(text) = genome.kms_key_id_for(document.id(), method, stored.body.keys) else { continue }
+        let .Some(key) = plasma.KeyRef.parse(text) else { continue }
+        return ResourceSigner { method_id: absolute_id(document.id(), method.id), key }
+    }
+    fail missing("the key service has no key of ours for the attested resources of issuer $issuer")
+}
+
+/// The resource with a new proof.
+priv fn sign_resource(tenant: plasma.Tenant, signer: ResourceSigner, resource: std.json.Value) -> std.json.Value needs { spleen.Keys } fails { Fault } {
+    let out = resource.clone()
+    genome.remove_member(mut out, "proof")
+    let options = std.json.object()
+    options.push("type", genome.text_value("DataIntegrityProof"))
+    options.push("cryptosuite", genome.text_value(SUITE))
+    options.push("verificationMethod", genome.text_value(signer.method_id))
+    options.push("proofPurpose", genome.text_value("assertionMethod"))
+    options.push("@context", member(out, "@context"))
+    let proof = options.finish()
+    let input = genome.webvh.signing_input(proof, out) catch { genome.webvh.Rejected { why, .. } => fail invalid(why) }
+    let signature = spleen.Keys.sign(tenant, signer.key, .EdDSA, input) catch { e => fail key_fault(e, "key of the issuer's DID") }
+    genome.put_member(mut proof, "proofValue", genome.text_value(plasma.multibase(signature)))
+    genome.put_member(mut out, "proof", proof)
+    out
+}
+
+priv fn explicit_method(options: std.json.Value) -> Option<str> { genome.member_text(options, "verificationMethod") }
+
+/// Signs and stores a content. The same content has the same id, so publishing it twice changes nothing.
+priv fn publish(tenant: plasma.Tenant, issuer: str, content: std.json.Value, kind: str, resource_label: str, options: std.json.Value) -> Registered
+    needs { spleen.Keys, sql.Db, std.sys.Random } fails { sql.Error, Fault }
+{
+    let name = resource_name(content)?
+    let id = "$issuer$RESOURCES$name"
+    if parse_resource_id(id).is_none() { fail invalid("the issuer $issuer is not a did:webvh") }
+    let resource = if stored_resource(tenant, id)? is .Some(old) { old.body.resource.clone() } else {
+        let signer = resource_signer(tenant, issuer, explicit_method(options))?
+        let metadata = std.json.object()
+        metadata.push("resourceId", genome.text_value(name))
+        metadata.push("resourceType", genome.text_value(kind))
+        metadata.push("resourceName", genome.text_value(resource_label))
+        let described = metadata.finish()
+        let extra = member(options, "extraMetadata")
+        for one in genome.member_names(extra) { genome.put_member(mut described, one, member(extra, one)) }
+        let payload = std.json.object()
+        payload.push("@context", genome.texts_value(CONTEXTS))
+        payload.push("type", genome.texts_value(["AttestedResource"]))
+        payload.push("id", genome.text_value(id))
+        payload.push("content", content)
+        payload.push("metadata", described)
+        let fresh = sign_resource(tenant, signer, payload.finish())?
+        store_resource(tenant, id, issuer, fresh)?
+    }
+    let out = Registered.finished(id)
+    let given = std.json.object()
+    given.push("attestedResource", resource)
+    out.registration_metadata = given.finish()
+    out
+}
+
+/// Stores a resource. If another replica stored it first, that one stays.
+priv fn store_resource(tenant: plasma.Tenant, id: str, did: str, resource: std.json.Value) -> std.json.Value needs { sql.Db, std.sys.Random } fails { sql.Error, Fault } {
+    let record = WebVhAttestedResourceRecord { resource_id: id.clone(), did: did.clone(), resource: resource.clone() }
+    let made = try {
+        let _ = marrow.record.create<WebVhAttestedResourceRecord>(tenant, fresh_id()?, move record)?
+        true
+    } catch {
+        sql.Error.UniqueViolation => false
+        e => fail e
+    }
+    if made { return resource.clone() }
+    if stored_resource(tenant, id)? is .Some(other) { other.body.resource.clone() } else { fail Fault.Busy { why: "the resource $id was changed at the same time" } }
+}
+
+/// Adds the link to a status list to its registry, and signs the registry again, as Credo's
+/// `updateRevocationRegistryDefinition`.
+priv fn link_list(tenant: plasma.Tenant, rev_reg_id: str, list_id: str, timestamp: u64, options: std.json.Value)
+    needs { spleen.Keys, sql.Db } fails { sql.Error, Fault }
+{
+    for _ in 0..TRIES {
+        let .Some(stored) = stored_resource(tenant, rev_reg_id)? else { fail missing("the revocation registry $rev_reg_id is not published here") }
+        let links = genome.elements(member(stored.body.resource, "links"))
+        if links.any({ l => says(l, "id", list_id) && member(l, "timestamp").as_u64() == .Some(timestamp) }) { return }
+        let link = std.json.object()
+        link.push("id", genome.text_value(list_id))
+        link.push("type", genome.text_value(STATUS_LIST_TYPE))
+        link.push("timestamp", std.json.Value.from_u64(timestamp))
+        links.push(link.finish())
+        links.sort_by_key({ l => member(l, "timestamp").as_u64() ?? 0 })
+        let next = stored.body.resource.clone()
+        genome.put_member(mut next, "links", genome.list_value(links))
+        // The key is chosen again, because the old one may not be allowed any more.
+        let signer = resource_signer(tenant, stored.body.did, explicit_method(options))?
+        let changed = stored
+        changed.body.resource = sign_resource(tenant, signer, next)?
+        let is_saved = try { marrow.record.save<WebVhAttestedResourceRecord>(tenant, mut changed)?; true } catch {
+            marrow.Conflict { .. } => false
+            e => fail e
+        }
+        if is_saved { return }
+    }
+    fail Fault.Busy { why: "the revocation registry $rev_reg_id is changed too often" }
+}
+
+priv fn publish_list(tenant: plasma.Tenant, list: RevocationStatusList, options: std.json.Value) -> Registered
+    needs { spleen.Keys, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault }
+{
+    let .Some(rev_reg_id) = list.rev_reg_def_id else { fail invalid("the revocation status list names no registry") }
+    let content = list.clone()
+    content.timestamp = .None
+    let out = publish(tenant, list.issuer_id, write_value(content), STATUS_LIST_TYPE, "0", options)?
+    let at = list.timestamp ?? (plasma.now_ms() / 1_000).to_u64()
+    link_list(tenant, rev_reg_id, out.id ?? "", at, options)?
+    let metadata = std.json.object()
+    metadata.push("previousVersionId", genome.text_value(""))
+    metadata.push("nextVersionId", genome.text_value(""))
+    out.metadata = metadata.finish()
+    out
+}
+
+/// The registry of `did:webvh`. It answers for every identifier that starts with that.
+pub layer Registries.WebVh(): Registries needs { genome.Resolvers, cannula.Cannula, spleen.Keys, sql.Db, std.sys.Clock, std.sys.Random } {
+    fn describe(identifier: str) -> Option<RegistryInfo> {
+        if identifier.starts_with(WEBVH) { .Some(RegistryInfo { method_name: "webvh", allows_caching: true, allows_local_record: true }) } else { .None }
+    }
+    fn get_schema(tenant: plasma.Tenant, id: str) -> Found<Schema> fails { sql.Error } {
+        let found = look_up(tenant, id, .Schema)?
+        if found.schema is .Some(object) { Found.of<Schema>(object, found.metadata) } else { Found.nothing<Schema>("invalid", "unable to resolve schema: ${found.why}") }
+    }
+    fn get_credential_definition(tenant: plasma.Tenant, id: str) -> Found<CredentialDefinition> fails { sql.Error } {
+        let found = look_up(tenant, id, .Definition)?
+        if found.definition is .Some(object) { Found.of<CredentialDefinition>(object, found.metadata) }
+        else { Found.nothing<CredentialDefinition>("invalid", "unable to resolve credential definition: ${found.why}") }
+    }
+    fn get_revocation_registry_definition(tenant: plasma.Tenant, id: str) -> Found<RevocationRegistryDefinition> fails { sql.Error } {
+        let found = look_up(tenant, id, .Registry)?
+        if found.registry is .Some(object) { Found.of<RevocationRegistryDefinition>(object, found.metadata) }
+        else { Found.nothing<RevocationRegistryDefinition>("invalid", "unable to resolve revocation registry definition: ${found.why}") }
+    }
+    fn get_revocation_status_list(tenant: plasma.Tenant, rev_reg_id: str, timestamp: u64) -> Found<RevocationStatusList> fails { sql.Error } {
+        let found = look_up(tenant, rev_reg_id, .List(timestamp))?
+        if found.list is .Some(object) { Found.of<RevocationStatusList>(object, found.metadata) }
+        else { Found.nothing<RevocationStatusList>("notFound", "unable to resolve revocation registry status list: ${found.why}") }
+    }
+    fn register_schema(tenant: plasma.Tenant, schema: Schema, options: std.json.Value) -> Registered fails { sql.Error, Fault } {
+        publish(tenant, schema.issuer_id, write_value(schema), "anonCredsSchema", schema.name, options)?
+    }
+    fn register_credential_definition(tenant: plasma.Tenant, definition: CredentialDefinition, options: std.json.Value) -> Registered fails { sql.Error, Fault } {
+        publish(tenant, definition.issuer_id, write_value(definition), "anonCredsCredDef", definition.tag, options)?
+    }
+    fn register_revocation_registry_definition(tenant: plasma.Tenant, registry: RevocationRegistryDefinition, options: std.json.Value) -> Registered fails { sql.Error, Fault } {
+        publish(tenant, registry.issuer_id, write_value(registry), "anonCredsRevocRegDef", registry.tag, options)?
+    }
+    fn register_revocation_status_list(tenant: plasma.Tenant, list: RevocationStatusList, options: std.json.Value) -> Registered fails { sql.Error, Fault } {
+        publish_list(tenant, list, options)?
+    }
+}
+
+// Hosting
+
+/// The file for a URL such as `https://example.com/dids/alice/resources/zQm...`, as JSON, if a DID of this database
+/// has it. Only the host, the port and the path count.
+pub fn find_attested_resource(url: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    if url.len() > MAX_ID { return .None }
+    let end = url.rfind(RESOURCES) catch { std.NotFound { .. } => return .None }
+    let name = url[end + RESOURCES.len()..].clone()
+    let hosted = genome.find_hosted("${url[0..end]}/did.jsonl")?
+    let .Some(owner) = hosted else { return .None }
+    attested_resource(owner.tenant, "${owner.did}$RESOURCES$name")?
+}
+
+/// The attested resource of ours with this id, as JSON.
+pub fn attested_resource(tenant: plasma.Tenant, id: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let found = stored_resource(tenant, id)?
+    if found is .Some(record) { .Some(record.body.resource.encode()) } else { .None }
+}

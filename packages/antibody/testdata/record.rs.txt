@@ -1,0 +1,240 @@
+// Records objects of anoncreds-rs 0.2.3 for the tests of Oath's `antibody`, and checks objects that Oath made.
+// A Cargo project with `anoncreds = { path = "<clone of anoncreds-rs v0.2.3>", features = ["w3c"] }` and `serde_json = "1"`.
+// `record DIR` writes DIR/rust.json and DIR/tails.bin. `verify DIR/rust.json FILE` checks a file written by Oath.
+use anoncreds::data_types::{
+    cred_def::{CredentialDefinition, CredentialDefinitionId},
+    credential::Credential,
+    presentation::Presentation,
+    rev_reg_def::RevocationRegistryDefinitionId,
+    schema::{Schema, SchemaId},
+    w3c::{credential::W3CCredential, presentation::W3CPresentation, VerifiableCredentialSpecVersion},
+};
+use anoncreds::tails::TailsFileWriter;
+use anoncreds::types::*;
+use anoncreds::w3c::{credential_conversion::*, types::MakeCredentialAttributes};
+use anoncreds::{issuer, prover, verifier, w3c};
+use serde::de::DeserializeOwned;
+use serde_json::{from_value, json, Value};
+use std::collections::{BTreeSet, HashMap};
+use std::{env, fs};
+
+const ISSUER: &str = "did:webvh:QmRecordedByAnoncredsRs:issuer.example";
+
+fn get<T: DeserializeOwned>(v: &Value, name: &str) -> T {
+    from_value(v[name].clone()).unwrap_or_else(|e| panic!("{name}: {e}"))
+}
+
+fn id(name: &str) -> String { format!("{ISSUER}/resources/{name}") }
+
+fn request(j: &Value) -> PresentationRequest { from_value(j.clone()).unwrap() }
+
+struct World {
+    schemas: HashMap<SchemaId, Schema>,
+    defs: HashMap<CredentialDefinitionId, CredentialDefinition>,
+    regs: HashMap<RevocationRegistryDefinitionId, RevocationRegistryDefinition>,
+    lists: Vec<RevocationStatusList>,
+}
+
+impl World {
+    fn of(j: &Value) -> World {
+        let mut w = World { schemas: HashMap::new(), defs: HashMap::new(), regs: HashMap::new(), lists: vec![] };
+        for (k, v) in j["schemas"].as_object().unwrap() { w.schemas.insert(SchemaId::new(k.clone()).unwrap(), from_value(v.clone()).unwrap()); }
+        for (k, v) in j["definitions"].as_object().unwrap() { w.defs.insert(CredentialDefinitionId::new(k.clone()).unwrap(), from_value(v.clone()).unwrap()); }
+        for (k, v) in j["registries"].as_object().unwrap() { w.regs.insert(RevocationRegistryDefinitionId::new(k.clone()).unwrap(), from_value(v.clone()).unwrap()); }
+        for v in j["lists"].as_array().unwrap() { w.lists.push(from_value(v.clone()).unwrap()); }
+        w
+    }
+    fn verify(&self, p: &Value, r: &Value) -> String {
+        let p: Presentation = from_value(p.clone()).unwrap();
+        match verifier::verify_presentation(&p, &request(r), &self.schemas, &self.defs, Some(&self.regs), Some(self.lists.clone()), None) {
+            Ok(b) => b.to_string(), Err(e) => format!("error: {e}"),
+        }
+    }
+    fn verify_w3c(&self, p: &Value, r: &Value) -> String {
+        let p: W3CPresentation = from_value(p.clone()).unwrap();
+        match w3c::verifier::verify_presentation(&p, &request(r), &self.schemas, &self.defs, Some(&self.regs), Some(self.lists.clone()), None) {
+            Ok(b) => b.to_string(), Err(e) => format!("error: {e}"),
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    if args[1] == "record" { record(&args[2]) } else { verify(&args[2], &args[3]) }
+}
+
+fn record(dir: &str) {
+    let link = prover::create_link_secret().unwrap();
+    let link_text: String = link.try_clone().unwrap().try_into().unwrap();
+    // The person credential can be revoked. Its names have capitals and spaces, which the proof leaves out.
+    let person = issuer::create_schema("person", "1.0", ISSUER.try_into().unwrap(), ["First Name", "age", "sex", "height"][..].into()).unwrap();
+    let job = issuer::create_schema("job", "2.1", ISSUER.try_into().unwrap(), ["employer", "salary"][..].into()).unwrap();
+    let person_id = id("person-schema"); let job_id = id("job-schema");
+    let person_def_id = id("person-definition"); let job_def_id = id("job-definition"); let reg_id = id("person-registry");
+    let (person_def, person_key, person_proof) = issuer::create_credential_definition(person_id.as_str().try_into().unwrap(), &person, ISSUER.try_into().unwrap(), "person", SignatureType::CL, CredentialDefinitionConfig { support_revocation: true }).unwrap();
+    let (job_def, job_key, job_proof) = issuer::create_credential_definition(job_id.as_str().try_into().unwrap(), &job, ISSUER.try_into().unwrap(), "job", SignatureType::CL, CredentialDefinitionConfig { support_revocation: false }).unwrap();
+    let mut writer = TailsFileWriter::new(Some(dir.to_owned()));
+    let (reg, reg_key) = issuer::create_revocation_registry_def(&person_def, person_def_id.as_str().try_into().unwrap(), "0", RegistryType::CL_ACCUM, 8, &mut writer).unwrap();
+    let list = issuer::create_revocation_status_list(&person_def, reg_id.as_str().try_into().unwrap(), &reg, &reg_key, true, Some(1000)).unwrap();
+
+    let person_offer = issuer::create_credential_offer(person_id.as_str().try_into().unwrap(), person_def_id.as_str().try_into().unwrap(), &person_proof).unwrap();
+    let (person_request, person_meta) = prover::create_credential_request(Some("entropy"), None, &person_def, &link, "default", &person_offer).unwrap();
+    let mut values = MakeCredentialValues::default();
+    let raw = [("First Name", "Alex"), ("age", "28"), ("sex", "female"), ("height", "175")];
+    for (k, v) in raw { values.add_raw(k, v).unwrap(); }
+    let revocation = || Some(CredentialRevocationConfig { reg_def: &reg, reg_def_private: &reg_key, status_list: &list, registry_idx: 3 });
+    let person_issued = issuer::create_credential(&person_def, &person_key, &person_offer, &person_request, values.into(), revocation()).unwrap();
+    let mut person_stored = person_issued.try_clone().unwrap();
+    prover::process_credential(&mut person_stored, &person_meta, &link, &person_def, Some(&reg)).unwrap();
+    let mut attributes = MakeCredentialAttributes::default();
+    for (k, v) in raw { attributes.add(k, v); }
+    let person_w3c_issued = w3c::issuer::create_credential(&person_def, &person_key, &person_offer, &person_request, attributes.into(), revocation(), None).unwrap();
+    let mut person_w3c = person_w3c_issued.clone();
+    w3c::prover::process_credential(&mut person_w3c, &person_meta, &link, &person_def, Some(&reg)).unwrap();
+
+    let job_offer = issuer::create_credential_offer(job_id.as_str().try_into().unwrap(), job_def_id.as_str().try_into().unwrap(), &job_proof).unwrap();
+    let (job_request, job_meta) = prover::create_credential_request(Some("entropy"), None, &job_def, &link, "default", &job_offer).unwrap();
+    let mut values = MakeCredentialValues::default();
+    values.add_raw("employer", "Sanguinius").unwrap(); values.add_raw("salary", "-40").unwrap();
+    let job_issued = issuer::create_credential(&job_def, &job_key, &job_offer, &job_request, values.into(), None).unwrap();
+    let mut job_stored = job_issued.try_clone().unwrap();
+    prover::process_credential(&mut job_stored, &job_meta, &link, &job_def, None).unwrap();
+    let job_w3c = credential_to_w3c(&job_stored, &ISSUER.try_into().unwrap(), Some(VerifiableCredentialSpecVersion::V2_0)).unwrap();
+
+    let revoked = issuer::update_revocation_status_list(&person_def, &reg, &reg_key, &list, None, Some(BTreeSet::from([3])), Some(2000)).unwrap();
+    let other = issuer::update_revocation_status_list(&person_def, &reg, &reg_key, &list, None, Some(BTreeSet::from([5])), Some(1500)).unwrap();
+    let state = |l: &RevocationStatusList| prover::create_or_update_revocation_state(&reg.value.tails_location, &reg, l, 3, None, None).unwrap();
+
+    let nonce = verifier::generate_nonce().unwrap();
+    let asked = json!({
+        "nonce": nonce, "name": "everything", "version": "0.1",
+        "requested_attributes": {
+            "name": { "name": "First Name", "restrictions": [{ "cred_def_id": person_def_id, "attr::First Name::value": "Alex" }], "non_revoked": { "from": 1000, "to": 1600 } },
+            "group": { "names": ["sex", "height"], "restrictions": [{ "schema_name": "person", "issuer_id": ISSUER }] },
+            "employer": { "name": "employer", "restrictions": { "$or": [{ "schema_id": job_id }, { "schema_version": "9" }] } },
+            "phone": { "name": "phone" }
+        },
+        "requested_predicates": {
+            "adult": { "name": "age", "p_type": ">=", "p_value": 18 },
+            "poor": { "name": "salary", "p_type": "<", "p_value": 0, "restrictions": [{ "cred_def_id": job_def_id }] }
+        }
+    });
+    // Only what the W3C form can say: nothing self-attested.
+    let mut asked_w3c = asked.clone();
+    asked_w3c["requested_attributes"].as_object_mut().unwrap().remove("phone");
+
+    let schemas = HashMap::from([(SchemaId::new(person_id.clone()).unwrap(), person.clone()), (SchemaId::new(job_id.clone()).unwrap(), job.clone())]);
+    let defs = HashMap::from([(CredentialDefinitionId::new(person_def_id.clone()).unwrap(), person_def.try_clone().unwrap()), (CredentialDefinitionId::new(job_def_id.clone()).unwrap(), job_def.try_clone().unwrap())]);
+    let present = |l: &RevocationStatusList, time: u64| -> Presentation {
+        let s = state(l);
+        let mut c = PresentCredentials::default();
+        { let mut p = c.add_credential(&person_stored, Some(time), Some(&s)); p.add_requested_attribute("name", true); p.add_requested_attribute("group", true); p.add_requested_predicate("adult"); }
+        { let mut p = c.add_credential(&job_stored, None, None); p.add_requested_attribute("employer", false); p.add_requested_predicate("poor"); }
+        prover::create_presentation(&request(&asked), c, Some(HashMap::from([("phone".to_string(), "555".to_string())])), &link, &schemas, &defs).unwrap()
+    };
+    let presentation = present(&other, 1500);
+    let presentation_revoked = present(&revoked, 2000);
+    let s = state(&other);
+    let mut c = PresentCredentials::default();
+    { let mut p = c.add_credential(&person_w3c, Some(1500), Some(&s)); p.add_requested_attribute("name", true); p.add_requested_attribute("group", true); p.add_requested_predicate("adult"); }
+    { let mut p = c.add_credential(&job_w3c, None, None); p.add_requested_attribute("employer", true); p.add_requested_predicate("poor"); }
+    let presentation_w3c = w3c::prover::create_presentation(&request(&asked_w3c), c, &link, &schemas, &defs, None).unwrap();
+    // One credential without revocation, which is quick to check.
+    let small = json!({
+        "nonce": verifier::generate_nonce().unwrap(), "name": "small", "version": "0.1",
+        "requested_attributes": { "employer": { "name": "employer", "restrictions": [{ "cred_def_id": job_def_id, "attr::employer::value": "Sanguinius" }] } },
+        "requested_predicates": { "poor": { "name": "salary", "p_type": "<", "p_value": 0 } }
+    });
+    let mut c = PresentCredentials::default();
+    { let mut p = c.add_credential(&job_stored, None, None); p.add_requested_attribute("employer", true); p.add_requested_predicate("poor"); }
+    let presentation_small = prover::create_presentation(&request(&small), c, None, &link, &schemas, &defs).unwrap();
+    let mut c = PresentCredentials::default();
+    { let mut p = c.add_credential(&job_w3c, None, None); p.add_requested_attribute("employer", true); p.add_requested_predicate("poor"); }
+    let presentation_small_w3c = w3c::prover::create_presentation(&request(&small), c, &link, &schemas, &defs, Some(VerifiableCredentialSpecVersion::V2_0)).unwrap();
+
+    let mut out = json!({
+        "link_secret": link_text,
+        "schemas": { person_id.clone(): person, job_id.clone(): job },
+        "definitions": { person_def_id.clone(): person_def, job_def_id.clone(): job_def },
+        "registries": { reg_id.clone(): reg },
+        "lists": [list, other, revoked],
+        "keys": {
+            person_def_id.clone(): { "private": person_key, "proof": person_proof },
+            job_def_id.clone(): { "private": job_key, "proof": job_proof },
+            reg_id.clone(): { "private": reg_key }
+        },
+        "person": { "offer": person_offer, "request": person_request, "metadata": person_meta, "issued": person_issued, "stored": person_stored, "w3c_issued": person_w3c_issued, "w3c": person_w3c },
+        "job": { "offer": job_offer, "request": job_request, "metadata": job_meta, "issued": job_issued, "stored": job_stored, "w3c": job_w3c },
+        "asked": asked, "asked_w3c": asked_w3c,
+        "asked_small": small, "presentation_small": presentation_small, "presentation_small_w3c": presentation_small_w3c,
+        "presentation": presentation, "presentation_revoked": presentation_revoked, "presentation_w3c": presentation_w3c
+    });
+    fs::copy(&reg.value.tails_location, format!("{dir}/tails.bin")).unwrap();
+    fs::remove_file(&reg.value.tails_location).unwrap();
+    out["registries"][&reg_id]["value"]["tailsLocation"] = json!(format!("https://issuer.example/tails/{}", reg.value.tails_hash));
+
+    let w = World::of(&out);
+    println!("presentation: {}", w.verify(&out["presentation"], &out["asked"]));
+    println!("w3c presentation: {}", w.verify_w3c(&out["presentation_w3c"], &out["asked_w3c"]));
+    println!("not in the interval: {}", w.verify(&out["presentation_revoked"], &out["asked"]));
+    let mut late = out["asked"].clone(); late["requested_attributes"]["name"]["non_revoked"] = json!({ "from": 2000, "to": 2000 });
+    println!("revoked: {}", w.verify(&out["presentation_revoked"], &late));
+    // What the library lets through. Oath must not.
+    let mut old = out["asked"].clone(); old["requested_predicates"]["adult"]["p_value"] = json!(65);
+    println!("LAX predicate 18 for a request of 65: {}", w.verify(&out["presentation"], &old));
+    let mut p = out["presentation"].clone();
+    p["identifiers"][0]["rev_reg_id"] = Value::Null; p["proof"]["proofs"][0]["non_revoc_proof"] = Value::Null;
+    let mut stripped = out["asked"].clone(); stripped["requested_attributes"]["name"]["non_revoked"] = Value::Null; stripped["non_revoked"] = json!({ "from": 1000, "to": 1600 });
+    // Without the non-revocation part the hash changes, so make this one honestly without it.
+    let mut c = PresentCredentials::default();
+    { let mut p = c.add_credential(&person_stored, None, None); p.add_requested_attribute("name", true); p.add_requested_attribute("group", true); p.add_requested_predicate("adult"); }
+    { let mut p = c.add_credential(&job_stored, None, None); p.add_requested_attribute("employer", true); p.add_requested_predicate("poor"); }
+    let silent = prover::create_presentation(&request(&stripped), c, Some(HashMap::from([("phone".to_string(), "555".to_string())])), &link, &schemas, &defs).unwrap();
+    let mut silent = json!(silent); silent["identifiers"][0]["rev_reg_id"] = Value::Null;
+    println!("LAX no revocation registry named: {}", w.verify(&silent, &stripped));
+    let mut wrong = out["presentation_w3c"].clone(); wrong["verifiableCredential"][0]["credentialSubject"]["First Name"] = json!("Horus");
+    let mut free = out["asked_w3c"].clone(); free["requested_attributes"]["name"]["restrictions"] = Value::Null;
+    println!("LAX changed value in the w3c form: {}", w.verify_w3c(&wrong, &free));
+    let mut p = out["presentation"].clone(); p["requested_proof"]["revealed_attrs"]["name"]["raw"] = json!("Horus");
+    println!("LAX changed raw value: {}", w.verify(&p, &{ let mut a = out["asked"].clone(); a["requested_attributes"]["name"]["restrictions"] = Value::Null; a }));
+    out["silent"] = silent; out["asked_silent"] = stripped;
+    fs::write(format!("{dir}/rust.json"), serde_json::to_string(&out).unwrap() + "\n").unwrap();
+}
+
+fn verify(fixture: &str, file: &str) {
+    let f: Value = serde_json::from_slice(&fs::read(fixture).unwrap()).unwrap();
+    let j: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+    let mut merged = f.clone();
+    for part in ["schemas", "definitions", "registries"] {
+        if let Some(more) = j[part].as_object() { for (k, v) in more { merged[part][k] = v.clone(); } }
+    }
+    if let Some(more) = j["lists"].as_array() { merged["lists"].as_array_mut().unwrap().extend(more.clone()); }
+    let w = World::of(&merged);
+    let link: LinkSecret = f["link_secret"].as_str().unwrap().try_into().unwrap();
+    let mut failed = false;
+    for c in j["presentations"].as_array().unwrap() {
+        let got = if c["w3c"].as_bool().unwrap_or(false) { w.verify_w3c(&c["presentation"], &c["request"]) } else { w.verify(&c["presentation"], &c["request"]) };
+        println!("presentation {}: {got}", c["name"]); failed |= got != "true";
+    }
+    for c in j["credentials"].as_array().unwrap() {
+        let def_id: CredentialDefinitionId = get(&c["credential"], "cred_def_id");
+        let mut cred: Credential = get(c, "credential");
+        let reg = cred.rev_reg_id.as_ref().map(|r| &w.regs[r]);
+        let got = prover::process_credential(&mut cred, &get(c, "metadata"), &link, &w.defs[&def_id], reg);
+        println!("credential {}: {got:?}", c["name"]); failed |= got.is_err();
+    }
+    for c in j["w3c_credentials"].as_array().unwrap() {
+        let mut cred: W3CCredential = get(c, "credential");
+        let legacy = credential_from_w3c(&cred).unwrap();
+        let reg = legacy.rev_reg_id.as_ref().map(|r| &w.regs[r]);
+        let got = w3c::prover::process_credential(&mut cred, &get(c, "metadata"), &link, &w.defs[&legacy.cred_def_id], reg);
+        println!("w3c credential {}: {got:?}", c["name"]); failed |= got.is_err();
+    }
+    for c in j["offers"].as_array().unwrap() {
+        let offer: CredentialOffer = from_value(c.clone()).unwrap();
+        let def = &w.defs[&offer.cred_def_id];
+        let got = prover::create_credential_request(Some("entropy"), None, def, &link, "default", &offer).map(|_| ());
+        println!("offer: {got:?}"); failed |= got.is_err();
+    }
+    if failed { std::process::exit(1) }
+}

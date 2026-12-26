@@ -1,0 +1,373 @@
+/// The issuer: schemas, credential definitions, offers and credentials, as the issuer's part of Credo's `AnonCredsApi`
+/// and `AnonCredsRsIssuerService`.
+///
+/// A credential definition needs safe primes, which take from seconds to minutes. So [[create_credential_definition]]
+/// only writes a record and an errand, and [[work]] does the rest in any replica.
+namespace antibody
+
+/// The kinds of the errands in `marrow`'s outbox that [[work]] does.
+pub const DEFINITION_ERRAND: str = "anoncreds-credential-definition"
+pub const STATUS_LIST_ERRAND: str = "anoncreds-revocation-status-list"
+pub const REGISTRY_ERRAND: str = "anoncreds-revocation-registry"
+
+/// The errand's attempt after which nobody tries again.
+priv const LAST_ATTEMPT: i64 = 6
+
+/// Publishes a schema and stores it as ours.
+pub fn register_schema(tenant: plasma.Tenant, schema: Schema, options: std.json.Value) -> Registered needs { Registries, sql.Db, std.sys.Random } fails { sql.Error, Fault } {
+    schema.check()?
+    let .Some(info) = Registries.describe(schema.issuer_id) else {
+        return Registered.failed("Unable to register schema. No registry found for issuerId ${schema.issuer_id}")
+    }
+    let result = Registries.register_schema(tenant, schema, options)?
+    if result.state == .Finished && result.id.is_some() {
+        let record = AnonCredsSchemaRecord { schema_id: (result.id ?? "").clone(), schema: schema.clone(), method_name: info.method_name.clone() }
+        let _ = marrow.record.create<AnonCredsSchemaRecord>(tenant, fresh_id()?, move record) catch {
+            // The same schema was registered before.
+            sql.Error.UniqueViolation => return result
+            _ => ?
+        }
+    }
+    result
+}
+
+/// The schemas that we published. The tags are `schemaId`, `issuerId`, `schemaName`, `schemaVersion` and `methodName`.
+pub fn get_created_schemas(tenant: plasma.Tenant, query: marrow.record.Query, page: marrow.record.Page) -> Vec<marrow.record.Record<AnonCredsSchemaRecord>>
+    needs { sql.Db } fails { sql.Error }
+{
+    marrow.record.search<AnonCredsSchemaRecord>(tenant, query, page)?
+}
+
+/// A credential definition to make.
+pub struct NewDefinition {
+    pub issuer_id: str,
+    pub schema_id: str,
+    pub tag: str,
+    pub support_revocation: bool = false,
+    /// What the registry understands, a JSON object.
+    pub options: std.json.Value,
+}
+
+/// The name of a private key, which the record has before there is a key. Whoever repeats the job finds the first key.
+priv fn new_definition_key() -> plasma.KeyRef needs { std.sys.Random } fails { Fault } { kv_key("credential-definition-${fresh_id()?}")? }
+
+/// The errand names the record and the key, so that the key can be deleted when the record is gone.
+priv fn definition_errand(record_id: str, record: AnonCredsCredentialDefinitionRecord) -> str { "$record_id ${record.key ?? ""}" }
+
+/// The record and the key that an errand names.
+fn read_key_errand(body: str) -> (str, plasma.KeyRef) fails { Fault } {
+    let parts = body.split(" ")
+    if parts.len() != 2 { fail invalid("the errand is damaged") }
+    (parts[0].clone(), key_of(.Some(parts[1].clone()))?)
+}
+
+priv fn kv_key(id: str) -> plasma.KeyRef fails { Fault } { plasma.KeyRef.new(.Kv, id.clone()) ?? fail invalid("'$id' can't be the name of a key") }
+
+priv fn key_of(text: Option<str>) -> plasma.KeyRef fails { Fault } {
+    let .Some(given) = text else { fail missing("there is no private key") }
+    plasma.KeyRef.parse(given) ?? fail invalid("the record names no key")
+}
+
+/// Asks for a credential definition. The record is `generating` until its job has made the key and published the
+/// definition, and then `ready`. Look at it with [[find_credential_definition]].
+pub fn create_credential_definition(tenant: plasma.Tenant, wanted: NewDefinition) -> marrow.record.Record<AnonCredsCredentialDefinitionRecord>
+    needs { Registries, sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, Fault }
+{
+    let .Some(info) = Registries.describe(wanted.issuer_id) else {
+        fail missing("Unable to register credential definition. No registry found for issuerId ${wanted.issuer_id}")
+    }
+    let schema = fetch_schema(tenant, wanted.schema_id)?
+    schema.check()?
+    let id = fresh_id()?
+    let record = AnonCredsCredentialDefinitionRecord {
+        state: DefinitionState.Generating.text(), issuer_id: wanted.issuer_id.clone(), schema_id: wanted.schema_id.clone(), tag: wanted.tag.clone(),
+        support_revocation: wanted.support_revocation, method_name: info.method_name.clone(), schema: .Some(schema), options: wanted.options.clone(),
+        key: .Some(new_definition_key()?.text()), metadata: genome.empty_object(),
+    }
+    store_with_errand(tenant, id, record)?
+    marrow.record.find<AnonCredsCredentialDefinitionRecord>(tenant, id)? ?? fail missing("the credential definition was deleted")
+}
+
+/// The record and its job, both or neither.
+priv fn store_with_errand(tenant: plasma.Tenant, id: str, record: AnonCredsCredentialDefinitionRecord) needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            let _ = marrow.record.create<AnonCredsCredentialDefinitionRecord>(tenant, id, record.clone())?
+            let _ = marrow.outbox.put(tenant, DEFINITION_ERRAND, definition_errand(id, record), 0)?
+        }
+    })?
+}
+
+pub fn find_credential_definition(tenant: plasma.Tenant, record_id: str) -> Option<marrow.record.Record<AnonCredsCredentialDefinitionRecord>> needs { sql.Db } fails { sql.Error } {
+    marrow.record.find<AnonCredsCredentialDefinitionRecord>(tenant, record_id)?
+}
+
+/// Our credential definitions that match, in every state unless the query asks for the tag `state`. The other tags are
+/// `credentialDefinitionId`, `schemaId`, `issuerId`, `tag` and `methodName`.
+pub fn get_created_credential_definitions(tenant: plasma.Tenant, query: marrow.record.Query, page: marrow.record.Page)
+    -> Vec<marrow.record.Record<AnonCredsCredentialDefinitionRecord>> needs { sql.Db } fails { sql.Error }
+{
+    marrow.record.search<AnonCredsCredentialDefinitionRecord>(tenant, query, page)?
+}
+
+/// Publishes a definition whose key is somewhere else, and stores it as ours. Nobody can issue with it here.
+pub fn register_credential_definition(tenant: plasma.Tenant, definition: CredentialDefinition, options: std.json.Value) -> Registered
+    needs { Registries, sql.Db, std.sys.Random } fails { sql.Error, Fault }
+{
+    let .Some(info) = Registries.describe(definition.issuer_id) else {
+        return Registered.failed("Unable to register credential definition. No registry found for issuerId ${definition.issuer_id}")
+    }
+    let result = Registries.register_credential_definition(tenant, definition, options)?
+    if result.state == .Finished && result.id.is_some() {
+        let record = AnonCredsCredentialDefinitionRecord {
+            state: DefinitionState.Ready.text(), issuer_id: definition.issuer_id.clone(), schema_id: definition.schema_id.clone(), tag: definition.tag.clone(),
+            support_revocation: definition.is_revocable(), method_name: info.method_name.clone(), options: options.clone(),
+            credential_definition_id: result.id.clone(), credential_definition: .Some(definition.clone()), metadata: result.metadata.clone(),
+        }
+        let _ = marrow.record.create<AnonCredsCredentialDefinitionRecord>(tenant, fresh_id()?, move record) catch {
+            sql.Error.UniqueViolation => return result
+            _ => ?
+        }
+    }
+    result
+}
+
+/// Starts the job again for a definition that is `waiting` or `failed`, with other options for its registry.
+pub fn retry_credential_definition(tenant: plasma.Tenant, record_id: str, options: std.json.Value) needs { spleen.Keys, sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, Fault } {
+    let .Some(stored) = find_credential_definition(tenant, record_id)? else { fail missing("there is no credential definition $record_id") }
+    if !stored.body.is(.Waiting) && !stored.body.is(.Failed) { fail invalid("the credential definition is ${stored.body.state}") }
+    let changed = stored.clone()
+    changed.body.state = DefinitionState.Generating.text()
+    changed.body.reason = .None
+    changed.body.options = options.clone()
+    if stored.body.is(.Failed) {
+        // Whoever gave up may still be deleting the old key, so the new one has another name.
+        if stored.body.key.is_some() { forget_key(tenant, key_of(stored.body.key)?)? }
+        changed.body.key = .Some(new_definition_key()?.text())
+    }
+    let is_saved = try { save_with_errand(tenant, changed)?; true } catch {
+        marrow.Conflict { .. } => false
+        _ => ?
+    }
+    if !is_saved { fail Fault.Busy { why: "the credential definition was changed at the same time" } }
+}
+
+priv fn save_with_errand(tenant: plasma.Tenant, record: marrow.record.Record<AnonCredsCredentialDefinitionRecord>)
+    needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, marrow.Conflict }
+{
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            let own = record.clone()
+            marrow.record.save<AnonCredsCredentialDefinitionRecord>(tenant, mut own)?
+            let _ = marrow.outbox.put(tenant, DEFINITION_ERRAND, definition_errand(record.id, record.body), 0)?
+        }
+    })?
+}
+
+/// Deletes a definition of ours and its private key. What a registry has published stays there.
+pub fn delete_credential_definition(tenant: plasma.Tenant, record_id: str) -> bool needs { spleen.Keys, sql.Db } fails { sql.Error, Fault } {
+    let .Some(stored) = find_credential_definition(tenant, record_id)? else { return false }
+    // The record goes first. A job that is still at work looks for it after it has stored a key.
+    let is_gone = marrow.record.delete<AnonCredsCredentialDefinitionRecord>(tenant, record_id)?
+    if stored.body.key.is_some() { forget_key(tenant, key_of(stored.body.key)?)? }
+    is_gone
+}
+
+/// Deletes a key. That it is gone already is fine.
+priv fn forget_key(tenant: plasma.Tenant, key: plasma.KeyRef) needs { spleen.Keys } fails { Fault } {
+    let _ = spleen.Keys.delete(tenant, key) catch {
+        spleen.Fault.NotFound => return
+        e => fail key_fault(e, "private key")
+    }
+}
+
+/// Stores a new key set under its name. If another worker was first, the result is the key set of that one.
+fn adopt_keys(tenant: plasma.Tenant, key: plasma.KeyRef, move fresh: KeySet) -> KeySet needs { spleen.Keys } fails { Fault } {
+    let sealed = fresh.seal()
+    defer sealed.wipe()
+    let trouble: Option<spleen.Fault> = try { let _ = spleen.Keys.keep(tenant, .Some(key.id.clone()), sealed)?; .None } catch { e => .Some(e) }
+    let .Some(e) = trouble else { return move fresh }
+    fresh.wipe()
+    if !(e is .Duplicate) { fail key_fault(e, "private key") }
+    match move stored_keys(tenant, key)? {
+        .Some(theirs) => move theirs
+        .None => fail Fault.Busy { why: "the private key of the credential definition was deleted" }
+    }
+}
+
+priv fn stored_keys(tenant: plasma.Tenant, key: plasma.KeyRef) -> Option<KeySet> needs { spleen.Keys } fails { Fault } {
+    let sealed = spleen.Keys.reveal(tenant, key) catch {
+        spleen.Fault.NotFound => return .None
+        e => fail key_fault(e, "private key")
+    }
+    defer sealed.wipe()
+    .Some(KeySet.unseal(sealed)?)
+}
+
+/// The record, if it still waits for this key. The key of an attempt that is over is deleted.
+priv fn waiting_record(tenant: plasma.Tenant, record_id: str, key: plasma.KeyRef) -> Option<marrow.record.Record<AnonCredsCredentialDefinitionRecord>>
+    needs { spleen.Keys, sql.Db } fails { sql.Error, Fault }
+{
+    let found = find_credential_definition(tenant, record_id)?
+    if found is .Some(record) {
+        if record.body.key == .Some(key.text()) && !record.body.is(.Failed) { return if record.body.is(.Generating) { found.clone() } else { .None } }
+    }
+    forget_key(tenant, key)?
+    .None
+}
+
+/// One attempt of the job, safe to repeat at any point and by several workers at once:
+///
+/// 1. The record exists, and has the name of the key that will be.
+/// 2. The key is stored under that name, unless there is one.
+/// 3. If the record was deleted or given up meanwhile, the key goes too.
+/// 4. The definition is published. The same key gives the same identifier.
+/// 5. The record becomes `ready`, if nobody else did that.
+priv fn make_definition(tenant: plasma.Tenant, record_id: str, key: plasma.KeyRef) needs { Registries, spleen.Keys, sql.Db, std.sys.Random } fails { sql.Error, Fault } {
+    let .Some(started) = waiting_record(tenant, record_id, key)? else { return }
+    let .Some(schema) = started.body.schema else { fail invalid("the record has no schema") }
+    match move stored_keys(tenant, key)? {
+        .Some(found) => finish_definition(tenant, record_id, key, move found)?
+        .None => {
+            let fresh = KeySet.make(schema, started.body.support_revocation)?
+            finish_definition(tenant, record_id, key, adopt_keys(tenant, key, move fresh)?)?
+        }
+    }
+}
+
+/// The steps 3 to 5, with the key set that is stored under the name.
+fn finish_definition(tenant: plasma.Tenant, record_id: str, key: plasma.KeyRef, move keys: KeySet) needs { Registries, spleen.Keys, sql.Db } fails { sql.Error, Fault } {
+    let public = keys.public.clone()
+    let proof = keys.proof.clone()
+    keys.wipe()
+    let .Some(stored) = waiting_record(tenant, record_id, key)? else { return }
+    let definition = new_definition(stored.body.schema_id, stored.body.issuer_id, stored.body.tag, public)?
+    let result = Registries.register_credential_definition(tenant, definition, stored.body.options)?
+    let changed = stored
+    changed.body.credential_definition = .Some(definition)
+    changed.body.key_correctness_proof = .Some(proof)
+    changed.body.metadata = result.metadata.clone()
+    let state = match result.state { .Finished => DefinitionState.Ready, .Failed => DefinitionState.Failed, .Action | .Wait => DefinitionState.Waiting }
+    changed.body.state = state.text()
+    changed.body.reason = result.reason.clone()
+    if state == .Ready {
+        let .Some(id) = result.id else { fail invalid("the registry gave the credential definition no identifier") }
+        changed.body.credential_definition_id = .Some(id.clone())
+        changed.body.schema = .None
+    }
+    // If that fails, another worker did the same with the same key, or the record was deleted, and its key with it.
+    if save_definition(tenant, changed)? && state == .Failed { forget_key(tenant, key)? }
+}
+
+/// `false` if somebody else changed or deleted the record.
+priv fn save_definition(tenant: plasma.Tenant, record: marrow.record.Record<AnonCredsCredentialDefinitionRecord>) -> bool needs { sql.Db } fails { sql.Error } {
+    let own = record.clone()
+    try { marrow.record.save<AnonCredsCredentialDefinitionRecord>(tenant, mut own)?; true } catch {
+        marrow.Conflict { .. } => false
+        _ => ?
+    }
+}
+
+/// Gives a definition up. The record says why, and names the key until that is deleted.
+priv fn give_up(tenant: plasma.Tenant, record_id: str, key: plasma.KeyRef, why: str) needs { spleen.Keys, sql.Db } fails { sql.Error, Fault } {
+    for _ in 0..TRIES {
+        let .Some(stored) = waiting_record(tenant, record_id, key)? else { return }
+        let changed = stored
+        changed.body.state = DefinitionState.Failed.text()
+        changed.body.reason = .Some(why.clone())
+        if save_definition(tenant, changed)? { forget_key(tenant, key)?; return }
+    }
+    fail Fault.Busy { why: "the credential definition is changed too often" }
+}
+
+/// The errands of this package, for `marrow.outbox.take`.
+pub fn errands() -> Vec<str> { [DEFINITION_ERRAND, STATUS_LIST_ERRAND, REGISTRY_ERRAND] }
+
+/// How long to take an errand for, in milliseconds. Two workers that make the same key do no harm, only double work.
+pub const ERRAND_TTL_MS: i64 = 900_000
+
+/// Does one errand of this package and reports it to the outbox. An application calls it for the kinds in [[errands]].
+pub fn work(errand: marrow.outbox.Errand) needs { Registries, spleen.Keys, sql.Db, std.sys.Random } fails { sql.Error } {
+    let .Some(tenant) = plasma.Tenant.parse(errand.tenant_id) else { marrow.outbox.abandon(errand)?; return }
+    let trouble: Option<Fault> = try {
+        if errand.kind == DEFINITION_ERRAND {
+            let (record_id, key) = read_key_errand(errand.body)?
+            make_definition(tenant, record_id, key)?
+        } else if errand.kind == STATUS_LIST_ERRAND {
+            let _ = publish_status_list(tenant, errand.body)?
+        } else if errand.kind == REGISTRY_ERRAND {
+            let (record_id, key) = read_key_errand(errand.body)?
+            check_registry(tenant, record_id, key)?
+        } else {
+            fail invalid("this errand belongs to another package")
+        }
+        .None
+    } catch {
+        Fault.Invalid { why } => .Some(Fault.Invalid { why })
+        Fault.NotFound { why } => .Some(Fault.NotFound { why })
+        Fault.Rejected { why } => .Some(Fault.Rejected { why })
+        Fault.Full { why } => .Some(Fault.Full { why })
+        Fault.Busy { why } => .Some(Fault.Busy { why })
+        Fault.Unavailable { why } => .Some(Fault.Unavailable { why })
+        _ => ?
+    }
+    let .Some(e) = trouble else { let _ = marrow.outbox.finish(errand)?; return }
+    let can_pass = match e { .Busy { .. } | .Unavailable { .. } => true, _ => false }
+    if errand.kind == DEFINITION_ERRAND && (!can_pass || errand.attempts >= LAST_ATTEMPT) {
+        let is_done = try {
+            let (record_id, key) = read_key_errand(errand.body)?
+            give_up(tenant, record_id, key, e.why())?
+            true
+        } catch {
+            Fault.Invalid { .. } | Fault.NotFound { .. } | Fault.Rejected { .. } | Fault.Full { .. } | Fault.Busy { .. } | Fault.Unavailable { .. } => false
+            _ => ?
+        }
+        if is_done { let _ = marrow.outbox.finish(errand)?; return }
+    }
+    marrow.outbox.fail_errand(errand)?
+}
+
+// Offers and credentials
+
+/// Our definition with this identifier, which may be an unqualified one.
+fn own_definition(tenant: plasma.Tenant, id: str) -> marrow.record.Record<AnonCredsCredentialDefinitionRecord> needs { sql.Db } fails { sql.Error, Fault } {
+    let found = marrow.record.find_one<AnonCredsCredentialDefinitionRecord>(tenant, id_query(CREDENTIAL_DEFINITION_ID, id))?
+    found ?? fail missing("Credential Definition $id not found")
+}
+
+/// Offers a credential, as `createCredentialOffer`. An unqualified identifier gives an offer with unqualified ones.
+pub fn create_credential_offer(tenant: plasma.Tenant, cred_def_id: str) -> CredentialOffer needs { sql.Db, std.sys.Random } fails { sql.Error, Fault } {
+    let own = own_definition(tenant, cred_def_id)?
+    let .Some(proof) = own.body.key_correctness_proof else { fail missing("the key of the credential definition $cred_def_id is not here") }
+    let schema_id = if is_unqualified(cred_def_id) { to_unqualified(own.body.schema_id) ?? fail invalid("the schema of $cred_def_id has no unqualified identifier") } else { own.body.schema_id.clone() }
+    new_offer(schema_id, cred_def_id, proof)?
+}
+
+/// Where a revocable credential goes.
+pub struct RevocationPlace {
+    pub rev_reg_id: str,
+    /// An index that the caller reserved or chose. Without one, the next free index is taken.
+    pub index: Option<u32> = .None,
+}
+
+/// A signed credential, and its index in the revocation registry.
+pub struct IssuedCredential { pub credential: Credential, pub credential_revocation_id: Option<u32> = .None }
+
+/// Signs a credential, as `createCredential`.
+pub fn create_credential(tenant: plasma.Tenant, offer: CredentialOffer, request: CredentialRequest, values: Map<str, AttributeValue>, place: Option<RevocationPlace>)
+    -> IssuedCredential needs { spleen.Keys, sql.Db, std.sys.Random } fails { sql.Error, Fault }
+{
+    let own = own_definition(tenant, request.cred_def_id)?
+    let .Some(published) = own.body.credential_definition else { fail missing("the credential definition is ${own.body.state}") }
+    let definition = if is_unqualified(request.cred_def_id) { published.unqualified() } else { published.clone() }
+    let slot: Option<Slot> = if place is .Some(wanted) { .Some(claim_slot(tenant, wanted, request.nonce)?) } else { .None }
+    let name = key_of(own.body.key)?
+    let sealed = spleen.Keys.reveal(tenant, name) catch { e => fail key_fault(e, "private key of the credential definition") }
+    defer sealed.wipe()
+    let key = private_key(sealed)?
+    defer key.wipe()
+    let .Some(taken) = slot else { return IssuedCredential { credential: sign_credential(definition, key, offer, request, values)? } }
+    let secret = registry_secret(tenant, taken.rev_reg_id)?
+    defer secret.wipe()
+    IssuedCredential { credential: sign_revocable_credential(definition, key, secret, taken, offer, request, values)?, credential_revocation_id: .Some(taken.index) }
+}

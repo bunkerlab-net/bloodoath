@@ -1,0 +1,92 @@
+/// A ledger of `did:indy`, and partners that use its old identifiers: the case "issuance flow with unqualified
+/// identifiers" of Credo's `AnonCredsRsServices.test.ts`. The registry stands for a layer that an application adds.
+namespace antibody
+
+priv const PARTY: str = "did:indy:pool:localtest:A4CYPASJYRZRt98YWrac3H"
+
+service Ledger { fn none() }
+
+/// Finds an object by its full or its old identifier, as Credo's `InMemoryAnonCredsRegistry`.
+layer Ledger.Indy(): Registries needs { Registries, sql.Db } {
+    fn describe(identifier: str) -> Option<RegistryInfo> {
+        if identifier.starts_with("did:indy:") || is_unqualified(identifier) { .Some(RegistryInfo { method_name: "indy" }) } else { Registries.describe(identifier) }
+    }
+    fn get_schema(tenant: plasma.Tenant, id: str) -> Found<Schema> fails { sql.Error } {
+        let .Some(record) = marrow.record.find_one<AnonCredsSchemaRecord>(tenant, id_query(SCHEMA_ID, id))? else { return Found.nothing<Schema>("notFound", "no schema") }
+        Found.of<Schema>(if is_unqualified(id) { record.body.schema.unqualified() } else { record.body.schema.clone() }, namespace_note())
+    }
+    fn get_credential_definition(tenant: plasma.Tenant, id: str) -> Found<CredentialDefinition> fails { sql.Error } {
+        let .Some(record) = marrow.record.find_one<AnonCredsCredentialDefinitionRecord>(tenant, id_query(CREDENTIAL_DEFINITION_ID, id))? else { return Found.nothing<CredentialDefinition>("notFound", "no definition") }
+        let .Some(definition) = record.body.credential_definition else { return Found.nothing<CredentialDefinition>("notFound", "no definition") }
+        Found.of<CredentialDefinition>(if is_unqualified(id) { definition.unqualified() } else { definition.clone() }, namespace_note())
+    }
+    fn get_revocation_registry_definition(_tenant: plasma.Tenant, _id: str) -> Found<RevocationRegistryDefinition> fails { sql.Error } { Found.nothing<RevocationRegistryDefinition>("notFound", "none") }
+    fn get_revocation_status_list(_tenant: plasma.Tenant, _id: str, _timestamp: u64) -> Found<RevocationStatusList> fails { sql.Error } { Found.nothing<RevocationStatusList>("notFound", "none") }
+    fn register_schema(_tenant: plasma.Tenant, schema: Schema, _options: std.json.Value) -> Registered fails { sql.Error, Fault } {
+        Registered.finished("${schema.issuer_id}/anoncreds/v0/SCHEMA/${schema.name}/${schema.version}")
+    }
+    fn register_credential_definition(_tenant: plasma.Tenant, definition: CredentialDefinition, _options: std.json.Value) -> Registered fails { sql.Error, Fault } {
+        Registered.finished("${definition.issuer_id}/anoncreds/v0/CLAIM_DEF/16908/${definition.tag}")
+    }
+    fn register_revocation_registry_definition(_tenant: plasma.Tenant, _registry: RevocationRegistryDefinition, _options: std.json.Value) -> Registered fails { sql.Error, Fault } { Registered.failed("none") }
+    fn register_revocation_status_list(_tenant: plasma.Tenant, _list: RevocationStatusList, _options: std.json.Value) -> Registered fails { sql.Error, Fault } { Registered.failed("none") }
+}
+
+priv fn namespace_note() -> std.json.Value {
+    let out = genome.empty_object()
+    genome.put_member(mut out, "didIndyNamespace", genome.text_value("pool:localtest"))
+    out
+}
+
+priv fn old_flow() needs { Registries, cannula.Cannula, spleen.Keys, sql.Db, std.sys.Random, std.sys.Fs, std.test.Asserts } fails { sql.Error, std.os.Errno, Fault, std.json.Bad, std.sys.IoError, std.Malformed } {
+    let tenant = stage_tenant()
+    let schema = register_schema(tenant, new_schema(PARTY, "Employment Credential", "1.0.0", ["employer", "salary"])?, no_options())?.id ?? ""
+    std.test.assert_eq("schema", schema, "$PARTY/anoncreds/v0/SCHEMA/Employment Credential/1.0.0")
+    let wish = create_credential_definition(tenant, NewDefinition { issuer_id: PARTY, schema_id: schema.clone(), tag: "TAG", options: no_options() })?
+    let stored = adopt_keys(tenant, key_of(wish.body.key)?, recorded_keys(recorded()?, "job")?)?
+    stored.wipe()
+    work(marrow.outbox.take([DEFINITION_ERRAND], 60_000)? ?? fail missing("no errand"))?
+    let definition = "$PARTY/anoncreds/v0/CLAIM_DEF/16908/TAG"
+    let old_definition = "A4CYPASJYRZRt98YWrac3H:3:CL:16908:TAG"
+    let old_schema = "A4CYPASJYRZRt98YWrac3H:2:Employment Credential:1.0.0"
+
+    // An old identifier in, and old ones out.
+    let offer = create_credential_offer(tenant, old_definition)?
+    assert offer.cred_def_id == old_definition && offer.schema_id == old_schema
+    let (request, metadata) = create_credential_request(tenant, offer, RequestOptions { use_legacy_prover_did: true })?
+    assert request.entropy.is_none() && request.prover_did.is_some()
+    let modern = create_credential_offer(tenant, definition)?
+    assert (try { let _ = create_credential_request(tenant, modern, RequestOptions { use_legacy_prover_did: true })?; "" } catch { Fault.Invalid { why } => why, _ => ? }) == "Cannot use legacy prover_did with non-legacy identifiers"
+    let issued = create_credential(tenant, offer, request, credential_values([("employer", "John"), ("salary", "25")]), .None)?.credential
+    assert issued.cred_def_id == old_definition && issued.schema_id == old_schema
+
+    // The wallet keeps the full ones, which name the ledger.
+    let id = store_credential(tenant, issued, metadata)?
+    let info = get_credential(tenant, id)?
+    assert info.schema_id == schema && info.credential_definition_id == definition && info.method_name == "indy"
+    for filter in [CredentialFilter { schema_id: .Some(old_schema.clone()) }, CredentialFilter { credential_definition_id: .Some(old_definition.clone()), issuer_id: .Some("A4CYPASJYRZRt98YWrac3H") }, CredentialFilter { issuer_id: .Some(PARTY), schema_issuer_id: .Some(PARTY) }] {
+        assert get_credentials(tenant, filter, marrow.record.Page {})?.len() == 1
+    }
+
+    // Each request gets the form that it uses.
+    for form in [(old_definition.clone(), old_schema.clone()), (definition.clone(), schema.clone())] {
+        let restriction = Restriction.of(std.json.Value.parse("[{\"cred_def_id\":\"${form.0}\",\"schema_id\":\"${form.1}\"}]")?)?
+        let asked = ProofRequest { name: "r", version: "1", nonce: Nonce.new()?, requested_attributes: Map.new<str, RequestedAttribute>(), requested_predicates: Map.new<str, RequestedPredicate>() }
+        asked.requested_attributes.insert("a", RequestedAttribute { name: .Some("employer"), restrictions: .Some(restriction) })
+        let found = credentials_for_request(tenant, asked, true)?
+        assert found.attributes[0].1.len() == 1 && found.attributes[0].1[0].info.credential_definition_id == form.0
+        let presentation = create_proof(tenant, asked, select_credentials(found)?)?
+        assert presentation.identifiers[0].cred_def_id == form.0 && presentation.identifiers[0].schema_id == form.1
+        verify_proof(tenant, asked, presentation)?
+    }
+}
+
+@tag("slow")
+test "partners with unqualified identifiers" {
+    provide { std.sys.Host } {
+        let path = vial.sqlite([m.up.clone() for m in marrow.migrations()])?
+        provide { vial.Keys.Memory(), cannula.Cannula.Canned([]), sql.sqlite.Open(path, trusted: true) } {
+            provide { genome.Resolvers.Builtin(genome.Config {}) } { provide { Registries.WebVh(), Ledger.Indy() } { old_flow()? } }
+        }
+    }
+}

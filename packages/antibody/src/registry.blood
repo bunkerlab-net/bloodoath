@@ -1,0 +1,238 @@
+/// Where schemas, credential definitions and revocation registries are published, as Credo's `AnonCredsRegistry` and
+/// `AnonCredsRegistryService`. The service [[Registries]] has one layer for each kind of registry, and a layer can add
+/// one to those below it:
+///
+///     layer Registries.Ledger(): Registries needs { Registries } {
+///         fn describe(identifier: str) -> Option<RegistryInfo> {
+///             if identifier.starts_with("did:ledger:") { .Some(RegistryInfo { method_name: "ledger" }) } else { Registries.describe(identifier) }
+///         }
+///         ...
+///     }
+namespace antibody
+
+/// What a registry allows.
+@derive(Eq)
+pub struct RegistryInfo {
+    pub method_name: str,
+    /// What it publishes never changes under its identifier, so it can be cached.
+    pub allows_caching: bool = false,
+    /// An object that we published can be read from its record.
+    pub allows_local_record: bool = false,
+}
+
+/// The answer to a question for an object. Not finding it is no failure.
+pub struct Found<T> {
+    pub object: Option<T> = .None,
+    /// `invalid`, `notFound`, `unsupportedAnonCredsMethod` or `error`.
+    pub error: Option<str> = .None,
+    pub message: Option<str> = .None,
+    /// What the registry says about the object, a JSON object.
+    pub metadata: std.json.Value,
+    pub served_from_cache: bool = false,
+    pub served_from_record: bool = false,
+}
+
+pub fn Found.of<T>(move object: T, metadata: std.json.Value) -> Found<T> { Found { object: .Some(object), metadata: metadata.clone() } }
+
+pub fn Found.nothing<T>(error: str, message: str) -> Found<T> {
+    Found { error: .Some(error.clone()), message: .Some(message.clone()), metadata: genome.empty_object() }
+}
+
+@derive(Copy, Eq, Show)
+pub enum RegistrationState {
+    Finished,
+    Failed,
+    /// The caller has to do something, which `registration_metadata` describes.
+    Action,
+    Wait,
+}
+
+/// The result of publishing an object.
+pub struct Registered {
+    pub state: RegistrationState,
+    /// The identifier of the object. A status list has none.
+    pub id: Option<str> = .None,
+    pub reason: Option<str> = .None,
+    pub metadata: std.json.Value,
+    pub registration_metadata: std.json.Value,
+}
+
+pub fn Registered.finished(id: str) -> Registered {
+    Registered { state: .Finished, id: .Some(id.clone()), metadata: genome.empty_object(), registration_metadata: genome.empty_object() }
+}
+
+pub fn Registered.failed(reason: str) -> Registered {
+    Registered { state: .Failed, reason: .Some(reason.clone()), metadata: genome.empty_object(), registration_metadata: genome.empty_object() }
+}
+
+/// The registries of the application. Layers need the database, so a server provides them in each worker.
+///
+/// `options` is a JSON object with whatever the registry understands. A registry that can't answer now fails with
+/// [[Fault.Unavailable]] when it publishes, so that the job tries again. `Failed` is final.
+pub service Registries {
+    /// `None` if no registry has identifiers like this one. An issuer's DID is an identifier too.
+    fn describe(identifier: str) -> Option<RegistryInfo>
+    fn get_schema(tenant: plasma.Tenant, id: str) -> Found<Schema> fails { sql.Error }
+    fn get_credential_definition(tenant: plasma.Tenant, id: str) -> Found<CredentialDefinition> fails { sql.Error }
+    fn get_revocation_registry_definition(tenant: plasma.Tenant, id: str) -> Found<RevocationRegistryDefinition> fails { sql.Error }
+    /// The list that was current at `timestamp`, in seconds since 1970.
+    fn get_revocation_status_list(tenant: plasma.Tenant, rev_reg_id: str, timestamp: u64) -> Found<RevocationStatusList> fails { sql.Error }
+    /// Publishing the same object again must give the same identifier and no second object.
+    fn register_schema(tenant: plasma.Tenant, schema: Schema, options: std.json.Value) -> Registered fails { sql.Error, Fault }
+    fn register_credential_definition(tenant: plasma.Tenant, definition: CredentialDefinition, options: std.json.Value) -> Registered fails { sql.Error, Fault }
+    fn register_revocation_registry_definition(tenant: plasma.Tenant, registry: RevocationRegistryDefinition, options: std.json.Value) -> Registered fails { sql.Error, Fault }
+    /// Publishes a list that is current from its timestamp on.
+    fn register_revocation_status_list(tenant: plasma.Tenant, list: RevocationStatusList, options: std.json.Value) -> Registered fails { sql.Error, Fault }
+}
+
+/// Credo's `AnonCredsResolutionOptions`, with its defaults.
+@derive(Copy)
+pub struct ResolutionOptions {
+    pub use_cache: bool = true,
+    pub cache_duration_seconds: u64 = 300,
+    pub persist_in_cache: bool = true,
+    pub use_local_record: bool = true,
+}
+
+priv const CACHE: str = "anoncreds:resolver"
+
+/// The longest identifier. A key of the cache has to fit an index of the database.
+const MAX_ID: u64 = 2_048
+
+/// The place in the cache. All tenants share it, because what a registry publishes is the same for everybody.
+priv fn cache_key(kind: str, id: str) -> str { "$kind:${std.enc.hex_str(std.crypto.sha256(id))}" }
+
+priv fn cached<T: std.Json>(kind: str, id: str) -> Option<Found<T>> needs { sql.Db } fails { sql.Error } {
+    let body = marrow.cache.get(plasma.Tenant.root(), CACHE, cache_key(kind, id))?
+    let .Some(text) = body else { return .None }
+    let value = std.json.Value.parse(text) catch { _ => return .None }
+    let .Some(object) = value.get_view("object") else { return .None }
+    let .Some(metadata) = value.get_view("metadata") else { return .None }
+    let thawed = read_value<T>(object.to_owned()) catch { _ => return .None }
+    .Some(Found { object: .Some(thawed), metadata: metadata.to_owned(), served_from_cache: true })
+}
+
+priv fn remember<T: std.Json>(kind: str, id: str, object: T, metadata: std.json.Value, seconds: u64) needs { sql.Db } fails { sql.Error } {
+    let body = std.json.object()
+    body.push("object", write_value(object))
+    body.push("metadata", metadata)
+    let ttl = std.num.min(seconds, 31_536_000).to_i64() * 1_000
+    marrow.cache.set(plasma.Tenant.root(), CACHE, cache_key(kind, id), body.finish().encode(), ttl)?
+}
+
+priv fn unsupported<T>(what: str, id: str) -> Found<T> {
+    Found.nothing<T>("unsupportedAnonCredsMethod", "Unable to resolve $what $id: No registry found for identifier $id")
+}
+
+/// Looks up a schema: in the cache, then in our records, then in its registry.
+pub fn get_schema(tenant: plasma.Tenant, id: str, options: ResolutionOptions) -> Found<Schema> needs { Registries, sql.Db } fails { sql.Error } {
+    if id.len() > MAX_ID { return Found.nothing<Schema>("invalid", "the identifier is too long") }
+    let .Some(info) = Registries.describe(id) else { return unsupported<Schema>("schema", id) }
+    if info.allows_caching && options.use_cache { if cached<Schema>("schema", id)? is .Some(hit) { return hit } }
+    if info.allows_local_record && options.use_local_record {
+        if marrow.record.find_unique<AnonCredsSchemaRecord>(tenant, SCHEMA_ID, tag_text(id))? is .Some(own) {
+            return Found { object: .Some(own.body.schema.clone()), metadata: genome.empty_object(), served_from_record: true }
+        }
+    }
+    let found = Registries.get_schema(tenant, id)?
+    if found.object is .Some(object) {
+        if info.allows_caching && options.persist_in_cache { remember("schema", id, object, found.metadata, options.cache_duration_seconds)? }
+    }
+    found
+}
+
+/// Looks up a credential definition, as [[get_schema]].
+pub fn get_credential_definition(tenant: plasma.Tenant, id: str, options: ResolutionOptions) -> Found<CredentialDefinition> needs { Registries, sql.Db } fails { sql.Error } {
+    if id.len() > MAX_ID { return Found.nothing<CredentialDefinition>("invalid", "the identifier is too long") }
+    let .Some(info) = Registries.describe(id) else { return unsupported<CredentialDefinition>("credential definition", id) }
+    if info.allows_caching && options.use_cache { if cached<CredentialDefinition>("credentialDefinition", id)? is .Some(hit) { return hit } }
+    if info.allows_local_record && options.use_local_record {
+        if marrow.record.find_unique<AnonCredsCredentialDefinitionRecord>(tenant, CREDENTIAL_DEFINITION_ID, tag_text(id))? is .Some(own) {
+            if own.body.credential_definition is .Some(definition) {
+                return Found { object: .Some(definition.clone()), metadata: own.body.metadata.clone(), served_from_record: true }
+            }
+        }
+    }
+    let found = Registries.get_credential_definition(tenant, id)?
+    if found.object is .Some(object) {
+        if info.allows_caching && options.persist_in_cache { remember("credentialDefinition", id, object, found.metadata, options.cache_duration_seconds)? }
+    }
+    found
+}
+
+/// Looks up a revocation registry, as [[get_schema]].
+pub fn get_revocation_registry_definition(tenant: plasma.Tenant, id: str, options: ResolutionOptions) -> Found<RevocationRegistryDefinition>
+    needs { Registries, sql.Db } fails { sql.Error }
+{
+    if id.len() > MAX_ID { return Found.nothing<RevocationRegistryDefinition>("invalid", "the identifier is too long") }
+    let .Some(info) = Registries.describe(id) else { return unsupported<RevocationRegistryDefinition>("revocation registry", id) }
+    if info.allows_caching && options.use_cache { if cached<RevocationRegistryDefinition>("revocationRegistryDefinition", id)? is .Some(hit) { return hit } }
+    if info.allows_local_record && options.use_local_record {
+        if marrow.record.find_unique<AnonCredsRevocationRegistryDefinitionRecord>(tenant, REVOCATION_REGISTRY_ID, tag_text(id))? is .Some(own) {
+            return Found { object: .Some(own.body.revocation_registry_definition.clone()), metadata: own.body.metadata.clone(), served_from_record: true }
+        }
+    }
+    let found = Registries.get_revocation_registry_definition(tenant, id)?
+    if found.object is .Some(object) {
+        if info.allows_caching && options.persist_in_cache { remember("revocationRegistryDefinition", id, object, found.metadata, options.cache_duration_seconds)? }
+    }
+    found
+}
+
+/// Looks up the list that was current at a time. Nothing in here reads it from the cache, because a proof has to show the
+/// state of now, and Credo does the same. The cache is for callers who only want to show something.
+pub fn get_revocation_status_list(tenant: plasma.Tenant, id: str, timestamp: u64, options: ResolutionOptions) -> Found<RevocationStatusList>
+    needs { Registries, sql.Db } fails { sql.Error }
+{
+    if id.len() > MAX_ID { return Found.nothing<RevocationStatusList>("invalid", "the identifier is too long") }
+    let .Some(info) = Registries.describe(id) else { return unsupported<RevocationStatusList>("revocation status list for revocation registry", id) }
+    let key = "$id:$timestamp"
+    if info.allows_caching && options.use_cache { if cached<RevocationStatusList>("revocationStatusList", key)? is .Some(hit) { return hit } }
+    let found = Registries.get_revocation_status_list(tenant, id, timestamp)?
+    if found.object is .Some(object) {
+        if info.allows_caching && options.persist_in_cache { remember("revocationStatusList", key, object, found.metadata, options.cache_duration_seconds)? }
+    }
+    found
+}
+
+priv fn why_nothing<T>(what: str, id: str, found: Found<T>) -> Fault {
+    let why = if found.message is .Some(message) { message.clone() } else { (found.error ?? "unknown error").clone() }
+    missing("$what not found for id $id: $why")
+}
+
+/// As [[get_schema]], but not finding it is a failure.
+pub fn fetch_schema(tenant: plasma.Tenant, id: str) -> Schema needs { Registries, sql.Db } fails { sql.Error, Fault } {
+    let found = get_schema(tenant, id, ResolutionOptions {})?
+    if found.object is .Some(object) { return object.clone() }
+    fail why_nothing("Schema", id, found)
+}
+
+pub fn fetch_credential_definition(tenant: plasma.Tenant, id: str) -> CredentialDefinition needs { Registries, sql.Db } fails { sql.Error, Fault } {
+    let found = get_credential_definition(tenant, id, ResolutionOptions {})?
+    if found.object is .Some(object) { return object.clone() }
+    fail why_nothing("Credential definition", id, found)
+}
+
+pub fn fetch_revocation_registry_definition(tenant: plasma.Tenant, id: str) -> RevocationRegistryDefinition needs { Registries, sql.Db } fails { sql.Error, Fault } {
+    let found = get_revocation_registry_definition(tenant, id, ResolutionOptions {})?
+    if found.object is .Some(object) { return object.clone() }
+    fail why_nothing("Revocation registry definition", id, found)
+}
+
+/// The list that was current at `timestamp`, straight from the registry. It belongs to `registry`.
+pub fn fetch_revocation_status_list(tenant: plasma.Tenant, id: str, registry: RevocationRegistryDefinition, timestamp: u64) -> RevocationStatusList
+    needs { Registries, sql.Db } fails { sql.Error, Fault }
+{
+    let found = get_revocation_status_list(tenant, id, timestamp, ResolutionOptions { use_cache: false, persist_in_cache: false })?
+    let .Some(list) = found.object else { fail why_nothing("Revocation status list", id, found) }
+    list.check(id, registry)?
+    let .Some(at) = list.timestamp else { fail invalid("RevStatusList missing timestamp") }
+    if at > timestamp { fail missing("the revocation registry $id had no status list at $timestamp") }
+    list.clone()
+}
+
+/// The name of the registry of an identifier.
+fn method_of(identifier: str) -> str needs { Registries } fails { Fault } {
+    let .Some(info) = Registries.describe(identifier) else { fail missing("No AnonCredsRegistry registered for identifier '$identifier'") }
+    info.method_name.clone()
+}

@@ -1,0 +1,94 @@
+/// How an attribute becomes the number that is signed, as Credo's `utils/credential.ts`.
+namespace antibody
+
+fn has(list: [str], wanted: str) -> bool { list.any({ x => x == wanted }) }
+
+fn is_digits(text: str) -> bool {
+    if text.is_empty() { return false }
+    for b in std.bytes.of_str(text) { if b < '0' || b > '9' { return false } }
+    true
+}
+
+/// The value of a text of digits, with an optional minus, that fits 32 bits.
+priv fn int32_of(text: str) -> Option<i64> {
+    let is_negative = text.starts_with("-")
+    let digits: str = if is_negative { text[1..].clone() } else { text.clone() }
+    if !is_digits(digits) { return .None }
+    let n: i64 = 0
+    for b in std.bytes.of_str(digits) {
+        n = n * 10 + (b - '0').to_i64()
+        if n > 2_147_483_648 { return .None }
+    }
+    if is_negative { n = -n }
+    if n > 2_147_483_647 { .None } else { .Some(n) }
+}
+
+/// The encoding of a text: itself if it is a 32-bit integer, and its SHA-256 as a decimal number otherwise.
+pub fn encode_text(raw: str) -> str {
+    if int32_of(raw) is .Some(n) { "$n" } else { hemoglobin.hash_attribute(raw) }
+}
+
+/// Credo's `encodeCredentialValue`. It fails for an object or an array.
+pub fn encode_value(value: std.json.Value) -> str fails { Fault } { encode_text(raw_text(value)?) }
+
+/// The text of a JSON value, as JavaScript shows it.
+priv fn raw_text(value: std.json.Value) -> str fails { Fault } {
+    match value {
+        .Str { value } => value.clone()
+        .Bool { value } => if value { "1" } else { "0" }
+        .Null => "None"
+        .Object { .. } | .List { .. } => fail invalid("an attribute must be a text or a number")
+        _ => {
+            if value.as_i64() is .Some(n) { return "$n" }
+            let number = value.as_f64() ?? fail invalid("an attribute has a number that can't be read")
+            plasma.js_number(number) catch { std.Malformed { .. } => fail invalid("an attribute has a number that can't be read") }
+        }
+    }
+}
+
+pub fn AttributeValue.of(raw: str) -> AttributeValue { AttributeValue { raw: raw.clone(), encoded: encode_text(raw) } }
+
+/// Whether `encoded` is the encoding of `raw`. A verifier must check this, because the proof only covers `encoded`.
+pub fn AttributeValue.is_encoded(v: AttributeValue) -> bool { v.encoded == encode_text(v.raw) }
+
+/// Credo's `convertAttributesToCredentialValues`.
+pub fn credential_values(attributes: [(str, str)]) -> Map<str, AttributeValue> {
+    let out = Map.new<str, AttributeValue>()
+    for pair in attributes { out.insert(pair.0.clone(), AttributeValue.of(pair.1)) }
+    out
+}
+
+/// Credo's `assertCredentialValuesMatch`.
+pub fn ensure_values_match(a: Map<str, AttributeValue>, b: Map<str, AttributeValue>) fails { Fault } {
+    if a.len() != b.len() { fail invalid("Number of values in first entry (${a.len()}) does not match number of values in second entry (${b.len()})") }
+    for key in a.keys_view() {
+        let .Some(first) = a.get_view(key) else { continue }
+        let .Some(second) = b.get_view(key) else { fail invalid("Second cred values object has no value for key '$key'") }
+        if first.encoded != second.encoded { fail invalid("Encoded credential values for key '$key' do not match") }
+        if first.raw != second.raw { fail invalid("Raw credential values for key '$key' do not match") }
+    }
+}
+
+/// Fails unless the credential has exactly the attributes of its schema, as Credo's `assertAttributesMatch`.
+pub fn ensure_attributes_match(schema: Schema, names: [str]) fails { Fault } {
+    let wrong: Vec<str> = []
+    for name in names { if !schema.attr_names.contains(name) { wrong.push(name.clone()) } }
+    for name in schema.attr_names { if !names.any({ n => n == name }) { wrong.push(name.clone()) } }
+    if !wrong.is_empty() {
+        fail invalid("The credential preview attributes do not match the schema attributes (difference is: ${std.text.join(wrong, ",")}, needs: ${std.text.join(schema.attr_names, ",")})")
+    }
+    if names.len != schema.attr_names.len() { fail invalid("an attribute is there twice") }
+}
+
+/// The name of an attribute inside of the signature: without spaces, in lower case.
+fn common_name(name: str) -> str { name.replace(" ", "").lower() }
+
+/// The value of an attribute, whatever its spaces and capitals.
+fn find_value(values: Map<str, AttributeValue>, name: str) -> Option<AttributeValue> {
+    if values.get_view(name) is .Some(found) { return .Some(found.to_owned()) }
+    let wanted = common_name(name)
+    for key in values.keys_view() {
+        if common_name(key) == wanted { if values.get_view(key) is .Some(found) { return .Some(found.to_owned()) } }
+    }
+    .None
+}

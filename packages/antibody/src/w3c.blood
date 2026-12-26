@@ -1,0 +1,401 @@
+/// The W3C form of AnonCreds credentials and presentations, with proofs of the cryptosuite `anoncreds-2023`, as
+/// `services/w3c` of anoncreds-rs. The documents are JSON values.
+///
+/// The signature covers the attributes only. `id`, `type`, `issuanceDate` and `validFrom` are words of whoever sends
+/// the document.
+namespace antibody
+
+pub const W3C_CRYPTOSUITE: str = "anoncreds-2023"
+
+/// The version of the data model.
+@derive(Copy, Eq, Show)
+pub enum W3cVersion { V1_1, V2_0 }
+
+priv const VC_1: str = "https://www.w3.org/2018/credentials/v1"
+priv const VC_2: str = "https://www.w3.org/ns/credentials/v2"
+priv const DATA_INTEGRITY: str = "https://w3id.org/security/data-integrity/v2"
+priv const VOCABULARY: str = "https://www.w3.org/ns/credentials/issuer-dependent#"
+
+@derive(std.Json)
+priv struct SignatureValue {
+    schema_id: str,
+    cred_def_id: str,
+    @std.Json(omit_empty: true) rev_reg_id: Option<str> = .None,
+    signature: hemoglobin.Signature,
+    signature_correctness_proof: hemoglobin.SignatureProof,
+    @std.Json(omit_empty: true) rev_reg: Option<hemoglobin.Registry> = .None,
+    @std.Json(omit_empty: true) witness: Option<hemoglobin.Witness> = .None,
+}
+
+@derive(std.Json)
+priv struct SubProofValue {
+    schema_id: str,
+    cred_def_id: str,
+    @std.Json(omit_empty: true) rev_reg_id: Option<str> = .None,
+    @std.Json(omit_empty: true) timestamp: Option<u64> = .None,
+    sub_proof: hemoglobin.SubProof,
+}
+
+@derive(std.Json)
+priv struct AggregateValue { aggregated: hemoglobin.Aggregate }
+
+/// The kinds of proof values, by the number in front of them.
+priv const SIGNATURE: u64 = 1
+priv const SUB_PROOF: u64 = 2
+priv const AGGREGATE: u64 = 3
+
+priv fn write_proof_value(kind: u64, value: std.json.Value) -> str fails { Fault } {
+    "u${std.enc.base64_str(antibody.msgpack.encode(genome.list_value([std.json.Value.from_u64(kind), pack(value)?]))?, .UrlNoPad)}"
+}
+
+priv fn read_proof_value(proof: std.json.Value, kind: u64) -> std.json.Value fails { Fault } {
+    let text = genome.member_text(proof, "proofValue") ?? fail invalid("a proof needs a proofValue")
+    if !text.starts_with("u") || text.len() > OBJECT_LIMITS.bytes { fail invalid("Unexpected multibase base header") }
+    let bytes = std.enc.base64_decode_vec(text[1..], .UrlNoPad) catch { _ => fail invalid("the proof value is no base64") }
+    let parts = genome.elements(antibody.msgpack.decode(bytes)?)
+    if parts.len() != 2 || parts[0].as_u64() != .Some(kind) { fail invalid("the document has another kind of proof") }
+    unpack(parts[1])?
+}
+
+priv fn new_proof(value: str, purpose: str, method: str, challenge: Option<str>) -> std.json.Value {
+    let out = std.json.object()
+    out.push("cryptosuite", genome.text_value(W3C_CRYPTOSUITE))
+    out.push("type", genome.text_value("DataIntegrityProof"))
+    out.push("proofPurpose", genome.text_value(purpose))
+    out.push("verificationMethod", genome.text_value(method))
+    out.push("proofValue", genome.text_value(value))
+    if challenge is .Some(text) { out.push("challenge", genome.text_value(text)) }
+    out.finish()
+}
+
+priv fn is_anoncreds_proof(proof: std.json.Value) -> bool {
+    genome.member_text(proof, "type") == .Some("DataIntegrityProof") && genome.member_text(proof, "cryptosuite") == .Some(W3C_CRYPTOSUITE)
+}
+
+priv fn proofs_of(document: std.json.Value) -> Vec<std.json.Value> {
+    let .Some(found) = document.get_view("proof") else { return [] }
+    if found.is_array() { genome.elements(found) } else { [found.to_owned()] }
+}
+
+/// The proof of a credential. A document can have others, which are not looked at.
+priv fn credential_proof(document: std.json.Value) -> std.json.Value fails { Fault } {
+    for proof in proofs_of(document) {
+        if !is_anoncreds_proof(proof) { continue }
+        if genome.member_text(proof, "proofPurpose") != .Some("assertionMethod") { fail invalid("DataIntegrityProof contains unexpected proof purpose") }
+        return proof.clone()
+    }
+    fail invalid("Credential does not contain data integrity proof")
+}
+
+priv fn contexts(version: W3cVersion) -> std.json.Value {
+    let words = std.json.object()
+    words.push("@vocab", genome.text_value(VOCABULARY))
+    match version {
+        .V1_1 => genome.list_value([genome.text_value(VC_1), genome.text_value(DATA_INTEGRITY), words.finish()])
+        .V2_0 => genome.list_value([genome.text_value(VC_2), words.finish()])
+    }
+}
+
+/// Checks the contexts, which say what version it is.
+priv fn read_version(document: std.json.Value) -> W3cVersion fails { Fault } {
+    let .Some(found) = document.get_view("@context") else { fail invalid("Credential does not contain any context") }
+    let all = genome.elements(found)
+    if all.is_empty() { fail invalid("Credential does not contain any context") }
+    let first = all[0].as_str() ?? ""
+    let version: W3cVersion = if first == VC_1 { .V1_1 } else if first == VC_2 { .V2_0 } else { fail invalid("Unexpected context") }
+    if version == .V1_1 && !all.any({ c => c.as_str() == .Some(DATA_INTEGRITY) }) { fail invalid("Credential does not contain w3c data integrity context") }
+    if !all.any({ c => c.len() == 1 && genome.member_text(c, "@vocab") == .Some(VOCABULARY) }) { fail invalid("Credential does not contain issuer vocabulary context") }
+    version
+}
+
+/// Whether a member is this text.
+fn says(document: std.json.Value, member: str, wanted: str) -> bool {
+    if genome.member_text(document, member) is .Some(text) { text == wanted } else { false }
+}
+
+priv fn check_members(document: std.json.Value, allowed: [str]) fails { Fault } {
+    if !document.is_object() { fail invalid("a W3C document must be an object") }
+    for name in genome.member_names(document) { if !has(allowed, name) { fail invalid("unknown field `$name` in a W3C document") } }
+}
+
+priv fn has_type(document: std.json.Value, wanted: str) -> bool {
+    let .Some(found) = document.get_view("type") else { return false }
+    genome.elements(found).any({ t => (t.as_str() ?? "") == wanted })
+}
+
+/// The attributes of a document: a value, or that something is proved about it.
+priv enum Claim { Value(AttributeValue), Proved }
+
+priv fn claims_of(document: std.json.Value) -> Map<str, Claim> fails { Fault } {
+    let .Some(subject) = document.get_view("credentialSubject") else { fail invalid("a credential needs a credentialSubject") }
+    if !subject.is_object() { fail invalid("Credential subject must be an object, not an array.") }
+    let out = Map.new<str, Claim>()
+    let names = Set.new<str>()
+    for name in genome.member_names(subject) {
+        let .Some(value) = subject.get_view(name) else { continue }
+        if !names.insert(common_name(name)) { fail invalid("the credential subject has the attribute '$name' twice") }
+        let claim = if value.as_str() is .Some(text) { Claim.Value(AttributeValue.of(text)) }
+            else if value.as_bool() is .Some(flag) {
+                if !flag { fail invalid("the credential subject has a predicate that is not proved") }
+                Claim.Proved
+            } else {
+                let number = value.as_i64() ?? fail invalid("the attribute '$name' must be a text or an integer")
+                if number < -2_147_483_648 || number > 2_147_483_647 { fail invalid("the attribute '$name' must be a text or an integer of 32 bits") }
+                Claim.Value(AttributeValue.of("$number"))
+            }
+        out.insert(name.clone(), claim)
+    }
+    out
+}
+
+/// Checks the shape of a credential.
+priv fn check_credential(document: std.json.Value) fails { Fault } {
+    check_members(document, ["@context", "type", "issuer", "credentialSubject", "proof", "id", "issuanceDate", "validFrom"])?
+    let version = read_version(document)?
+    if !has_type(document, "VerifiableCredential") { fail invalid("Credential does not contain w3c credential type") }
+    let issuer = genome.member_text(document, "issuer") ?? fail invalid("a credential needs an issuer")
+    check_id(issuer, "issuer of a credential")?
+    let date = genome.member_text(document, "issuanceDate")
+    if version == .V1_1 && date.is_none() { fail invalid("V1.1 Credential must include `issuanceDate` property") }
+    for text in [date, genome.member_text(document, "validFrom")] {
+        if text is .Some(time) { let _ = std.time.parse_rfc3339(time) catch { _ => fail invalid("a credential has a date that can't be read") } }
+    }
+}
+
+/// Turns a credential into its W3C form. `now_ms` becomes the `issuanceDate`, which only version 1.1 has.
+///
+/// The W3C form has no place for encodings, so it fails if one does not follow from its value.
+pub fn credential_to_w3c(credential: Credential, issuer_id: str, version: W3cVersion, now_ms: i64) -> std.json.Value fails { Fault } {
+    let subject = std.json.object()
+    for name in credential.values.keys_view() {
+        let .Some(value) = credential.values.get_view(name) else { continue }
+        if !value.is_encoded() { fail invalid("the encoding of the attribute '$name' does not follow from its value, which the W3C form needs") }
+        subject.push(name, if int32_of(value.raw) is .Some(n) { std.json.Value.from_i64(n) } else { genome.text_value(value.raw) })
+    }
+    let out = std.json.object()
+    out.push("@context", contexts(version))
+    out.push("type", genome.texts_value(["VerifiableCredential"]))
+    out.push("issuer", genome.text_value(issuer_id))
+    if version == .V1_1 { out.push("issuanceDate", genome.text_value(plasma.iso_time(now_ms))) }
+    out.push("credentialSubject", subject.finish())
+    out.push("proof", genome.list_value([signature_proof(credential)?]))
+    out.finish()
+}
+
+priv fn signature_proof(credential: Credential) -> std.json.Value fails { Fault } {
+    let value = SignatureValue {
+        schema_id: credential.schema_id.clone(), cred_def_id: credential.cred_def_id.clone(), rev_reg_id: credential.rev_reg_id.clone(),
+        signature: credential.signature.clone(), signature_correctness_proof: credential.signature_correctness_proof.clone(),
+        rev_reg: credential.rev_reg.clone(), witness: credential.witness.clone(),
+    }
+    new_proof(write_proof_value(SIGNATURE, write_value(value))?, "assertionMethod", credential.cred_def_id, .None)
+}
+
+/// Turns the W3C form of a credential into the other one.
+pub fn credential_from_w3c(document: std.json.Value) -> Credential fails { Fault } {
+    check_credential(document)?
+    let signed = read_value<SignatureValue>(read_proof_value(credential_proof(document)?, SIGNATURE)?)?
+    let values = Map.new<str, AttributeValue>()
+    for entry in claims_of(document)?.into_entries() {
+        match entry.1 {
+            .Value(value) => values.insert(entry.0.clone(), value.clone())
+            .Proved => fail invalid("Encoding is not supported for the credential value '${entry.0}'")
+        }
+    }
+    Credential {
+        schema_id: signed.schema_id.clone(), cred_def_id: signed.cred_def_id.clone(), rev_reg_id: signed.rev_reg_id.clone(), values,
+        signature: signed.signature.clone(), signature_correctness_proof: signed.signature_correctness_proof.clone(),
+        rev_reg: signed.rev_reg.clone(), witness: signed.witness.clone(),
+    }
+}
+
+/// The same document with the signature of `credential`, which came from it and was processed.
+pub fn with_signature(document: std.json.Value, credential: Credential) -> std.json.Value fails { Fault } {
+    let fresh = signature_proof(credential)?
+    let out: Vec<std.json.Value> = []
+    let is_placed = false
+    for proof in proofs_of(document) {
+        if is_anoncreds_proof(proof) && !is_placed { out.push(fresh.clone()); is_placed = true } else { out.push(proof.clone()) }
+    }
+    let is_list = if document.get_view("proof") is .Some(found) { found.is_array() } else { true }
+    let changed = document.clone()
+    genome.put_member(mut changed, "proof", if is_list || out.len() != 1 { genome.list_value(out) } else { fresh })
+    changed
+}
+
+/// Checks a credential in the W3C form from an issuer and removes the blinding, as [[process_credential]].
+pub fn process_w3c_credential(document: std.json.Value, metadata: CredentialRequestMetadata, link: hemoglobin.LinkSecret, definition: CredentialDefinition,
+    registry: Option<RevocationRegistryDefinition>) -> std.json.Value needs { std.sys.Random } fails { Fault }
+{
+    let done = process_credential(credential_from_w3c(document)?, metadata, link, definition, registry)?
+    if !says(document, "issuer", definition.issuer_id) { fail invalid("the credential has another issuer than its credential definition") }
+    with_signature(document, done)?
+}
+
+/// Which credential a document is about, without checking its proof.
+pub struct W3cDetails {
+    pub schema_id: str,
+    pub cred_def_id: str,
+    pub rev_reg_id: Option<str>,
+    /// Only in a credential.
+    pub rev_reg_index: Option<u32>,
+    /// Only in a presentation.
+    pub timestamp: Option<u64>,
+}
+
+pub fn w3c_details(document: std.json.Value) -> W3cDetails fails { Fault } {
+    let proof = credential_proof(document)?
+    let first = try read_proof_value(proof, SIGNATURE)
+    if first is .Ok(value) {
+        let signed = read_value<SignatureValue>(value)?
+        let index: Option<u32> = if signed.signature.r_credential is .Some(r) { .Some(r.i) } else { .None }
+        return W3cDetails { schema_id: signed.schema_id.clone(), cred_def_id: signed.cred_def_id.clone(), rev_reg_id: signed.rev_reg_id.clone(), rev_reg_index: index, timestamp: .None }
+    }
+    let part = read_value<SubProofValue>(read_proof_value(proof, SUB_PROOF)?)?
+    W3cDetails { schema_id: part.schema_id.clone(), cred_def_id: part.cred_def_id.clone(), rev_reg_id: part.rev_reg_id.clone(), rev_reg_index: .None, timestamp: part.timestamp }
+}
+
+/// The subject that the holder shows: the revealed values, and `true` for what has a predicate.
+priv fn shown_subject(document: std.json.Value, request: ProofRequest, shown: Shown) -> std.json.Value fails { Fault } {
+    let .Some(subject) = document.get_view("credentialSubject") else { fail invalid("a credential needs a credentialSubject") }
+    let wanted = Map.new<str, bool>()
+    for a in shown.attributes {
+        let .Some(asked) = request.requested_attributes.get_view(a.0) else { continue }
+        if a.1 { for name in asked.all_names() { wanted.insert(common_name(name), true) } }
+    }
+    for referent in shown.predicates {
+        let .Some(asked) = request.requested_predicates.get_view(referent) else { continue }
+        let name = common_name(asked.name)
+        if (wanted.lookup(name) ?? false) { fail invalid("Predicate cannot be added for revealed attribute") }
+        wanted.insert(name, false)
+    }
+    let out = std.json.object()
+    for name in genome.member_names(subject) {
+        let .Some(value) = subject.get_view(name) else { continue }
+        if wanted.lookup(common_name(name)) is .Some(is_revealed) { out.push(name, if is_revealed { value.to_owned() } else { genome.bool_value(true) }) }
+    }
+    out.finish()
+}
+
+/// A credential in the W3C form for a presentation. `shown.credential` comes from the same document.
+pub struct ShownW3c { pub document: std.json.Value, pub shown: Shown }
+
+/// Answers a request with credentials in the W3C form. The holder can't claim anything without a credential here.
+pub fn create_w3c_presentation(request: ProofRequest, credentials: [ShownW3c], link: hemoglobin.LinkSecret, version: W3cVersion) -> std.json.Value needs { std.sys.Random } fails { Fault } {
+    request.check()?
+    let all: Vec<Shown> = []
+    for one in credentials { check_credential(one.document)?; all.push(one.shown.clone()) }
+    let (proof, times) = prove(request, all, link)?
+    let documents: Vec<std.json.Value> = []
+    let method = ""
+    for i in 0..credentials.len {
+        let one = credentials[i]
+        let credential = one.shown.credential
+        let part = SubProofValue {
+            schema_id: credential.schema_id.clone(), cred_def_id: credential.cred_def_id.clone(), rev_reg_id: credential.rev_reg_id.clone(), timestamp: times[i],
+            sub_proof: proof.proofs[i].clone(),
+        }
+        let derived = one.document.clone()
+        genome.put_member(mut derived, "credentialSubject", shown_subject(one.document, request, one.shown)?)
+        genome.put_member(mut derived, "proof", new_proof(write_proof_value(SUB_PROOF, write_value(part))?, "assertionMethod", credential.cred_def_id, .None))
+        documents.push(derived)
+        method = credential.cred_def_id.clone()
+    }
+    let value = write_proof_value(AGGREGATE, write_value(AggregateValue { aggregated: proof.aggregated_proof.clone() }))?
+    let out = std.json.object()
+    out.push("@context", contexts(version))
+    out.push("type", genome.texts_value(["VerifiablePresentation"]))
+    out.push("verifiableCredential", genome.list_value(documents))
+    out.push("proof", new_proof(value, "authentication", method, .Some(request.nonce.text.clone())))
+    out.finish()
+}
+
+/// One credential of a presentation, after everything that needs no calculation.
+priv struct Seen { claims: Map<str, Claim>, identifier: Identifier, sub: hemoglobin.SubProof, definition: CredentialDefinition, facts: Facts }
+
+priv fn see(document: std.json.Value, published: Published) -> Seen fails { Fault } {
+    check_credential(document)?
+    let proof = credential_proof(document)?
+    let part = read_value<SubProofValue>(read_proof_value(proof, SUB_PROOF)?)?
+    let identifier = Identifier { schema_id: part.schema_id.clone(), cred_def_id: part.cred_def_id.clone(), rev_reg_id: part.rev_reg_id.clone(), timestamp: part.timestamp }
+    let definition = published.definition(part.cred_def_id)?
+    if !says(document, "issuer", definition.issuer_id) { fail rejected("Inconsistent issuer ID") }
+    if !says(proof, "verificationMethod", part.cred_def_id) { fail rejected("Inconsistent credential definition ID") }
+    let claims = claims_of(document)?
+    let revealed = Map.new<str, Option<str>>()
+    for name in claims.keys_view() {
+        let .Some(claim) = claims.get_view(name) else { continue }
+        match claim {
+            // anoncreds-rs takes a value that was changed for one that the holder keeps hidden, and accepts it.
+            .Value(value) => { check_revealed(part.sub_proof, name, value)?; revealed.insert(name.clone(), .Some(value.raw.clone())) }
+            .Proved => {
+                let own = common_name(name)
+                if !part.sub_proof.primary_proof.ge_proofs.any({ p => p.predicate.attr_name == own }) { fail rejected("the presentation proves nothing about '$name'") }
+            }
+        }
+    }
+    Seen { claims, sub: part.sub_proof.clone(), definition, facts: facts_of(identifier, published, revealed)?, identifier }
+}
+
+/// Whether the credential fulfills the restrictions and proves its revocation status.
+priv fn Seen.fits(s: Seen, restrictions: Option<Restriction>, interval: Option<Interval>, accepted: [Accepted]) -> bool {
+    if restrictions is .Some(r) { if !r.holds(s.facts) { return false } }
+    (try check_interval(s.definition, s.identifier, interval, accepted)).is_ok()
+}
+
+priv fn Seen.reveals(s: Seen, name: str) -> bool {
+    let wanted = common_name(name)
+    for key in s.claims.keys_view() {
+        if common_name(key) == wanted { if s.claims.get_view(key) is .Some(claim) { return claim is .Value(_) } }
+    }
+    false
+}
+
+/// Checks a presentation in the W3C form. It is valid if this does not fail. Returns the requested attributes that
+/// the holder keeps hidden, although a credential has them.
+pub fn verify_w3c_presentation(document: std.json.Value, request: ProofRequest, published: Published) -> Vec<str> fails { Fault } {
+    request.check()?
+    // Credo puts the last one next to the presentation.
+    check_members(document, ["@context", "type", "verifiableCredential", "proof", "presentation_submission"])?
+    let _ = read_version(document)?
+    if !has_type(document, "VerifiablePresentation") { fail invalid("Credential does not contain w3c presentation type") }
+    let .Some(proof) = document.get_view("proof") else { fail invalid("a presentation needs a proof") }
+    if !is_anoncreds_proof(proof) || genome.member_text(proof, "proofPurpose") != .Some("authentication") { fail invalid("DataIntegrityProof does not contain presentation proof") }
+    if !says(proof, "challenge", request.nonce.text) { fail rejected("the presentation is for another request") }
+    let whole = read_value<AggregateValue>(read_proof_value(proof, AGGREGATE)?)?
+    let .Some(list) = document.get_view("verifiableCredential") else { fail invalid("a presentation needs credentials") }
+    let documents: Vec<std.json.Value> = if list.is_array() { genome.elements(list) } else { [list.to_owned()] }
+    if documents.is_empty() || documents.len() > 64 { fail invalid("a presentation has 1 to 64 credentials") }
+    let all: Vec<Seen> = []
+    for one in documents { all.push(see(one, published)?) }
+
+    let hidden: Vec<str> = []
+    for asked in request.requested_attributes.values_view() {
+        let interval = if asked.non_revoked.is_some() { asked.non_revoked } else { request.non_revoked }
+        for name in asked.all_names() {
+            if all.any({ s => s.reveals(name) && s.fits(asked.restrictions, interval, published.accepted) }) { continue }
+            let own = common_name(name)
+            if !all.any({ s => s.facts.schema.attr_names.any({ a => common_name(a) == own }) && s.fits(asked.restrictions, interval, published.accepted) }) {
+                fail rejected("Presentation does not contain attribute $name")
+            }
+            hidden.push(name.clone())
+        }
+    }
+    for asked in request.requested_predicates.values_view() {
+        let interval = if asked.non_revoked.is_some() { asked.non_revoked } else { request.non_revoked }
+        let wanted = hemoglobin.Predicate { attr_name: common_name(asked.name), p_type: predicate_type(asked.p_type)?, value: asked.p_value }
+        if !all.any({ s => s.sub.primary_proof.ge_proofs.any({ p => is_same_predicate(p.predicate, wanted) }) && s.fits(asked.restrictions, interval, published.accepted) }) {
+            fail rejected("Presentation does not contain predicate ${asked.name}")
+        }
+    }
+
+    let parts: Vec<Part> = []
+    let proofs: Vec<hemoglobin.SubProof> = []
+    for s in all {
+        let predicates: Vec<hemoglobin.Predicate> = [p.predicate.clone() for p in s.sub.primary_proof.ge_proofs]
+        parts.push(Part { identifier: s.identifier.clone(), asked: hemoglobin.Request { revealed_attrs: s.sub.primary_proof.eq_proof.revealed_attrs.keys(), predicates }, interval: .None })
+        proofs.push(s.sub.clone())
+    }
+    check_proof(parts, hemoglobin.Proof { proofs, aggregated_proof: whole.aggregated.clone() }, request.nonce.text, published)?
+    hidden
+}

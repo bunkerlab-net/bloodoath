@@ -1,0 +1,214 @@
+/// Objects that anoncreds-rs 0.2.3 made: `testdata/rust.json`, by `testdata/record.rs.txt`. Everything secret in
+/// there was made for these tests.
+namespace antibody
+
+@derive(std.Json)
+struct RecordedKey { r#private: std.json.Value, proof: Option<hemoglobin.KeyProof> = .None }
+
+@derive(std.Json)
+struct RecordedCredential {
+    offer: CredentialOffer, request: CredentialRequest, metadata: CredentialRequestMetadata, issued: Credential, stored: Credential,
+    w3c_issued: Option<std.json.Value> = .None, w3c: std.json.Value,
+}
+
+@derive(std.Json)
+struct Recorded {
+    link_secret: str,
+    schemas: Map<str, Schema>, definitions: Map<str, CredentialDefinition>, registries: Map<str, RevocationRegistryDefinition>, lists: Vec<RevocationStatusList>,
+    keys: Map<str, RecordedKey>,
+    person: RecordedCredential, job: RecordedCredential,
+    asked: ProofRequest, asked_w3c: ProofRequest, asked_silent: ProofRequest, asked_small: ProofRequest,
+    presentation: Presentation, presentation_revoked: Presentation, silent: Presentation, presentation_small: Presentation,
+    presentation_w3c: std.json.Value, presentation_small_w3c: std.json.Value,
+}
+
+const RECORDED_ISSUER: str = "did:webvh:QmRecordedByAnoncredsRs:issuer.example"
+
+fn recorded_id(name: str) -> str { "$RECORDED_ISSUER/resources/$name" }
+
+fn recorded() -> Recorded needs { std.sys.Fs } fails { std.sys.IoError, Fault, std.Malformed } {
+    read<Recorded>(std.sys.Fs.read_text("packages/antibody/testdata/rust.json")?)?
+}
+
+fn recorded_tails() -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("packages/antibody/testdata/tails.bin")? }
+
+fn Recorded.published(r: Recorded) -> Published fails { Fault } {
+    let out = Published { schemas: r.schemas.clone(), definitions: r.definitions.clone(), registries: r.registries.clone() }
+    for list in r.lists { out.add_list(recorded_id("person-registry"), list)? }
+    out
+}
+
+fn Recorded.link(r: Recorded) -> hemoglobin.LinkSecret fails { Fault } { link_secret_of(r.link_secret)? }
+
+priv fn sealed_json(value: std.json.Value) -> std.crypto.Secret<Vec<u8>> { std.crypto.Secret.new(std.bytes.of_str(value.encode())) }
+
+/// The private key of a recorded definition.
+fn Recorded.private(r: Recorded, name: str) -> hemoglobin.PrivateKey fails { Fault } {
+    let .Some(key) = r.keys.get_view(recorded_id(name)) else { fail missing("no key") }
+    let .Some(value) = key.r#private.get_view("value") else { fail missing("no key") }
+    let sealed = sealed_json(value.to_owned())
+    defer sealed.wipe()
+    hemoglobin.PrivateKey.decode(sealed) catch { _ => fail invalid("bad key") }
+}
+
+fn Recorded.registry_secret(r: Recorded) -> hemoglobin.RegistrySecret fails { Fault } {
+    let .Some(key) = r.keys.get_view(recorded_id("person-registry")) else { fail missing("no key") }
+    let .Some(value) = key.r#private.get_view("value") else { fail missing("no key") }
+    let sealed = sealed_json(value.to_owned())
+    defer sealed.wipe()
+    hemoglobin.RegistrySecret.decode(sealed) catch { _ => fail invalid("bad key") }
+}
+
+fn Recorded.definition(r: Recorded, name: str) -> CredentialDefinition fails { Fault } {
+    let .Some(found) = r.definitions.get_view(recorded_id(name)) else { fail missing("no definition") }
+    found.to_owned()
+}
+
+fn Recorded.schema(r: Recorded, name: str) -> Schema fails { Fault } {
+    let .Some(found) = r.schemas.get_view(recorded_id(name)) else { fail missing("no schema") }
+    found.to_owned()
+}
+
+fn Recorded.registry(r: Recorded) -> RevocationRegistryDefinition fails { Fault } {
+    let .Some(found) = r.registries.get_view(recorded_id("person-registry")) else { fail missing("no registry") }
+    found.to_owned()
+}
+
+/// Why a check fails, or "" if it holds.
+fn verdict(presentation: Presentation, request: ProofRequest, published: Published) -> str {
+    try { verify_presentation(presentation, request, published)?; "" } catch { e => e.why() }
+}
+
+@tag("slow")
+test "a presentation of the Rust library with everything in it is valid" {
+    let r = provide { std.sys.Host } { recorded()? }
+    std.test.assert_eq("presentation", verdict(r.presentation, r.asked, r.published()?), "")
+}
+
+test "a small presentation of the Rust library is valid" {
+    let r = provide { std.sys.Host } { recorded()? }
+    std.test.assert_eq("presentation", verdict(r.presentation_small, r.asked_small, r.published()?), "")
+}
+
+priv fn restriction(text: str) -> Option<Restriction> fails { Fault, std.json.Bad } { .Some(Restriction.of(std.json.Value.parse(text)?)?) }
+
+test "a presentation for another nonce or predicate is refused" {
+    let r = provide { std.sys.Host } { recorded()? }
+    let published = r.published()?
+    let other_nonce = r.asked_small.clone()
+    other_nonce.nonce = Nonce { text: "123456789" }
+    std.test.assert_eq("nonce", verdict(r.presentation_small, other_nonce, published), "the proof is not valid")
+    // anoncreds-rs accepts this one: the proof is about 0, and the request about -100.
+    let poorer = r.asked_small.clone()
+    poorer.requested_predicates.insert("poor", RequestedPredicate { name: "salary", p_type: "<", p_value: -100 })
+    std.test.assert_eq("predicate", verdict(r.presentation_small, poorer, published), "the proof is not valid")
+    // Damaged numbers.
+    for damage in ["", "0", "-1", "x", "1".repeat(5_000)] {
+        let broken = r.presentation_small.clone()
+        broken.proof.proofs[0].primary_proof.eq_proof.a_prime = damage.clone()
+        assert verdict(broken, r.asked_small, published) == "the proof is not valid"
+    }
+}
+
+test "what does not answer the request is refused" {
+    let r = provide { std.sys.Host } { recorded()? }
+    let published = r.published()?
+    let restricted = r.asked.clone()
+    restricted.requested_predicates.insert("poor", RequestedPredicate { name: "salary", p_type: "<", p_value: 0, restrictions: restriction("[{\"schema_name\":\"person\"}]")? })
+    std.test.assert_eq("restriction", verdict(r.presentation, restricted, published), "Requested restriction validation failed for the predicate 'poor'")
+    let more = r.asked.clone()
+    more.requested_attributes.insert("extra", RequestedAttribute { name: .Some("sex") })
+    std.test.assert_eq("missing", verdict(r.presentation, more, published), "Requested attributes do not correspond to received")
+    // A claim is no answer where a credential is needed.
+    let strict = r.asked.clone()
+    strict.requested_attributes.insert("phone", RequestedAttribute { name: .Some("phone"), restrictions: restriction("[{\"schema_name\":\"person\"}]")? })
+    assert verdict(r.presentation, strict, published).contains("only claims it")
+}
+
+/// The small presentation with another value in the part that people read.
+priv fn showing(r: Recorded, index: u32, raw: str, encoded: str) -> Presentation {
+    let out = r.presentation_small.clone()
+    out.requested_proof.revealed_attrs.insert("employer", RevealedAttribute { sub_proof_index: index, raw: raw.clone(), encoded: hemoglobin.hash_attribute(encoded) })
+    out
+}
+
+test "a revealed value that was changed is refused" {
+    let r = provide { std.sys.Host } { recorded()? }
+    let published = r.published()?
+    let free = r.asked_small.clone()
+    free.requested_attributes.insert("employer", RequestedAttribute { name: .Some("employer") })
+    // anoncreds-rs accepts this one: only the encoding is still right.
+    std.test.assert_eq("raw", verdict(showing(r, 0, "Horus", "Sanguinius"), free, published), "the value of \"employer\" does not fit its encoding")
+    let both = showing(r, 0, "Horus", "Horus")
+    assert verdict(both, free, published).contains("are different in RequestedProof and CryptoProof")
+    both.proof.proofs[0].primary_proof.eq_proof.revealed_attrs.insert("employer", hemoglobin.hash_attribute("Horus"))
+    std.test.assert_eq("all", verdict(both, free, published), "the proof is not valid")
+    // A credential that is not there.
+    for index in [1u32, 4_000_000_000] { assert verdict(showing(r, index, "Sanguinius", "Sanguinius"), free, published).contains("Identifier not found") }
+}
+
+@tag("slow")
+test "a revoked credential is refused" {
+    let r = provide { std.sys.Host } { recorded()? }
+    let published = r.published()?
+    let late = r.asked.clone()
+    let .Some(asked) = late.requested_attributes.get_view("name") else { assert false; return }
+    let now = asked.to_owned()
+    now.non_revoked = .Some(Interval { from: .Some(2000), to: .Some(2000) })
+    late.requested_attributes.insert("name", now)
+    std.test.assert_eq("revoked", verdict(r.presentation_revoked, late, published), "the proof is not valid")
+    // The status from before, when it was not revoked, is too old, unless the registry says that it still counted.
+    std.test.assert_eq("old", verdict(r.presentation, late, published), "Invalid timestamp")
+    std.test.assert_eq("too new", verdict(r.presentation_revoked, r.asked, published), "Invalid timestamp")
+    let trusting = r.published()?
+    trusting.accepted = [Accepted { rev_reg_id: recorded_id("person-registry"), from: 2000, timestamp: 1500 }]
+    std.test.assert_eq("accepted", verdict(r.presentation, late, trusting), "")
+}
+
+test "a holder can't hide that a credential is revoked" {
+    let r = provide { std.sys.Host } { recorded()? }
+    let published = r.published()?
+    // anoncreds-rs accepts this one: it names no registry, so nobody looks whether it is revoked.
+    std.test.assert_eq("silent", verdict(r.silent, r.asked_silent, published), "the presentation does not name the revocation registry of a credential")
+    let named = r.silent.clone()
+    named.identifiers[0].rev_reg_id = .Some(recorded_id("person-registry"))
+    std.test.assert_eq("no time", verdict(named, r.asked_silent, published), "Identifier timestamp not found for revocation check")
+    named.identifiers[0].timestamp = .Some(1500)
+    std.test.assert_eq("no proof", verdict(named, r.asked_silent, published), "the proof is not valid")
+
+    // A registry that the holder published for another definition.
+    let own = r.published()?
+    let registry = r.registry()?
+    registry.cred_def_id = "did:webvh:QmHolder:holder.example/resources/definition"
+    own.registries.insert(recorded_id("person-registry"), registry)
+    assert verdict(r.presentation, r.asked, own).contains("does not belong to the credential definition")
+}
+
+test "the schema must be the one of the credential definition" {
+    let r = provide { std.sys.Host } { recorded()? }
+    let published = r.published()?
+    let other = r.presentation.clone()
+    let id = "did:example:government/schema"
+    published.schemas.insert(id.clone(), r.schema("person-schema")?)
+    other.identifiers[0].schema_id = id
+    assert verdict(other, r.asked, published).contains("names another schema")
+}
+
+test "credentials of the Rust library can be processed" {
+    provide { std.sys.Host } {
+        let r = recorded()?
+        let link = r.link()?
+        defer link.wipe()
+        let done = process_credential(r.person.issued, r.person.metadata, link, r.definition("person-definition")?, .Some(r.registry()?))?
+        std.test.assert_eq("stored", std.json.encode(done.signature), std.json.encode(r.person.stored.signature))
+        let job = process_credential(r.job.issued, r.job.metadata, link, r.definition("job-definition")?, .None)?
+        std.test.assert_eq("job", std.json.encode(job.signature), std.json.encode(r.job.stored.signature))
+
+        // Another value, another request, and a missing registry.
+        let changed = r.job.issued.clone()
+        changed.values.insert("salary", AttributeValue.of("1000000"))
+        assert (try process_credential(changed, r.job.metadata, link, r.definition("job-definition")?, .None)).is_err()
+        assert (try process_credential(r.job.issued, r.person.metadata, link, r.definition("job-definition")?, .None)).is_err()
+        assert (try process_credential(r.person.issued, r.person.metadata, link, r.definition("person-definition")?, .None)).is_err()
+    }
+}

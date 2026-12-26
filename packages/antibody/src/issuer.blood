@@ -1,0 +1,268 @@
+/// What an issuer calculates. Nothing here reads or stores: see [[offer_credential]] and the like for that.
+///
+/// As `services/issuer.rs` of anoncreds-rs.
+namespace antibody
+
+priv const LINK: str = "master_secret"
+
+fn check_id(id: str, what: str) fails { Fault } {
+    if !is_uri(id) && !is_unqualified(id) { fail invalid("the $what must be a URI or legacy identifier") }
+}
+
+/// Fails unless the schema has 1 to 125 attributes with different names.
+pub fn Schema.check(s: Schema) fails { Fault } {
+    check_id(s.issuer_id, "issuer of a schema")?
+    if s.attr_names.is_empty() { fail invalid("Empty list of Schema attributes has been passed") }
+    if s.attr_names.len() > 125 { fail invalid("The number of Schema attributes ${s.attr_names.len()} cannot be greater than 125") }
+    let seen = Set.new<str>()
+    let _ = seen.insert(LINK.clone())
+    // Inside of the signature, names have no spaces and capitals. Two names that become one can't be signed.
+    for name in s.attr_names { if !seen.insert(common_name(name)) { fail invalid("Attributes inside the schema must be unique") } }
+}
+
+pub fn new_schema(issuer_id: str, name: str, version: str, attr_names: [str]) -> Schema fails { Fault } {
+    let schema = Schema { issuer_id: issuer_id.clone(), name: name.clone(), version: version.clone(), attr_names: attr_names.to_vec() }
+    schema.check()?
+    schema
+}
+
+fn schema_names(s: Schema) -> hemoglobin.Schema { hemoglobin.Schema { attrs: [common_name(name) for name in s.attr_names] } }
+fn other_names() -> hemoglobin.NonCredentialSchema { hemoglobin.NonCredentialSchema { attrs: [LINK] } }
+
+/// The key of a credential definition with what proves that it was made correctly.
+pub linear struct KeySet { pub public: hemoglobin.PublicKey, pub proof: hemoglobin.KeyProof, pub private: hemoglobin.PrivateKey }
+
+@derive(std.Json)
+priv struct PublicPart { public: hemoglobin.PublicKey, proof: hemoglobin.KeyProof }
+
+pub fn KeySet.wipe(move k: KeySet) {
+    let KeySet { private, .. } = move k
+    private.wipe()
+}
+
+/// Looks for two safe primes of 1024 bits, which takes from seconds to minutes.
+pub fn KeySet.make(schema: Schema, revocable: bool) -> KeySet needs { std.sys.Random } fails { Fault } {
+    schema.check()?
+    let (public, private, proof) = hemoglobin.key_pair(schema_names(schema), other_names(), revocable) catch { e => fail math_fault(e, "the key could not be made") }
+    KeySet { public, proof, private }
+}
+
+/// Everything in one secret: the length of the private part in 4 bytes, the private part, and the public one. So
+/// whoever finds the private key also has the public one, which can't be calculated from it.
+pub fn KeySet.seal(k: KeySet) -> std.crypto.Secret<Vec<u8>> {
+    let private = k.private.encode()
+    defer private.wipe()
+    let part = private.expose_bytes()
+    let public = std.json.encode(PublicPart { public: k.public.clone(), proof: k.proof.clone() })
+    let out: Vec<u8> = Vec.with_capacity(4 + part.len + public.len())
+    for shift in [24u64, 16, 8, 0] { out.push(((part.len >> shift) & 255).to_u8()) }
+    out.push_bytes(part)
+    out.push_bytes(std.bytes.of_str(public))
+    std.crypto.Secret.new(out)
+}
+
+/// Where the private part ends.
+priv fn private_end(data: [u8]) -> u64 fails { Fault } {
+    if data.len < 4 { fail invalid("the stored key is damaged") }
+    let size: u64 = 0
+    for i: u64 in 0..4 { size = (size << 8) | data[i].to_u64() }
+    if size > data.len - 4 { fail invalid("the stored key is damaged") }
+    4 + size
+}
+
+/// Reads the private key out of a sealed [[KeySet]].
+fn private_key(data: std.crypto.Secret<Vec<u8>>) -> hemoglobin.PrivateKey fails { Fault } {
+    let bytes = data.expose_bytes()
+    let end = private_end(bytes)?
+    let part = std.crypto.Secret.new(std.slice.to_vec(bytes[4..end]))
+    defer part.wipe()
+    hemoglobin.PrivateKey.decode(part) catch { _ => fail invalid("the stored key is damaged") }
+}
+
+pub fn KeySet.unseal(data: std.crypto.Secret<Vec<u8>>) -> KeySet fails { Fault } {
+    let bytes = data.expose_bytes()
+    let end = private_end(bytes)?
+    let part = std.json.decode_bytes<PublicPart>(bytes[end..]) catch { _ => fail invalid("the stored key is damaged") }
+    KeySet { public: part.public.clone(), proof: part.proof.clone(), private: private_key(data)? }
+}
+
+pub fn new_definition(schema_id: str, issuer_id: str, tag: str, key: hemoglobin.PublicKey) -> CredentialDefinition fails { Fault } {
+    check_id(schema_id, "id of a schema")?
+    check_id(issuer_id, "issuer of a credential definition")?
+    CredentialDefinition {
+        schema_id: schema_id.clone(), kind: "CL", tag: tag.clone(), issuer_id: issuer_id.clone(),
+        value: CredentialDefinitionValue { primary: key.p_key.clone(), revocation: key.r_key.clone() },
+    }
+}
+
+pub fn new_offer(schema_id: str, cred_def_id: str, proof: hemoglobin.KeyProof) -> CredentialOffer needs { std.sys.Random } fails { Fault } {
+    CredentialOffer { schema_id: schema_id.clone(), cred_def_id: cred_def_id.clone(), key_correctness_proof: proof.clone(), nonce: Nonce.new()? }
+}
+
+/// The name that the credential is bound to: `entropy`, or the DID of the holder in an old request.
+priv fn CredentialRequest.holder(r: CredentialRequest) -> str fails { Fault } {
+    let holder = match (r.entropy, r.prover_did) {
+        (.Some(entropy), .None) => entropy.clone()
+        (.None, .Some(did)) => {
+            if !is_unqualified(r.cred_def_id) { fail invalid("entropy is required") }
+            if !is_uri(did) && !is_unqualified_did(did) { fail invalid("Prover did was supplied, not valid") }
+            did.clone()
+        }
+        (.Some(_), .Some(_)) => fail invalid("Prover did and entropy must not both be supplied")
+        (.None, .None) => fail invalid("entropy is required")
+    }
+    if holder.is_empty() || holder.len() > 1_024 { fail invalid("the entropy of a request is empty or too long") }
+    holder
+}
+
+/// The attributes for the calculation. The issuer refuses an encoding that no verifier would accept.
+fn known_values(values: Map<str, AttributeValue>) -> hemoglobin.Values fails { Fault } {
+    let out = hemoglobin.Values.new()
+    errdefer out.wipe()
+    if values.is_empty() { fail invalid("CredentialValues validation failed: empty list has been passed") }
+    for name in values.keys_view() {
+        let .Some(value) = values.get_view(name) else { continue }
+        if !value.is_encoded() { fail invalid("the encoding of the attribute '$name' does not follow from its value") }
+        out.known(common_name(name), value.encoded) catch { _ => fail invalid("the attribute '$name' can't be signed") }
+    }
+    out
+}
+
+/// Checks what must fit before a credential is signed.
+priv fn check_exchange(definition: CredentialDefinition, offer: CredentialOffer, request: CredentialRequest) -> str fails { Fault } {
+    if request.cred_def_id != offer.cred_def_id { fail invalid("the request is for another credential definition than the offer") }
+    if !is_same_id(definition.schema_id, offer.schema_id) { fail invalid("the offer names another schema than the credential definition") }
+    if request.blinded_ms.hidden_attributes != [LINK] || request.blinded_ms.committed_attributes.len() != 0 { fail invalid("a request may hide the link secret only") }
+    request.holder()?
+}
+
+priv fn credential_of(offer: CredentialOffer, values: Map<str, AttributeValue>, issued: hemoglobin.Issued) -> Credential {
+    Credential {
+        schema_id: offer.schema_id.clone(), cred_def_id: offer.cred_def_id.clone(), values: values.clone(),
+        signature: issued.signature.clone(), signature_correctness_proof: issued.proof.clone(), witness: issued.witness.clone(),
+    }
+}
+
+/// Signs a credential of a definition without revocation.
+pub fn sign_credential(definition: CredentialDefinition, key: hemoglobin.PrivateKey, offer: CredentialOffer, request: CredentialRequest, values: Map<str, AttributeValue>)
+    -> Credential needs { std.sys.Random } fails { Fault }
+{
+    let holder = check_exchange(definition, offer, request)?
+    if definition.is_revocable() { fail invalid("Revocation registry definition id and revocation registry index must be provided for a revocable credential definition") }
+    let known = known_values(values)?
+    defer known.wipe()
+    let issued = hemoglobin.issue(definition.key(), key, holder, request.blinded_ms, request.blinded_ms_correctness_proof, offer.nonce.text, request.nonce.text, known) catch {
+        e => fail math_fault(e, "the credential request or the attributes do not fit the credential definition")
+    }
+    credential_of(offer, values, issued)
+}
+
+/// The registry of a credential that can be revoked.
+pub struct Slot {
+    pub rev_reg_id: str,
+    pub registry: RevocationRegistryDefinition,
+    /// The current list. The position `index` must not be revoked.
+    pub list: RevocationStatusList,
+    pub index: u32,
+}
+
+/// Signs a credential with a place in a revocation registry. Nobody else may have the same index.
+pub fn sign_revocable_credential(definition: CredentialDefinition, key: hemoglobin.PrivateKey, secret: hemoglobin.RegistrySecret, slot: Slot, offer: CredentialOffer,
+    request: CredentialRequest, values: Map<str, AttributeValue>) -> Credential needs { std.sys.Random } fails { Fault }
+{
+    let holder = check_exchange(definition, offer, request)?
+    let max = slot.registry.value.max_cred_num
+    if !is_same_id(slot.registry.cred_def_id, offer.cred_def_id) { fail invalid("the revocation registry belongs to another credential definition") }
+    slot.list.check(slot.rev_reg_id, slot.registry)?
+    if slot.index == 0 { fail invalid("the index 0 of a revocation registry can't be used") }
+    let .Some(is_revoked) = slot.list.revocation_list.get_view(slot.index.to_u64()) else { fail invalid("Revocation status list does not have the index ${slot.index}") }
+    if is_revoked != 0 { fail invalid("the index ${slot.index} of the revocation registry is revoked") }
+    let known = known_values(values)?
+    defer known.wipe()
+    let accumulator = slot.list.registry()?
+    let issued = hemoglobin.issue_revocable(definition.key(), key, holder, request.blinded_ms, request.blinded_ms_correctness_proof, offer.nonce.text, request.nonce.text,
+        known, slot.index, max, true, accumulator, secret) catch {
+        e => fail math_fault(e, "the credential request or the attributes do not fit the credential definition")
+    }
+    let out = credential_of(offer, values, issued)
+    out.rev_reg_id = .Some(slot.rev_reg_id.clone())
+    out.rev_reg = .Some(slot.list.registry()?)
+    out
+}
+
+// Revocation
+
+/// A new registry. All its credentials count as issued from the start, as Credo wants it.
+pub linear struct NewRegistry {
+    /// Without the location of the tails file.
+    pub definition: RevocationRegistryDefinition,
+    pub accumulator: str,
+    pub tails: Vec<u8>,
+    pub secret: hemoglobin.RegistrySecret,
+}
+
+pub fn NewRegistry.wipe(move r: NewRegistry) {
+    let NewRegistry { secret, .. } = move r
+    secret.wipe()
+}
+
+/// The name of a tails file: its SHA-256 in base58.
+pub fn tails_hash(file: [u8]) -> str { plasma.base58(std.crypto.sha256(file)) }
+
+pub fn NewRegistry.make(definition: CredentialDefinition, cred_def_id: str, tag: str, max: u32) -> NewRegistry needs { std.sys.Random } fails { Fault } {
+    check_id(cred_def_id, "id of a credential definition")?
+    if max < 2 || max > MAX_CREDENTIALS { fail invalid("a revocation registry has 2 to $MAX_CREDENTIALS places") }
+    let .Some(key) = definition.value.revocation else { fail invalid("the credential definition does not support revocation") }
+    let (accum_key, secret, first) = hemoglobin.registry(key, max, true) catch { e => fail math_fault(e, "the credential definition has a damaged revocation key") }
+    errdefer secret.wipe()
+    let tails = hemoglobin.tails(key, secret, max) catch { e => fail math_fault(e, "the tails file could not be made") }
+    let value = RevocationRegistryDefinitionValue { max_cred_num: max, public_keys: RegistryPublicKeys { accum_key }, tails_hash: tails_hash(tails), tails_location: "" }
+    NewRegistry {
+        definition: RevocationRegistryDefinition { issuer_id: definition.issuer_id.clone(), revoc_def_type: "CL_ACCUM", tag: tag.clone(), cred_def_id: cred_def_id.clone(), value },
+        accumulator: first.accum.clone(), tails, secret: move secret,
+    }
+}
+
+/// The list in which nobody is revoked.
+pub fn first_status_list(rev_reg_id: str, registry: RevocationRegistryDefinition, accumulator: str) -> RevocationStatusList {
+    RevocationStatusList {
+        rev_reg_def_id: .Some(rev_reg_id.clone()), issuer_id: registry.issuer_id.clone(),
+        revocation_list: Vec.filled<u8>(registry.value.max_cred_num.to_u64(), 0), current_accumulator: .Some(accumulator.clone()),
+    }
+}
+
+/// Fails unless the list belongs to the registry.
+pub fn RevocationStatusList.check(l: RevocationStatusList, rev_reg_id: str, registry: RevocationRegistryDefinition) fails { Fault } {
+    let own = l.rev_reg_def_id ?? rev_reg_id.clone()
+    if !is_same_id(own, rev_reg_id) { fail invalid("the revocation status list belongs to another registry") }
+    if !is_same_id(l.issuer_id, registry.issuer_id) { fail invalid("the revocation status list has another issuer than its registry") }
+    if l.revocation_list.len() != registry.value.max_cred_num.to_u64() { fail invalid("the revocation status list has another size than its registry") }
+    if !l.revocation_list.all({ x => x < 2 }) { fail invalid("invalid revocation state") }
+    let _ = l.registry()?
+}
+
+/// The next list. An index that is revoked already is left out, and so is one that is issued and not revoked.
+pub fn RevocationStatusList.change(l: RevocationStatusList, registry: RevocationRegistryDefinition, key: hemoglobin.RevocationKey, secret: hemoglobin.RegistrySecret,
+    issued: [u32], revoked: [u32]) -> RevocationStatusList fails { Fault }
+{
+    let list = l.revocation_list.clone()
+    let added: Vec<u32> = []
+    let removed: Vec<u32> = []
+    for i in issued {
+        let place = i.to_u64()
+        if i == 0 || place >= list.len() { fail invalid("Update Revocation List Index Out of Range") }
+        if list[place] == 1 { list[place] = 0; added.push(i) }
+    }
+    for i in revoked {
+        let place = i.to_u64()
+        if i == 0 || place >= list.len() { fail invalid("Update Revocation List Index Out of Range") }
+        if issued.any({ x => x == i }) { fail invalid("the index $i can't be issued and revoked at once") }
+        if list[place] == 0 { list[place] = 1; removed.push(i) }
+    }
+    let current = l.registry()?
+    let delta = hemoglobin.update(current, key, secret, registry.value.max_cred_num, added, removed) catch { e => fail math_fault(e, "the revocation status list is damaged") }
+    RevocationStatusList {
+        rev_reg_def_id: l.rev_reg_def_id.clone(), issuer_id: l.issuer_id.clone(), revocation_list: list,
+        current_accumulator: .Some(delta.accum.clone()), timestamp: l.timestamp,
+    }
+}

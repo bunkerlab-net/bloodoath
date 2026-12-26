@@ -1,0 +1,221 @@
+/// What a holder calculates, as `services/prover.rs` of anoncreds-rs. Nothing here reads or stores.
+namespace antibody
+
+/// Reads a link secret in the form of anoncreds-rs and Credo, a decimal number.
+pub fn link_secret_of(text: str) -> hemoglobin.LinkSecret fails { Fault } {
+    if !is_digits(text) || text.len() > 80 { fail invalid("a link secret must be a decimal number") }
+    let sealed = std.crypto.Secret.new(std.bytes.of_str("{\"ms\":\"$text\"}"))
+    defer sealed.wipe()
+    hemoglobin.LinkSecret.decode(sealed) catch { _ => fail invalid("a link secret must be a number of 256 bits") }
+}
+
+/// Asks for a credential. With `is_legacy`, the request carries a text that looks like an old DID, as agents of Indy
+/// want it, and the identifiers must be old ones too.
+pub fn new_request(definition: CredentialDefinition, link: hemoglobin.LinkSecret, link_secret_name: str, offer: CredentialOffer, is_legacy: bool)
+    -> (CredentialRequest, CredentialRequestMetadata) needs { std.sys.Random } fails { Fault }
+{
+    if is_legacy && !is_unqualified(offer.cred_def_id) { fail invalid("Cannot use legacy prover_did with non-legacy identifiers") }
+    if !is_same_id(definition.schema_id, offer.schema_id) { fail invalid("the offer names another schema than the credential definition") }
+    let values = hemoglobin.Values.new()
+    defer values.wipe()
+    values.link(LINK, link) catch { _ => fail invalid("the link secret is damaged") }
+    let (blinded, factors, proof) = hemoglobin.blind(definition.key(), offer.key_correctness_proof, values, offer.nonce.text) catch {
+        e => fail math_fault(e, "the credential offer does not prove that the key of the credential definition is correct")
+    }
+    defer factors.wipe()
+    let sealed = factors.encode()
+    defer sealed.wipe()
+    let blinding = std.json.decode_bytes<BlindingData>(sealed.expose_bytes()) catch { _ => fail invalid("the blinding data are damaged") }
+    let nonce = Nonce.new()?
+    let request = CredentialRequest { cred_def_id: offer.cred_def_id.clone(), blinded_ms: blinded, blinded_ms_correctness_proof: proof, nonce: nonce.clone() }
+    let name = Nonce.new()?.text
+    if is_legacy {
+        let short: str = if name.len() > 16 { name[0..16].clone() } else { name }
+        request.prover_did = .Some(plasma.base58(std.bytes.of_str(short)))
+    } else {
+        request.entropy = .Some(name)
+    }
+    (request, CredentialRequestMetadata { link_secret_blinding_data: blinding, nonce, link_secret_name: link_secret_name.clone() })
+}
+
+/// The attributes and the link secret for the calculation.
+priv fn all_values(values: Map<str, AttributeValue>, link: hemoglobin.LinkSecret) -> hemoglobin.Values fails { Fault } {
+    let out = known_values(values)?
+    errdefer out.wipe()
+    out.link(LINK, link) catch { _ => fail invalid("the credential has an attribute with the name of the link secret") }
+    out
+}
+
+/// Checks a credential from an issuer, and removes the blinding from its signature. Only the result can be shown.
+pub fn process_credential(credential: Credential, metadata: CredentialRequestMetadata, link: hemoglobin.LinkSecret, definition: CredentialDefinition, registry: Option<RevocationRegistryDefinition>)
+    -> Credential needs { std.sys.Random } fails { Fault }
+{
+    if !is_same_id(definition.schema_id, credential.schema_id) { fail invalid("the credential names another schema than its credential definition") }
+    if credential.rev_reg_id.is_some() != credential.signature.r_credential.is_some() { fail invalid("`witness` and `rev_reg` must be passed for revocable Credential") }
+    if definition.is_revocable() && credential.rev_reg_id.is_none() { fail invalid("a credential of this definition needs a revocation registry") }
+    let accumulator: Option<hemoglobin.RegistryKey> = .None
+    if credential.rev_reg_id.is_some() {
+        let .Some(found) = registry else { fail invalid("the revocation registry of the credential is missing") }
+        if !is_same_id(found.cred_def_id, credential.cred_def_id) { fail invalid("the revocation registry belongs to another credential definition") }
+        accumulator = .Some(found.value.public_keys.accum_key.clone())
+    }
+    let values = all_values(credential.values, link)?
+    defer values.wipe()
+    let sealed = std.crypto.Secret.new(std.bytes.of_str(std.json.encode(metadata.link_secret_blinding_data)))
+    defer sealed.wipe()
+    let factors = hemoglobin.Factors.decode(sealed) catch { _ => fail invalid("the metadata of the credential request are damaged") }
+    defer factors.wipe()
+    let issued = hemoglobin.Issued { signature: credential.signature.clone(), proof: credential.signature_correctness_proof.clone(), witness: credential.witness.clone() }
+    let done = hemoglobin.process(definition.key(), move issued, factors, metadata.nonce.text, values, credential.rev_reg, accumulator) catch {
+        e => fail math_fault(e, "the credential has no valid signature for this request")
+    }
+    let out = credential.clone()
+    out.signature = done.signature.clone()
+    out.witness = done.witness.clone()
+    out
+}
+
+/// Fails unless the file is the one that the registry names, and has its size.
+pub fn check_tails(registry: RevocationRegistryDefinition, file: [u8]) fails { Fault } {
+    let max = registry.value.max_cred_num.to_u64()
+    if max > MAX_CREDENTIALS.to_u64() { fail invalid("the revocation registry is too large") }
+    if file.len != tails_size(registry.value.max_cred_num) { fail invalid("the tails file has another size than its registry") }
+    if tails_hash(file) != registry.value.tails_hash { fail invalid("the tails file has another hash than its registry says") }
+}
+
+/// The size of a tails file: a version and two points for each place, and one more.
+fn tails_size(max: u32) -> u64 { 2 + 128 * (2 * max.to_u64() + 1) }
+
+/// What proves that the credential with this index is not revoked in `list`. For a revoked one, the result is
+/// useless, as in anoncreds-rs, so check the list before.
+pub fn revocation_state(rev_reg_id: str, registry: RevocationRegistryDefinition, list: RevocationStatusList, index: u32, tails: [u8]) -> RevocationState fails { Fault } {
+    check_tails(registry, tails)?
+    list.check(rev_reg_id, registry)?
+    let .Some(timestamp) = list.timestamp else { fail invalid("Timestamp is required to create or update the revocation state") }
+    let revoked: Vec<u32> = []
+    for i in 1..list.revocation_list.len() { if list.revocation_list[i] == 1 { revoked.push(i.to_u32()) } }
+    let current = list.registry()?
+    let delta = hemoglobin.Delta { accum: current.accum.clone(), revoked }
+    let witness = hemoglobin.witness(index, registry.value.max_cred_num, true, delta, tails) catch { e => fail math_fault(e, "the index does not fit the revocation registry") }
+    RevocationState { witness, rev_reg: current, timestamp }
+}
+
+/// A credential in a presentation, and which parts of the request it answers.
+pub struct Shown {
+    pub credential: Credential,
+    pub schema: Schema,
+    pub definition: CredentialDefinition,
+    /// Needed when the request wants a proof that the credential is not revoked.
+    pub registry: Option<RevocationRegistryDefinition> = .None,
+    pub state: Option<RevocationState> = .None,
+    /// Referents of requested attributes, and whether to reveal their values.
+    pub attributes: Vec<(str, bool)> = [],
+    /// Referents of requested predicates.
+    pub predicates: Vec<str> = [],
+}
+
+/// The part of the request that one credential answers, in the names of the signature.
+fn asked_of(request: ProofRequest, revealed: [str], predicates: [str]) -> hemoglobin.Request fails { Fault } {
+    let out = hemoglobin.Request { revealed_attrs: [], predicates: [] }
+    for referent in revealed {
+        let .Some(asked) = request.requested_attributes.get_view(referent) else { fail invalid("Requested Attribute $referent not found in request") }
+        for name in asked.all_names() {
+            let own = common_name(name)
+            if !out.revealed_attrs.contains(own) { out.revealed_attrs.push(own) }
+        }
+    }
+    for referent in predicates {
+        let .Some(asked) = request.requested_predicates.get_view(referent) else { fail invalid("Requested Predicate $referent not found in request") }
+        let one = hemoglobin.Predicate { attr_name: common_name(asked.name), p_type: predicate_type(asked.p_type)?, value: asked.p_value }
+        if !out.predicates.any({ p => is_same_predicate(p, one) }) { out.predicates.push(one) }
+    }
+    out
+}
+
+fn is_same_predicate(a: hemoglobin.Predicate, b: hemoglobin.Predicate) -> bool { a.attr_name == b.attr_name && a.p_type == b.p_type && a.value == b.value }
+
+/// Adds one credential to the proof. Returns the time of its revocation status, if the proof has one.
+priv fn add_shown(mut prover: hemoglobin.Prover, request: ProofRequest, shown: Shown, link: hemoglobin.LinkSecret) -> Option<u64> needs { std.sys.Random } fails { Fault } {
+    let credential = shown.credential
+    if !is_same_id(shown.definition.schema_id, credential.schema_id) { fail invalid("the credential names another schema than its credential definition") }
+    let referents: Vec<str> = [a.0.clone() for a in shown.attributes]
+    let revealed: Vec<str> = []
+    for a in shown.attributes { if a.1 { revealed.push(a.0.clone()) } }
+    for referent in referents { if !request.requested_attributes.contains(referent) { fail invalid("Requested Attribute $referent not found in request") } }
+    let statement = hemoglobin.Statement {
+        schema: schema_names(shown.schema), non_credential: other_names(), key: shown.definition.key(), request: asked_of(request, revealed, shown.predicates)?,
+    }
+    let witness: Option<hemoglobin.Witness> = .None
+    let time: Option<u64> = .None
+    if request.interval_for(referents, shown.predicates) is .Some(interval) {
+        if shown.definition.is_revocable() {
+            let .Some(state) = shown.state else { fail invalid("the request wants a proof that the credential is not revoked, and its revocation state is missing") }
+            let .Some(registry) = shown.registry else { fail invalid("the revocation registry of the credential is missing") }
+            if interval.to is .Some(to) { if state.timestamp > to { fail invalid("the revocation status is newer than the request allows") } }
+            statement.registry = .Some(state.rev_reg.clone())
+            statement.accumulator_key = .Some(registry.value.public_keys.accum_key.clone())
+            witness = .Some(state.witness.clone())
+            time = .Some(state.timestamp)
+        }
+    }
+    let values = all_values(credential.values, link)?
+    defer values.wipe()
+    prover.add(statement, hemoglobin.Credential { signature: credential.signature.clone(), witness }, values) catch {
+        e => fail math_fault(e, "the credential can't prove what the request asks for")
+    }
+    time
+}
+
+/// Proves all credentials together, with one link secret. The second part is the time of each revocation status.
+fn prove(request: ProofRequest, shown: [Shown], link: hemoglobin.LinkSecret) -> (hemoglobin.Proof, Vec<Option<u64>>) needs { std.sys.Random } fails { Fault } {
+    if shown.len == 0 { fail invalid("No credential mapping presented") }
+    let seen = Set.new<str>()
+    for one in shown {
+        if one.attributes.is_empty() && one.predicates.is_empty() { fail invalid("a credential answers no part of the request") }
+        for a in one.attributes { if !seen.insert("a:${a.0}") { fail invalid("Duplicate requested attribute referent: ${a.0}") } }
+        for p in one.predicates { if !seen.insert("p:$p") { fail invalid("Duplicate requested predicate referent: $p") } }
+    }
+    let prover = hemoglobin.Prover.new([LINK]) catch { e => fail math_fault(e, "the proof could not be started") }
+    let times: Vec<Option<u64>> = []
+    try {
+        for one in shown { times.push(add_shown(mut prover, request, one, link)?) }
+    } catch {
+        e => { prover.wipe(); fail e }
+    }
+    let proof = prover.finish(request.nonce.text) catch { e => fail math_fault(e, "the proof could not be finished") }
+    (proof, times)
+}
+
+/// Answers a request. `self_attested` are values that the holder claims without a credential, by referent.
+///
+/// At least one credential is needed. anoncreds-rs also makes a presentation of nothing but claims.
+pub fn create_presentation(request: ProofRequest, shown: [Shown], self_attested: Map<str, str>, link: hemoglobin.LinkSecret) -> Presentation needs { std.sys.Random } fails { Fault } {
+    request.check()?
+    let (proof, times) = prove(request, shown, link)?
+    let requested = RequestedProof { revealed_attrs: Map.new<str, RevealedAttribute>(), self_attested_attrs: self_attested.clone() }
+    let identifiers: Vec<Identifier> = []
+    for i in 0..shown.len {
+        let one = shown[i]
+        let place = i.to_u32()
+        for a in one.attributes {
+            let .Some(asked) = request.requested_attributes.get_view(a.0) else { continue }
+            if !a.1 {
+                requested.unrevealed_attrs.insert(a.0.clone(), SubProofReferent { sub_proof_index: place })
+            } else if asked.name is .Some(name) {
+                let value = find_value(one.credential.values, name) ?? fail invalid("Credential value not found for attribute '$name'")
+                requested.revealed_attrs.insert(a.0.clone(), RevealedAttribute { sub_proof_index: place, raw: value.raw.clone(), encoded: value.encoded.clone() })
+            } else {
+                let group = RevealedGroup { sub_proof_index: place, values: Map.new<str, AttributeValue>() }
+                for name in asked.all_names() {
+                    group.values.insert(name.clone(), find_value(one.credential.values, name) ?? fail invalid("Credential value not found for attribute '$name'"))
+                }
+                requested.revealed_attr_groups.insert(a.0.clone(), group)
+            }
+        }
+        for referent in one.predicates { requested.predicates.insert(referent.clone(), SubProofReferent { sub_proof_index: place }) }
+        identifiers.push(Identifier {
+            schema_id: one.credential.schema_id.clone(), cred_def_id: one.credential.cred_def_id.clone(), rev_reg_id: one.credential.rev_reg_id.clone(), timestamp: times[i],
+        })
+    }
+    Presentation { proof, requested_proof: requested, identifiers }
+}

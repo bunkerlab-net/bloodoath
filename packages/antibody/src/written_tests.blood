@@ -1,0 +1,116 @@
+/// What this package makes: a key with new safe primes, a revocation registry, credentials and presentations. The test
+/// checks them itself, and writes them to `target/antibody.json` for the Rust library. The README says how to go on.
+namespace antibody
+
+@derive(std.Json)
+priv struct ShownFile { name: str, w3c: bool, presentation: std.json.Value, request: ProofRequest }
+
+@derive(std.Json)
+priv struct IssuedFile { name: str, credential: std.json.Value, metadata: CredentialRequestMetadata }
+
+@derive(std.Json)
+priv struct Written {
+    schemas: Map<str, Schema>, definitions: Map<str, CredentialDefinition>, registries: Map<str, RevocationRegistryDefinition>, lists: Vec<RevocationStatusList>,
+    presentations: Vec<ShownFile>, credentials: Vec<IssuedFile>, w3c_credentials: Vec<IssuedFile>, offers: Vec<CredentialOffer>,
+}
+
+@tag("slow")
+test "a new registry, credentials and presentations are valid" {
+    provide { std.sys.Host } { write_all(recorded_keys(recorded()?, "job")?, "target/antibody.json")? }
+}
+
+/// Looks for safe primes, which takes a minute on average in a test build, and sometimes a few.
+@tag("slow")
+test "a new key of a credential definition is valid" {
+    provide { std.sys.Host } { write_all(KeySet.make(recorded()?.schema("job-schema")?, false)?, "target/antibody-new-key.json")? }
+}
+
+/// Makes one of everything, with this key for the credential without revocation.
+priv fn write_all(move made: KeySet, path: str) needs { std.sys.Fs, std.sys.Random, std.test.Asserts } fails { Fault, std.sys.IoError, std.Malformed, std.json.Bad } {
+    // Through its stored form.
+    let sealed = made.seal()
+    defer sealed.wipe()
+    made.wipe()
+    let keys = KeySet.unseal(sealed)?
+    defer keys.wipe()
+    let r = recorded()?
+    let link = r.link()?
+    defer link.wipe()
+    let out = Written {
+        schemas: r.schemas.clone(), definitions: r.definitions.clone(), registries: r.registries.clone(), lists: [], presentations: [], credentials: [], w3c_credentials: [], offers: [],
+    }
+    let job_id = recorded_id("new-definition")
+    let job = new_definition(recorded_id("job-schema"), RECORDED_ISSUER, "new", keys.public)?
+    out.definitions.insert(job_id.clone(), job.clone())
+    let job_offer = new_offer(recorded_id("job-schema"), job_id, keys.proof)?
+    let (job_request, job_metadata) = new_request(job, link, "default", job_offer, false)?
+    let job_issued = sign_credential(job, keys.private, job_offer, job_request, credential_values([("employer", "Sanguinius"), ("salary", "-40")]))?
+    out.offers.push(job_offer.clone())
+    out.credentials.push(IssuedFile { name: "job", credential: write_value(job_issued), metadata: job_metadata.clone() })
+    out.w3c_credentials.push(IssuedFile { name: "job", credential: credential_to_w3c(job_issued, RECORDED_ISSUER, .V2_0, 0)?, metadata: job_metadata.clone() })
+    let job_stored = process_credential(job_issued, job_metadata, link, job, .None)?
+
+    // A registry of ours for the recorded definition.
+    let person = r.definition("person-definition")?
+    let person_id = recorded_id("person-definition")
+    let registry_id = recorded_id("new-registry")
+    let registry = NewRegistry.make(person, person_id, "new", 8)?
+    defer registry.wipe()
+    registry.definition.value.tails_location = "https://issuer.example/tails/new"
+    out.registries.insert(registry_id.clone(), registry.definition.clone())
+    let first = first_status_list(registry_id, registry.definition, registry.accumulator)
+    first.timestamp = .Some(3_000)
+    let key = r.private("person-definition")?
+    defer key.wipe()
+    let .Some(proof) = r.keys.get_view(person_id) else { fail missing("no key") }
+    let offer = new_offer(recorded_id("person-schema"), person_id, proof.proof ?? fail missing("no proof"))?
+    let (request, metadata) = new_request(person, link, "default", offer, false)?
+    let slot = Slot { rev_reg_id: registry_id.clone(), registry: registry.definition.clone(), list: first.clone(), index: 2 }
+    let values = credential_values([("First Name", "Alex"), ("age", "28"), ("sex", "female"), ("height", "175")])
+    let issued = sign_revocable_credential(person, key, registry.secret, slot, offer, request, values)?
+    out.offers.push(offer.clone())
+    out.credentials.push(IssuedFile { name: "person", credential: write_value(issued), metadata: metadata.clone() })
+    out.w3c_credentials.push(IssuedFile { name: "person", credential: credential_to_w3c(issued, RECORDED_ISSUER, .V1_1, 1_700_000_000_000)?, metadata: metadata.clone() })
+    let stored = process_credential(issued, metadata, link, person, .Some(registry.definition.clone()))?
+
+    // Others are revoked, and one of them is taken back.
+    let .Some(revocation) = person.value.revocation else { fail missing("no revocation key") }
+    let list = first.change(registry.definition, revocation, registry.secret, [], [1, 5, 6])?.change(registry.definition, revocation, registry.secret, [5], [])?
+    list.timestamp = .Some(4_000)
+    out.lists.push(first.clone())
+    out.lists.push(list.clone())
+
+    let asked = r.asked.clone()
+    asked.nonce = Nonce.new()?
+    let name = asked.requested_attributes.lookup("name") ?? fail missing("no referent")
+    name.non_revoked = .Some(Interval { from: .Some(4_000), to: .Some(4_000) })
+    asked.requested_attributes.insert("name", name)
+    let poor = asked.requested_predicates.lookup("poor") ?? fail missing("no referent")
+    poor.restrictions = .Some(Restriction.of(std.json.Value.parse("[{\"cred_def_id\":\"$job_id\"}]")?)?)
+    asked.requested_predicates.insert("poor", poor)
+    let state = revocation_state(registry_id, registry.definition, list, 2, registry.tails)?
+    let shown = [
+        Shown {
+            credential: stored, schema: r.schema("person-schema")?, definition: person.clone(), registry: .Some(registry.definition.clone()), state: .Some(state),
+            attributes: [("name", true), ("group", true)], predicates: ["adult"],
+        },
+        Shown { credential: job_stored, schema: r.schema("job-schema")?, definition: job.clone(), attributes: [("employer", true)], predicates: ["poor"] },
+    ]
+    let claims = Map.new<str, str>()
+    claims.insert("phone", "555")
+    let published = Published { schemas: out.schemas.clone(), definitions: out.definitions.clone(), registries: out.registries.clone() }
+    published.add_list(registry_id, list)?
+    let presentation = create_presentation(asked, shown, claims, link)?
+    std.test.assert_eq("presentation", verdict(presentation, asked, published), "")
+    out.presentations.push(ShownFile { name: "two credentials, revocation, predicates", w3c: false, presentation: write_value(presentation), request: asked.clone() })
+
+    let _ = asked.requested_attributes.remove("phone")
+    for version in [W3cVersion.V1_1, .V2_0] {
+        let documents: Vec<ShownW3c> = []
+        for one in shown { documents.push(ShownW3c { document: credential_to_w3c(one.credential, RECORDED_ISSUER, version, 0)?, shown: one.clone() }) }
+        let document = create_w3c_presentation(asked, documents, link, version)?
+        std.test.assert_eq("w3c", w3c_verdict(document, asked, published), "")
+        out.presentations.push(ShownFile { name: "the same in the W3C form", w3c: true, presentation: document, request: asked.clone() })
+    }
+    std.sys.Fs.write(path, std.bytes.of_str(std.json.encode(out)))?
+}

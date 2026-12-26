@@ -1,0 +1,47 @@
+/// The tags by which a holder's credentials are found.
+namespace antibody
+
+/// The longest attribute value that a tag holds as it is. PostgreSQL can't index one above 2,700 bytes, and
+/// credentials have pictures.
+priv const MAX_TAG: u64 = 256
+
+/// A value in the form of a tag. A long one, or one with characters that a database refuses, becomes its hash.
+fn tag_text(value: str) -> str {
+    if value.len() <= MAX_TAG && !value.contains("\0") && !value.starts_with("sha256:") { value.clone() }
+    else { "sha256:${std.enc.hex_str(std.crypto.sha256(value))}" }
+}
+
+fn value_tag(name: str, value: str) -> marrow.record.Query { marrow.record.Query.tag(tag_text("attr::$name::value"), tag_text(value)) }
+fn marker_tag(name: str) -> marrow.record.Query { marrow.record.Query.tag(tag_text("attr::$name::marker"), "true") }
+
+/// The name of the tag that has the old form of an identifier.
+priv fn unqualified_tag(name: str) -> str {
+    match name {
+        "schemaId" => "unqualifiedSchemaId"
+        "schemaIssuerId" => "unqualifiedSchemaIssuerId"
+        "credentialDefinitionId" => "unqualifiedCredentialDefinitionId"
+        "revocationRegistryId" => "unqualifiedRevocationRegistryId"
+        "revocationRegistryDefinitionId" => "unqualifiedRevocationRegistryDefinitionId"
+        _ => "unqualifiedIssuerId"
+    }
+}
+
+/// Finds an identifier by its own form, or by the old one that a request uses.
+fn id_query(name: str, value: str) -> marrow.record.Query {
+    if (name.ends_with("Id")) && is_unqualified(value) { marrow.record.Query.tag(unqualified_tag(name), tag_text(value)) }
+    else { marrow.record.Query.tag(name, tag_text(value)) }
+}
+
+/// The tags of an identifier: itself, and its old form if it has one.
+fn push_id(mut tags: Vec<(str, str)>, name: str, value: str) {
+    tags.push((name.clone(), tag_text(value)))
+    if to_unqualified(value) is .Some(old) { tags.push((unqualified_tag(name), tag_text(old))) }
+}
+
+fn push_attributes(mut tags: Vec<(str, str)>, values: Map<str, AttributeValue>) {
+    for name in values.keys_view() {
+        let .Some(value) = values.get_view(name) else { continue }
+        tags.push((tag_text("attr::$name::value"), tag_text(value.raw)))
+        tags.push((tag_text("attr::$name::marker"), "true"))
+    }
+}

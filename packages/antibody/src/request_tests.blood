@@ -1,0 +1,218 @@
+/// Encodings, identifiers, requests and restrictions. The cases are those of Credo 0.7.5 in
+/// `packages/anoncreds/src/utils/__tests__` and `models/__tests__`, and of `services/verifier.rs` in anoncreds-rs.
+namespace antibody
+
+@derive(std.Json)
+priv struct EncodingCase { name: str, raw: std.json.Value, encoded: str }
+
+test "attributes are encoded as in Credo" {
+    let text = provide { std.sys.Host } { std.sys.Fs.read_text("packages/antibody/testdata/encodings.json")? }
+    let cases = std.json.decode<Vec<EncodingCase>>(text)?
+    assert cases.len() == 43
+    for case in cases { std.test.assert_eq(case.name, encode_value(case.raw)?, case.encoded) }
+    assert (try encode_value(std.json.Value.parse("{}")?)).is_err() && (try encode_value(std.json.Value.parse("[1]")?)).is_err()
+    // Rust would read `+5` as a number, and JavaScript, which decides here, does not.
+    assert encode_text("+5") == hemoglobin.hash_attribute("+5") && encode_text("-0") == "0" && encode_text("-") == hemoglobin.hash_attribute("-")
+}
+
+/// How the values differ, or "".
+priv fn mismatch(a: Map<str, AttributeValue>, b: Map<str, AttributeValue>) -> str { try { ensure_values_match(a, b)?; "" } catch { e => e.why() } }
+
+test "credential values are compared" {
+    let first = credential_values([("name", "101 Wilson Lane"), ("age", "1234")])
+    let .Some(name) = first.get_view("name") else { assert false; return }
+    assert name.raw == "101 Wilson Lane" && name.encoded == "68086943237164982734333428280784300550565381723532936263016368251445461241953" && name.is_encoded()
+    ensure_values_match(first, credential_values([("age", "1234"), ("name", "101 Wilson Lane")]))?
+    assert mismatch(first, credential_values([("name", "x")])).contains("Number of values")
+    assert mismatch(first, credential_values([("name", "101 Wilson Lane"), ("wage", "1234")])).contains("no value for key 'age'")
+    assert mismatch(first, credential_values([("name", "101 Wilson Lane"), ("age", "1235")])).contains("Encoded credential values")
+    let raw = credential_values([("name", "101 Wilson Lane")])
+    raw.insert("age", AttributeValue { raw: "01234", encoded: "1234" })
+    assert mismatch(first, raw).contains("Raw credential values")
+
+    let schema = new_schema("did:example:issuer", "s", "1.0", ["name", "age"])?
+    ensure_attributes_match(schema, ["age", "name"])?
+    assert (try ensure_attributes_match(schema, ["age"])).is_err() && (try ensure_attributes_match(schema, ["age", "name", "x"])).is_err()
+    assert (try ensure_attributes_match(schema, ["age", "name", "name"])).is_err()
+}
+
+test "schemas need different attributes" {
+    for names in ["", "a,a", "First Name,firstname", "Master_Secret"] {
+        let given: Vec<str> = if names.is_empty() { [] } else { names.split(",") }
+        assert (try new_schema("did:example:issuer", "s", "1.0", given)).is_err()
+    }
+    let many: Vec<str> = ["a$i" for i in 0..126]
+    assert (try new_schema("did:example:issuer", "s", "1.0", many)).is_err()
+    assert (try new_schema("nobody", "s", "1.0", ["a"])).is_err()
+    let _ = new_schema("q7ATwTYbQDgiigVijUAej", "s", "1.0", ["a"])?
+}
+
+test "old and new identifiers of Indy" {
+    for text in ["q7ATwTYbQDgiigVijUAej:3:CL:160971:1.0.0", "did:sov:q7ATwTYbQDgiigVijUAej", "q7ATwTYbQDgiigVijUAej:2:test:1.0",
+        "N7baRMcyvPwWc8v85CtZ6e:4:N7baRMcyvPwWc8v85CtZ6e:3:CL:100669:SCH Employee ID:CL_ACCUM:1-1024"] { assert is_unqualified(text) }
+    for text in ["test", "", ":", "did:indy:", "did:indy:x", "did:indy:sovrin:5nDyJVP1NrcPAttP3xwMB9/anoncreds/v0/SCHEMA/a/b", "q7ATwTYbQDgiigVijUAej:3:CL:0:x",
+        "q7ATwTYbQDgiigVijUAej:2::1.0", "did:indy:Sovrin:5nDyJVP1NrcPAttP3xwMB9", "did:indy:a:b:c:5nDyJVP1NrcPAttP3xwMB9", "did:example:issuer"] { assert Indy.parse(text).is_none() }
+
+    let expected: Vec<(str, Indy)> = [
+        ("SDqTzbVuCowusqGBNbNDjH:2:schema-name:1.0", Indy { network: .None, party: "SDqTzbVuCowusqGBNbNDjH", id: .Schema { name: "schema-name", version: "1.0" } }),
+        ("did:indy:bcovrin:test:SDqTzbVuCowusqGBNbNDjH/anoncreds/v0/SCHEMA/schema-name/1.0", Indy { network: .Some("bcovrin:test"), party: "SDqTzbVuCowusqGBNbNDjH", id: .Schema { name: "schema-name", version: "1.0" } }),
+        ("TL1EaPFCZ8Si5aUrqScBDt:3:CL:10:TAG", Indy { network: .None, party: "TL1EaPFCZ8Si5aUrqScBDt", id: .CredentialDefinition { sequence_number: "10", tag: "TAG" } }),
+        ("did:indy:pool:localtest:TL1EaPFCZ8Si5aUrqScBDt/anoncreds/v0/CLAIM_DEF/10/TAG", Indy { network: .Some("pool:localtest"), party: "TL1EaPFCZ8Si5aUrqScBDt", id: .CredentialDefinition { sequence_number: "10", tag: "TAG" } }),
+        ("5nDyJVP1NrcPAttP3xwMB9:4:5nDyJVP1NrcPAttP3xwMB9:3:CL:56495:npdb:CL_ACCUM:TAG1", Indy { network: .None, party: "5nDyJVP1NrcPAttP3xwMB9", id: .RevocationRegistry { sequence_number: "56495", definition_tag: "npdb", tag: "TAG1" } }),
+        ("did:indy:sovrin:5nDyJVP1NrcPAttP3xwMB9/anoncreds/v0/REV_REG_DEF/56495/npdb/TAG1", Indy { network: .Some("sovrin"), party: "5nDyJVP1NrcPAttP3xwMB9", id: .RevocationRegistry { sequence_number: "56495", definition_tag: "npdb", tag: "TAG1" } }),
+    ]
+    for pair in expected {
+        let .Some(found) = Indy.parse(pair.0) else { assert false; return }
+        assert found == pair.1 && found.text() == pair.0
+    }
+    // Each new form becomes the old one, and back.
+    for i in [0u64, 2, 4] {
+        let old = expected[i].0
+        let new = expected[i + 1].0
+        assert is_same_id(new, old)
+        let .Some(network) = expected[i + 1].1.network else { assert false; return }
+        if i > 0 || network == "bcovrin:test" { assert to_unqualified(new) == .Some(old.clone()) && to_qualified(old, network)? == new }
+    }
+    assert !is_same_id("did:example:a", "did:example:b") && is_same_id("did:example:a", "did:example:a")
+    assert (try to_qualified("did:example:a", "sovrin")).is_err() && (try to_qualified("q7ATwTYbQDgiigVijUAej", "")).is_err()
+    assert is_uri("did:example:a") && !is_uri("a b:c") && !is_uri(":x") && !is_uri("1a:x") && !is_uri("plain")
+}
+
+priv const BASE: str = r#"{"name":"Proof Request","version":"1.0.0","nonce":"1","ver":"1.0","non_revoked":{},"requested_attributes":{"a":{"names":["name1","name2"],"restrictions":[{"cred_def_id":"cred_def_id1"},{"schema_id":"schema_id"}]}},"requested_predicates":{"p":{"name":"Hello","p_type":"<","p_value":10,"restrictions":[{"cred_def_id":"string2"},{"cred_def_id":"string"}]}}}"#
+
+/// Compares the request with itself after a replacement of text.
+priv fn is_same_after(from: str, to: str) -> bool fails { Fault } {
+    let changed = BASE.replace(from, to)
+    if changed == BASE { fail invalid("nothing was replaced: $from") }
+    let a = read<ProofRequest>(BASE)?
+    let b = read<ProofRequest>(changed)?
+    is_same_request(a, b) && is_same_request(b, a)
+}
+
+test "requests are the same if they ask for the same" {
+    for change in [
+        ("\"name\":\"Proof Request\",\"version\":\"1.0.0\",\"nonce\":\"1\",\"ver\":\"1.0\"", "\"name\":\"Proof Request 2\",\"version\":\"2.0.0\",\"nonce\":\"2\",\"ver\":\"2.0\""),
+        ("\"non_revoked\":{},", ""), ("\"a\":{", "\"b\":{"), ("\"p\":{", "\"a\":{"),
+        ("[{\"cred_def_id\":\"cred_def_id1\"},{\"schema_id\":\"schema_id\"}]", "[{\"schema_id\":\"schema_id\"},{\"cred_def_id\":\"cred_def_id1\"}]"),
+        ("[\"name1\",\"name2\"]", "[\"name2\",\"name1\"]"), ("\"names\":", "\"non_revoked\":{},\"names\":"), ("\"p_type\":", "\"non_revoked\":{},\"p_type\":"),
+        ("[{\"cred_def_id\":\"string2\"},{\"cred_def_id\":\"string\"}]", "[{\"cred_def_id\":\"string\"},{\"cred_def_id\":\"string2\"}]"),
+    ] { assert is_same_after(change.0, change.1)? }
+    for change in [
+        ("\"non_revoked\":{}", "\"non_revoked\":{\"from\":5}"), ("\"schema_id\":\"schema_id\"", "\"cred_def_id\":\"cred_def_id2\""), ("[\"name1\",\"name2\"]", "[\"name3\"]"),
+        ("\"names\":[\"name1\",\"name2\"]", "\"name\":\"name3\""), ("\"names\":", "\"non_revoked\":{\"from\":5},\"names\":"), ("Hello", "name3"),
+        ("\"p_type\":", "\"non_revoked\":{\"to\":5},\"p_type\":"), ("10", "134134"), ("\"<\"", "\"<=\""),
+        // Credo 0.7.5 finds these the same, one way or both.
+        ("{\"cred_def_id\":\"string2\"},", ""), ("[{\"cred_def_id\":\"string2\"},{\"cred_def_id\":\"string\"}]", "[{\"cred_def_id\":\"string\"},{\"cred_def_id\":\"string\"}]"),
+        ("[{\"cred_def_id\":\"string2\"},{\"cred_def_id\":\"string\"}]", "[]"),
+    ] { assert !is_same_after(change.0, change.1)? }
+}
+
+priv fn request_refusal(text: str) -> str { try { let _ = ProofRequest.parse(text)?; "" } catch { e => e.why() } }
+
+test "requests that nobody can answer are refused" {
+    assert request_refusal(BASE) == ""
+    let head = "{\"name\":\"n\",\"version\":\"1\",\"nonce\":\"1\""
+    assert request_refusal("$head}").contains("are empty")
+    for part in ["{}", "{\"name\":\"a\",\"names\":[\"b\"]}", "{\"names\":[]}", "{\"name\":\"\"}", "{\"name\":\"a\",\"restrictions\":\"x\"}", "{\"name\":\"a\",\"restrictions\":[1]}",
+        "{\"name\":\"a\",\"restrictions\":[{\"cred_def_id\":1}]}", "{\"name\":\"a\",\"restrictions\":{\"$$and\":{}}}", "{\"name\":\"a\",\"restrictions\":{\"x\":{\"$$what\":\"y\"}}}",
+        "{\"name\":\"a\",\"restrictions\":[{\"issuer_id\":\"x\"},{\"issuer_did\":\"x\"}]}", "{\"name\":\"a\",\"non_revoked\":{\"from\":-1}}"] {
+        assert request_refusal("$head,\"requested_attributes\":{\"x\":$part}}") != ""
+    }
+    for part in ["{\"name\":\"a\",\"p_type\":\"=\",\"p_value\":1}", "{\"name\":\"a\",\"p_type\":\">\",\"p_value\":2147483648}", "{\"name\":\"\",\"p_type\":\">\",\"p_value\":1}"] {
+        assert request_refusal("$head,\"requested_predicates\":{\"x\":$part}}") != ""
+    }
+    for nonce in ["\"\"", "\"x\"", "-1", "1.5", "null"] { assert request_refusal(BASE.replace("\"nonce\":\"1\"", "\"nonce\":$nonce")) != "" }
+    // anoncreds-rs also reads a number.
+    assert request_refusal(BASE.replace("\"nonce\":\"1\"", "\"nonce\":7")) == "" && request_refusal(BASE.replace("\"ver\":\"1.0\"", "\"ver\":\"3.0\"")) != ""
+
+    // Too much of everything.
+    let deep = "{\"a\":\"b\"}"
+    for _ in 0u64..40 { deep = "{\"$$not\":$deep}" }
+    assert request_refusal("$head,\"requested_attributes\":{\"x\":{\"name\":\"a\",\"restrictions\":$deep}}}").contains("nested too deeply")
+    let wide = std.text.join(["{\"schema_id\":\"$i\"}" for i in 0..500], ",")
+    assert request_refusal("$head,\"requested_attributes\":{\"x\":{\"name\":\"a\",\"restrictions\":[$wide]}}}") != ""
+    let many = std.text.join(["\"r$i\":{\"name\":\"a\"}" for i in 0..301], ",")
+    assert request_refusal("$head,\"requested_attributes\":{$many}}").contains("too many")
+    let names = std.text.join(["\"$i\"" for i in 0..2_001], ",")
+    assert request_refusal("$head,\"requested_attributes\":{\"x\":{\"names\":[$names]}}}").contains("too many")
+}
+
+test "groups of names and revocation intervals" {
+    let same = read<ProofRequest>("{\"name\":\"n\",\"version\":\"1\",\"nonce\":\"1\",\"requested_attributes\":{\"a\":{\"names\":[\"name\",\"age\"]}},\"requested_predicates\":{\"p\":{\"name\":\"age\",\"p_type\":\">\",\"p_value\":1}}}")?
+    assert (try same.ensure_distinct_names()).is_err()
+    read<ProofRequest>(BASE)?.ensure_distinct_names()?
+    assert (try Interval { from: .Some(10) }.ensure_best_practice()).is_err() && (try Interval { from: .Some(5), to: .Some(10) }.ensure_best_practice()).is_err()
+    assert (try Interval { from: .Some(0), to: .Some(10) }.ensure_best_practice()).is_err()
+    assert Interval { to: .Some(10) }.ensure_best_practice()? == 10 && Interval { from: .Some(10), to: .Some(10) }.ensure_best_practice()? == 10
+    // The narrowest interval counts, and a credential's own one before the one for all.
+    let r = read<ProofRequest>("{\"name\":\"n\",\"version\":\"1\",\"nonce\":\"1\",\"non_revoked\":{\"to\":9},\"requested_attributes\":{\"a\":{\"name\":\"a\",\"non_revoked\":{\"from\":1,\"to\":5}},\"b\":{\"name\":\"b\",\"non_revoked\":{\"from\":3}},\"c\":{\"name\":\"c\"}}}")?
+    assert r.interval_for(["a", "b"], []) == .Some(Interval { from: .Some(3), to: .Some(5) })
+    assert r.interval_for(["c"], []) == .Some(Interval { to: .Some(9) })
+}
+
+test "a proposal becomes a request" {
+    provide { std.sys.Host } {
+        let r = request_from_preview("n", "1", Nonce { text: "5" }, [
+            ProposedAttribute { name: "name", referent: .Some("0"), cred_def_id: .Some("did:example:def") }, ProposedAttribute { name: "age", referent: .Some("0"), cred_def_id: .Some("did:example:def") },
+            ProposedAttribute { name: "size" },
+        ], [ProposedPredicate { name: "year", cred_def_id: "did:example:def", p_type: "<", p_value: 5 }], .None)?
+        r.check()?
+        let .Some(group) = r.requested_attributes.get_view("0") else { assert false; return }
+        assert group.names == .Some(["name", "age"]) && group.name.is_none() && r.requested_attributes.len() == 2 && r.requested_predicates.len() == 1
+        assert std.json.encode(group) == "{\"names\":[\"name\",\"age\"],\"restrictions\":[{\"cred_def_id\":\"did:example:def\"}]}"
+    }
+}
+
+priv fn facts(revealed: Option<str>) -> Facts {
+    let values = Map.new<str, Option<str>>()
+    values.insert("zip", revealed.clone())
+    let issuer = "1111111111111111111111"
+    Facts { schema_id: "123", schema: Schema { name: "Schema Name", version: "1.2.3", attr_names: ["zip"], issuer_id: issuer.clone() }, cred_def_id: "345", issuer_id: issuer, rev_reg_id: .None, revealed: values }
+}
+
+priv fn holds(text: str, revealed: Option<str>) -> bool fails { Fault, std.json.Bad } { Restriction.of(std.json.Value.parse(text)?)?.holds(facts(revealed)) }
+
+test "restrictions are checked as in anoncreds-rs" {
+    for text in [
+        r#"{"schema_id":"123"}"#, r#"{"attr::zip::marker":"1","schema_id":"123"}"#, r#"{"schema_id":{"$neq":"NOT HERE"}}"#, r#"{"cred_def_id":{"$in":["Not Here","345"]}}"#,
+        r#"{"$or":[{"schema_id":"123"},{"cred_def_id":"Not Here"}]}"#, r#"{"$and":[{"schema_id":"123"},{"cred_def_id":"345"}]}"#,
+        r#"{"$not":{"$and":[{"schema_id":"Not Here"},{"cred_def_id":"Not Here"}]}}"#,
+        r#"{"$or":[{"schema_id":"123","cred_def_id":"345"},{"schema_issuer_did":"Not Here"}]}"#,
+        r#"{"$and":[{"$or":[{"schema_name":"Schema Name"},{"issuer_did":"Not Here"}]},{"schema_issuer_did":"1111111111111111111111"},{"schema_version":"1.2.3"},{"$not":{"schema_version":"NOT HERE"}}]}"#,
+        r#"[{"schema_id":"no"},{"schema_id":"123"}]"#, "[]", "{}", "[{}]",
+    ] { assert holds(text, .None)? }
+    for text in [
+        r#"{"bad::zip::marker":"1","schema_id":"123"}"#, r#"{"schema_id":"NOT HERE"}"#, r#"{"schema_id":{"$neq":"123"}}"#, r#"{"cred_def_id":{"$in":["Not Here"]}}"#,
+        r#"{"$or":[{"schema_id":"Not Here"},{"cred_def_id":"Not Here"}]}"#, r#"{"$and":[{"schema_id":"123"},{"cred_def_id":"Not Here"}]}"#, r#"{"$not":{"$and":[{"schema_id":"123"},{"cred_def_id":"345"}]}}"#,
+        r#"{"schema_version":{"$gt":"1"}}"#, r#"{"$exist":"schema_id"}"#, r#"[{},{"schema_id":"no"}]"#,
+        // anoncreds-rs lets these two pass: a value that the proof keeps hidden, and an attribute that the schema lacks.
+        r#"{"attr::zip::value":"value"}"#, r#"{"attr::city::marker":"1"}"#,
+    ] { assert !holds(text, .None)? }
+    assert holds(r#"{"attr::zip::value":"value","schema_issuer_did":"1111111111111111111111"}"#, .Some("value"))? && !holds(r#"{"attr::zip::value":"value"}"#, .Some("NOT HERE"))?
+    // anoncreds-rs compares the marker with the revealed value.
+    assert holds(r#"{"attr::zip::marker":"1"}"#, .Some("value"))?
+    // The JSON is passed on as it came.
+    let text = r#"[{"schema_id":"a","attr::zip::value":"b"},{}]"#
+    assert std.json.encode(std.json.decode<Restriction>(text)?) == text
+}
+
+test "MessagePack is read and written, and damaged data are refused" {
+    // Numbers at the edges of their sizes, from the table in the specification of MessagePack.
+    for pair in [("0", "00"), ("127", "7f"), ("128", "cc80"), ("255", "ccff"), ("256", "cd0100"), ("65535", "cdffff"), ("65536", "ce00010000"), ("4294967296", "cf0000000100000000"),
+        ("-1", "ff"), ("-32", "e0"), ("-33", "d0df"), ("-128", "d080"), ("-129", "d1ff7f"), ("-32769", "d2ffff7fff"), ("-2147483649", "d3ffffffff7fffffff"),
+        ("null", "c0"), ("true", "c3"), ("[]", "90"), ("{\"a\":[1,\"b\"]}", "81a1619201a162")] {
+        let value = std.json.Value.parse(pair.0)?
+        std.test.assert_eq(pair.0, std.enc.hex_str(antibody.msgpack.encode(value)?), pair.1)
+        std.test.assert_eq(pair.0, antibody.msgpack.decode(antibody.msgpack.encode(value)?)?.encode(), pair.0)
+    }
+    for count in [15u64, 16, 31, 32, 255, 256, 65_535, 65_536] {
+        let value = genome.list_value([genome.text_value("x".repeat(count)), genome.list_value([std.json.Value.Null for _ in 0..std.num.min(count, 300)])])
+        assert antibody.msgpack.decode(antibody.msgpack.encode(value)?)?.encode() == value.encode()
+    }
+    let deep = "90"
+    for _ in 0u64..40 { deep = "91$deep" }
+    for bad in ["", "c1", "a161 00", "a2 61", "92 00", "dd ffffffff", "df ffffffff 00", "db ffffffff", "cd 00", "81 00 00", "82 a161 00 a161 00", "ca 00000000", "c4 01 00", "a1 ff", deep] {
+        let data = std.enc.hex_decode_vec(bad.replace(" ", ""))?
+        assert (try antibody.msgpack.decode(data)).is_err()
+    }
+}

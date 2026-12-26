@@ -1,0 +1,148 @@
+/// Presentation Exchange with AnonCreds credentials in the W3C form, as Credo's `AnonCredsW3cCredentialService`. Both
+/// sides turn the definition and the submission into the same AnonCreds request, so nobody sends that request.
+namespace antibody
+
+/// The request that a definition stands for, and which referents each credential answers, by its place.
+struct Exchange { request: ProofRequest, attributes: Vec<Vec<str>>, predicates: Vec<Vec<str>> }
+
+priv const SUBJECT: str = "$$.credentialSubject."
+
+/// The first 20 digits of the hash of the challenge.
+priv fn challenge_nonce(challenge: str) -> Nonce fails { Fault } {
+    let number = std.bigint.BigInt.parse_radix(std.enc.hex_str(std.crypto.sha256(challenge)), 16) catch { _ => fail invalid("the challenge can't be read") }
+    let digits = number.to_str()
+    Nonce { text: digits[0..std.num.min(digits.len(), 20)].clone() }
+}
+
+/// Whether the descriptor wants a proof that the credential is not revoked.
+priv fn wants_status(statuses: Option<std.json.Value>) -> bool fails { Fault } {
+    let .Some(given) = statuses else { return false }
+    let directive = genome.member_text(member(given, "active"), "directive") ?? ""
+    if directive == "allowed" || directive == "required" { return true }
+    fail invalid("Unsupported status directive")
+}
+
+/// The name of the attribute that a field is about, if it is about one.
+priv fn claim_of(field: receptor.pex.Field) -> Option<str> {
+    for path in field.paths { if path.text.starts_with(SUBJECT) { return .Some(path.text[SUBJECT.len()..].clone()) } }
+    .None
+}
+
+priv fn comparison(name: str) -> str fails { Fault } {
+    match name {
+        "exclusiveMinimum" => ">"
+        "exclusiveMaximum" => "<"
+        "minimum" => ">="
+        "maximum" => "<="
+        _ => fail invalid("Unsupported predicate filter property '$name'")
+    }
+}
+
+/// Which of the documents a submission points to.
+priv fn place_of(path: str, documents: [std.json.Value]) -> u64 fails { Fault } {
+    let limits = receptor.Limits {}
+    let root = std.json.object()
+    root.push("verifiableCredential", genome.list_value(documents.to_vec()))
+    let whole = root.finish()
+    let parsed = receptor.jsonpath.parse(path, limits) catch { _ => fail invalid("the path of the submission can't be read") }
+    let found = parsed.query(whole, limits) catch { _ => fail invalid("the path of the submission can't be followed") }
+    if found.len() != 1 { fail invalid("Could not extract credential from presentation submission") }
+    if found[0].len() != 2 { fail invalid("Could not find selected credential") }
+    match found[0][1] {
+        .Index { at } => if at < documents.len { at } else { fail invalid("Could not find selected credential") }
+        .Key { .. } => fail invalid("Could not find selected credential")
+    }
+}
+
+/// The request for these documents, as `createAnonCredsProofRequestAndMetadata`. `now` is in seconds since 1970.
+fn exchange_of(definition: receptor.pex.Definition, submission: receptor.pex.Submission, documents: [std.json.Value], challenge: str, now: u64) -> Exchange fails { Fault } {
+    let request = ProofRequest {
+        name: (definition.name ?? "Proof request").clone(), version: "1.0", nonce: challenge_nonce(challenge)?,
+        requested_attributes: Map.new<str, RequestedAttribute>(), requested_predicates: Map.new<str, RequestedPredicate>(),
+    }
+    let out = Exchange { request, attributes: [], predicates: [] }
+    for _ in 0..documents.len { out.attributes.push([]); out.predicates.push([]) }
+    let seen = Set.new<str>()
+    for mapped in submission.descriptor_map {
+        if !seen.insert(mapped.id.clone()) { fail invalid("the submission answers the descriptor ${mapped.id} twice") }
+        let chosen: Option<receptor.pex.InputDescriptor> = .None
+        for descriptor in definition.input_descriptors { if descriptor.id == mapped.id { chosen = .Some(descriptor.clone()) } }
+        let .Some(descriptor) = chosen else { fail invalid("Descriptor with id ${mapped.id} not found in presentation definition") }
+        let .Some(constraints) = descriptor.constraints else { fail invalid("Unclear mapping of constraint with no fields.") }
+        if constraints.fields.is_empty() { fail invalid("Unclear mapping of constraint with no fields.") }
+        let place = place_of(mapped.path, documents)?
+        let about = w3c_details(documents[place])?
+        let is_timed = wants_status(constraints.statuses)?
+        if is_timed && about.rev_reg_id.is_none() { fail invalid("Selected credentials must be revocable but are not") }
+        let interval: Option<Interval> = if is_timed { .Some(Interval { from: .Some(now), to: .Some(now) }) } else { .None }
+        let id = std.json.object()
+        id.push("cred_def_id", genome.text_value(about.cred_def_id))
+        let restriction = Restriction.of(genome.list_value([id.finish()]))?
+        let names: Vec<str> = []
+        let count: u64 = 0
+        for field in constraints.fields {
+            let .Some(name) = claim_of(field) else { continue }
+            if field.predicate.is_none() {
+                if !names.contains(name) { names.push(name) }
+                continue
+            }
+            let .Some(filter) = field.filter else { fail invalid("Missing required predicate filter property.") }
+            for key in genome.member_names(filter) {
+                if key == "type" { continue }
+                let value = std.num.parse_i64(member(filter, key).encode()) catch { _ => fail invalid("the predicate for '$name' needs a whole number") }
+                if value < -2_147_483_648 || value > 2_147_483_647 { fail invalid("the predicate for '$name' needs a number of 32 bits") }
+                let referent = "${mapped.id}_predicate_$count"
+                count += 1
+                out.request.requested_predicates.insert(referent.clone(), RequestedPredicate {
+                    name: name.clone(), p_type: comparison(key)?, p_value: value.to_i32(), restrictions: .Some(restriction.clone()), non_revoked: interval,
+                })
+                out.predicates[place].push(referent)
+            }
+        }
+        if !names.is_empty() {
+            let referent = "${mapped.id}_attribute"
+            out.request.requested_attributes.insert(referent.clone(), RequestedAttribute { names: .Some(names), restrictions: .Some(restriction), non_revoked: interval })
+            out.attributes[place].push(referent)
+        }
+    }
+    out
+}
+
+/// Answers a presentation definition with stored credentials. The submission points to them by their place in
+/// `credential_ids`, as in `$$.verifiableCredential[0]`, and the presentation has them in the same order.
+pub fn create_presentation_for_definition(tenant: plasma.Tenant, definition: receptor.pex.Definition, submission: receptor.pex.Submission, credential_ids: [str], challenge: str)
+    -> std.json.Value needs { Registries, cannula.Cannula, spleen.Keys, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault }
+{
+    let documents: Vec<std.json.Value> = []
+    for id in credential_ids {
+        let record = credential_record(tenant, id)?
+        documents.push(credential_to_w3c(record.body.credential, record.body.issuer_id, .V1_1, record.created_at)?)
+    }
+    let now = now_seconds()
+    let plan = exchange_of(definition, submission, documents, challenge, now)?
+    let entries: Vec<Entry> = []
+    for i in 0..credential_ids.len {
+        if plan.attributes[i].is_empty() && plan.predicates[i].is_empty() { fail invalid("a credential answers no part of the definition") }
+        let is_timed = plan.request.interval_for(plan.attributes[i], plan.predicates[i]).is_some()
+        entries.push(Entry {
+            credential_id: credential_ids[i].clone(), at: if is_timed { .Some(now) } else { .None },
+            attributes: [(a.clone(), true) for a in plan.attributes[i]], predicates: plan.predicates[i].clone(),
+        })
+    }
+    present_w3c(tenant, plan.request, entries, .V1_1)?
+}
+
+/// Checks a presentation in the W3C form against the definition, its submission and the challenge. If it returns, every
+/// attribute that the definition asks for was revealed, every predicate holds, and no credential with a status
+/// directive is revoked now. The other rules of Presentation Exchange are `receptor`'s.
+pub fn verify_presentation_for_definition(tenant: plasma.Tenant, definition: receptor.pex.Definition, submission: receptor.pex.Submission, document: std.json.Value, challenge: str)
+    needs { Registries, sql.Db, std.sys.Clock } fails { sql.Error, Fault }
+{
+    let listed = member(document, "verifiableCredential")
+    let documents: Vec<std.json.Value> = if listed.is_array() { genome.elements(listed) } else { [listed.clone()] }
+    let plan = exchange_of(definition, submission, documents, challenge, now_seconds())?
+    let bare = document.clone()
+    genome.remove_member(mut bare, "presentation_submission")
+    let hidden = verify_w3c_proof(tenant, plan.request, bare)?
+    if !hidden.is_empty() { fail rejected("the presentation hides what the definition asks for: ${std.text.join(hidden, ", ")}") }
+}

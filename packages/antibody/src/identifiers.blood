@@ -1,0 +1,215 @@
+/// Identifiers: any URI, the `did:indy` ones, and the old ones of Indy without a namespace, which Credo calls
+/// unqualified. As Credo's `utils/indyIdentifiers.ts`.
+namespace antibody
+
+/// The longest identifier. A `did:webvh` with a long path stays far below.
+priv const MAX_IDENTIFIER: u64 = 8_192
+
+priv fn is_alphanumeric(text: str) -> bool {
+    std.bytes.of_str(text).all({ b => (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') })
+}
+
+priv fn is_base58(text: str) -> bool {
+    is_alphanumeric(text) && !text.contains("0") && !text.contains("O") && !text.contains("I") && !text.contains("l")
+}
+
+/// `[a-zA-Z0-9]{21,22}`
+priv fn is_indy_id(text: str) -> bool { (text.len() == 21 || text.len() == 22) && is_alphanumeric(text) }
+
+/// `[0-9.]+`
+priv fn is_version(text: str) -> bool { !text.is_empty() && std.bytes.of_str(text).all({ b => (b >= '0' && b <= '9') || b == '.' }) }
+
+/// `[1-9][0-9]*`
+priv fn is_sequence_number(text: str) -> bool { is_digits(text) && !text.starts_with("0") }
+
+/// `text` before and after the first or the last `separator`.
+priv fn cut(text: str, separator: str, from_end: bool) -> Option<(str, str)> {
+    let at = if from_end { std.text.rfind(text, separator) catch { std.NotFound { .. } => return .None } }
+        else { text.find(separator) catch { std.NotFound { .. } => return .None } }
+    .Some((text[0..at].clone(), text[at + separator.len()..].clone()))
+}
+
+/// Whether the text is an identifier with a scheme, as anoncreds-rs wants one that is not an old Indy one.
+pub fn is_uri(text: str) -> bool {
+    if text.len() > MAX_IDENTIFIER { return false }
+    let .Some((scheme, rest)) = cut(text, ":", false) else { return false }
+    if scheme.is_empty() || rest.is_empty() || rest.contains("\n") { return false }
+    let first = scheme.byte(0)
+    ((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z')) &&
+        std.bytes.of_str(scheme).all({ b => (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '+' || b == '-' || b == '.' })
+}
+
+/// A DID of Indy without a namespace. Credo also counts `did:sov:` as one.
+pub fn is_unqualified_did(text: str) -> bool { is_indy_id(if text.starts_with("did:sov:") { text[8..].clone() } else { text.clone() }) }
+
+/// What the parts of an Indy identifier are.
+@derive(Eq, Show)
+pub enum IndyId {
+    Did,
+    Schema { name: str, version: str },
+    CredentialDefinition { sequence_number: str, tag: str },
+    RevocationRegistry { sequence_number: str, definition_tag: str, tag: str },
+}
+
+/// An Indy identifier, taken apart.
+@derive(Eq, Show)
+pub struct Indy {
+    /// The network, such as `sovrin:staging`. `None` for an unqualified identifier.
+    pub network: Option<str>,
+    /// The part of the DID that belongs to the party.
+    pub party: str,
+    pub id: IndyId,
+}
+
+priv fn parse_unqualified(text: str) -> Option<Indy> {
+    if is_unqualified_did(text) { return .Some(Indy { network: .None, party: text.replace("did:sov:", ""), id: .Did }) }
+    let .Some((party, rest)) = cut(text, ":", false) else { return .None }
+    if !is_indy_id(party) { return .None }
+    let id = if rest.starts_with("2:") {
+        let .Some((name, version)) = cut(rest[2..].clone(), ":", true) else { return .None }
+        if name.is_empty() || !is_version(version) { return .None }
+        IndyId.Schema { name, version }
+    } else if rest.starts_with("3:CL:") {
+        let .Some((sequence_number, tag)) = cut(rest[5..].clone(), ":", false) else { return .None }
+        if !is_sequence_number(sequence_number) || tag.is_empty() { return .None }
+        IndyId.CredentialDefinition { sequence_number, tag }
+    } else if rest.starts_with("4:") {
+        let .Some((again, inner)) = cut(rest[2..].clone(), ":3:CL:", false) else { return .None }
+        let .Some((sequence_number, tags)) = cut(inner, ":", false) else { return .None }
+        let .Some((definition_tag, tag)) = cut(tags, ":CL_ACCUM:", true) else { return .None }
+        if !is_indy_id(again) || !is_sequence_number(sequence_number) || definition_tag.is_empty() || tag.is_empty() { return .None }
+        IndyId.RevocationRegistry { sequence_number, definition_tag, tag }
+    } else {
+        return .None
+    }
+    .Some(Indy { network: .None, party, id })
+}
+
+/// `[a-z][_a-z0-9-]*`
+priv fn is_network_part(text: str) -> bool {
+    !text.is_empty() && text.byte(0) >= 'a' && text.byte(0) <= 'z' &&
+        std.bytes.of_str(text).all({ b => (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-' })
+}
+
+priv fn parse_qualified(text: str) -> Option<Indy> {
+    let did = text.clone()
+    let path = ""
+    if cut(text, "/anoncreds/v0/", false) is .Some(parts) { did = parts.0.clone(); path = parts.1.clone() }
+    let own: str = did[9..].clone()
+    let names: Vec<str> = own.split(":")
+    if names.len() < 2 || names.len() > 3 { return .None }
+    let party = names[names.len() - 1].clone()
+    if (party.len() != 21 && party.len() != 22) || !is_base58(party) { return .None }
+    for i in 0..names.len() - 1 { if !is_network_part(names[i]) { return .None } }
+    let network = std.text.join(names.slice(0, names.len() - 1), ":")
+    let id = if path.is_empty() {
+        if did != text { return .None }
+        IndyId.Did
+    } else if path.starts_with("SCHEMA/") {
+        let .Some((name, version)) = cut(path[7..].clone(), "/", true) else { return .None }
+        if name.is_empty() || !is_version(version) { return .None }
+        IndyId.Schema { name, version }
+    } else if path.starts_with("CLAIM_DEF/") {
+        let .Some((sequence_number, tag)) = cut(path[10..].clone(), "/", false) else { return .None }
+        if !is_sequence_number(sequence_number) || tag.is_empty() { return .None }
+        IndyId.CredentialDefinition { sequence_number, tag }
+    } else if path.starts_with("REV_REG_DEF/") {
+        let .Some((sequence_number, tags)) = cut(path[12..].clone(), "/", false) else { return .None }
+        let .Some((definition_tag, tag)) = cut(tags, "/", true) else { return .None }
+        if !is_sequence_number(sequence_number) || definition_tag.is_empty() || tag.is_empty() { return .None }
+        IndyId.RevocationRegistry { sequence_number, definition_tag, tag }
+    } else {
+        return .None
+    }
+    .Some(Indy { network: .Some(network), party, id })
+}
+
+/// Reads a qualified or an unqualified identifier of Indy. `None` for any other one.
+pub fn Indy.parse(text: str) -> Option<Indy> {
+    if text.len() > MAX_IDENTIFIER || text.contains("\n") { return .None }
+    if text.starts_with("did:indy:") { parse_qualified(text) } else { parse_unqualified(text) }
+}
+
+/// Writes the identifier: with its network if it has one, and the old way otherwise.
+pub fn Indy.text(i: Indy) -> str {
+    let party = i.party
+    if i.network is .Some(network) {
+        let did = "did:indy:$network:$party"
+        match i.id {
+            .Did => did
+            .Schema { name, version } => "$did/anoncreds/v0/SCHEMA/$name/$version"
+            .CredentialDefinition { sequence_number, tag } => "$did/anoncreds/v0/CLAIM_DEF/$sequence_number/$tag"
+            .RevocationRegistry { sequence_number, definition_tag, tag } => "$did/anoncreds/v0/REV_REG_DEF/$sequence_number/$definition_tag/$tag"
+        }
+    } else {
+        match i.id {
+            .Did => party.clone()
+            .Schema { name, version } => "$party:2:$name:$version"
+            .CredentialDefinition { sequence_number, tag } => "$party:3:CL:$sequence_number:$tag"
+            .RevocationRegistry { sequence_number, definition_tag, tag } => "$party:4:$party:3:CL:$sequence_number:$definition_tag:CL_ACCUM:$tag"
+        }
+    }
+}
+
+/// Whether this is an old identifier of Indy, of any kind.
+pub fn is_unqualified(text: str) -> bool { if Indy.parse(text) is .Some(i) { i.network.is_none() } else { false } }
+
+/// The old form of a `did:indy` identifier. Credo's `getUnQualifiedDidIndyDid`. `None` if it is not of Indy.
+pub fn to_unqualified(text: str) -> Option<str> {
+    let .Some(i) = Indy.parse(text) else { return .None }
+    if i.network.is_none() { return .Some(text.clone()) }
+    .Some(Indy { network: .None, party: i.party.clone(), id: i.id.clone() }.text())
+}
+
+/// The `did:indy` form of an old identifier. Credo's `getQualifiedDidIndyDid`.
+pub fn to_qualified(text: str, network: str) -> str fails { Fault } {
+    let .Some(i) = Indy.parse(text) else { fail invalid("Cannot created qualified indy identifier for '$text' with namespace '$network'") }
+    if i.network.is_some() { return text.clone() }
+    if !network.split(":").all({ part => is_network_part(part) }) || network.split(":").len() > 2 { fail invalid("Missing required indy namespace") }
+    Indy { network: .Some(network.clone()), party: i.party.clone(), id: i.id.clone() }.text()
+}
+
+/// Whether two identifiers name the same thing, when one of them can be the old form.
+fn is_same_id(a: str, b: str) -> bool {
+    if a == b { return true }
+    if !is_unqualified(a) && !is_unqualified(b) { return false }
+    let first = to_unqualified(a)
+    first.is_some() && first == to_unqualified(b)
+}
+
+/// The definitions with old identifiers, for a party that asked with them.
+pub fn Schema.unqualified(s: Schema) -> Schema {
+    Schema { issuer_id: to_unqualified(s.issuer_id) ?? s.issuer_id.clone(), name: s.name.clone(), version: s.version.clone(), attr_names: s.attr_names.clone() }
+}
+
+pub fn Schema.qualified(s: Schema, network: str) -> Schema fails { Fault } {
+    Schema { issuer_id: to_qualified(s.issuer_id, network)?, name: s.name.clone(), version: s.version.clone(), attr_names: s.attr_names.clone() }
+}
+
+pub fn CredentialDefinition.unqualified(d: CredentialDefinition) -> CredentialDefinition {
+    let out = d.clone()
+    out.issuer_id = to_unqualified(d.issuer_id) ?? d.issuer_id.clone()
+    out.schema_id = to_unqualified(d.schema_id) ?? d.schema_id.clone()
+    out
+}
+
+pub fn CredentialDefinition.qualified(d: CredentialDefinition, network: str) -> CredentialDefinition fails { Fault } {
+    let out = d.clone()
+    out.issuer_id = to_qualified(d.issuer_id, network)?
+    out.schema_id = to_qualified(d.schema_id, network)?
+    out
+}
+
+pub fn RevocationRegistryDefinition.unqualified(d: RevocationRegistryDefinition) -> RevocationRegistryDefinition {
+    let out = d.clone()
+    out.issuer_id = to_unqualified(d.issuer_id) ?? d.issuer_id.clone()
+    out.cred_def_id = to_unqualified(d.cred_def_id) ?? d.cred_def_id.clone()
+    out
+}
+
+pub fn RevocationRegistryDefinition.qualified(d: RevocationRegistryDefinition, network: str) -> RevocationRegistryDefinition fails { Fault } {
+    let out = d.clone()
+    out.issuer_id = to_qualified(d.issuer_id, network)?
+    out.cred_def_id = to_qualified(d.cred_def_id, network)?
+    out
+}

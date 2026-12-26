@@ -1,0 +1,149 @@
+/// MessagePack for JSON values, as `rmp_serde` writes it: the proof values of `anoncreds-2023` are in it. Numbers
+/// with a fraction, binary data and extensions don't occur there and are refused.
+namespace antibody.msgpack
+
+priv const MAX_DEPTH: u64 = 32
+
+priv fn refused() -> antibody.Fault { antibody.Fault.Invalid { why: "the proof value is no MessagePack of JSON" } }
+
+/// Writes a length: in the first byte if it is small, and after one of the codes for 1, 2 or 4 bytes otherwise.
+priv fn push_length(mut out: std.bytes.Bytes, count: u64, small: u8, limit: u64, one: Option<u8>, two: u8, four: u8) {
+    if count < limit { out.push_byte(small | count.to_u8()); return }
+    if one is .Some(code) { if count < 256 { out.push_byte(code); out.push_byte(count.to_u8()); return } }
+    if count < 65_536 { out.push_byte(two); out.push_u16_be(count.to_u16()); return }
+    out.push_byte(four)
+    out.push_u32_be(count.to_u32())
+}
+
+priv fn push_text(mut out: std.bytes.Bytes, text: str) {
+    push_length(mut out, text.len(), 0xa0, 32, .Some(0xd9), 0xda, 0xdb)
+    out.push_str(text)
+}
+
+priv fn push_unsigned(mut out: std.bytes.Bytes, n: u64) {
+    if n < 128 { out.push_byte(n.to_u8()) }
+    else if n < 256 { out.push_byte(0xcc); out.push_byte(n.to_u8()) }
+    else if n < 65_536 { out.push_byte(0xcd); out.push_u16_be(n.to_u16()) }
+    else if n < 4_294_967_296 { out.push_byte(0xce); out.push_u32_be(n.to_u32()) }
+    else { out.push_byte(0xcf); out.push_u64_be(n) }
+}
+
+/// Two's complement in the fewest bytes. Integer conversions wrap, so they give just that.
+priv fn push_negative(mut out: std.bytes.Bytes, n: i64) {
+    if n >= -32 { out.push_byte(n.to_u8()) }
+    else if n >= -128 { out.push_byte(0xd0); out.push_byte(n.to_u8()) }
+    else if n >= -32_768 { out.push_byte(0xd1); out.push_u16_be(n.to_u16()) }
+    else if n >= -2_147_483_648 { out.push_byte(0xd2); out.push_u32_be(n.to_u32()) }
+    else { out.push_byte(0xd3); out.push_u64_be(n.to_u64()) }
+}
+
+priv fn push(mut out: std.bytes.Bytes, v: std.json.Value, depth: u64) fails { antibody.Fault } {
+    if depth > MAX_DEPTH { fail refused() }
+    match v {
+        .Null => out.push_byte(0xc0)
+        .Bool { value } => out.push_byte(if value { 0xc3 } else { 0xc2 })
+        .Str { value } => push_text(mut out, value)
+        .List { items } => {
+            push_length(mut out, items.len(), 0x90, 16, .None, 0xdc, 0xdd)
+            for i in 0..items.len() { push(mut out, items.get(i), depth + 1)? }
+        }
+        .Object { keys, values } => {
+            push_length(mut out, keys.len(), 0x80, 16, .None, 0xde, 0xdf)
+            for i in 0..std.num.min(keys.len(), values.len()) {
+                push_text(mut out, keys.get(i))
+                push(mut out, values.get(i), depth + 1)?
+            }
+        }
+        _ => {
+            if v.as_u64() is .Some(n) { push_unsigned(mut out, n) }
+            else if v.as_i64() is .Some(n) { push_negative(mut out, n) }
+            else { fail refused() }
+        }
+    }
+}
+
+pub fn encode(v: std.json.Value) -> Vec<u8> fails { antibody.Fault } {
+    let out = std.bytes.Bytes.new()
+    push(mut out, v, 0)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The next `count` bytes as a number, the highest first.
+priv fn number(data: [u8], mut at: u64, count: u64) -> u64 fails { antibody.Fault } {
+    if count > data.len - at { fail refused() }
+    let n: u64 = 0
+    for i in 0..count { n = (n << 8) | data[at + i].to_u64() }
+    at += count
+    n
+}
+
+priv fn text(data: [u8], mut at: u64, count: u64) -> str fails { antibody.Fault } {
+    if count > data.len - at { fail refused() }
+    let out = std.text.from_utf8_slice(data[at..at + count]) catch { _ => fail refused() }
+    at += count
+    out
+}
+
+priv fn list(data: [u8], mut at: u64, mut left: u64, count: u64, depth: u64) -> std.json.Value fails { antibody.Fault } {
+    // Every element has a byte at least, so a false length costs nothing.
+    if count > data.len - at || count > left { fail refused() }
+    left -= count
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for _ in 0..count { items.push(value(data, mut at, mut left, depth + 1)?) }
+    .List { items: items }
+}
+
+priv fn map(data: [u8], mut at: u64, mut left: u64, count: u64, depth: u64) -> std.json.Value fails { antibody.Fault } {
+    if count > data.len - at || count > left { fail refused() }
+    left -= count
+    let seen = Set.new<str>()
+    let out = std.json.object()
+    for _ in 0..count {
+        let key = value(data, mut at, mut left, depth + 1)?.as_str() ?? fail refused()
+        if !seen.insert(key.clone()) { fail refused() }
+        out.push(key, value(data, mut at, mut left, depth + 1)?)
+    }
+    out.finish()
+}
+
+/// `left` is how many more values the text may have.
+priv fn value(data: [u8], mut at: u64, mut left: u64, depth: u64) -> std.json.Value fails { antibody.Fault } {
+    if depth > MAX_DEPTH || at >= data.len { fail refused() }
+    let code = data[at]
+    at += 1
+    if code < 0x80 { return std.json.Value.from_u64(code.to_u64()) }
+    if code < 0x90 { return map(data, mut at, mut left, (code & 15).to_u64(), depth)? }
+    if code < 0xa0 { return list(data, mut at, mut left, (code & 15).to_u64(), depth)? }
+    if code < 0xc0 { return .Str { value: text(data, mut at, (code & 31).to_u64())? } }
+    if code >= 0xe0 { return std.json.Value.from_i64(code.to_i64() - 256) }
+    match code {
+        0xc0 => .Null
+        0xc2 => .Bool { value: false }
+        0xc3 => .Bool { value: true }
+        0xcc => std.json.Value.from_u64(number(data, mut at, 1)?)
+        0xcd => std.json.Value.from_u64(number(data, mut at, 2)?)
+        0xce => std.json.Value.from_u64(number(data, mut at, 4)?)
+        0xcf => std.json.Value.from_u64(number(data, mut at, 8)?)
+        0xd0 => std.json.Value.from_i64(number(data, mut at, 1)?.to_i8().to_i64())
+        0xd1 => std.json.Value.from_i64(number(data, mut at, 2)?.to_i16().to_i64())
+        0xd2 => std.json.Value.from_i64(number(data, mut at, 4)?.to_i32().to_i64())
+        0xd3 => std.json.Value.from_i64(number(data, mut at, 8)?.to_i64())
+        0xd9 => { let n = number(data, mut at, 1)?; .Str { value: text(data, mut at, n)? } }
+        0xda => { let n = number(data, mut at, 2)?; .Str { value: text(data, mut at, n)? } }
+        0xdb => { let n = number(data, mut at, 4)?; .Str { value: text(data, mut at, n)? } }
+        0xdc => { let n = number(data, mut at, 2)?; list(data, mut at, mut left, n, depth)? }
+        0xdd => { let n = number(data, mut at, 4)?; list(data, mut at, mut left, n, depth)? }
+        0xde => { let n = number(data, mut at, 2)?; map(data, mut at, mut left, n, depth)? }
+        0xdf => { let n = number(data, mut at, 4)?; map(data, mut at, mut left, n, depth)? }
+        _ => fail refused()
+    }
+}
+
+/// Reads one value that takes up all of `data`.
+pub fn decode(data: [u8]) -> std.json.Value fails { antibody.Fault } {
+    let at: u64 = 0
+    let left = antibody.OBJECT_LIMITS.values
+    let out = value(data, mut at, mut left, 0)?
+    if at != data.len { fail refused() }
+    out
+}

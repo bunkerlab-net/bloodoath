@@ -1,0 +1,158 @@
+/// Numbers and points in the proof values of `anoncreds-2023`. In JSON, anoncreds-clsignatures writes them as text.
+/// In MessagePack it writes arrays of bytes, and reads both.
+///
+/// - A number is its magnitude, the highest byte first. The sign gets lost, so a negative number, such as a revealed
+///   `-40`, can't be read again. This package writes such a number as text, which every reader takes.
+/// - A scalar has 32 bytes.
+/// - A point of G1 has 128 bytes: 4, the two coordinates, and zeros. One of G2 has its four coordinates.
+///
+/// The text of a point has its coordinates multiplied by 2^280, which is how AMCL calculates.
+namespace antibody
+
+priv const FIELD_HEX: str = "2523648240000001BA344D80000000086121000000000013A700000000000013"
+/// 1 in the text of a point.
+priv const UNIT_HEX: str = "095E45DDF417D05FB10933FFC63D474548B7FFFF7888802F07FFFFFF7D07A8A8"
+priv const ZERO_HEX: str = "0000000000000000000000000000000000000000000000000000000000000000"
+
+/// The longest number: a response of 3061 bits.
+priv const MAX_NUMBER: u64 = 400
+
+/// What the leaves below a place are. The names of the members decide.
+@derive(Copy, Eq)
+priv enum Leaf { Number, Scalar, One, Two }
+
+/// The kind of a member, given what surrounds it.
+priv fn leaf_of(name: str, around: str) -> Leaf {
+    match around {
+        "x_list" => .Scalar
+        "c_list" => if name == "w" || name == "s" || name == "u" { .Two } else { .One }
+        "r_credential" => match name { "sigma" | "g_i" => .One, "c" | "vr_prime_prime" | "m2" => .Scalar, _ => .Number }
+        "witness_signature" => if name == "g_i" { .One } else { .Two }
+        "rev_reg" | "witness" => .Two
+        _ => .Number
+    }
+}
+
+priv fn damaged() -> Fault { invalid("the proof value has a damaged number") }
+
+priv fn big(hex: str) -> std.bigint.BigInt fails { Fault } {
+    if hex.is_empty() || !std.bytes.of_str(hex).all({ b => std.enc.hex_nibble(b).is_some() }) { fail damaged() }
+    std.bigint.BigInt.parse_radix(hex, 16) catch { _ => fail damaged() }
+}
+
+/// 64 digits.
+priv fn wide_hex(n: std.bigint.BigInt) -> str {
+    let text = n.to_str_radix(16).upper()
+    if text.len() >= 64 { text } else { "${"0".repeat(64 - text.len())}$text" }
+}
+
+/// `x * by`, or `x / by`, in the field.
+priv fn scale(hex: str, by_unit: bool) -> str fails { Fault } {
+    let field = big(FIELD_HEX)?
+    let x = big(hex)?
+    if by_unit {
+        return wide_hex(x.mul(big(UNIT_HEX)?).rem(field) catch { _ => fail damaged() })
+    }
+    // Dividing by 2^280 is halving 280 times. An odd number becomes an even one with the modulus.
+    let one = std.bigint.BigInt.one()
+    x = x.rem(field) catch { _ => fail damaged() }
+    for _ in 0u64..280 {
+        if !x.bit_and(one).is_zero() { x = x.add(field) }
+        x = x.shr(1)
+    }
+    wide_hex(x)
+}
+
+priv fn bytes_value(bytes: [u8]) -> std.json.Value { genome.list_value([std.json.Value.from_u64(b.to_u64()) for b in bytes]) }
+
+/// The coordinates in the text of a point, or `None` for one with another last coordinate than 1.
+priv fn coordinates(text: str, count: u64) -> Option<Vec<str>> {
+    let fields = text.split(" ")
+    if fields.len() != 2 * count { return .None }
+    for i in 0..count { if fields[2 * i + 1].len() != 64 { return .None } }
+    let is_affine = if count == 3 { fields[5] == UNIT_HEX } else { fields[9] == UNIT_HEX && fields[11] == ZERO_HEX }
+    if !is_affine { return .None }
+    let shown: u64 = if count == 3 { 2 } else { 4 }
+    .Some([fields[2 * i + 1].clone() for i in 0..shown])
+}
+
+/// The bytes of a text, or the text itself where bytes can't say the same.
+priv fn pack_leaf(text: str, leaf: Leaf) -> std.json.Value fails { Fault } {
+    let as_text = genome.text_value(text)
+    match leaf {
+        .Number => {
+            if !is_digits(text) || text.len() > 1_000 { return as_text }
+            if text == "0" { return genome.list_value([]) }
+            let hex = (std.bigint.BigInt.parse(text) catch { _ => fail damaged() }).to_str_radix(16)
+            let even: str = if hex.len() % 2 == 1 { "0$hex" } else { hex }
+            bytes_value(std.enc.hex_decode_vec(even) catch { _ => fail damaged() })
+        }
+        .Scalar => if text.len() != 64 { as_text } else { bytes_value(std.enc.hex_decode_vec(text) catch { _ => fail damaged() }) }
+        .One | .Two => {
+            let .Some(parts) = coordinates(text, if leaf == .One { 3 } else { 6 }) else { return as_text }
+            let out: Vec<u8> = if leaf == .One { [4] } else { [] }
+            for part in parts { out.push_bytes(std.enc.hex_decode_vec(scale(part, false)?) catch { _ => fail damaged() }) }
+            while out.len() < 128 { out.push(0) }
+            bytes_value(out)
+        }
+    }
+}
+
+priv fn unpack_leaf(items: [std.json.Value], leaf: Leaf) -> std.json.Value fails { Fault } {
+    if items.len > MAX_NUMBER { fail damaged() }
+    let bytes: Vec<u8> = []
+    for item in items {
+        let n = item.as_u64() ?? fail damaged()
+        if n > 255 { fail damaged() }
+        bytes.push(n.to_u8())
+    }
+    let hex = std.enc.hex_str(bytes).upper()
+    match leaf {
+        .Number => if bytes.is_empty() { genome.text_value("0") } else { genome.text_value(big(hex)?.to_str()) }
+        .Scalar => if bytes.is_empty() || bytes.len() > 32 { fail damaged() } else { genome.text_value(wide_hex(big(hex)?)) }
+        .One | .Two => {
+            if bytes.len() != 128 { fail damaged() }
+            let start: u64 = if leaf == .One { 2 } else { 0 }
+            if leaf == .One && bytes[0] != 4 { fail damaged() }
+            let shown: u64 = if leaf == .One { 2 } else { 4 }
+            let parts: Vec<str> = []
+            for i in 0..shown { parts.push("1 ${scale(hex[start + 64 * i..start + 64 * i + 64].clone(), true)?}") }
+            parts.push("1 $UNIT_HEX")
+            if leaf == .Two { parts.push("1 $ZERO_HEX") }
+            genome.text_value(std.text.join(parts, " "))
+        }
+    }
+}
+
+/// Whether the member is no number: identifiers, the predicate, and the commitments, which are bytes in JSON too.
+priv fn is_plain(name: str, around: str) -> bool {
+    name == "schema_id" || name == "cred_def_id" || name == "rev_reg_id" || name == "timestamp" || name == "predicate" || name == "i" || (name == "c_list" && around == "aggregated")
+}
+
+priv fn turn(v: std.json.Value, name: str, around: str, is_packing: bool) -> std.json.Value fails { Fault } {
+    if is_plain(name, around) { return v.clone() }
+    match v {
+        .Object { keys, values } => {
+            let out = std.json.object()
+            for i in 0..std.num.min(keys.len(), values.len()) { out.push(keys.get(i), turn(values.get(i), keys.get(i), name, is_packing)?) }
+            out.finish()
+        }
+        .List { .. } => {
+            let items = genome.elements(v)
+            if name == "ge_proofs" {
+                let out: Vec<std.json.Value> = []
+                for item in items { out.push(turn(item, "ge_proof", name, is_packing)?) }
+                return genome.list_value(out)
+            }
+            if is_packing { v.clone() } else { unpack_leaf(items, leaf_of(name, around))? }
+        }
+        .Str { value } => if is_packing { pack_leaf(value, leaf_of(name, around))? } else { v.clone() }
+        _ => v.clone()
+    }
+}
+
+/// Turns the texts of a proof value into bytes. The depth of the value is bounded by its writer.
+fn pack(v: std.json.Value) -> std.json.Value fails { Fault } { turn(v, "", "", true)? }
+
+/// Turns the bytes of a proof value into texts. The depth of the value is bounded by its reader.
+fn unpack(v: std.json.Value) -> std.json.Value fails { Fault } { turn(v, "", "", false)? }
