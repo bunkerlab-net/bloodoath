@@ -1,0 +1,572 @@
+/// Present Proof 1.0 (Aries RFC 0037) and 2.0 (Aries RFC 0454): the steps of both sides. Credo's
+/// `DidCommProofV1Protocol`, `DidCommProofV2Protocol` and `DidCommProofsApi`.
+namespace nerve
+
+/// An exchange while a step works on it. Nothing is stored before [[ProofStep.save]].
+struct ProofStep {
+    id: str,
+    /// Absent if the exchange starts with this step.
+    stored: Option<marrow.record.Record<ProofRecord>>,
+    own: ProofRecord,
+    bond: Bond,
+    /// The states that the step went through, after the stored one.
+    states: Vec<str> = [],
+    proposal: Option<TurnSheet> = .None,
+    request: Option<TurnSheet> = .None,
+    presentation: Option<TurnSheet> = .None,
+    /// Messages to store, and whether we sent them.
+    messages: Vec<(synapse.Message, str)> = [],
+}
+
+priv fn stored_turn(tenant: plasma.Tenant, id: str, version: str, t: Turn) -> Option<TurnSheet> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let .Some(m) = synapse.find_message(tenant, t.kind(version), id)? else { return .None }
+    .Some(read_turn(t, m)?)
+}
+
+fn ProofStep.load(tenant: plasma.Tenant, record: marrow.record.Record<ProofRecord>) -> ProofStep needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let version = record.body.protocolVersion.clone()
+    ProofStep {
+        id: record.id.clone(), stored: .Some(record.clone()), own: record.body.clone(), bond: record.body.bond(),
+        proposal: stored_turn(tenant, record.id, version, .Proposal)?, request: stored_turn(tenant, record.id, version, .Request)?,
+        presentation: stored_turn(tenant, record.id, version, .Presentation)?,
+    }
+}
+
+priv fn ProofStep.start(role: str, version: str, thread: str, bond: Bond) -> ProofStep needs { std.sys.Random } fails { synapse.Fault } {
+    ProofStep { id: new_id()?, stored: .None, own: ProofRecord { threadId: thread.clone(), state: "", role: role.clone(), protocolVersion: version.clone() }, bond: bond.clone() }
+}
+
+priv fn ProofStep.enter(mut s: ProofStep, state: str) {
+    s.own.state = state.clone()
+    s.states.push(state.clone())
+}
+
+priv fn ProofStep.save(s: ProofStep, mut change: Change) {
+    let previous: Option<str> = if s.stored is .Some(old) { .Some(old.body.state.clone()) } else { .None }
+    for state in s.states {
+        change.state(PROOF_STATE_CHANGED, "proofExchangeId", s.id, state, previous)
+        previous = .Some(state.clone())
+    }
+    let body = s.own.clone()
+    body.set_bond(s.bond)
+    change.used(s.bond)
+    if s.stored is .Some(old) {
+        let next = old.clone()
+        next.body = body
+        change.writes.push(.Proof(next))
+    } else { change.writes.push(.NewProof { id: s.id.clone(), body }) }
+    for one in s.messages { change.writes.push(.Keep { message: one.0.clone(), role: one.1.clone(), associated: s.id.clone() }) }
+}
+
+priv fn ProofStep.sheet(s: ProofStep, t: Turn) -> Option<TurnSheet> { match t { .Proposal => s.proposal.clone(), .Request => s.request.clone(), .Presentation => s.presentation.clone() } }
+
+priv fn ProofStep.need(s: ProofStep, t: Turn) -> Sheet fails { synapse.Fault } { (s.sheet(t) ?? fail refuse("the exchange has no message for this step")).sheet }
+
+/// Our formats in a message.
+priv fn proof_formats_of(config: Config, version: str, sheet: Sheet, t: Turn) -> Vec<ProofFormat> fails { synapse.Fault } {
+    let out: Vec<ProofFormat> = []
+    let ours: Vec<ProofFormat> = if version == "v1" { [.Indy] } else { config.proof_formats.clone() }
+    for f in ours { if sheet.part([f.name(t)])?.is_some() && !out.contains(f) { out.push(f) } }
+    out
+}
+
+priv fn proof_part(sheet: Sheet, f: ProofFormat, t: Turn) -> Part fails { synapse.Fault } { sheet.part([f.name(t)])? ?? fail refuse("the format ${f.key()} is not in the message that this one answers") }
+
+/// The formats to go on with: those that the caller names, or all in the message.
+priv fn ProofStep.chosen(s: ProofStep, config: Config, t: Turn, answer: ProofAnswer) -> Vec<ProofFormat> fails { synapse.Fault } {
+    let there = proof_formats_of(config, s.own.protocolVersion, s.need(t)?, t)?
+    if answer.formats is .Some(wanted) {
+        for f in wanted { if !there.contains(f) { fail refuse("the format ${f.key()} is not in the message that this one answers") } }
+        there.retain({ f => wanted.contains(f) })
+    }
+    if there.is_empty() { fail refuse("No supported formats provided as input or in the message") }
+    there
+}
+
+priv fn check_our_proofs(config: Config, version: str, formats: [ProofFormat]) fails { synapse.Fault } {
+    if formats.is_empty() { fail refuse("No supported formats") }
+    for f in formats {
+        if version == "v1" && f != .Indy { fail refuse("Only indy proof format is supported for present proof v1 protocol") }
+        if version != "v1" && !config.proof_formats.contains(f) { fail refuse("the format ${f.key()} is off") }
+    }
+}
+
+/// Finishes a message of ours: its thread, its receiver, and the copy that is kept.
+priv fn ProofStep.send(mut s: ProofStep, tenant: plasma.Tenant, config: Config, mut m: synapse.Message, state: str, mut change: Change) -> synapse.Outbound needs { synapse.Tools } fails { synapse.Fault } {
+    m.set_thread(synapse.Thread { thread_id: .Some(s.own.threadId.clone()), parent_thread_id: s.bond.parent_thread_id.clone() })
+    let out = s.bond.address(tenant, config, mut m, mut change)?
+    s.messages.push((out.message.clone(), synapse.SENDER))
+    s.enter(state)
+    out
+}
+
+priv fn ProofStep.set_auto(mut s: ProofStep, wanted: Option<AutoAccept>) { if wanted is .Some(own) { s.own.autoAcceptProof = .Some(own.text()) } }
+
+/// For whom a presentation is that answers a request of this exchange.
+priv fn ProofStep.venue(s: ProofStep, tenant: plasma.Tenant) -> Venue needs { sql.Db } fails { synapse.Fault } {
+    let did: Option<str> = if s.bond.connection_id is .Some(id) { need_connection(tenant, id)?.body.did.clone() } else { .None }
+    let name = if did is .Some(own) { own.clone() } else { "$AUDIENCE_PREFIX${s.own.threadId}" }
+    Venue { name, did, has_connection: s.bond.connection_id.is_some() }
+}
+
+// The next step of each side
+
+priv fn ProofStep.write_proposal(s: ProofStep, config: Config, want: ProofProposals, remarks: Remarks) -> synapse.Message needs { std.sys.Random } fails { synapse.Fault } {
+    let formats = want.formats()
+    check_our_proofs(config, s.own.protocolVersion, formats)?
+    let made: Vec<Made> = []
+    for f in formats { made.push(f.propose(want, config)?) }
+    let preview: Option<OldPreview> = if want.indy is .Some(own) { .Some(own.to_old()) } else { .None }
+    write_turn(.Proposal, s.own.protocolVersion, made, preview, true, remarks)?
+}
+
+priv fn ProofStep.write_request(s: ProofStep, tenant: plasma.Tenant, config: Config, want: ProofDemands, will_confirm: bool, remarks: Remarks) -> synapse.Message needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let formats = want.formats()
+    check_our_proofs(config, s.own.protocolVersion, formats)?
+    let at = s.venue(tenant)?
+    let made: Vec<Made> = []
+    for f in formats { made.push(f.demand(want, at, config)?) }
+    write_turn(.Request, s.own.protocolVersion, made, .None, will_confirm, remarks)?
+}
+
+priv fn ProofStep.accept_proposal(mut s: ProofStep, tenant: plasma.Tenant, config: Config, answer: ProofAnswer, mut change: Change) -> synapse.Outbound needs { synapse.Tools } fails { synapse.Fault } {
+    s.own.demand(VERIFIER, PROPOSAL_RECEIVED)?
+    let proposal = s.need(.Proposal)?
+    let at = s.venue(tenant)?
+    let made: Vec<Made> = []
+    for f in s.chosen(config, .Proposal, answer)? { made.push(f.accept_proposal(proof_part(proposal, f, .Proposal)?, answer, at, config)?) }
+    s.set_auto(answer.auto_accept)
+    let m = write_turn(.Request, s.own.protocolVersion, made, .None, answer.will_confirm, answer.remarks)?
+    s.send(tenant, config, mut m, REQUEST_SENT, mut change)?
+}
+
+priv fn ProofStep.accept_request(mut s: ProofStep, tenant: plasma.Tenant, config: Config, answer: ProofAnswer, mut change: Change) -> synapse.Outbound needs { Desk } fails { synapse.Fault } {
+    s.own.demand(PROVER, REQUEST_RECEIVED)?
+    let request = s.need(.Request)?
+    let made: Vec<Made> = []
+    for f in s.chosen(config, .Request, answer)? { made.push(f.present(tenant, proof_part(request, f, .Request)?, answer, config)?) }
+    s.set_auto(answer.auto_accept)
+    let m = write_turn(.Presentation, s.own.protocolVersion, made, .None, true, answer.remarks)?
+    m.set_please_ack()
+    s.send(tenant, config, mut m, PRESENTATION_SENT, mut change)?
+}
+
+priv fn ProofStep.accept_presentation(mut s: ProofStep, tenant: plasma.Tenant, config: Config, mut change: Change) -> synapse.Outbound needs { synapse.Tools } fails { synapse.Fault } {
+    s.own.demand(VERIFIER, PRESENTATION_RECEIVED)?
+    if s.presentation is .Some(own) { if !own.is_last { fail refuse("the presentation says that it is not the last one, so it can't be acknowledged") } }
+    let m = synapse.Message.new(if s.own.protocolVersion == "v1" { PROOF_ACK_V1 } else { PROOF_ACK_V2 })?
+    m.set_text("status", "OK")
+    m.set_thread(synapse.Thread { thread_id: .Some(s.own.threadId.clone()), parent_thread_id: s.bond.parent_thread_id.clone() })
+    // As in Credo, the messages with formats are kept, and this one isn't.
+    let out = s.bond.address(tenant, config, mut m, mut change)?
+    s.enter(DONE)
+    out
+}
+
+/// The step that follows from the state, if the other side waits for us.
+priv fn ProofStep.accept(mut s: ProofStep, tenant: plasma.Tenant, config: Config, answer: ProofAnswer, mut change: Change) -> synapse.Outbound needs { Desk } fails { synapse.Fault } {
+    match s.own.state {
+        "proposal-received" => s.accept_proposal(tenant, config, answer, mut change)?
+        "request-received" => s.accept_request(tenant, config, answer, mut change)?
+        "presentation-received" => s.accept_presentation(tenant, config, mut change)?
+        _ => fail refuse("the exchange does not wait for us")
+    }
+}
+
+/// Tells the other side that we don't go on.
+priv fn ProofStep.report(mut s: ProofStep, tenant: plasma.Tenant, config: Config, why: str, mut change: Change) -> synapse.Outbound needs { synapse.Tools } fails { synapse.Fault } {
+    let m = synapse.ProblemReport { code: PROOF_ABANDONED, comment: why.clone() }.to_message(if s.own.protocolVersion == "v1" { PROOF_PROBLEM_V1 } else { PROOF_PROBLEM_V2 })?
+    m.set_thread(synapse.Thread { thread_id: .Some(s.own.threadId.clone()), parent_thread_id: s.bond.parent_thread_id.clone() })
+    s.bond.address(tenant, config, mut m, mut change)?
+}
+
+// Deciding
+
+/// Credo's `shouldAutoRespondTo..` for `contentApproved`: whether the new message says what we said before.
+priv fn ProofStep.is_as_agreed(s: ProofStep, config: Config) -> bool fails { synapse.Fault } {
+    let version = s.own.protocolVersion.clone()
+    let .Some(request) = s.request else { return false }
+    if s.own.state == PRESENTATION_RECEIVED {
+        // It was verified. What is left is that it has all formats, and that we promised an answer.
+        let .Some(presentation) = s.presentation else { return false }
+        if !request.will_confirm || !presentation.is_last { return false }
+        for f in proof_formats_of(config, version, request.sheet, .Request)? { if presentation.sheet.part([f.name(.Presentation)])?.is_none() { return false } }
+        return true
+    }
+    let .Some(proposal) = s.proposal else { return false }
+    // The formats of our own message, or the other side could leave one out.
+    let mine = if s.own.role == VERIFIER { proof_formats_of(config, version, request.sheet, .Request)? } else { proof_formats_of(config, version, proposal.sheet, .Proposal)? }
+    for f in mine {
+        let (.Some(a), .Some(b)) = (proposal.sheet.part([f.name(.Proposal)])?, request.sheet.part([f.name(.Request)])?) else { return false }
+        if !f.is_request_of(a, b)? { return false }
+    }
+    !mine.is_empty()
+}
+
+/// What to do with a message that was just checked. `Wait` leaves it to the application, for later.
+priv fn ProofStep.decide(s: ProofStep, tenant: plasma.Tenant, config: Config) -> ProofChoice needs { Choices } fails { synapse.Fault } {
+    let choice = Choices.proof(tenant, s.id, s.own, s.data(config)?)?
+    if !(choice is .Rules) { return choice }
+    // A presentation that is not the last one gets no answer.
+    let is_last = if s.presentation is .Some(own) { own.is_last } else { true }
+    match auto_accept_of(s.own.autoAcceptProof, config.auto_accept_proofs) {
+        .Always => if s.own.state == PRESENTATION_RECEIVED && !is_last { .Wait } else { .Accept(ProofAnswer {}) }
+        .Never => .Wait
+        .ContentApproved => if s.is_as_agreed(config)? { .Accept(ProofAnswer {}) } else { .Wait }
+    }
+}
+
+/// Stores a message that was checked, and answers it if somebody decided that already. As for credentials, a message
+/// whose answer can't be made is stored all the same.
+priv fn ProofStep.finish(mut s: ProofStep, i: synapse.Inbound, config: Config) -> Option<synapse.Outbound> needs { Desk, Choices } fails { synapse.Fault } {
+    let ahead = s.clone()
+    let more = Change.after(i)
+    let done = match s.decide(i.tenant, config)? {
+        .Accept(answer) => try ahead.accept(i.tenant, config, answer, mut more)
+        .Decline { why } => {
+            ahead.enter(if s.own.state == REQUEST_RECEIVED { DECLINED } else { ABANDONED })
+            try ahead.report(i.tenant, config, why, mut more)
+        }
+        .Wait | .Rules => {
+            s.save(mut more)
+            return more.commit()?
+        }
+    }
+    match done {
+        .Ok(out) => {
+            ahead.save(mut more)
+            more.reply(out)
+            more.commit()?
+        }
+        .Err(e) => {
+            if e.is_temporary() { fail e }
+            let why = "$e"
+            std.Log.warn("nerve: a proof exchange can't go on by itself", [.Str("exchange", s.id), .Str("why", why)])
+            let change = Change.after(i)
+            s.save(mut change)
+            change.commit()?
+        }
+    }
+}
+
+// Messages of the other side
+
+/// The exchange of a message that we expect, in the state that it needs.
+priv fn expected_proof(i: synapse.Inbound, role: str, version: str, state: str) -> Option<ProofStep> needs { genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { synapse.Fault } {
+    let .Some(record) = proof_in_thread(i, role)? else { return .None }
+    if record.body.protocolVersion != version { fail refuse("the exchange uses another version of the protocol") }
+    let step = ProofStep.load(i.tenant, record)?
+    // Who it is comes first, so that a stranger learns nothing about the state.
+    step.bond = Bond.next(i, step.bond)?
+    record.body.demand(role, state)?
+    .Some(step)
+}
+
+/// Reads a message, and demands a format that we know.
+priv fn read_known_turn(i: synapse.Inbound, config: Config, version: str, t: Turn) -> (TurnSheet, Vec<ProofFormat>) needs { std.sys.Random } fails { synapse.Fault } {
+    let own = read_turn(t, i.message)?
+    let formats = proof_formats_of(config, version, own.sheet, t)?
+    if formats.is_empty() { fail refuse("the message has no format that is on") }
+    (own, formats)
+}
+
+priv fn take_proof_proposal(config: Config, i: synapse.Inbound, version: str) -> Option<synapse.Outbound> needs { Desk, Choices } fails { synapse.Fault } {
+    let known = expected_proof(i, VERIFIER, version, REQUEST_SENT)?
+    let (own, formats) = read_known_turn(i, config, version, .Proposal)?
+    let s = if known is .Some(step) { step.clone() } else { ProofStep.start(VERIFIER, version, i.message.thread_id(), Bond.first(i)?)? }
+    for f in formats { f.check_proposal(proof_part(own.sheet, f, .Proposal)?, config)? }
+    s.proposal = .Some(own)
+    s.messages.push((i.message.clone(), synapse.RECEIVER))
+    s.enter(PROPOSAL_RECEIVED)
+    s.finish(i, config)?
+}
+
+priv fn take_proof_request(config: Config, i: synapse.Inbound, version: str) -> Option<synapse.Outbound> needs { Desk, Choices } fails { synapse.Fault } {
+    let known = expected_proof(i, PROVER, version, PROPOSAL_SENT)?
+    let (own, formats) = read_known_turn(i, config, version, .Request)?
+    let s = if known is .Some(step) { step.clone() } else { ProofStep.start(PROVER, version, i.message.thread_id(), Bond.first(i)?)? }
+    for f in formats {
+        let checked = try f.check_request(i, s.bond, proof_part(own.sheet, f, .Request)?, config)
+        let .Err(e) = checked else { continue }
+        if e.is_temporary() || f != .Dcql { fail e }
+        // The verifier hears that its query is wrong, as in the alpha. Nothing of the request is stored.
+        let why = "$e"
+        std.Log.warn("nerve: a DCQL request was refused", [.Str("why", why)])
+        let change = Change.after(i)
+        change.reply(s.report(i.tenant, config, "the DCQL request was refused", mut change)?)
+        return change.commit()?
+    }
+    s.request = .Some(own)
+    s.messages.push((i.message.clone(), synapse.RECEIVER))
+    s.enter(REQUEST_RECEIVED)
+    s.finish(i, config)?
+}
+
+/// Reads and verifies a presentation. Each format in it must be one of the request.
+priv fn ProofStep.verify(mut s: ProofStep, i: synapse.Inbound, config: Config) needs { Desk } fails { synapse.Fault } {
+    let version = s.own.protocolVersion.clone()
+    let (own, formats) = read_known_turn(i, config, version, .Presentation)?
+    s.presentation = .Some(own.clone())
+    s.messages.push((i.message.clone(), synapse.RECEIVER))
+    let request = s.need(.Request)?
+    for f in formats { f.verify(i.tenant, config, proof_part(request, f, .Request)?, proof_part(own.sheet, f, .Presentation)?)? }
+}
+
+priv fn take_presentation(config: Config, i: synapse.Inbound, version: str) -> Option<synapse.Outbound> needs { Desk, Choices } fails { synapse.Fault } {
+    let s = expected_proof(i, VERIFIER, version, REQUEST_SENT)? ?? fail refuse("there is no request in this thread")
+    if (try s.verify(i, config)) is .Err(e) {
+        // A registry that does not answer says nothing about the presentation, which can come again.
+        if e.is_temporary() { fail e }
+        s.own.isVerified = .Some(false)
+        s.own.errorMessage = .Some("$e")
+        s.enter(ABANDONED)
+        let change = Change.after(i)
+        change.reply(s.report(i.tenant, config, "Invalid proof", mut change)?)
+        s.save(mut change)
+        return change.commit()?
+    }
+    s.own.isVerified = .Some(true)
+    s.enter(PRESENTATION_RECEIVED)
+    s.finish(i, config)?
+}
+
+priv fn take_proof_ack(i: synapse.Inbound, version: str) -> Option<synapse.Outbound> needs { genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { synapse.Fault } {
+    let s = expected_proof(i, PROVER, version, PRESENTATION_SENT)? ?? fail refuse("there is no presentation in this thread")
+    s.enter(DONE)
+    let change = Change.after(i)
+    s.save(mut change)
+    change.commit()?
+}
+
+/// The other side gives up.
+priv fn take_proof_problem(i: synapse.Inbound, version: str) -> Option<synapse.Outbound> needs { genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { synapse.Fault } {
+    let report = synapse.ProblemReport.from_message(i.message)?
+    let found: Option<marrow.record.Record<ProofRecord>> = .None
+    for role in [VERIFIER, PROVER] {
+        let own = try proof_in_thread(i, role)
+        if own is .Ok(.Some(record)) { if record.body.protocolVersion == version { found = .Some(record.clone()) } }
+    }
+    let .Some(record) = found else { fail refuse("there is no proof exchange with this thread") }
+    let s = ProofStep.load(i.tenant, record)?
+    s.bond = Bond.next(i, s.bond)?
+    if [DONE, DECLINED, ABANDONED].any({ over => over == record.body.state }) { fail refuse("the exchange is over") }
+    s.own.errorMessage = .Some("${report.code}: ${report.comment}")
+    s.enter(ABANDONED)
+    let change = Change.after(i)
+    s.save(mut change)
+    change.commit()?
+}
+
+// What an application calls
+
+/// Options of a first message.
+pub struct ProofOptions {
+    /// `v1` or `v2`.
+    pub protocol_version: str = "v2",
+    /// Only for requests of version 2: whether we promise an acknowledgement.
+    pub will_confirm: bool = true,
+    pub auto_accept: Option<AutoAccept> = .None,
+    pub remarks: Remarks = Remarks {},
+}
+
+priv fn check_proof_version(config: Config, version: str) fails { synapse.Fault } {
+    let is_on = match version { "v1" => config.spoken.present_proof_v1, "v2" => config.spoken.present_proof, _ => false }
+    if !is_on { fail refuse("Present Proof $version is off") }
+}
+
+priv fn ProofStep.commit(s: ProofStep, tenant: plasma.Tenant, mut change: Change) -> marrow.record.Record<ProofRecord> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    s.save(mut change)
+    let _ = change.commit()?
+    need_proof(tenant, s.id)?
+}
+
+/// The holder offers to prove something.
+pub fn propose_proof(tenant: plasma.Tenant, config: Config, connection_id: str, want: ProofProposals, options: ProofOptions = ProofOptions {}) -> marrow.record.Record<ProofRecord>
+    needs { synapse.Tools } fails { synapse.Fault }
+{
+    check_proof_version(config, options.protocol_version)?
+    let s = ProofStep.start(PROVER, options.protocol_version, new_id()?, connection_for(tenant, connection_id, options.protocol_version)?)?
+    s.set_auto(options.auto_accept)
+    let m = s.write_proposal(config, want, options.remarks)?
+    m.set_id(s.own.threadId)?
+    let change = Change.new(tenant)
+    let out = s.send(tenant, config, mut m, PROPOSAL_SENT, mut change)?
+    change.send(out)
+    s.commit(tenant, mut change)?
+}
+
+/// Asks a connection for a proof.
+pub fn request_proof(tenant: plasma.Tenant, config: Config, connection_id: str, want: ProofDemands, options: ProofOptions = ProofOptions {}) -> marrow.record.Record<ProofRecord>
+    needs { synapse.Tools } fails { synapse.Fault }
+{
+    check_proof_version(config, options.protocol_version)?
+    let s = ProofStep.start(VERIFIER, options.protocol_version, new_id()?, connection_for(tenant, connection_id, options.protocol_version)?)?
+    s.set_auto(options.auto_accept)
+    let m = s.write_request(tenant, config, want, options.will_confirm, options.remarks)?
+    m.set_id(s.own.threadId)?
+    let change = Change.new(tenant)
+    let out = s.send(tenant, config, mut m, REQUEST_SENT, mut change)?
+    change.send(out)
+    s.commit(tenant, mut change)?
+}
+
+/// Makes a request without a receiver. Put the message into an invitation, with [[create_invitation]] or
+/// [[create_legacy_connectionless_invitation]].
+pub fn create_proof_request(tenant: plasma.Tenant, config: Config, want: ProofDemands, options: ProofOptions = ProofOptions {}) -> (marrow.record.Record<ProofRecord>, synapse.Message)
+    needs { synapse.Tools } fails { synapse.Fault }
+{
+    check_proof_version(config, options.protocol_version)?
+    let s = ProofStep.start(VERIFIER, options.protocol_version, new_id()?, Bond {})?
+    s.set_auto(options.auto_accept)
+    let m = s.write_request(tenant, config, want, options.will_confirm, options.remarks)?
+    m.set_id(s.own.threadId)?
+    m.set_thread(synapse.Thread { thread_id: .Some(s.own.threadId.clone()) })
+    s.messages.push((m.clone(), synapse.SENDER))
+    s.enter(REQUEST_SENT)
+    let change = Change.new(tenant)
+    (s.commit(tenant, mut change)?, m)
+}
+
+priv fn accept_next_proof(tenant: plasma.Tenant, config: Config, id: str, role: str, state: str, answer: ProofAnswer) -> marrow.record.Record<ProofRecord> needs { Desk } fails { synapse.Fault } {
+    let s = ProofStep.load(tenant, need_proof(tenant, id)?)?
+    s.own.demand(role, state)?
+    let change = Change.new(tenant)
+    let out = s.accept(tenant, config, answer, mut change)?
+    change.send(out)
+    s.commit(tenant, mut change)?
+}
+
+/// The verifier answers a proposal with a request.
+pub fn accept_proof_proposal(tenant: plasma.Tenant, config: Config, exchange_id: str, answer: ProofAnswer = ProofAnswer {}) -> marrow.record.Record<ProofRecord> needs { Desk } fails { synapse.Fault } {
+    accept_next_proof(tenant, config, exchange_id, VERIFIER, PROPOSAL_RECEIVED, answer)?
+}
+
+/// The holder shows what a request asks for.
+pub fn accept_proof_request(tenant: plasma.Tenant, config: Config, exchange_id: str, answer: ProofAnswer = ProofAnswer {}) -> marrow.record.Record<ProofRecord> needs { Desk } fails { synapse.Fault } {
+    accept_next_proof(tenant, config, exchange_id, PROVER, REQUEST_RECEIVED, answer)?
+}
+
+/// The verifier tells the holder that the presentation arrived. It was verified already.
+pub fn accept_presentation(tenant: plasma.Tenant, config: Config, exchange_id: str) -> marrow.record.Record<ProofRecord> needs { Desk } fails { synapse.Fault } {
+    accept_next_proof(tenant, config, exchange_id, VERIFIER, PRESENTATION_RECEIVED, ProofAnswer {})?
+}
+
+/// The verifier answers a proposal with a request for something else.
+pub fn negotiate_proof_proposal(tenant: plasma.Tenant, config: Config, exchange_id: str, want: ProofDemands, options: ProofOptions = ProofOptions {}) -> marrow.record.Record<ProofRecord>
+    needs { synapse.Tools } fails { synapse.Fault }
+{
+    let s = ProofStep.load(tenant, need_proof(tenant, exchange_id)?)?
+    s.own.demand(VERIFIER, PROPOSAL_RECEIVED)?
+    if s.bond.connection_id.is_none() { fail refuse("Connection-less verification does not support negotiation.") }
+    s.set_auto(options.auto_accept)
+    let m = s.write_request(tenant, config, want, options.will_confirm, options.remarks)?
+    let change = Change.new(tenant)
+    let out = s.send(tenant, config, mut m, REQUEST_SENT, mut change)?
+    change.send(out)
+    s.commit(tenant, mut change)?
+}
+
+/// The holder answers a request with a proposal of something else.
+pub fn negotiate_proof_request(tenant: plasma.Tenant, config: Config, exchange_id: str, want: ProofProposals, options: ProofOptions = ProofOptions {}) -> marrow.record.Record<ProofRecord>
+    needs { synapse.Tools } fails { synapse.Fault }
+{
+    let s = ProofStep.load(tenant, need_proof(tenant, exchange_id)?)?
+    s.own.demand(PROVER, REQUEST_RECEIVED)?
+    if s.bond.connection_id.is_none() { fail refuse("Connection-less verification does not support negotiation.") }
+    s.set_auto(options.auto_accept)
+    let m = s.write_proposal(config, want, options.remarks)?
+    let change = Change.new(tenant)
+    let out = s.send(tenant, config, mut m, PROPOSAL_SENT, mut change)?
+    change.send(out)
+    s.commit(tenant, mut change)?
+}
+
+/// The holder declines a request. With `report`, the verifier hears why.
+pub fn decline_proof_request(tenant: plasma.Tenant, config: Config, exchange_id: str, report: Option<str> = .None) -> marrow.record.Record<ProofRecord> needs { synapse.Tools } fails { synapse.Fault } {
+    let s = ProofStep.load(tenant, need_proof(tenant, exchange_id)?)?
+    s.own.demand(PROVER, REQUEST_RECEIVED)?
+    let change = Change.new(tenant)
+    if report is .Some(why) { let out = s.report(tenant, config, why, mut change)?; change.send(out) }
+    s.enter(DECLINED)
+    s.commit(tenant, mut change)?
+}
+
+/// Tells the other side that something went wrong. As in Credo, our own state stays, and without a connection only the
+/// receiver of a request can do it.
+pub fn send_proof_problem(tenant: plasma.Tenant, config: Config, exchange_id: str, description: str) -> marrow.record.Record<ProofRecord> needs { synapse.Tools } fails { synapse.Fault } {
+    let s = ProofStep.load(tenant, need_proof(tenant, exchange_id)?)?
+    if s.bond.connection_id.is_none() { s.own.demand(PROVER, REQUEST_RECEIVED)? }
+    let change = Change.new(tenant)
+    let out = s.report(tenant, config, description, mut change)?
+    change.send(out)
+    s.commit(tenant, mut change)?
+}
+
+/// The stored credentials that fit a request which waits for an answer, by format. `only_usable` leaves out revoked
+/// AnonCreds credentials where the request asks for that. [[ProofCandidates.select]] takes the first ones.
+pub fn proof_candidates(tenant: plasma.Tenant, config: Config, exchange_id: str, only_usable: bool = true) -> ProofCandidates needs { Desk } fails { synapse.Fault } {
+    let s = ProofStep.load(tenant, need_proof(tenant, exchange_id)?)?
+    s.own.demand(PROVER, REQUEST_RECEIVED)?
+    let request = s.need(.Request)?
+    let out = ProofCandidates {}
+    for f in s.chosen(config, .Request, ProofAnswer {})? {
+        let v = proof_part(request, f, .Request)?.attachment.content_json()?
+        match f {
+            .AnonCreds => out.anoncreds = .Some(candidates_anoncreds(tenant, v, only_usable)?)
+            .Indy => out.indy = .Some(candidates_anoncreds(tenant, v, only_usable)?)
+            .PresentationExchange => out.presentation_exchange = .Some(candidates_exchange(tenant, v, config.limits)?)
+            .Dcql => out.dcql = .Some(candidates_dcql(tenant, v, config.limits)?)
+        }
+    }
+    out
+}
+
+priv fn ProofStep.data(s: ProofStep, config: Config) -> std.json.Value fails { synapse.Fault } {
+    let out = std.json.object()
+    let turns: [(str, Turn); 3] = [("proposal", .Proposal), ("request", .Request), ("presentation", .Presentation)]
+    for one in turns {
+        let .Some(own) = s.sheet(one.1) else { continue }
+        let parts = std.json.object()
+        for f in proof_formats_of(config, s.own.protocolVersion, own.sheet, one.1)? { parts.push(f.key(), proof_part(own.sheet, f, one.1)?.attachment.content_json()?) }
+        out.push(one.0, parts.finish())
+    }
+    out.finish()
+}
+
+/// Everything that both sides said, by step and format, as Credo's `getFormatData`.
+pub fn proof_format_data(tenant: plasma.Tenant, config: Config, exchange_id: str) -> std.json.Value needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    ProofStep.load(tenant, need_proof(tenant, exchange_id)?)?.data(config)?
+}
+
+/// Deletes an exchange, and unless told otherwise its messages.
+pub fn delete_proof_exchange(tenant: plasma.Tenant, exchange_id: str, deletes_messages: bool = true) needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let _ = need_proof(tenant, exchange_id)?
+    let change = Change.new(tenant)
+    if deletes_messages { change.writes.push(.ForgetMessages(exchange_id.clone())) }
+    change.writes.push(.Forget { kind: "ProofRecord", id: exchange_id.clone() })
+    let _ = change.commit()?
+}
+
+/// Present Proof 1.0 and 2.0.
+pub layer PresentProof(config: Config): synapse.Handlers needs { synapse.Handlers, Desk, Choices } {
+    fn handles(kind: synapse.MessageType) -> bool { is_for_proofs(config, kind) || synapse.Handlers.handles(kind) }
+    fn handle(inbound: synapse.Inbound) -> Option<synapse.Outbound> fails { synapse.Fault } {
+        let kind = synapse.MessageType.parse(inbound.message.kind()) ?? fail bad("the message has no type")
+        if !is_for_proofs(config, kind) { return synapse.Handlers.handle(inbound)? }
+        let version = if kind.protocol.major == 1 { "v1" } else { "v2" }
+        if version == "v1" { inbound.demand_version([.V1])? }
+        match kind.name {
+            "propose-presentation" => take_proof_proposal(config, inbound, version)?
+            "request-presentation" => take_proof_request(config, inbound, version)?
+            "presentation" => take_presentation(config, inbound, version)?
+            "ack" => take_proof_ack(inbound, version)?
+            _ => take_proof_problem(inbound, version)?
+        }
+    }
+    fn welcome(inbound: synapse.Inbound) -> Option<str> fails { synapse.Fault } { synapse.Handlers.welcome(inbound)? }
+}
+
+priv fn is_for_proofs(config: Config, kind: synapse.MessageType) -> bool {
+    if config.spoken.present_proof_v1 && [PROPOSE_PROOF_V1, REQUEST_PROOF_V1, PRESENTATION_V1, PROOF_ACK_V1, PROOF_PROBLEM_V1].any({ k => is_kind(kind, k) }) { return true }
+    config.spoken.present_proof && [PROPOSE_PROOF_V2, REQUEST_PROOF_V2, PRESENTATION_V2, PROOF_ACK_V2, PROOF_PROBLEM_V2].any({ k => is_kind(kind, k) })
+}

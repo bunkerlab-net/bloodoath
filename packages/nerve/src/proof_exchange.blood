@@ -1,0 +1,156 @@
+/// The proof format `presentationExchange` (Aries RFC 0510): Credo's `DidCommDifPresentationExchangeProofFormatService`,
+/// for W3C credentials of version 1.1 and for AnonCreds credentials in their W3C form.
+namespace nerve
+
+const PEX_REQUEST: str = "dif/presentation-exchange/definitions@v1.0"
+const PEX_PRESENTATION: str = "dif/presentation-exchange/submission@v1.0"
+
+/// What a verifier asks for.
+pub struct ExchangeDemand {
+    /// A presentation definition of version 1.
+    pub definition: std.json.Value,
+    /// Without them, the challenge is random, and the domain is our DID in the connection, or else the thread.
+    pub challenge: Option<str> = .None,
+    pub domain: Option<str> = .None,
+}
+
+/// The challenge and the domain for a request that follows from a proposal.
+pub struct ExchangeOccasion { pub challenge: Option<str> = .None, pub domain: Option<str> = .None }
+
+priv fn read_definition(v: std.json.Value, limits: receptor.Limits) -> receptor.pex.Definition fails { synapse.Fault } {
+    let own = receptor.pex.parse(v, limits) catch { e => fail of_receptor(e) }
+    own.validate() catch { e => fail of_receptor(e) }
+    own
+}
+
+fn propose_exchange(definition: std.json.Value, limits: receptor.Limits) -> std.json.Value fails { synapse.Fault } {
+    let _ = read_definition(definition, limits)?
+    definition.clone()
+}
+
+/// A random text for a nonce.
+fn random_nonce() -> str needs { std.sys.Random } fails { synapse.Fault } {
+    std.enc.base64_str(std.sys.Random.bytes(32) catch { _ => fail away("the system gave no random bytes") }, .UrlNoPad)
+}
+
+fn demand_exchange(want: ExchangeDemand, name: str, limits: receptor.Limits) -> std.json.Value needs { std.sys.Random } fails { synapse.Fault } {
+    let _ = read_definition(want.definition, limits)?
+    let options = std.json.object()
+    options.push("challenge", genome.text_value(want.challenge ?? random_nonce()?))
+    options.push("domain", genome.text_value(want.domain ?? name))
+    let out = std.json.object()
+    out.push("presentation_definition", want.definition)
+    out.push("options", options.finish())
+    out.finish()
+}
+
+/// The definition and the occasion of a request.
+priv fn read_exchange(request: std.json.Value, limits: receptor.Limits) -> (receptor.pex.Definition, Option<Occasion>) fails { synapse.Fault } {
+    let definition = read_definition(member(request, "presentation_definition") ?? fail bad("presentation_definition is missing"), limits)?
+    let .Some(options) = member(request, "options") else { return (definition, .None) }
+    let .Some(nonce) = text_of(options, "challenge")? else { return (definition, .None) };
+    (definition, .Some(Occasion { nonce, audience: text_of(options, "domain")? }))
+}
+
+fn check_exchange_request(request: std.json.Value, limits: receptor.Limits) fails { synapse.Fault } { let _ = read_exchange(request, limits)? }
+
+priv fn rack_for_exchange(tenant: plasma.Tenant, limits: receptor.Limits) -> Rack needs { sql.Db } fails { synapse.Fault } {
+    let out = Rack {}
+    out.add_w3c(tenant, .None, limits)?
+    out.add_anoncreds(tenant, limits)?
+    out
+}
+
+/// The stored credentials that fit. Those that can't be shown in this format are not among them.
+fn candidates_exchange(tenant: plasma.Tenant, request: std.json.Value, limits: receptor.Limits) -> receptor.pex.CredentialsForRequest needs { sql.Db } fails { synapse.Fault } {
+    let (definition, _) = read_exchange(request, limits)?
+    let rack = rack_for_exchange(tenant, limits)?
+    receptor.pex.match_credentials(definition, rack.credentials, limits) catch { e => fail of_receptor(e) }
+}
+
+/// The first credential that fits, for each descriptor that is needed.
+fn select_exchange(found: receptor.pex.CredentialsForRequest) -> Vec<ShownCredential> fails { synapse.Fault } {
+    let out: Vec<ShownCredential> = []
+    for one in receptor.pex.select_credentials(found) catch { e => fail of_receptor(e) } {
+        for credential in one.credentials { out.push(ShownCredential { query_id: one.input_descriptor_id.clone(), credential_id: credential.record.clone() }) }
+    }
+    out
+}
+
+/// Answers a request with one presentation, as Credo: more than one can't be sent in this format.
+fn present_exchange(tenant: plasma.Tenant, request: std.json.Value, wanted: Option<Vec<ShownCredential>>, limits: receptor.Limits) -> std.json.Value needs { Desk } fails { synapse.Fault } {
+    let (definition, occasion) = read_exchange(request, limits)?
+    let at = occasion ?? Occasion { nonce: random_nonce()?, audience: .None }
+    let rack = rack_for_exchange(tenant, limits)?
+    let picks = wanted ?? select_exchange(receptor.pex.match_credentials(definition, rack.credentials, limits) catch { e => fail of_receptor(e) })?
+    let chosen: Vec<receptor.pex.Selection> = []
+    for one in picks {
+        let place = rack.credentials.find_index({ own => own.id == one.credential_id }) ?? fail synapse.Fault.NotFound { what: "a chosen credential that can be shown" }
+        let entry = receptor.pex.EntryCredential { claim_format: rack.credentials[place].format, record: one.credential_id.clone(), input_credential_index: place, disclosed_payload: .None }
+        if chosen.find_index({ own => own.input_descriptor_id == one.query_id }) is .Some(known) { chosen[known].credentials.push(entry) } else {
+            chosen.push(receptor.pex.Selection { input_descriptor_id: one.query_id.clone(), credentials: [entry] })
+        }
+    }
+    let id = new_id()?
+    let plan = receptor.pex.prepare_submission(definition, chosen, rack.credentials, id, .Presentation, limits) catch { e => fail of_receptor(e) }
+    if plan.presentations.len() != 1 { fail refuse("Invalid amount of verifiable presentations. Only one is allowed.") }
+    let places = [own.input_credential_index for own in plan.presentations[0].credentials]
+    if places.all({ i => rack.shelves[i] is .AnonCreds }) {
+        for i in 0..plan.submission.descriptor_map.len() { plan.submission.descriptor_map[i].format = "di_vp" }
+        let ids = [rack.credentials[i].id.clone() for i in places]
+        let made = antibody.create_presentation_for_definition(tenant, definition, plan.submission, ids, at.nonce) catch {
+            antibody.Fault.Busy { .. } => fail synapse.Fault.Conflict
+            antibody.Fault.Unavailable { why } => fail away(why)
+            antibody.Fault.Invalid { why } | antibody.Fault.NotFound { why } | antibody.Fault.Rejected { why } | antibody.Fault.Full { why } => fail refuse(why)
+            e => fail taken(e)
+        }
+        genome.put_member(mut made, "presentation_submission", plan.submission.to_json())
+        return made
+    }
+    if places.any({ i => rack.shelves[i] is .AnonCreds }) { fail refuse("an AnonCreds credential and another one can't be in one presentation") }
+    let credentials: Vec<tissue.VerifiableCredential> = []
+    for i in places { credentials.push(take_w3c(tenant, rack.shelves[i], rack.credentials[i].id, [])?) }
+    show_w3c(tenant, credentials, .Some(plan.submission.to_json()), at)?
+}
+
+/// Whether every credential of a presentation has only proofs of AnonCreds.
+priv fn is_anoncreds(shown: tissue.VerifiablePresentation) -> bool {
+    let all = shown.presentation.credentials
+    !all.is_empty() && all.all({ one => {
+        let found = member(one.credential.to_value(), "proof") ?? genome.list_value([])
+        let proofs: Vec<std.json.Value> = if found.is_array() { genome.elements(found) } else { [found] }
+        !proofs.is_empty() && proofs.all({ own => genome.member_text(own, "cryptosuite") == .Some(tissue.ANONCREDS) })
+    } })
+}
+
+/// Fails unless a presentation is genuine, made for this request, and has everything that it asks for.
+fn verify_exchange(tenant: plasma.Tenant, config: Config, request: std.json.Value, presentation: std.json.Value) needs { Desk } fails { synapse.Fault } {
+    let limits = config.limits.clone()
+    let (definition, occasion) = read_exchange(request, limits)?
+    let at = occasion ?? fail refuse("the request has no challenge")
+    if presentation.as_str() is .Some(text) { if text.contains("~") { fail refuse("Received SD-JWT VC in PEX proof format. This is not supported yet.") } }
+    let shown = tissue.VerifiablePresentation.from_value(presentation) catch { e => fail of_tissue(e) }
+    let format = shown.format()
+    if !(format is .JwtVp | .LdpVp) { fail refuse("a presentation in the format ${format.name()} is not supported here") }
+    let given = member(shown.presentation.to_value(), "presentation_submission") ?? fail refuse("the presentation has no presentation_submission")
+    let submission = receptor.pex.parse_submission(given, limits) catch { e => fail of_receptor(e) }
+    let described: Vec<receptor.Credential> = []
+    if is_anoncreds(shown) {
+        if !(format is .LdpVp) { fail refuse("AnonCreds credentials need a presentation in JSON") }
+        antibody.verify_presentation_for_definition(tenant, definition, submission, presentation, at.nonce) catch {
+            antibody.Fault.Busy { .. } => fail synapse.Fault.Conflict
+            antibody.Fault.Unavailable { why } => fail away(why)
+            antibody.Fault.Invalid { why } | antibody.Fault.NotFound { why } | antibody.Fault.Rejected { why } | antibody.Fault.Full { why } => fail refuse(why)
+            e => fail taken(e)
+        }
+        for one in shown.presentation.credentials {
+            described.push(receptor.Credential { id: "${described.len()}", format: .LdpVc, claims: one.credential.to_value(), proof_types: ["DataIntegrityProof.${tissue.ANONCREDS}"], holder_bound: true })
+        }
+    } else { described = check_w3c_presentation(tenant, config, shown, at, .None)?.1 }
+    let presented = receptor.pex.Presented.One(receptor.pex.Presentation { format, credentials: described.clone() })
+    let answered = receptor.pex.check_submission(definition, submission, presented, .Presentation, limits) catch { e => fail of_receptor(e) }
+    for i in 0..described.len() { if !answered.any({ one => one.credential == i }) { fail refuse("the presentation has a credential that its submission does not name") } }
+}
+
+/// Whether a request asks for what a proposal said.
+fn is_same_exchange(proposal: std.json.Value, request: std.json.Value) -> bool { if member(request, "presentation_definition") is .Some(own) { is_same_json(own, proposal) } else { false } }

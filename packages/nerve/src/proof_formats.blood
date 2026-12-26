@@ -1,0 +1,193 @@
+/// The formats of proofs, and which function of which format does a step.
+namespace nerve
+
+/// The formats of Present Proof 2.0. Version 1.0 has `Indy` only.
+@derive(Copy, Eq, Show)
+pub enum ProofFormat {
+    AnonCreds,
+    /// The old form of AnonCreds, with unqualified identifiers.
+    Indy,
+    /// Aries RFC 0510.
+    PresentationExchange,
+    /// Aries RFC 0882. From the 0.8.0 alpha of Credo, where it is experimental.
+    Dcql,
+}
+
+/// The name of a format in the options of Credo.
+pub fn ProofFormat.key(f: ProofFormat) -> str { match f { .AnonCreds => "anoncreds", .Indy => "indy", .PresentationExchange => "presentationExchange", .Dcql => "dcql" } }
+
+/// The identifier that a format has in a message.
+fn ProofFormat.name(f: ProofFormat, t: Turn) -> str {
+    let is_answer = t is .Presentation
+    match f {
+        .AnonCreds => if is_answer { ANONCREDS_PROOF } else { ANONCREDS_PROOF_REQUEST }
+        .Indy => if is_answer { INDY_PROOF } else { INDY_PROOF_REQUEST }
+        .PresentationExchange => if is_answer { PEX_PRESENTATION } else { PEX_REQUEST }
+        .Dcql => if is_answer { DCQL_PRESENTATION } else { DCQL_REQUEST }
+    }
+}
+
+/// What a holder proposes to prove, in one or more formats.
+pub struct ProofProposals {
+    pub anoncreds: Option<AnonCredsProofProposal> = .None,
+    pub indy: Option<AnonCredsProofProposal> = .None,
+    /// A presentation definition.
+    pub presentation_exchange: Option<std.json.Value> = .None,
+    /// A DCQL query.
+    pub dcql: Option<std.json.Value> = .None,
+}
+
+fn ProofProposals.formats(p: ProofProposals) -> Vec<ProofFormat> {
+    let out: Vec<ProofFormat> = []
+    if p.anoncreds.is_some() { out.push(.AnonCreds) }
+    if p.indy.is_some() { out.push(.Indy) }
+    if p.presentation_exchange.is_some() { out.push(.PresentationExchange) }
+    if p.dcql.is_some() { out.push(.Dcql) }
+    out
+}
+
+/// What a verifier asks for, in one or more formats. The holder can answer in any of them, and need not use all.
+pub struct ProofDemands {
+    pub anoncreds: Option<AnonCredsProofDemand> = .None,
+    pub indy: Option<AnonCredsProofDemand> = .None,
+    pub presentation_exchange: Option<ExchangeDemand> = .None,
+    pub dcql: Option<DcqlDemand> = .None,
+}
+
+fn ProofDemands.formats(d: ProofDemands) -> Vec<ProofFormat> {
+    let out: Vec<ProofFormat> = []
+    if d.anoncreds.is_some() { out.push(.AnonCreds) }
+    if d.indy.is_some() { out.push(.Indy) }
+    if d.presentation_exchange.is_some() { out.push(.PresentationExchange) }
+    if d.dcql.is_some() { out.push(.Dcql) }
+    out
+}
+
+/// How to accept a proposal, a request or a presentation. Everything has a default, and what does not belong to the
+/// step is ignored.
+pub struct ProofAnswer {
+    /// Go on with these formats only.
+    pub formats: Option<Vec<ProofFormat>> = .None,
+
+    /// For a proposal: what the verifier adds.
+    pub names: AnonCredsProofNames = AnonCredsProofNames {},
+    pub exchange: ExchangeOccasion = ExchangeOccasion {},
+    /// Ask for this, and not for what was proposed.
+    pub dcql_query: Option<std.json.Value> = .None,
+    /// Whether the verifier promises an acknowledgement.
+    pub will_confirm: bool = true,
+
+    /// For a request: what to show. Without it, the first credentials that fit.
+    pub anoncreds: Option<antibody.Selection> = .None,
+    pub indy: Option<antibody.Selection> = .None,
+    pub presentation_exchange: Option<Vec<ShownCredential>> = .None,
+    pub dcql: Option<Vec<ShownCredential>> = .None,
+
+    pub auto_accept: Option<AutoAccept> = .None,
+    pub remarks: Remarks = Remarks {},
+}
+
+/// The stored credentials that fit a request, by format.
+pub struct ProofCandidates {
+    pub anoncreds: Option<antibody.CredentialsForRequest> = .None,
+    pub indy: Option<antibody.CredentialsForRequest> = .None,
+    pub presentation_exchange: Option<receptor.pex.CredentialsForRequest> = .None,
+    pub dcql: Option<receptor.dcql.QueryResult> = .None,
+}
+
+/// Where a request of ours goes. `did` is ours in the connection, and `name` is what presentations are made for.
+struct Venue { did: Option<str>, has_connection: bool, name: str }
+
+fn ProofFormat.propose(f: ProofFormat, want: ProofProposals, config: Config) -> Made needs { std.sys.Random } fails { synapse.Fault } {
+    let nothing = "the proposal has nothing for this format"
+    match f {
+        .AnonCreds => made_of(f.name(.Proposal), propose_anoncreds_proof(false, want.anoncreds ?? fail refuse(nothing))?)?
+        .Indy => made_of(f.name(.Proposal), propose_anoncreds_proof(true, want.indy ?? fail refuse(nothing))?)?
+        .PresentationExchange => made_as_json(f.name(.Proposal), propose_exchange(want.presentation_exchange ?? fail refuse(nothing), config.limits)?)?
+        .Dcql => made_as_json(f.name(.Proposal), propose_dcql(want.dcql ?? fail refuse(nothing), config.limits)?)?
+    }
+}
+
+/// An attachment with JSON as it is, which Credo writes for these two formats.
+priv fn made_as_json(format: str, content: std.json.Value) -> Made needs { std.sys.Random } fails { synapse.Fault } { Made { format: format.clone(), attachment: synapse.Attachment.of_json(new_id()?, content) } }
+
+fn ProofFormat.check_proposal(f: ProofFormat, proposal: Part, config: Config) fails { synapse.Fault } {
+    let v = proposal.attachment.content_json()?
+    match f {
+        .AnonCreds | .Indy => { let _ = read_proof_request(v)? }
+        .PresentationExchange => { let _ = propose_exchange(v, config.limits)? }
+        .Dcql => check_dcql_proposal(v, config.limits)?
+    }
+}
+
+fn ProofFormat.demand(f: ProofFormat, want: ProofDemands, at: Venue, config: Config) -> Made needs { std.sys.Random } fails { synapse.Fault } {
+    let nothing = "the request has nothing for this format"
+    match f {
+        .AnonCreds => made_of(f.name(.Request), demand_anoncreds_proof(want.anoncreds ?? fail refuse(nothing))?)?
+        .Indy => made_of(f.name(.Request), demand_anoncreds_proof(want.indy ?? fail refuse(nothing))?)?
+        .PresentationExchange => made_as_json(f.name(.Request), demand_exchange(want.presentation_exchange ?? fail refuse(nothing), at.name, config.limits)?)?
+        .Dcql => made_as_json(f.name(.Request), demand_dcql(want.dcql ?? fail refuse(nothing), at.did, at.has_connection, config.limits)?)?
+    }
+}
+
+/// The request that follows from a proposal.
+fn ProofFormat.accept_proposal(f: ProofFormat, proposal: Part, answer: ProofAnswer, at: Venue, config: Config) -> Made needs { std.sys.Random } fails { synapse.Fault } {
+    let v = proposal.attachment.content_json()?
+    match f {
+        .AnonCreds | .Indy => made_of(f.name(.Request), demand_proposed_proof(v, answer.names)?)?
+        .PresentationExchange => {
+            let want = ExchangeDemand { definition: v, challenge: answer.exchange.challenge.clone(), domain: answer.exchange.domain.clone() }
+            made_as_json(f.name(.Request), demand_exchange(want, at.name, config.limits)?)?
+        }
+        .Dcql => {
+            let query = if answer.dcql_query is .Some(own) { own.clone() } else { query_in(v)? }
+            made_as_json(f.name(.Request), demand_dcql(DcqlDemand { query }, at.did, at.has_connection, config.limits)?)?
+        }
+    }
+}
+
+fn ProofFormat.check_request(f: ProofFormat, i: synapse.Inbound, bond: Bond, request: Part, config: Config) needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { synapse.Fault } {
+    let v = request.attachment.content_json()?
+    match f {
+        .AnonCreds | .Indy => { let _ = read_proof_request(v)? }
+        .PresentationExchange => check_exchange_request(v, config.limits)?
+        .Dcql => check_dcql_request(i, bond, v, config.limits)?
+    }
+}
+
+fn ProofFormat.present(f: ProofFormat, tenant: plasma.Tenant, request: Part, answer: ProofAnswer, config: Config) -> Made needs { Desk } fails { synapse.Fault } {
+    let v = request.attachment.content_json()?
+    match f {
+        .AnonCreds => made_of(f.name(.Presentation), prove_anoncreds(tenant, v, answer.anoncreds)?)?
+        .Indy => made_of(f.name(.Presentation), prove_anoncreds(tenant, v, answer.indy)?)?
+        .PresentationExchange => made_as_json(f.name(.Presentation), present_exchange(tenant, v, answer.presentation_exchange, config.limits)?)?
+        .Dcql => made_as_json(f.name(.Presentation), present_dcql(tenant, v, answer.dcql, config.limits)?)?
+    }
+}
+
+/// Fails unless a presentation proves what the request asks for. A fault that passes says nothing about it.
+fn ProofFormat.verify(f: ProofFormat, tenant: plasma.Tenant, config: Config, request: Part, presentation: Part) needs { Desk } fails { synapse.Fault } {
+    let (asked, shown) = (request.attachment.content_json()?, presentation.attachment.content_json()?)
+    match f {
+        .AnonCreds | .Indy => verify_anoncreds(tenant, asked, shown)?
+        .PresentationExchange => verify_exchange(tenant, config, asked, shown)?
+        .Dcql => verify_dcql(tenant, config, asked, shown)?
+    }
+}
+
+/// Whether a request asks for what a proposal said.
+fn ProofFormat.is_request_of(f: ProofFormat, proposal: Part, request: Part) -> bool fails { synapse.Fault } {
+    let (a, b) = (proposal.attachment.content_json()?, request.attachment.content_json()?)
+    match f { .AnonCreds | .Indy => is_same_anoncreds_request(a, b)?, .PresentationExchange => is_same_exchange(a, b), .Dcql => is_same_dcql(a, b) }
+}
+
+/// Takes the first credential that fits everywhere, as Credo's `selectCredentialsForRequest`. Fails if one is missing.
+pub fn ProofCandidates.select(c: ProofCandidates) -> ProofAnswer fails { synapse.Fault } {
+    let out = ProofAnswer {}
+    if c.anoncreds is .Some(own) { out.anoncreds = .Some(select_anoncreds(own)?) }
+    if c.indy is .Some(own) { out.indy = .Some(select_anoncreds(own)?) }
+    if c.presentation_exchange is .Some(own) { out.presentation_exchange = .Some(select_exchange(own)?) }
+    // The query itself decides about options, so the default selection is made when it is presented.
+    if c.dcql is .Some(own) { if !own.can_be_satisfied { fail refuse("the request cannot be satisfied") } }
+    out
+}

@@ -1,0 +1,130 @@
+/// Present Proof between Eve, who verifies, and Bob, whose credentials are from Alice: `v2-indy-proof*.test.ts`,
+/// `v2-presentation-exchange-presentation.test.ts` and `V*ProofProtocol.test.ts` of Credo, and the cases of the 0.8.0
+/// alpha for `dcql`.
+namespace nerve
+
+/// The only proof exchange of a tenant in a connection, or without one.
+fn proof_of(tenant: plasma.Tenant, connection_id: Option<str>) -> marrow.record.Record<ProofRecord> needs { sql.Db } fails { synapse.Fault } {
+    let all = find_proof_exchanges(tenant)?
+    let found = [r.clone() for r in all if r.body.connectionId == connection_id]
+    let there = std.text.join(["${r.body.state} in ${r.body.connectionId ?? "no connection"}" for r in all], ", ")
+    if found.len() != 1 { fail synapse.Fault.NotFound { what: "one proof exchange in ${connection_id ?? "no connection"}, but [$there]" } }
+    found[0].clone()
+}
+
+fn proof_states(tenant: plasma.Tenant, id: str) -> str needs { sql.Db } fails { sql.Error, std.json.Bad } { exchange_states(tenant, PROOF_STATE_CHANGED, id)? }
+
+/// Eve asks Bob on a new connection, and both say what they want. The result has both records.
+fn prove(world: World, didcomm: synapse.Version, want: ProofDemands, answer: ProofAnswer = ProofAnswer {}, options: ProofOptions = ProofOptions {}) -> (marrow.record.Record<ProofRecord>, marrow.record.Record<ProofRecord>)
+    needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad }
+{
+    let (bob, eve) = (world.people[1].clone(), world.people[2].clone())
+    let (at_eve, at_bob) = join(world, 2, 1, didcomm)?
+    let hers = request_proof(eve.tenant, eve.config, at_eve, want, options)?
+    settle(world)?
+    let his = proof_of(bob.tenant, .Some(at_bob))?
+    let _ = accept_proof_request(bob.tenant, bob.config, his.id, answer)?
+    settle(world)?;
+    (need_proof(eve.tenant, hers.id)?, need_proof(bob.tenant, his.id)?)
+}
+
+/// [[prove]] with a presentation that holds, until the acknowledgement.
+fn proved(world: World, didcomm: synapse.Version, want: ProofDemands, answer: ProofAnswer = ProofAnswer {}, options: ProofOptions = ProofOptions {}) needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (bob, eve) = (world.people[1].clone(), world.people[2].clone())
+    let (hers, his) = prove(world, didcomm, want, answer, options)?
+    if hers.body.state != PRESENTATION_RECEIVED { std.test.assert_eq("the proof is ${hers.body.state}: ${hers.body.errorMessage ?? ""}\n${diary()}", true, false) }
+    std.test.assert_eq("verified", hers.body.isVerified, .Some(true))
+    let _ = accept_presentation(eve.tenant, eve.config, hers.id)?
+    settle(world)?
+    same(proof_states(eve.tenant, hers.id)?, "request-sent presentation-received done")
+    same(proof_states(bob.tenant, his.id)?, "request-received presentation-sent done")
+}
+
+/// The resident card with somebody of ours as its subject.
+fn card_for(issuer: str, subject: str) -> std.json.Value fails { std.json.Bad } {
+    let out = resident_card(issuer)?
+    let about = member(out, "credentialSubject") ?? std.json.Value.Null
+    genome.put_member(mut about, "id", genome.text_value(subject))
+    genome.put_member(mut out, "credentialSubject", about)
+    out
+}
+
+const CARD_DEFINITION: str = r#"{"id":"e950bfe5-d7ec-4303-ad61-6983fb976ac9","input_descriptors":[{"id":"citizenship_input_1","name":"US Permanent Resident Card","purpose":"We need this","constraints":{"fields":[{"path":["$.credentialSubject.familyName"],"filter":{"type":"string","const":"SMITH"}},{"path":["$.credentialSubject.birthDate"]}]}}]}"#
+
+/// Presentation Exchange, from the holder's proposal on, over both versions of DIDComm.
+fn show_exchange(world: World) needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (alice, bob, eve) = (world.people[0].clone(), world.people[1].clone(), world.people[2].clone())
+    let (issuer, _) = new_did(alice, .Ed25519)?
+    let (holder, _) = new_did(bob, .Ed25519)?
+    let card = CredentialOffers { json_ld: .Some(LinkedDetail { credential: card_for(issuer, holder)?, proof_type: "Ed25519Signature2018" }) }
+    let _ = trade(world, .V1, card, CredentialAnswer {}, CredentialAnswer {})?
+    let definition = parsed(CARD_DEFINITION)?
+    let ways: [synapse.Version; 2] = [.V1, .V2]
+    for didcomm in ways {
+        proved(world, didcomm, ProofDemands { presentation_exchange: .Some(ExchangeDemand { definition: definition.clone() }) })?
+
+        let (at_eve, at_bob) = join(world, 2, 1, didcomm)?
+        let his = propose_proof(bob.tenant, bob.config, at_bob, ProofProposals { presentation_exchange: .Some(definition.clone()) })?
+        settle(world)?
+        let hers = proof_of(eve.tenant, .Some(at_eve))?
+        same(hers.body.state, PROPOSAL_RECEIVED)
+        let _ = accept_proof_proposal(eve.tenant, eve.config, hers.id)?
+        settle(world)?
+        let found = proof_candidates(bob.tenant, bob.config, his.id)?
+        let answer = found.select()?
+        let _ = accept_proof_request(bob.tenant, bob.config, his.id, answer)?
+        settle(world)?
+        let _ = accept_presentation(eve.tenant, eve.config, hers.id)?
+        settle(world)?
+        same(proof_states(eve.tenant, hers.id)?, "proposal-received request-sent presentation-received done")
+        same(proof_states(bob.tenant, his.id)?, "proposal-sent request-received presentation-sent done")
+    }
+    // Nothing fits, so nothing is sent.
+    let other = parsed(CARD_DEFINITION.replace("SMITH", "JONES"))?
+    let (at_eve, at_bob) = join(world, 2, 1)?
+    let _ = request_proof(eve.tenant, eve.config, at_eve, ProofDemands { presentation_exchange: .Some(ExchangeDemand { definition: other }) })?
+    settle(world)?
+    let his = proof_of(bob.tenant, .Some(at_bob))?
+    refused(try accept_proof_request(bob.tenant, bob.config, his.id), "Could not find the required credentials")
+    same(need_proof(bob.tenant, his.id)?.body.state, REQUEST_RECEIVED)
+}
+
+fn badge_query(claim: str = "name") -> std.json.Value fails { std.json.Bad } {
+    parsed(fill(r#"{"credentials":[{"id":"badge","format":"dc+sd-jwt","meta":{"vct_values":["https://employer.example/badge"]},"claims":[{"path":["@@"]}]}]}"#, claim))?
+}
+
+/// DCQL with each format that it has over DIDComm.
+fn show_dcql(world: World) needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (alice, bob, eve) = (world.people[0].clone(), world.people[1].clone(), world.people[2].clone())
+    let (issuer, _) = new_did(alice, .Ed25519)?
+    let (holder, key) = new_did(bob, .Ed25519)?
+    let proof = Option.Some(HolderProof.Did { did_url: key.clone() })
+    let badge = SdJwtVcOffer { credential: employee(issuer)?, binding_required: true, signed_attachment: .Some(ProofDemand {}), claims: [parsed("[\"name\"]")?, parsed("[\"address\",\"city\"]")?] }
+    let frame = parsed("{\"credentialSubject\":{\"_sd\":[\"grade\"]}}")?
+    let offers = CredentialOffers {
+        json_ld: .Some(LinkedDetail { credential: card_for(issuer, holder)?, proof_type: "Ed25519Signature2018" }), sd_jwt_vc: .Some(badge),
+        w3c_v2_sd_jwt: .Some(W3cSdJwtOffer { credential: degree(issuer)?, binding_required: true, signed_attachment: .Some(ProofDemand {}), frame: .Some(frame) }),
+        data_integrity: .Some(IntegrityOffer { credential: degree(issuer)?, binding_required: true, signed_attachment: .Some(ProofDemand {}) }),
+    }
+    let accept = CredentialAnswer { sd_jwt_vc_proof: proof.clone(), w3c_v2_sd_jwt_proof: proof.clone(), data_integrity_request: IntegrityRequest { proof: proof.clone() } }
+    let got = trade(world, .V1, offers, accept, CredentialAnswer { data_integrity: IntegrityIssue { credential_subject_id: .Some(holder.clone()) } })?
+    std.test.assert_eq("four formats in one exchange: ${stored(got)}", got.credentials.len(), 4)
+
+    let queries: [str; 4] = [
+        r#"{"credentials":[{"id":"badge","format":"dc+sd-jwt","meta":{"vct_values":["https://employer.example/badge"]},"claims":[{"path":["address","city"],"values":["Bern"]}]}]}"#,
+        r#"{"credentials":[{"id":"degree","format":"vc+sd-jwt","meta":{"type_values":[["ExampleDegreeCredential"]]},"claims":[{"path":["credentialSubject","grade"]}]}]}"#,
+        r#"{"credentials":[{"id":"card","format":"ldp_vc","meta":{"type_values":[["https://w3id.org/citizenship#PermanentResidentCard"]]},"claims":[{"path":["credentialSubject","familyName"]}]}]}"#,
+        r#"{"credentials":[{"id":"degree","format":"ldp_vc","meta":{"type_values":[["https://www.w3.org/ns/credentials/examples#ExampleDegreeCredential"]]}}]}"#,
+    ]
+    for i in 0..4u64 { proved(world, if i % 2 == 0 { .V2 } else { .V1 }, ProofDemands { dcql: .Some(DcqlDemand { query: parsed(queries[i])? }) })? }
+
+    // Presentation Exchange and DCQL in one request, of which the holder answers one.
+    let both = ProofDemands { presentation_exchange: .Some(ExchangeDemand { definition: parsed(CARD_DEFINITION)? }), dcql: .Some(DcqlDemand { query: badge_query()? }) }
+    proved(world, .V1, both, ProofAnswer { formats: .Some([.Dcql]) })?
+    let (at_eve, _) = join(world, 2, 1)?
+    for name in ["mso_mdoc", "jwt_vc_json"] {
+        let meta = if name == "mso_mdoc" { "\"doctype_value\":\"org.iso.18013.5.1.mDL\"" } else { "\"type_values\":[[\"IDCredential\"]]" }
+        let query = parsed("{\"credentials\":[{\"id\":\"one\",\"format\":\"$name\",\"meta\":{$meta}}]}")?
+        refused(try request_proof(eve.tenant, eve.config, at_eve, ProofDemands { dcql: .Some(DcqlDemand { query }) }), "presentations can be verified")
+    }
+}

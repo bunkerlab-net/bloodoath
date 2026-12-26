@@ -1,0 +1,334 @@
+/// The proof format `dcql` (Aries RFC 0882): `DidCommDcqlProofFormatService` of the 0.8.0 alpha of Credo, where it is
+/// experimental. It has `dc+sd-jwt`, `vc+sd-jwt` and `ldp_vc`.
+///
+/// A presentation is made for an audience, the DID of the verifier. The holder checks that whoever gets the presentation
+/// is that audience. Without this, a verifier could forward the request of another one, and answer it with what the
+/// holder shows.
+namespace nerve
+
+const DCQL_REQUEST: str = "didcomm/dcql-request@v1.0"
+const DCQL_PRESENTATION: str = "didcomm/dcql-presentation@v1.0"
+const AUDIENCE_PREFIX: str = "didcomm:"
+
+/// What a verifier asks for.
+pub struct DcqlDemand {
+    pub query: std.json.Value,
+    /// Our DID in the invitation that will have the request. Only without a connection, which has its own.
+    pub audience_did: Option<str> = .None,
+}
+
+/// The most presentations of one answer.
+priv const MAX_SHOWN: u64 = 50
+
+priv fn is_supported(f: receptor.dcql.QueryFormat) -> bool { f is .DcSdJwt | .VcSdJwt | .LdpVc }
+
+/// Reads a query, with the members that Aries RFC 0882 demands and `receptor` leaves open.
+priv fn read_query(v: std.json.Value, limits: receptor.Limits) -> receptor.dcql.Query fails { synapse.Fault } {
+    let query = receptor.dcql.parse(v, limits) catch { e => fail of_receptor(e) }
+    let raw = genome.elements(member(v, "credentials") ?? genome.list_value([]))
+    for i in 0..query.credentials.len() {
+        let (id, name) = (query.credentials[i].id.clone(), query.credentials[i].format.name())
+        let meta = member(raw[i], "meta") ?? fail refuse("Credential Query '$id' must have 'meta'")
+        let wanted = match name { "dc+sd-jwt" => "vct_values", "vc+sd-jwt" => "type_values", "ldp_vc" => "type_values", "mso_mdoc" => "doctype_value", _ => continue }
+        if member(meta, wanted).is_none() { fail refuse("Credential Query '$id' with format '$name' must have 'meta.$wanted'") }
+    }
+    query
+}
+
+priv fn check_bound(own: receptor.dcql.CredentialQuery) fails { synapse.Fault } {
+    if own.format is .VcSdJwt | .LdpVc && !own.require_cryptographic_holder_binding { fail refuse("Credential Query '${own.id}' asks for a ${own.format.name()} without holder binding, which is not supported") }
+}
+
+fn propose_dcql(query: std.json.Value, limits: receptor.Limits) -> std.json.Value fails { synapse.Fault } {
+    let _ = read_query(query, limits)?
+    let out = std.json.object()
+    out.push("dcql_query", query)
+    out.finish()
+}
+
+fn check_dcql_proposal(proposal: std.json.Value, limits: receptor.Limits) fails { synapse.Fault } {
+    if !proposal.is_object() { fail bad("DCQL proposal attachment must be a JSON object") }
+    if member(proposal, "nonce").is_some() || member(proposal, "audience").is_some() { fail bad("DCQL proposal attachment must not have a 'nonce' or an 'audience'") }
+    let _ = read_query(member(proposal, "dcql_query") ?? fail bad("dcql_query is missing"), limits)?
+}
+
+/// The query of a proposal, to ask for it.
+fn query_in(proposal: std.json.Value) -> std.json.Value fails { synapse.Fault } { member(proposal, "dcql_query") ?? fail bad("dcql_query is missing") }
+
+/// Whether a text is a DID and nothing more.
+priv fn is_bare_did(text: str) -> bool { if genome.parse_did(text) is .Some(own) { own.did == text } else { false } }
+
+/// Writes a request. The audience is our DID in the connection.
+fn demand_dcql(want: DcqlDemand, connection_did: Option<str>, has_connection: bool, limits: receptor.Limits) -> std.json.Value needs { std.sys.Random } fails { synapse.Fault } {
+    for own in read_query(want.query, limits)?.credentials {
+        if !is_supported(own.format) { fail refuse("Credential Query '${own.id}' has format '${own.format.name()}', but only 'dc+sd-jwt', 'vc+sd-jwt' and 'ldp_vc' presentations can be verified") }
+        check_bound(own)?
+    }
+    let did = if has_connection {
+        let own = connection_did ?? fail refuse("the connection has no DID to use as the audience")
+        if want.audience_did is .Some(other) { if other != own { fail refuse("DCQL audience_did '$other' is not our DID in the connection") } }
+        own
+    } else {
+        let own = want.audience_did ?? fail refuse("DCQL requests without a connection need audience_did, the DID of the service in the invitation")
+        if !is_bare_did(own) { fail refuse("audience_did must be a DID without a path, query or fragment") }
+        own
+    }
+    let out = std.json.object()
+    out.push("dcql_query", want.query)
+    out.push("nonce", genome.text_value(random_nonce()?))
+    out.push("audience", genome.text_value("$AUDIENCE_PREFIX$did"))
+    out.finish()
+}
+
+priv struct DcqlAsk { query: receptor.dcql.Query, nonce: str, audience: str, did: str }
+
+priv fn is_nonce(text: str) -> bool {
+    let all: [u8] = text
+    all.len > 0 && all.all({ b => (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' || b == '~' })
+}
+
+priv fn read_ask(request: std.json.Value, limits: receptor.Limits) -> DcqlAsk fails { synapse.Fault } {
+    if !request.is_object() { fail bad("DCQL request attachment must be a JSON object") }
+    if member(request, "transaction_data").is_some() { fail refuse("DCQL request attachment must not have 'transaction_data'") }
+    let nonce = need_text(request, "nonce")?
+    if !is_nonce(nonce) { fail bad("DCQL request attachment must have a 'nonce' of URL safe characters") }
+    let audience = need_text(request, "audience")?
+    if !audience.starts_with(AUDIENCE_PREFIX) { fail bad("DCQL request attachment must have an 'audience' that starts with '$AUDIENCE_PREFIX'") }
+    let did = audience[AUDIENCE_PREFIX.len()..].clone()
+    if !is_bare_did(did) { fail bad("DCQL request 'audience' must be a DID without a path, query or fragment") }
+    DcqlAsk { query: read_query(query_in(request)?, limits)?, nonce, audience, did }
+}
+
+// The holder
+
+/// Whether two DIDs of a verifier have the same keys for messages. A verifier can name another DID of its own than the
+/// one in the connection.
+priv fn shares_keys(tenant: plasma.Tenant, theirs: str, audience: str) -> bool needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { synapse.Fault } {
+    let own = document_of(tenant, theirs)?.all_recipient_keys() catch { _ => return false }
+    let other = document_of(tenant, audience)?.all_recipient_keys() catch { _ => return false }
+    !own.is_empty() && own.all({ key => other.any({ one => one.to_multikey() == key.to_multikey() }) })
+}
+
+/// Whether the audience is the service that an invitation leads to.
+priv fn is_service(invitation: Invitation, did: str) -> bool {
+    if invitation.services.is_empty() { return false }
+    match invitation.services[0] {
+        .Did(own) => if genome.parse_did(own) is .Some(parsed) { genome.is_same_did(parsed.did, did) } else { false }
+        .Inline(own) => own.recipient_keys.len() == 1 && (own.recipient_keys[0] == did || own.recipient_keys[0].starts_with("$did#"))
+    }
+}
+
+/// Fails unless the presentation will go to the verifier that the request names. `bond` is the other side.
+fn check_dcql_request(i: synapse.Inbound, bond: Bond, request: std.json.Value, limits: receptor.Limits) needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { synapse.Fault } {
+    let ask = read_ask(request, limits)?
+    let invited = find_out_of_bands(i.tenant, .All([.tag("invitationRequestsThreadIds", i.message.thread_id()), .tag("role", OOB_RECEIVER)]), marrow.record.Page { limit: .Some(2) })?
+    if invited.len() > 1 { fail refuse("DCQL request was attached to more than one out-of-band invitation") }
+    let wrong = "DCQL request audience '${ask.audience}' is not the DID of the service the presentation goes to"
+    let .Some(id) = bond.connection_id else {
+        if invited.is_empty() || !is_service(invited[0].body.invitation()?, ask.did) { fail refuse(wrong) }
+        if i.message.service()? is .Some(route) {
+            if route.recipients.len() != 1 || "did:key:${route.recipients[0].key}" != ask.did { fail refuse(wrong) }
+        }
+        return
+    }
+    let connection = need_connection(i.tenant, id)?
+    if !invited.is_empty() && connection.body.outOfBandId == .Some(invited[0].id.clone()) {
+        // Whoever made the invitation chose both, so nothing proves that they are the audience.
+        fail refuse("DCQL request was attached to the invitation that created the connection. Send the request after the connection exists")
+    }
+    let theirs = connection.body.theirDid.clone() ?? fail refuse("the connection has no DID of the other side")
+    if genome.is_same_did(theirs, ask.did) { return }
+    if !shares_keys(i.tenant, theirs, ask.did)? { fail refuse("DCQL request audience '${ask.audience}' is not the verifier DID of the connection") }
+}
+
+priv fn wants_format(query: receptor.dcql.Query, format: receptor.dcql.QueryFormat) -> bool { query.credentials.any({ one => one.format == format }) }
+
+/// The credentials that we can show in this format. Those of a holder whose key we don't have are not among them.
+priv fn rack_for_dcql(tenant: plasma.Tenant, query: receptor.dcql.Query, limits: receptor.Limits) -> Rack needs { sql.Db } fails { synapse.Fault } {
+    let out = Rack {}
+    if wants_format(query, .DcSdJwt) { out.add_sd_jwt_vcs(tenant, limits)? }
+    if wants_format(query, .VcSdJwt) { out.add_w3c_v2(tenant, "vc+sd-jwt", limits)? }
+    if wants_format(query, .LdpVc) {
+        out.add_w3c(tenant, .Some("ldp_vc"), limits)?
+        out.add_w3c_v2(tenant, "di_vc", limits)?
+    }
+    out
+}
+
+fn candidates_dcql(tenant: plasma.Tenant, request: std.json.Value, limits: receptor.Limits) -> receptor.dcql.QueryResult needs { sql.Db } fails { synapse.Fault } {
+    let ask = read_ask(request, limits)?
+    let rack = rack_for_dcql(tenant, ask.query, limits)?
+    receptor.dcql.match_credentials(ask.query, rack.credentials, limits) catch { e => fail of_receptor(e) }
+}
+
+/// Whether the answers for these queries are all that the request needs.
+priv fn is_enough(query: receptor.dcql.Query, answered: [str]) -> bool {
+    if query.credential_sets is .Some(sets) { return sets.all({ set => !set.required || set.options.any({ option => option.all({ id => answered.any({ one => one == id }) }) }) }) }
+    query.credentials.all({ own => answered.any({ one => one == own.id }) })
+}
+
+/// Answers a request with the chosen credentials, or with the first ones that fit.
+fn present_dcql(tenant: plasma.Tenant, request: std.json.Value, wanted: Option<Vec<ShownCredential>>, limits: receptor.Limits) -> std.json.Value needs { Desk } fails { synapse.Fault } {
+    let ask = read_ask(request, limits)?
+    let rack = rack_for_dcql(tenant, ask.query, limits)?
+    let result = receptor.dcql.match_credentials(ask.query, rack.credentials, limits) catch { e => fail of_receptor(e) }
+    let picks: Vec<ShownCredential> = []
+    if wanted is .Some(own) { picks = own.clone() } else {
+        for one in receptor.dcql.select_credentials(result, rack.credentials, []) catch { e => fail of_receptor(e) } { picks.push(ShownCredential { query_id: one.query_id.clone(), credential_id: one.record.clone() }) }
+    }
+    if picks.len() > MAX_SHOWN { fail synapse.Fault.TooLarge { what: "the number of chosen credentials" } }
+    let at = Occasion { nonce: ask.nonce.clone(), audience: .Some(ask.audience.clone()) }
+    let tokens = genome.empty_object()
+    let answered: Vec<str> = []
+    // Everything is checked before a copy of a credential counts as used.
+    let plans: Vec<(str, Shelf, str, Vec<Vec<receptor.Step>>)> = []
+    for own in ask.query.credentials {
+        let mine = [p.credential_id.clone() for p in picks if p.query_id == own.id]
+        if mine.is_empty() { continue }
+        if !is_supported(own.format) { fail refuse("DCQL requests can only be presented with 'dc+sd-jwt', 'vc+sd-jwt' or 'ldp_vc' credentials") }
+        check_bound(own)?
+        if mine.len() > 1 && !own.multiple { fail refuse("Credential Query '${own.id}' must be presented with exactly one credential unless it sets 'multiple'") }
+        let found = result.match_of(own.id) ?? fail refuse("no credential fits '${own.id}'")
+        for id in mine {
+            let place = found.valid_credentials.find_index({ one => one.record == id }) ?? fail refuse("the chosen credential does not fit '${own.id}'")
+            let sets = found.valid_credentials[place].claims.valid_claim_sets
+            plans.push((own.id.clone(), rack.shelves[found.valid_credentials[place].input_credential_index], id.clone(), if sets.is_empty() { [] } else { sets[0].disclosed_paths.clone() ?? [] }))
+        }
+        answered.push(own.id.clone())
+    }
+    if picks.len() != plans.len() { fail refuse("the request has no query for one of the chosen credentials") }
+    if !is_enough(ask.query, answered) { fail refuse("The selected credentials do not deliver every credential the DCQL request requires") }
+    for id in answered {
+        let list: Vec<std.json.Value> = []
+        for plan in plans {
+            if plan.0 != id { continue }
+            list.push(if plan.1 is .SdJwtVc { genome.text_value(show_sd_jwt_vc(tenant, plan.2, plan.3, at)?) } else { show_w3c(tenant, [take_w3c(tenant, plan.1, plan.2, plan.3)?], .None, at)? })
+        }
+        genome.put_member(mut tokens, id, genome.list_value(list))
+    }
+    let out = std.json.object()
+    out.push("vp_token", tokens)
+    out.finish()
+}
+
+// The verifier
+
+/// Fails if a time in seconds is in the future, or longer ago than a presentation may be.
+priv fn check_fresh(seconds: f64, config: Config, name: str) needs { std.sys.Clock } fails { synapse.Fault } {
+    let now = plasma.now_ms().to_f64() / 1000.0
+    let skew = capsid.SKEW_S.to_f64()
+    if seconds > now + skew || seconds < now - config.max_presentation_age_seconds.to_f64() - skew { fail refuse("Presentation '$name' is outside the accepted window") }
+}
+
+priv fn seconds_in(v: std.json.Value, name: str) -> Option<f64> fails { synapse.Fault } {
+    let text = text_of(v, name)? ?? return .None
+    let read = std.time.parse_rfc3339(text) catch { std.Malformed { .. } => fail bad("$name is no date") }
+    .Some((read.ns / 1_000_000).to_f64() / 1000.0)
+}
+
+priv fn verify_sd_jwt_vc(tenant: plasma.Tenant, config: Config, own: receptor.dcql.CredentialQuery, text: str, ask: DcqlAsk) -> receptor.Credential needs { Desk } fails { synapse.Fault } {
+    let credential = serum.SdJwtVc.parse(text) catch { e => fail of_serum(e) }
+    if credential.sd_jwt.token.typ() != .Some("dc+sd-jwt") { fail refuse("dc+sd-jwt presentation must have header 'typ' 'dc+sd-jwt'") }
+    let vct = credential.vct() catch { e => fail of_serum(e) }
+    // The type itself must be asked for: what it extends is not looked up, as in the alpha.
+    let is_wanted = if own.meta is .SdJwt { vct_values: .Some(all) } { all.contains(vct) } else { false }
+    if !is_wanted { fail refuse("dc+sd-jwt 'vct' is not one of the Credential Query 'meta.vct_values'") }
+    let needs_key = own.require_cryptographic_holder_binding || credential.sd_jwt.key_binding.is_some()
+    let options = serum.VerifyOptions {
+        moment: capsid.Moment { now_ms: plasma.now_ms() }, trusted: config.trusted_issuers.clone(),
+        key_binding: if needs_key { .Some(serum.Expected { audience: ask.audience.clone(), nonce: ask.nonce.clone(), max_age_s: .Some(config.max_presentation_age_seconds) }) } else { .None },
+    }
+    let result = serum.verify(tenant, text, options) catch { e => fail synapse.Fault.Database(e) }
+    if result.error is .Some(e) { fail of_serum(e) }
+    if !result.is_valid() { fail refuse("dc+sd-jwt presentation is invalid") }
+    credential.describe("0", [], needs_key) catch { e => fail of_serum(e) }
+}
+
+/// Claims that a verifier must see, or a holder could hide that a credential has them.
+priv const ALWAYS_SHOWN: [str; 9] = ["@context", "type", "issuer", "validFrom", "validUntil", "credentialStatus", "credentialSchema", "relatedResource", "cnf"]
+
+priv fn check_w3c_token(shown: tissue.VerifiablePresentation, credential: tissue.VerifiableCredential, signer: Option<str>, config: Config) needs { std.sys.Clock } fails { synapse.Fault } {
+    let (.SdJwt(outer), .SdJwt(inner)) = (shown.secured.clone(), credential.secured.clone()) else { fail refuse("vp+sd-jwt must envelope a vc+sd-jwt credential") }
+    if outer.key_binding.is_some() || inner.key_binding.is_some() { fail refuse("neither a vp+sd-jwt nor the credential in it may have a key binding JWT") }
+    if member(outer.claims, "vc").is_some() || member(outer.claims, "vp").is_some() { fail refuse("vp+sd-jwt must not have the claims 'vc' or 'vp'") }
+    for name in ["nonce", "aud", "iat"] { if member(outer.claims, name).is_some() && member(outer.token.payload, name).is_none() { fail refuse("vp+sd-jwt claim '$name' must not be selectively disclosable") } }
+    for name in ALWAYS_SHOWN {
+        let hidden = receptor.Step.Key { name: name.clone() }
+        if inner.places.any({ place => !place.path.is_empty() && place.path[0] == hidden }) { fail refuse("Enveloped credential claim '$name' must not be selectively disclosable") }
+    }
+    let cnf = member(inner.claims, "cnf") ?? fail refuse("the credential has no 'cnf', so nobody can prove to hold it")
+    if genome.member_text(cnf, "kid") is .Some(kid) { if signer != .Some(kid) { fail refuse("vp+sd-jwt must be signed with the key in the credential's 'cnf.kid'") } }
+    if member(outer.token.payload, "iat") is .Some(at) { check_fresh(at.as_f64() ?? fail bad("'iat' must be a number"), config, "iat")? }
+}
+
+/// The proof of a presentation in JSON: one, by the only subject, for authentication, and new.
+priv fn check_embedded(shown: tissue.VerifiablePresentation, credential: tissue.VerifiableCredential, config: Config) needs { std.sys.Clock } fails { synapse.Fault } {
+    let value = shown.to_value()
+    let found = member(value, "proof") ?? fail refuse("ldp_vc presentation must have exactly one Data Integrity proof")
+    let proofs: Vec<std.json.Value> = if found.is_array() { genome.elements(found) } else { [found] }
+    if proofs.len() != 1 { fail refuse("ldp_vc presentation must have exactly one Data Integrity proof") }
+    let subjects = credential.credential.subject_ids()
+    if subjects.is_empty() || !subjects.all({ id => id == subjects[0] }) || !is_bare_did(subjects[0]) { fail refuse("ldp_vc credential has no holder DID: its 'credentialSubject.id' must be one DID") }
+    let method = genome.member_text(proofs[0], "verificationMethod") ?? ""
+    if !method.starts_with("${subjects[0]}#") { fail refuse("ldp_vc presentation proof 'verificationMethod' must be a DID URL of the holder DID") }
+    if shown.presentation.holder_id() is .Some(holder) { if holder != subjects[0] { fail refuse("ldp_vc presentation holder is not the holder DID") } }
+    let made = seconds_in(proofs[0], "created")?
+    if made is .Some(at) { check_fresh(at, config, "created")? } else if credential.credential.model is .V1 { fail refuse("ldp_vc presentation proof must have 'created'") }
+    let now = plasma.now_ms().to_f64() / 1000.0 - capsid.SKEW_S.to_f64()
+    let inner = member(credential.credential.to_value(), "proof") ?? genome.list_value([])
+    let all: Vec<std.json.Value> = if inner.is_array() { genome.elements(inner) } else { [inner] }
+    all.push(proofs[0].clone())
+    for one in all { if seconds_in(one, "expires")? is .Some(end) { if end < now { fail refuse("a proof of the presentation has expired") } } }
+}
+
+priv fn verify_w3c_entry(tenant: plasma.Tenant, config: Config, own: receptor.dcql.CredentialQuery, value: std.json.Value, ask: DcqlAsk) -> receptor.Credential needs { Desk } fails { synapse.Fault } {
+    let shown = tissue.VerifiablePresentation.from_value(value) catch { e => fail of_tissue(e) }
+    let format = shown.format()
+    let is_right = if own.format is .VcSdJwt { format is .SdJwtW3cVp } else { format is .LdpVp | .DiVp }
+    if !is_right { fail refuse("the presentation is a ${format.name()}, which does not fit '${own.format.name()}'") }
+    if shown.presentation.credentials.len() != 1 { fail refuse("a presentation must hold exactly one credential") }
+    let credential = shown.presentation.credentials[0].clone()
+    // Nobody can check a status here, so a credential that has one is refused.
+    let (result, described) = check_w3c_presentation(tenant, config, shown, Occasion { nonce: ask.nonce.clone(), audience: .Some(ask.audience.clone()) }, .Some(true))?
+    if own.format is .VcSdJwt { check_w3c_token(shown, credential, result.signer, config)? } else { check_embedded(shown, credential, config)? }
+    described[0].clone()
+}
+
+/// Fails unless every presentation is genuine, new and made for us, and together they have what the request needs.
+fn verify_dcql(tenant: plasma.Tenant, config: Config, request: std.json.Value, presentation: std.json.Value) needs { Desk } fails { synapse.Fault } {
+    let ask = read_ask(request, config.limits)?
+    let tokens = member(presentation, "vp_token") ?? fail bad("DCQL presentation attachment must have a 'vp_token' object")
+    if !tokens.is_object() { fail bad("DCQL presentation attachment must have a 'vp_token' object") }
+    // What nobody asked for is refused before anything is verified.
+    let answers: Vec<(receptor.dcql.CredentialQuery, Vec<std.json.Value>)> = []
+    let count: u64 = 0
+    for id in genome.member_names(tokens) {
+        let at = ask.query.credentials.find_index({ own => own.id == id }) ?? fail refuse("vp_token has an entry for a query that is not in the request")
+        let entry = member(tokens, id) ?? continue
+        let all: Vec<std.json.Value> = if entry.is_array() { genome.elements(entry) } else { [] }
+        if all.is_empty() || (all.len() > 1 && !ask.query.credentials[at].multiple) { fail refuse("vp_token entry for '$id' has an invalid number of presentations") }
+        count += all.len()
+        if count > MAX_SHOWN { fail synapse.Fault.TooLarge { what: "the number of presentations" } }
+        answers.push((ask.query.credentials[at].clone(), all))
+    }
+    let presented: Vec<receptor.dcql.PresentedCredentials> = []
+    for answer in answers {
+        let credentials: Vec<receptor.Credential> = []
+        for value in answer.1 {
+            credentials.push(match answer.0.format {
+                .DcSdJwt => verify_sd_jwt_vc(tenant, config, answer.0, value.as_str() ?? fail bad("a presentation for '${answer.0.id}' must be a string"), ask)?
+                .VcSdJwt | .LdpVc => verify_w3c_entry(tenant, config, answer.0, value, ask)?
+                _ => fail refuse("vp_token entry for '${answer.0.id}' has a format that can't be verified")
+            })
+        }
+        presented.push(receptor.dcql.PresentedCredentials { query_id: answer.0.id.clone(), credentials })
+    }
+    let result = receptor.dcql.check_presentation(ask.query, presented, config.limits) catch { e => fail of_receptor(e) }
+    if !result.can_be_satisfied { fail refuse("the presentation does not have what the request asks for") }
+}
+
+/// Whether a request asks for what a proposal said.
+fn is_same_dcql(proposal: std.json.Value, request: std.json.Value) -> bool {
+    let (.Some(a), .Some(b)) = (member(proposal, "dcql_query"), member(request, "dcql_query")) else { return false }
+    is_same_json(a, b)
+}

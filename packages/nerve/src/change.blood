@@ -39,6 +39,8 @@ enum Write {
     Unqueue { connection_id: str, ids: Vec<str> },
     NewCredential { id: str, body: CredentialRecord },
     Credential(marrow.record.Record<CredentialRecord>),
+    NewProof { id: str, body: ProofRecord },
+    Proof(marrow.record.Record<ProofRecord>),
     /// A message that belongs to an exchange, in the place of the last one of its type.
     Keep { message: synapse.Message, role: str, associated: str },
     NewAnonCreds { id: str, body: antibody.AnonCredsCredentialRecord },
@@ -142,6 +144,7 @@ priv fn forget(tenant: plasma.Tenant, kind: str, id: str) needs { sql.Db } fails
             "w3c-v2" => marrow.record.delete<tissue.W3cV2CredentialRecord>(tenant, id)?
             "sd-jwt-vc" => marrow.record.delete<serum.SdJwtVcRecord>(tenant, id)?
             "CredentialRecord" => marrow.record.delete<CredentialRecord>(tenant, id)?
+            "ProofRecord" => marrow.record.delete<ProofRecord>(tenant, id)?
             _ => false
         }
     } catch { e => fail synapse.Fault.Database(e) }
@@ -166,6 +169,8 @@ priv fn Change.write(c: Change, one: Write) -> Option<synapse.Outbound> needs { 
         .Unqueue { connection_id, ids } => marrow.pickup.remove(c.tenant, connection_id, ids) catch { e => fail synapse.Fault.Database(e) }
         .NewCredential { id, body } => create(c.tenant, id, body.clone())?
         .Credential(own) => save(c.tenant, own.clone())?
+        .NewProof { id, body } => create(c.tenant, id, body.clone())?
+        .Proof(own) => save(c.tenant, own.clone())?
         .Keep { message, role, associated } => synapse.save_or_update_message(c.tenant, message, role, associated)?
         .NewAnonCreds { id, body } => create(c.tenant, id, body.clone())?
         .NewW3c { id, body } => create(c.tenant, id, body.clone())?

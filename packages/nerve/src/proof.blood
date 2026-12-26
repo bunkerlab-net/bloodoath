@@ -1,0 +1,202 @@
+/// The record of a proof exchange, and the messages of Present Proof 1.0 (Aries RFC 0037) and 2.0 (Aries RFC 0454):
+/// Credo's `DidCommProofExchangeRecord` and the messages of both protocols.
+namespace nerve
+
+/// Credo's `DidCommProofEventTypes`.
+pub const PROOF_STATE_CHANGED: str = "DidCommProofStateChanged"
+
+pub const PROVER: str = "prover"
+pub const VERIFIER: str = "verifier"
+
+pub const PRESENTATION_SENT: str = "presentation-sent"
+pub const PRESENTATION_RECEIVED: str = "presentation-received"
+
+/// The code of a problem report about a proof, Credo's `DidCommPresentationProblemReportReason`.
+const PROOF_ABANDONED: str = "abandoned"
+
+@derive(std.Json)
+pub struct ProofRecord {
+    pub connectionId: Option<str> = .None,
+    pub threadId: str,
+    pub parentThreadId: Option<str> = .None,
+    pub state: str,
+    pub role: str,
+    /// The version of Present Proof, `v1` or `v2`. Not that of DIDComm.
+    pub protocolVersion: str,
+    /// Only for a verifier, after the presentation came.
+    pub isVerified: Option<bool> = .None,
+    pub autoAcceptProof: Option<str> = .None,
+    pub errorMessage: Option<str> = .None,
+    /// Both sides, if there is no connection.
+    pub ends: Option<Ends> = .None,
+}
+
+impl marrow.record.Kept for ProofRecord {
+    fn kind() -> str { "ProofRecord" }
+    fn tags(p: Self) -> Vec<(str, str)> {
+        let out = [("threadId", p.threadId.clone()), ("state", p.state.clone()), ("role", p.role.clone())]
+        if p.parentThreadId is .Some(id) { out.push(("parentThreadId", id.clone())) }
+        if p.connectionId is .Some(id) { out.push(("connectionId", id.clone())) }
+        out
+    }
+    /// As for a [[CredentialRecord]].
+    fn uniques(p: Self) -> Vec<(str, str)> { [("thread", "${p.role} ${p.connectionId ?? ""} ${p.threadId}")] }
+}
+
+fn ProofRecord.bond(p: ProofRecord) -> Bond { Bond { connection_id: p.connectionId.clone(), ends: p.ends.clone(), parent_thread_id: p.parentThreadId.clone() } }
+
+fn ProofRecord.set_bond(mut p: ProofRecord, own: Bond) {
+    p.connectionId = own.connection_id.clone()
+    p.ends = own.ends.clone()
+    p.parentThreadId = own.parent_thread_id.clone()
+}
+
+fn ProofRecord.demand(own: ProofRecord, role: str, state: str) fails { synapse.Fault } {
+    if own.role != role { fail refuse("we are the ${own.role} in this exchange") }
+    if own.state != state { fail refuse("Proof record is in invalid state ${own.state}. Valid states are: $state.") }
+}
+
+pub fn find_proof_exchange(tenant: plasma.Tenant, id: str) -> Option<marrow.record.Record<ProofRecord>> needs { sql.Db } fails { synapse.Fault } {
+    marrow.record.find<ProofRecord>(tenant, id) catch { e => fail synapse.Fault.Database(e) }
+}
+
+pub fn find_proof_exchanges(tenant: plasma.Tenant, query: marrow.record.Query = .Every, page: marrow.record.Page = marrow.record.Page {}) -> Vec<marrow.record.Record<ProofRecord>> needs { sql.Db } fails { synapse.Fault } {
+    marrow.record.search<ProofRecord>(tenant, query, page) catch { e => fail synapse.Fault.Database(e) }
+}
+
+fn need_proof(tenant: plasma.Tenant, id: str) -> marrow.record.Record<ProofRecord> needs { sql.Db } fails { synapse.Fault } {
+    find_proof_exchange(tenant, id)? ?? fail synapse.Fault.NotFound { what: "the proof exchange" }
+}
+
+/// The exchange of a thread. Fails if the thread belongs to somebody else.
+fn proof_in_thread(i: synapse.Inbound, role: str) -> Option<marrow.record.Record<ProofRecord>> needs { sql.Db } fails { synapse.Fault } {
+    let all = find_proof_exchanges(i.tenant, .All([.tag("threadId", i.message.thread_id()), .tag("role", role)]), marrow.record.Page { limit: .Some(20) })?
+    let open: Option<marrow.record.Record<ProofRecord>> = .None
+    for one in all {
+        if one.body.connectionId.is_none() { open = .Some(one.clone()) } else if i.connection is .Some(own) { if one.body.connectionId == .Some(own.id.clone()) { return .Some(one.clone()) } }
+    }
+    if open.is_none() && !all.is_empty() { fail refuse("the thread belongs to an exchange with somebody else") }
+    open
+}
+
+// Messages
+
+/// The three messages with formats.
+@derive(Copy, Eq)
+enum Turn { Proposal, Request, Presentation }
+
+const PROPOSE_PROOF_V1: str = "https://didcomm.org/present-proof/1.0/propose-presentation"
+const REQUEST_PROOF_V1: str = "https://didcomm.org/present-proof/1.0/request-presentation"
+const PRESENTATION_V1: str = "https://didcomm.org/present-proof/1.0/presentation"
+const PROOF_ACK_V1: str = "https://didcomm.org/present-proof/1.0/ack"
+const PROOF_PROBLEM_V1: str = "https://didcomm.org/present-proof/1.0/problem-report"
+const PROOF_PREVIEW_V1: str = "https://didcomm.org/present-proof/1.0/presentation-preview"
+const PROPOSE_PROOF_V2: str = "https://didcomm.org/present-proof/2.0/propose-presentation"
+const REQUEST_PROOF_V2: str = "https://didcomm.org/present-proof/2.0/request-presentation"
+const PRESENTATION_V2: str = "https://didcomm.org/present-proof/2.0/presentation"
+const PROOF_ACK_V2: str = "https://didcomm.org/present-proof/2.0/ack"
+const PROOF_PROBLEM_V2: str = "https://didcomm.org/present-proof/2.0/problem-report"
+
+fn Turn.kind(t: Turn, version: str) -> str {
+    let is_v1 = version == "v1"
+    match t {
+        .Proposal => if is_v1 { PROPOSE_PROOF_V1 } else { PROPOSE_PROOF_V2 }
+        .Request => if is_v1 { REQUEST_PROOF_V1 } else { REQUEST_PROOF_V2 }
+        .Presentation => if is_v1 { PRESENTATION_V1 } else { PRESENTATION_V2 }
+    }
+}
+
+priv fn Turn.list(t: Turn) -> str { match t { .Proposal => "proposals~attach", .Request => "request_presentations~attach", .Presentation => "presentations~attach" } }
+
+/// The one attachment of version 1, and the format that it has in version 2.
+priv fn Turn.old_attachment(t: Turn) -> (str, str) {
+    match t { .Proposal => ("", INDY_PROOF_REQUEST), .Request => ("libindy-request-presentation-0", INDY_PROOF_REQUEST), .Presentation => ("libindy-presentation-0", INDY_PROOF) }
+}
+
+/// The content of a message about proofs.
+struct TurnSheet { sheet: Sheet, will_confirm: bool = true, is_last: bool = true }
+
+@derive(std.Json)
+struct OldAttribute {
+    name: str,
+    @std.Json(omit_empty: true) cred_def_id: Option<str> = .None,
+    @std.Json(rename: "mime-type", omit_empty: true) mime_type: Option<str> = .None,
+    @std.Json(omit_empty: true) value: Option<str> = .None,
+    @std.Json(omit_empty: true) referent: Option<str> = .None,
+}
+
+@derive(std.Json)
+struct OldPredicate { name: str, cred_def_id: str, predicate: str, threshold: i32 }
+
+/// What a proposal of version 1 has instead of an attachment.
+@derive(std.Json)
+struct OldPreview {
+    @std.Json(rename: "@type") kind: str = PROOF_PREVIEW_V1,
+    attributes: Vec<OldAttribute> = [],
+    predicates: Vec<OldPredicate> = [],
+}
+
+/// The request that a preview of version 1 asks for, so that the format `indy` can handle it. The nonce is not one:
+/// whoever accepts a proposal makes a new one.
+priv fn OldPreview.to_request(p: OldPreview) -> std.json.Value needs { std.sys.Random } fails { synapse.Fault } {
+    if p.attributes.len() + p.predicates.len() > MAX_ATTRIBUTES { fail synapse.Fault.TooLarge { what: "the preview of a presentation" } }
+    for a in p.attributes { if a.cred_def_id is .Some(id) { if !antibody.is_unqualified(id) { fail bad("cred_def_id in a preview of version 1 must be an old identifier") } } }
+    for own in p.predicates { if !antibody.is_unqualified(own.cred_def_id) { fail bad("cred_def_id in a preview of version 1 must be an old identifier") } }
+    let request = antibody.request_from_preview("Proof Request", "1.0", antibody.Nonce { text: "1" },
+        [antibody.ProposedAttribute { name: a.name.clone(), cred_def_id: a.cred_def_id.clone(), referent: a.referent.clone() } for a in p.attributes],
+        [antibody.ProposedPredicate { name: own.name.clone(), cred_def_id: own.cred_def_id.clone(), p_type: own.predicate.clone(), p_value: own.threshold } for own in p.predicates], .None) catch { e => fail of_antibody(e) }
+    std.json.Value.parse(std.json.encode(request)) catch { _ => fail bad("the preview of the presentation can't be read") }
+}
+
+priv fn read_old_preview(m: synapse.Message) -> std.json.Value needs { std.sys.Random } fails { synapse.Fault } {
+    let own = member(m.to_value(), "presentation_proposal") ?? fail bad("presentation_proposal is missing")
+    let found = synapse.MessageType.parse(need_text(own, "@type")?) ?? fail bad("the preview has no type")
+    if !is_kind(found, PROOF_PREVIEW_V1) { fail bad("the preview has another type") }
+    let preview = antibody.read_value<OldPreview>(own) catch { _ => fail bad("the preview of the presentation can't be read") }
+    preview.to_request()?
+}
+
+/// Reads a message of either version.
+fn read_turn(t: Turn, m: synapse.Message) -> TurnSheet needs { std.sys.Random } fails { synapse.Fault } {
+    let is_v1 = m.is(t.kind("v1"))
+    let v = m.to_value()
+    let _ = text_of(v, "comment")?
+    if !is_v1 {
+        let sheet = Sheet { parts: parts_of(m, t.list())?, appended: m.attachments()? }
+        return TurnSheet { sheet, will_confirm: flag_of(v, "will_confirm")? ?? false, is_last: flag_of(v, "last_presentation")? ?? true }
+    }
+    let (id, format) = t.old_attachment()
+    if t is .Proposal { return TurnSheet { sheet: Sheet { parts: [Part { format, attachment: synapse.Attachment.of_json("preview", read_old_preview(m)?) }] } } }
+    let own = [a.clone() for a in m.attachments(t.list())? if a.id == id]
+    if own.len() != 1 { fail bad(if t is .Request { "Missing indy proof request attachment" } else { "Missing indy proof attachment" }) }
+    TurnSheet { sheet: Sheet { parts: [Part { format, attachment: own[0].clone() }] } }
+}
+
+/// Writes a message of either version. `preview` is what a proposal of version 1 has.
+fn write_turn(t: Turn, version: str, made: [Made], preview: Option<OldPreview>, will_confirm: bool, remarks: Remarks) -> synapse.Message needs { std.sys.Random } fails { synapse.Fault } {
+    let m = synapse.Message.new(t.kind(version))?
+    remarks.put(mut m, version)
+    if version != "v1" {
+        match t {
+            .Proposal => ()
+            .Request => {
+                m.set("will_confirm", genome.bool_value(will_confirm))
+                m.set("present_multiple", genome.bool_value(false))
+            }
+            .Presentation => m.set("last_presentation", genome.bool_value(true))
+        }
+        put_parts(mut m, t.list(), made)
+        return m
+    }
+    if made.len != 1 { fail refuse("Only indy proof format is supported for present proof v1 protocol") }
+    if t is .Proposal {
+        let own = preview ?? fail refuse("a proposal of version 1 needs a preview")
+        let _ = own.to_request()?
+        m.set("presentation_proposal", std.json.Value.parse(std.json.encode(own)) catch { _ => fail refuse("the preview can't be written") })
+        return m
+    }
+    let attachment = made[0].attachment.clone()
+    attachment.id = t.old_attachment().0
+    m.set(t.list(), genome.list_value([attachment.to_value()]))
+    m
+}

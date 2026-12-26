@@ -1,0 +1,129 @@
+/// The proof formats `anoncreds` and `indy`: Credo's `AnonCredsDidCommProofFormatService` and
+/// `LegacyIndyDidCommProofFormatService`. They differ in their identifiers, and in the revocation interval of a proposal.
+namespace nerve
+
+const ANONCREDS_PROOF_REQUEST: str = "anoncreds/proof-request@v1.0"
+const ANONCREDS_PROOF: str = "anoncreds/proof@v1.0"
+const INDY_PROOF_REQUEST: str = "hlindy/proof-req@v2.0"
+const INDY_PROOF: str = "hlindy/proof@v2.0"
+
+/// An attribute that a holder proposes to show.
+pub struct ProposedAttribute {
+    pub name: str,
+    pub credential_definition_id: Option<str> = .None,
+    /// Attributes with the same referent come from one credential.
+    pub referent: Option<str> = .None,
+    /// Only version 1.0 of the protocol tells these two.
+    pub mime_type: Option<str> = .None,
+    pub value: Option<str> = .None,
+}
+
+/// What a holder proposes to prove.
+pub struct AnonCredsProofProposal {
+    pub name: Option<str> = .None,
+    pub version: Option<str> = .None,
+    pub attributes: Vec<ProposedAttribute> = [],
+    pub predicates: Vec<antibody.ProposedPredicate> = [],
+    /// Not for the format `indy`.
+    pub non_revoked: Option<antibody.Interval> = .None,
+}
+
+/// What a verifier asks for. The nonce is always a new one.
+pub struct AnonCredsProofDemand {
+    pub name: str,
+    pub version: str,
+    pub requested_attributes: std.Map<str, antibody.RequestedAttribute> = std.Map.new<str, antibody.RequestedAttribute>(),
+    pub requested_predicates: std.Map<str, antibody.RequestedPredicate> = std.Map.new<str, antibody.RequestedPredicate>(),
+    pub non_revoked: Option<antibody.Interval> = .None,
+}
+
+/// The name and the version of the request that follows from a proposal of version 1.0, which has none.
+pub struct AnonCredsProofNames { pub name: Option<str> = .None, pub version: Option<str> = .None }
+
+priv fn json_of_request(request: antibody.ProofRequest) -> std.json.Value fails { synapse.Fault } {
+    std.json.Value.parse(std.json.encode(request)) catch { _ => fail refuse("the proof request can't be written") }
+}
+
+fn read_proof_request(v: std.json.Value) -> antibody.ProofRequest fails { synapse.Fault } {
+    let request = antibody.ProofRequest.parse(v.encode()) catch { e => fail of_antibody(e) }
+    request.ensure_distinct_names() catch { e => fail of_antibody(e) }
+    request
+}
+
+fn propose_anoncreds_proof(is_old: bool, want: AnonCredsProofProposal) -> std.json.Value needs { std.sys.Random } fails { synapse.Fault } {
+    let made = try {
+        let request = antibody.request_from_preview(want.name ?? "Proof request", want.version ?? "1.0", antibody.Nonce.new()?,
+            [antibody.ProposedAttribute { name: a.name.clone(), cred_def_id: a.credential_definition_id.clone(), referent: a.referent.clone() } for a in want.attributes],
+            want.predicates, if is_old { .None } else { want.non_revoked })?
+        request.check()?
+        request
+    } catch { e => fail of_antibody(e) }
+    json_of_request(made)?
+}
+
+/// The same proposal as version 1.0 writes it.
+fn AnonCredsProofProposal.to_old(p: AnonCredsProofProposal) -> OldPreview {
+    OldPreview {
+        attributes: [OldAttribute { name: a.name.clone(), cred_def_id: a.credential_definition_id.clone(), mime_type: a.mime_type.clone(), value: a.value.clone(), referent: a.referent.clone() } for a in p.attributes],
+        predicates: [OldPredicate { name: own.name.clone(), cred_def_id: own.cred_def_id.clone(), predicate: own.p_type.clone(), threshold: own.p_value } for own in p.predicates],
+    }
+}
+
+fn demand_anoncreds_proof(want: AnonCredsProofDemand) -> std.json.Value needs { std.sys.Random } fails { synapse.Fault } {
+    let request = antibody.ProofRequest {
+        name: want.name.clone(), version: want.version.clone(), nonce: antibody.Nonce.new() catch { e => fail of_antibody(e) },
+        requested_attributes: want.requested_attributes.clone(), requested_predicates: want.requested_predicates.clone(), non_revoked: want.non_revoked,
+    }
+    let out = json_of_request(request)?
+    let _ = read_proof_request(out)?
+    out
+}
+
+/// The request that a proposal asks for, with a new nonce. With the old one, somebody could show a proof again that
+/// they have seen.
+fn demand_proposed_proof(proposal: std.json.Value, names: AnonCredsProofNames) -> std.json.Value needs { std.sys.Random } fails { synapse.Fault } {
+    let request = read_proof_request(proposal)?
+    request.nonce = antibody.Nonce.new() catch { e => fail of_antibody(e) }
+    if names.name is .Some(own) { request.name = own.clone() }
+    if names.version is .Some(own) { request.version = own.clone() }
+    json_of_request(request)?
+}
+
+fn candidates_anoncreds(tenant: plasma.Tenant, request: std.json.Value, only_usable: bool) -> antibody.CredentialsForRequest needs { antibody.Registries, sql.Db } fails { synapse.Fault } {
+    let asked = read_proof_request(request)?
+    antibody.credentials_for_request(tenant, asked, only_usable) catch {
+        antibody.Fault.Busy { .. } => fail synapse.Fault.Conflict
+        antibody.Fault.Unavailable { why } => fail away(why)
+        antibody.Fault.Invalid { why } | antibody.Fault.NotFound { why } | antibody.Fault.Rejected { why } | antibody.Fault.Full { why } => fail refuse(why)
+        e => fail taken(e)
+    }
+}
+
+fn select_anoncreds(found: antibody.CredentialsForRequest) -> antibody.Selection fails { synapse.Fault } { antibody.select_credentials(found) catch { e => fail of_antibody(e) } }
+
+/// Answers a request. Without a selection, the first usable credential for each part is shown.
+fn prove_anoncreds(tenant: plasma.Tenant, request: std.json.Value, selection: Option<antibody.Selection>) -> std.json.Value needs { Desk } fails { synapse.Fault } {
+    let chosen = selection ?? select_anoncreds(candidates_anoncreds(tenant, request, true)?)?
+    let asked = read_proof_request(request)?
+    let made = antibody.create_proof(tenant, asked, chosen) catch {
+        antibody.Fault.Busy { .. } => fail synapse.Fault.Conflict
+        antibody.Fault.Unavailable { why } => fail away(why)
+        antibody.Fault.Invalid { why } | antibody.Fault.NotFound { why } | antibody.Fault.Rejected { why } | antibody.Fault.Full { why } => fail refuse(why)
+        e => fail taken(e)
+    }
+    std.json.Value.parse(std.json.encode(made)) catch { _ => fail refuse("the proof can't be written") }
+}
+
+/// Fails unless the presentation proves everything that the request asks for.
+fn verify_anoncreds(tenant: plasma.Tenant, request: std.json.Value, presentation: std.json.Value) needs { antibody.Registries, sql.Db } fails { synapse.Fault } {
+    let own = antibody.read_value<antibody.Presentation>(presentation) catch { e => fail of_antibody(e) }
+    let asked = read_proof_request(request)?
+    antibody.verify_proof(tenant, asked, own) catch {
+        antibody.Fault.Busy { .. } => fail synapse.Fault.Conflict
+        antibody.Fault.Unavailable { why } => fail away(why)
+        antibody.Fault.Invalid { why } | antibody.Fault.NotFound { why } | antibody.Fault.Rejected { why } | antibody.Fault.Full { why } => fail refuse(why)
+        e => fail taken(e)
+    }
+}
+
+fn is_same_anoncreds_request(a: std.json.Value, b: std.json.Value) -> bool fails { synapse.Fault } { antibody.is_same_request(read_proof_request(a)?, read_proof_request(b)?) }

@@ -1,0 +1,178 @@
+/// The stored credentials as the queries of proofs see them, and how to show one.
+namespace nerve
+
+/// Which record a credential is in.
+@derive(Copy, Eq)
+enum Shelf { AnonCreds, W3c, W3cV2, SdJwtVc }
+
+/// Descriptions of stored credentials. `shelves` has the same order.
+struct Rack { credentials: Vec<receptor.Credential> = [], shelves: Vec<Shelf> = [] }
+
+/// A stored credential that answers a part of a query.
+pub struct ShownCredential {
+    /// The credential query of DCQL, or the input descriptor of Presentation Exchange.
+    pub query_id: str,
+    pub credential_id: str,
+}
+
+priv fn Rack.add(mut r: Rack, shelf: Shelf, own: receptor.Credential) {
+    r.credentials.push(own.clone())
+    r.shelves.push(shelf)
+}
+
+/// One more than the limit, so that a wallet which is too large is an error and not a wrong answer.
+priv fn Rack.page(r: Rack, limits: receptor.Limits) -> marrow.record.Page { marrow.record.Page { limit: .Some(limits.credentials + 1 - std.num.min(r.credentials.len(), limits.credentials)) } }
+
+priv fn fetched<T>(move result: Result<T, sql.Error>) -> T fails { synapse.Fault } { match move result { .Ok(own) => own, .Err(e) => fail synapse.Fault.Database(e) } }
+
+/// The DID that can prove to hold a W3C credential: the only subject, or for an SD-JWT the owner of `cnf.kid`.
+priv fn holder_of(own: receptor.Credential) -> Option<str> {
+    if own.format is .SdJwtW3cVc {
+        if member(own.claims, "cnf") is .Some(cnf) { if genome.member_text(cnf, "kid") is .Some(kid) { return genome.parse_did(kid).map({ move did => did.did.clone() }) } }
+    }
+    let subjects = member(own.claims, "credentialSubject") ?? return .None
+    let all: Vec<std.json.Value> = if subjects.is_array() { genome.elements(subjects) } else { [subjects] }
+    let out: Option<str> = .None
+    for one in all {
+        let id = genome.member_text(one, "id") ?? return .None
+        if out is .Some(known) { if known != id { return .None } }
+        out = .Some(id)
+    }
+    out
+}
+
+/// Whether we can sign for the holder of a W3C credential.
+priv fn is_ours(tenant: plasma.Tenant, own: receptor.Credential) -> bool needs { sql.Db } fails { synapse.Fault } {
+    let holder = holder_of(own) ?? return false
+    fetched(try genome.find_created_did(tenant, holder))?.is_some()
+}
+
+/// Adds credentials of version 1.1. A damaged record is left out, so that it does not lock the whole wallet.
+fn Rack.add_w3c(mut r: Rack, tenant: plasma.Tenant, format: Option<str>, limits: receptor.Limits) needs { sql.Db } fails { synapse.Fault } {
+    let query: marrow.record.Query = if format is .Some(name) { .tag("claimFormat", name) } else { .Every }
+    for one in fetched(try marrow.record.search<tissue.W3cCredentialRecord>(tenant, query, r.page(limits)))? {
+        if (try tissue.describe<tissue.W3cCredentialRecord>(one.body, one.id)) is .Ok(own) { if is_ours(tenant, own)? { r.add(.W3c, own) } }
+    }
+}
+
+/// Adds credentials of version 2.0 with this format.
+fn Rack.add_w3c_v2(mut r: Rack, tenant: plasma.Tenant, format: str, limits: receptor.Limits) needs { sql.Db } fails { synapse.Fault } {
+    for one in fetched(try marrow.record.search<tissue.W3cV2CredentialRecord>(tenant, .tag("claimFormat", format), r.page(limits)))? {
+        if (try tissue.describe<tissue.W3cV2CredentialRecord>(one.body, one.id)) is .Ok(own) { if is_ours(tenant, own)? { r.add(.W3cV2, own) } }
+    }
+}
+
+fn Rack.add_sd_jwt_vcs(mut r: Rack, tenant: plasma.Tenant, limits: receptor.Limits) needs { sql.Db } fails { synapse.Fault } {
+    for one in fetched(try marrow.record.search<serum.SdJwtVcRecord>(tenant, .Every, r.page(limits)))? {
+        if (try one.body.describe(one.id)) is .Ok(own) { if own.holder_bound { r.add(.SdJwtVc, own) } }
+    }
+}
+
+/// Adds AnonCreds credentials in their W3C form, which is of version 1.1.
+fn Rack.add_anoncreds(mut r: Rack, tenant: plasma.Tenant, limits: receptor.Limits) needs { sql.Db } fails { synapse.Fault } {
+    for one in fetched(try marrow.record.search<antibody.AnonCredsCredentialRecord>(tenant, .Every, r.page(limits)))? {
+        let made = try antibody.credential_to_w3c(one.body.credential, one.body.issuer_id, .V1_1, one.created_at)
+        if made is .Ok(claims) {
+            r.add(.AnonCreds, receptor.Credential { id: one.id.clone(), format: .LdpVc, claims: claims.clone(), proof_types: ["DataIntegrityProof.${tissue.ANONCREDS}"], holder_bound: true })
+        }
+    }
+}
+
+fn of_receptor(e: receptor.Fault) -> synapse.Fault { refuse("$e") }
+
+/// For whom a presentation is, and the nonce that it answers.
+struct Occasion { nonce: str, audience: Option<str> }
+
+/// The key with which the subject of a credential can sign a presentation.
+priv fn subject_key(tenant: plasma.Tenant, subject: str, needs_suite: bool) -> str needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { synapse.Fault } {
+    let did = (genome.parse_did(subject) ?? fail refuse("the subject of the credential is no DID, so nobody can prove to be it")).did
+    let methods = try { genome.resolve_created_did_document_with_keys(tenant, did)?.document.methods_by_purpose([.Authentication])? } catch {
+        genome.Fault.Invalid { why } | genome.Fault.NotFound { why } | genome.Fault.Unsupported { why } => fail refuse(why)
+        e => fail synapse.Fault.Database(e)
+    }
+    for one in methods {
+        if needs_suite && tissue.linked_suite_for(one).is_none() { continue }
+        return if one.id.starts_with("did:") { one.id.clone() } else { "$did${one.id}" }
+    }
+    fail refuse("the DID of the subject has no key that can sign the presentation")
+}
+
+/// A copy of a stored W3C credential. An SD-JWT shows only what the paths name.
+fn take_w3c(tenant: plasma.Tenant, shelf: Shelf, id: str, paths: Vec<Vec<receptor.Step>>) -> tissue.VerifiableCredential needs { sql.Db } fails { synapse.Fault } {
+    let copy = if shelf is .W3c { tissue.use_instance<tissue.W3cCredentialRecord>(tenant, id, .NewOrFirst) catch { e => fail of_tissue(e) } }
+        else { tissue.use_instance<tissue.W3cV2CredentialRecord>(tenant, id, .NewOrFirst) catch { e => fail of_tissue(e) } }
+    if !(copy.credential.format() is .SdJwtW3cVc) { return copy.credential }
+    copy.credential.disclose(.Paths(paths.clone())) catch { e => fail of_tissue(e) }
+}
+
+/// Signs a presentation of W3C credentials that belong to one subject. `more` goes into the presentation, such as a
+/// submission with its context and type.
+fn show_w3c(tenant: plasma.Tenant, credentials: Vec<tissue.VerifiableCredential>, submission: Option<std.json.Value>, at: Occasion) -> std.json.Value needs { Desk } fails { synapse.Fault } {
+    if credentials.is_empty() { fail refuse("there is no credential to present") }
+    let found = credentials[0].format()
+    let format: receptor.ClaimFormat = match found { .JwtVc => .JwtVp, .LdpVc => .LdpVp, .SdJwtW3cVc => .SdJwtW3cVp, .DiVc => .DiVp, other => fail refuse("a credential in the format ${other.name()} can't be presented") }
+    let model: tissue.Model = if found is .JwtVc | .LdpVc { .V1 } else { .V2 }
+    let (method, holder): (Option<str>, Option<str>) = (.None, .None)
+    if model is .V1 {
+        let subjects = credentials[0].credential.subject_ids()
+        if subjects.is_empty() { fail refuse("Cannot create presentation for credentials without subject id") }
+        method = .Some(subject_key(tenant, subjects[0], found is .LdpVc)?)
+        holder = .Some(subjects[0].clone())
+    }
+    let presentation = tissue.Presentation.new(model, credentials, holder, .None) catch { e => fail of_tissue(e) }
+    if submission is .Some(own) { presentation = tissue.Presentation.from_value(with_submission(presentation.to_value(), own)) catch { e => fail of_tissue(e) } }
+    let options = tissue.SignPresentationOptions { presentation, format, verification_method: method, challenge: at.nonce.clone(), domain: at.audience.clone(), now_ms: plasma.now_ms() }
+    let shown = tissue.sign_presentation(tenant, options) catch { e => fail of_tissue(e) }
+    shown.to_value()
+}
+
+const SUBMISSION_CONTEXT: str = "https://identity.foundation/presentation-exchange/submission/v1"
+
+/// Puts a submission into a presentation, as the pex library does.
+fn with_submission(presentation: std.json.Value, submission: std.json.Value) -> std.json.Value {
+    let out = presentation.clone()
+    let contexts = genome.elements(member(out, "@context") ?? genome.list_value([]))
+    contexts.push(genome.text_value(SUBMISSION_CONTEXT))
+    genome.put_member(mut out, "@context", genome.list_value(contexts))
+    genome.put_member(mut out, "type", genome.texts_value(["VerifiablePresentation", "PresentationSubmission"]))
+    genome.put_member(mut out, "presentation_submission", submission)
+    out
+}
+
+/// Shows an SD-JWT VC with these claims.
+fn show_sd_jwt_vc(tenant: plasma.Tenant, id: str, paths: Vec<Vec<receptor.Step>>, at: Occasion) -> str needs { Desk } fails { synapse.Fault } {
+    let copy = serum.use_instance(tenant, id, .NewOrFirst) catch { e => fail of_serum(e) }
+    let options = serum.PresentOptions {
+        disclose: .Paths(paths.clone()), key: copy.key.clone(),
+        verifier: .Some(serum.Audience { audience: at.audience.clone() ?? fail refuse("the request has no audience"), nonce: at.nonce.clone(), issued_at_ms: plasma.now_ms() }),
+    }
+    copy.credential.present(tenant, options) catch { e => fail of_serum(e) }
+}
+
+/// The issuers that `tissue` accepts, out of the setting for all formats.
+fn trust_of(config: Config) -> tissue.Trust {
+    let .Some(all) = config.trusted_issuers else { return .Everybody }
+    let out: Vec<str> = []
+    for one in all { if one is .Did { did } { out.push(did.clone()) } }
+    .Dids(out)
+}
+
+/// Checks a presentation of W3C credentials, and describes them. Each must be bound to whoever presented it.
+fn check_w3c_presentation(tenant: plasma.Tenant, config: Config, shown: tissue.VerifiablePresentation, at: Occasion, checks_status: Option<bool>) -> (tissue.PresentationResult, Vec<receptor.Credential>)
+    needs { Desk } fails { synapse.Fault }
+{
+    let options = tissue.VerifyPresentationOptions {
+        moment: capsid.Moment { now_ms: plasma.now_ms() }, challenge: at.nonce.clone(), domain: at.audience.clone(), trust: trust_of(config), checks_status,
+    }
+    let result = tissue.verify_presentation(tenant, shown, options) catch { e => fail synapse.Fault.Database(e) }
+    if !result.is_valid {
+        let why: Option<tissue.Error> = result.error.clone()
+        for one in result.credentials { if why.is_none() { why = one.error.clone() } }
+        fail if why is .Some(e) { of_tissue(e) } else { refuse("the presentation is not valid") }
+    }
+    if result.credentials.is_empty() || !result.credentials.all({ one => one.is_bound }) { fail refuse("the presentation has a credential that belongs to nobody, or to somebody else") }
+    let types: Vec<Vec<str>> = []
+    for one in shown.presentation.credentials { types.push(if one.format() is .LdpVc | .DiVc { tissue.expanded_types(one.credential) catch { e => fail of_tissue(e) } } else { [] }) }
+    let described = shown.describe(result, types) catch { e => fail of_tissue(e) };
+    (result, described)
+}

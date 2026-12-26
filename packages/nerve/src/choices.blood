@@ -12,6 +12,17 @@ pub enum CredentialChoice {
     Decline { why: str },
 }
 
+/// The same about a proof.
+pub enum ProofChoice {
+    /// What the auto-accept setting of the exchange or the agent says.
+    Rules,
+    /// Nobody answers now. The application calls [[accept_proof_request]] and the like later, on any replica.
+    Wait,
+    Accept(ProofAnswer),
+    /// The other side gets a problem report with this text.
+    Decline { why: str },
+}
+
 /// The place where an application decides. A handler asks after it has checked a message, and stores the message, the
 /// decision and what follows from it in one transaction. So a decision is never only in memory.
 ///
@@ -20,11 +31,15 @@ pub service Choices {
     /// About an exchange in one of the states [[PROPOSAL_RECEIVED]], [[OFFER_RECEIVED]], [[REQUEST_RECEIVED]] and
     /// [[CREDENTIAL_RECEIVED]]. `data` has the same content as [[credential_format_data]].
     fn credential(tenant: plasma.Tenant, exchange_id: str, exchange: CredentialRecord, data: std.json.Value) -> CredentialChoice fails { synapse.Fault }
+    /// About an exchange in one of the states [[PROPOSAL_RECEIVED]], [[REQUEST_RECEIVED]] and [[PRESENTATION_RECEIVED]],
+    /// of which the last one means that the presentation was verified. `data` has the content of [[proof_format_data]].
+    fn proof(tenant: plasma.Tenant, exchange_id: str, exchange: ProofRecord, data: std.json.Value) -> ProofChoice fails { synapse.Fault }
 }
 
 /// Only the auto-accept settings decide.
 pub layer Choices.Settings(): Choices {
     fn credential(_tenant: plasma.Tenant, _exchange_id: str, _exchange: CredentialRecord, _data: std.json.Value) -> CredentialChoice fails { synapse.Fault } { .Rules }
+    fn proof(_tenant: plasma.Tenant, _exchange_id: str, _exchange: ProofRecord, _data: std.json.Value) -> ProofChoice fails { synapse.Fault } { .Rules }
 }
 
 /// What the formats of credentials and proofs need besides `synapse.Tools`.
