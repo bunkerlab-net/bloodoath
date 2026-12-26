@@ -49,7 +49,30 @@ fn trim(mut out: [u64], n: [u64], overflow: bool) {
 @inline(always)
 fn mac(mut t: [u64], a: [u64], b: u64) -> u64 requires t.len <= a.len {
     let high: u64 = 0
-    for j in 0..t.len {
+    // Group four products so each carry chain can stay in the flags.
+    for block in 0..t.len / 4 {
+        let i = block * 4
+        let p = a[i].mul_wide(b)
+        let q = a[i + 1].mul_wide(b)
+        let r = a[i + 2].mul_wide(b)
+        let s = a[i + 3].mul_wide(b)
+        let (x0, c0) = std.u64.carrying_add(p.lo, t[i], false)
+        let (x1, c1) = std.u64.carrying_add(q.lo, t[i + 1], c0)
+        let (x2, c2) = std.u64.carrying_add(r.lo, t[i + 2], c1)
+        let (x3, c3) = std.u64.carrying_add(s.lo, t[i + 3], c2)
+        let (h, _) = std.u64.carrying_add(s.hi, 0, c3)
+        let (y0, d0) = std.u64.carrying_add(high, x0, false)
+        let (y1, d1) = std.u64.carrying_add(p.hi, x1, d0)
+        let (y2, d2) = std.u64.carrying_add(q.hi, x2, d1)
+        let (y3, d3) = std.u64.carrying_add(r.hi, x3, d2)
+        let (next, _) = std.u64.carrying_add(h, 0, d3)
+        t[i] = y0
+        t[i + 1] = y1
+        t[i + 2] = y2
+        t[i + 3] = y3
+        high = next
+    }
+    for j in t.len / 4 * 4..t.len {
         let p = a[j].mul_wide(b)
         let (s, c) = std.u64.carrying_add(t[j], p.lo, false)
         let (h, _) = std.u64.carrying_add(p.hi, 0, c)
