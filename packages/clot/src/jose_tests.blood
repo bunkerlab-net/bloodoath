@@ -193,6 +193,10 @@ test "token signatures agree with Wycheproof" {
     }
 }
 
+/// Whether we decrypt the token of a case. Refused on purpose: the padding check of RSA1_5 leaks (Bleichenbacher), and
+/// Credo has no GCM key wrapping.
+fn is_readable(t: Case) -> bool { t.valid && !t.a.contains("RSA1_5") && !t.a.contains("GCMKW") }
+
 test "encrypted tokens agree with Wycheproof" {
     provide { std.sys.Random.Live } {
         for t in JWE_CASES {
@@ -209,9 +213,7 @@ test "encrypted tokens agree with Wycheproof" {
                     got = (try token.decrypt(key, ALL_WRAPPINGS, ALL_CIPHERS)).ok()
                 }
             }
-            // Refused on purpose: the padding check of RSA1_5 leaks (Bleichenbacher), and Credo has
-            // no GCM key wrapping.
-            let want = t.valid && !t.a.contains("RSA1_5") && !t.a.contains("GCMKW")
+            let want = is_readable(t)
             assert (t.id, got.is_some()) == (t.id, want)
             if want { assert got == .Some(hex(t.c)) }
         }
