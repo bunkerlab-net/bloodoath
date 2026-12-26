@@ -20,14 +20,11 @@ fail() { echo "FAILED: $*" >&2; exit 1; }
 status() { curl -s -o /dev/null -m 10 -w '%{http_code}' "$url$1"; }
 # Whether a replica is ready, from inside of its container.
 is_ready() { docker compose exec -T "$1" wget -q -O /dev/null http://127.0.0.1:9000/health/ready 2> /dev/null; }
-# until_so SECONDS COMMAND...
+# Tries until it works. until_so SECONDS COMMAND...
 until_so() {
     local end=$((SECONDS + $1))
     shift
-    until "$@"; do
-        [ "$SECONDS" -lt "$end" ] || return 1
-        sleep 0.5
-    done
+    until "$@"; do [ "$SECONDS" -lt "$end" ] || return 1; done
 }
 is_lost() { ! is_ready "$1"; }
 
@@ -55,15 +52,19 @@ visit() { curl -s -o /dev/null -m 10 -w '%{http_code}' -c "$work/cookies" -H "Or
 [ "$(curl -s -m 10 -b "$work/cookies" "$other/demo/api/me")" = '{"name":"Ann"}' ] || fail 'the cookie does not open the wallet'
 echo 'the demo works at another address of this machine'
 
-(while [ ! -e "$work/stop" ]; do status / >> "$work/codes" || true; echo >> "$work/codes"; sleep 0.05; done) &
-asking=$!
-docker compose kill --signal KILL demo-1 > /dev/null 2>&1
-sleep 2
-docker compose up --wait --no-recreate demo-1 > /dev/null 2>&1 || fail 'a killed replica did not come back'
-docker compose restart demo-2 > /dev/null 2>&1
-until_so 60 is_ready demo-2 || fail 'a restarted replica did not come back'
-touch "$work/stop"
-wait "$asking"
+ask() { status / >> "$work/codes" || true; echo >> "$work/codes"; }
+# Asks for the page for as long as the command runs, and returns how the command ended.
+ask_during() {
+    "$@" > /dev/null 2>&1 &
+    local running=$!
+    while kill -0 "$running" 2> /dev/null; do ask; done
+    wait "$running"
+}
+ask_during docker compose kill --signal KILL demo-1
+for _ in {1..100}; do ask; done
+ask_during docker compose up --wait --no-recreate demo-1 || fail 'a killed replica did not come back'
+ask_during docker compose restart demo-2
+ask_during until_so 60 is_ready demo-2 || fail 'a restarted replica did not come back'
 total="$(grep -c . "$work/codes")"
 good="$(grep -c '^200$' "$work/codes" || true)"
 [ "$total" -eq "$good" ] || fail "$((total - good)) of $total requests failed while a replica was lost"

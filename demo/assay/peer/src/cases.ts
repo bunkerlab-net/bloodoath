@@ -1,7 +1,6 @@
 // What two agents do with each other. Each side is an HTTP server with the actions of `main.ts`: Credo, or Bloodoath behind
 // the same actions. So one list of cases tests Credo with Credo, Credo with Bloodoath, and Bloodoath with Credo.
 import assert from 'node:assert/strict'
-import { setTimeout as sleep } from 'node:timers/promises'
 import type { Actions } from './main.ts'
 
 /** What an action answers, after its way through JSON. */
@@ -20,10 +19,10 @@ const ask = async <N extends keyof Actions>(url: string, name: N, own: object = 
 }
 
 const until = async <T>(what: string, look: () => Promise<T | undefined | false>): Promise<T> => {
-  for (let tries = 0; tries < 100; tries++) {
+  const end = Date.now() + 10_000
+  while (Date.now() < end) {
     const found = await look()
     if (found) return found
-    await sleep(100)
   }
   throw new Error(`${what} did not happen in 10 seconds`)
 }

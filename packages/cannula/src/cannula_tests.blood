@@ -133,12 +133,12 @@ test "the request arrives as it was made, and every framing of an answer is read
     }
 }
 
-test "a silent or slow server costs no more than the total limit" {
+test "a silent server costs no more than the total limit" {
     provide { std.sys.Host, std.tasks.PoolTasks, Cannula.Live(Config { total_timeout_ms: 250 }) } {
-        let (seen, _) = staged([.Mute, .Drip("HTTP/1.1 200 OK\r\nX-Long: ${"a".repeat(500)}"), .Mute], { port =>
+        let (seen, _) = staged([.Mute, .Mute], { port =>
             let out: Vec<str> = Vec.new()
             // The last call asks for more time than the config allows.
-            for request in [here(port), here(port), here(port).within(60_000)] {
+            for request in [here(port), here(port).within(60_000)] {
                 let began = std.sys.Clock.now()
                 let fault = fault_of(request)
                 let ms = elapsed_ms(began)
@@ -146,7 +146,24 @@ test "a silent or slow server costs no more than the total limit" {
             }
             out
         })?
-        assert seen == ["timeout true", "timeout true", "timeout true"]
+        assert seen == ["timeout true", "timeout true"]
+    }
+}
+
+test "a server that sends one byte at a time costs no more than the total limit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Clock.Test, Cannula.Live(Config { total_timeout_ms: 250 }) } {
+            let stage = Stage.open()?
+            let name = scope {
+                let dripping = fork { stage.drip("HTTP/1.1 200 OK\r\nX-Long: ${"a".repeat(500)}") }
+                let name = fault_of(here(stage.port)).name()
+                stage.ended.count_down()
+                dripping.join_ok()
+                name
+            }
+            let heard = stage.close()
+            assert name == "timeout" && heard.len() == 1
+        }
     }
 }
 
@@ -162,9 +179,9 @@ test "within lowers the time of one call" {
 }
 
 /// A name server that takes its time.
-priv layer Sleepy: std.sys.Dns needs { std.sys.Clock } {
+priv layer Sleepy: std.sys.Dns needs { std.sys.Clock.TestControl } {
     fn resolve(_host: str) -> Vec<str> fails { std.sys.DnsError } {
-        std.sys.Clock.sleep(std.time.millis(150))
+        std.sys.Clock.Test.advance(std.time.millis(150))
         ["127.0.0.1"]
     }
 }
@@ -180,7 +197,7 @@ test "the connect limit covers the name, the connection and the TLS handshake" {
             })?
             assert seen == ["true true"]
         }
-        provide { Sleepy, Cannula.Live(Config { connect_timeout_ms: 50 }) } {
+        provide { std.sys.Clock.Test, Sleepy, Cannula.Live(Config { connect_timeout_ms: 50 }) } {
             assert fault_of(Request.get("http://slow.example/").from_administrator()) == Fault.TimedOut { phase: .Lookup }
         }
     }

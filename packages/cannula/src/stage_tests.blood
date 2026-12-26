@@ -15,8 +15,6 @@ bundle Machine = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sy
 enum Act {
     /// Reads a request, sends the text and closes.
     Say(str),
-    /// Sends the text one byte at a time, with a pause after each.
-    Drip(str),
     /// Sends the first text and then the second one until the client leaves.
     Flood(str, str),
     /// Holds the connection without a word, until the test ends.
@@ -31,14 +29,15 @@ struct Stage {
     listener: std.os.Fd,
     port: u16,
     heard: std.sync.Mutex<Vec<str>>,
-    over: std.sync.Atomic<bool>,
+    /// Opens when the test is over.
+    ended: std.sync.Latch,
 }
 
 fn Stage.open() -> Stage needs { std.sys.Net } fails { std.sys.IoError } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
     errdefer std.sys.Net.close_quiet(move listener)
     let port = std.sys.Net.local_port(listener)?
-    Stage { listener: move listener, port, heard: std.sync.Mutex.new(Vec.new<str>()), over: std.sync.Atomic.new(false) }
+    Stage { listener: move listener, port, heard: std.sync.Mutex.new(Vec.new<str>()), ended: std.sync.Latch.new(1) }
 }
 
 /// Ends the server and returns the requests that it got.
@@ -54,7 +53,7 @@ fn Stage.accept_soon(s: Stage) -> Option<std.os.Fd> needs { Props } {
     defer { std.sys.Poll.close(mut poller) ?? () }
     std.sys.Poll.register_fd(mut poller, s.listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) ?? return .None
     let events: Vec<std.sys.PollEvent> = []
-    while !s.over.load(.Acquire) {
+    while !s.ended.try_wait() {
         if (std.sys.Poll.wait(mut poller, mut events, .Some(GLANCE_MS * 1_000_000)) ?? 0) > 0 {
             return match move try std.sys.Net.accept(s.listener) { .Ok(fd) => .Some(move fd), .Err(_) => .None }
         }
@@ -71,13 +70,13 @@ fn Stage.play(s: Stage, acts: Vec<Act>) needs { Props } {
         s.perform(mut socket, act)
         if act is .Mute { held.push_linear(move socket) } else { socket.close_before(0u64) }
     }
-    while !s.over.load(.Acquire) && !held.is_empty() { std.sys.Clock.sleep(std.time.millis(GLANCE_MS.to_i64())) }
+    if !held.is_empty() { s.ended.wait() }
     Vec.drain_with(move held) { move socket => socket.close_before(0u64) }
 }
 
 /// Appends what arrives. Returns false when the client is gone or the test is over.
 fn Stage.listen_more(s: Stage, mut socket: http.Socket, mut rx: std.bytes.Bytes) -> bool needs { Props } {
-    while !s.over.load(.Acquire) {
+    while !s.ended.try_wait() {
         let got = socket.read(mut rx, 65_536, deadline_in(GLANCE_MS)) catch {
             std.sys.IoError { kind, .. } => if kind is .TimedOut { continue } else { return false },
             tls.Error.Io { .. } | tls.Error.Truncated { .. } | tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } => return false,
@@ -126,19 +125,29 @@ fn Stage.perform(s: Stage, mut socket: http.Socket, act: Act) needs { Props } {
     let .Some(request) = s.next_request(mut socket, mut rx) else { return }
     match act {
         .Say(text) => { let _ = s.tell(mut socket, text) }
-        .Drip(text) => {
-            for i in 0..text.len() {
-                if s.over.load(.Acquire) || !s.tell(mut socket, text[i..i + 1].clone()) { return }
-                std.sys.Clock.sleep(std.time.millis(GLANCE_MS.to_i64()))
-            }
-        }
         .Flood(first, rest) => {
             if !s.tell(mut socket, first) { return }
-            while !s.over.load(.Acquire) && s.tell(mut socket, rest) {}
+            while !s.ended.try_wait() && s.tell(mut socket, rest) {}
         }
         .Echo => s.echo(mut socket, mut rx, request),
         .Mute | .HangUp => {}
     }
+}
+
+/// Takes one connection and answers one byte at a time. After each, the clock moves on.
+fn Stage.drip(s: Stage, text: str) needs { Props, std.sys.Clock.TestControl } {
+    let .Some(fd) = s.accept_soon() else { return }
+    let socket = match move try http.Socket.from_fd(move fd) { .Ok(socket) => move socket, .Err(_) => return }
+    let rx = std.bytes.Bytes.new()
+    if s.next_request(mut socket, mut rx) is .Some(_) {
+        for i in 0..text.len() {
+            if s.ended.try_wait() || !s.tell(mut socket, text[i..i + 1].clone()) { break }
+            std.sys.Clock.Test.advance(std.time.millis(GLANCE_MS.to_i64()))
+        }
+    }
+    // Held open, so that the client sees a slow server and not one that left.
+    s.ended.wait()
+    socket.close_before(0u64)
 }
 
 /// Runs `body` with the port of a server that takes `acts`. Returns its result and what the server heard.
@@ -147,7 +156,7 @@ fn staged(acts: Vec<Act>, body: |u16| -> Vec<str>) -> (Vec<str>, Vec<str>) needs
     let result = scope {
         let playing = fork { stage.play(acts) }
         let result = body(stage.port)
-        stage.over.store(true, .Release)
+        stage.ended.count_down()
         playing.join_ok()
         result
     }

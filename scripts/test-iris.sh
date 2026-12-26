@@ -5,18 +5,22 @@ cd "$(dirname "$0")/.."
 mkdir -p .tmp/iris
 profile=$(mktemp -d)
 chrome=${CHROMIUM:-$(command -v chromium || command -v google-chrome || command -v brave)}
-"$chrome" --user-data-dir="$profile" --headless --disable-gpu --disable-background-networking --disable-extensions --no-first-run --remote-debugging-port=0 about:blank >"$profile/log" 2>&1 &
+exec {said}< <(exec "$chrome" --user-data-dir="$profile" --headless --disable-gpu --disable-background-networking --disable-extensions --no-first-run --remote-debugging-port=0 about:blank 2>&1)
 pid=$!
-trap 'kill "$pid" 2>/dev/null || :; wait "$pid" || :; rm -rf "$profile"' EXIT
-# The first start on a cold machine takes a while.
-for _ in {1..600}; do [[ -s "$profile/DevToolsActivePort" ]] && break; sleep 0.05; done
-if [[ ! -s "$profile/DevToolsActivePort" ]]; then echo "Chromium did not start" >&2; cat "$profile/log" >&2; exit 1; fi
-node --input-type=module - "$(head -1 "$profile/DevToolsActivePort")" <<'CDP'
+trap 'kill "$pid" 2>/dev/null || :; wait "$pid" 2>/dev/null || :; rm -rf "$profile"' EXIT
+# Chromium says when it listens. The first start on a cold machine takes a while.
+port=
+while IFS= read -r -t 30 -u "$said" line; do
+  echo "$line" >>"$profile/log"
+  if [[ $line =~ ^DevTools\ listening\ on\ ws://127\.0\.0\.1:([0-9]+)/ ]]; then port=${BASH_REMATCH[1]}; break; fi
+done
+if [[ -z $port ]]; then echo "Chromium did not start" >&2; cat "$profile/log" >&2; exit 1; fi
+cat <&"$said" >>"$profile/log" &
+node --input-type=module - "$port" <<'CDP'
 import assert from 'node:assert/strict'
 import {createServer} from 'node:http'
 import {readFileSync,writeFileSync} from 'node:fs'
 import {once} from 'node:events'
-import {setTimeout as delay} from 'node:timers/promises'
 
 const mime = {html:'text/html',wasm:'application/wasm',js:'text/javascript',wgsl:'text/plain'}
 const server = createServer((req,res)=>{
@@ -153,9 +157,17 @@ async function setup(socket){
 }
 await setup(first)
 const evaluate=async expression=>(await send('Runtime.evaluate',{expression,returnByValue:true})).result.value
+// Until the browser has painted twice, so that a change is on the screen.
+const painted=()=>send('Runtime.evaluate',{expression:'new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done)))',awaitPromise:true})
 async function shot(name){
-  await delay(260)
-  const {data}=await send('Page.captureScreenshot')
+  // Until the picture stands still.
+  let data='',last
+  for(let i=0;i<120 && data!==last;i++){
+    await painted()
+    last=data
+    data=(await send('Page.captureScreenshot')).data
+  }
+  assert.equal(data,last,'The page never stands still: '+name)
   writeFileSync(`.tmp/iris/${live?'live-':''}${name}-${width}.png`,Buffer.from(data,'base64'))
 }
 async function controls(){
@@ -183,7 +195,7 @@ const matches=(actual,want)=>typeof want==='string'?actual===want:want.test(actu
 async function scroll(down){
   if(keys){await key('Escape'); await key(down?'PageDown':'PageUp')}
   else await send('Input.dispatchMouseEvent',{type:'mouseWheel',x:width/2,y:440,deltaX:0,deltaY:down?460:-460})
-  await delay(60)
+  await painted()
 }
 async function locate(name,role='button'){
   let list
@@ -192,7 +204,7 @@ async function locate(name,role='button'){
     const c=list.find(c=>matches(c.name,name) && c.role===role && c.h>=24)
     if(c)return c
     if(i%13===12) await scroll(i<65)
-    await delay(30)
+    await painted()
   }
   throw Error(`Missing ${role} ${name}: ${list.map(c=>c.name)}; recent calls ${calls.slice(-15)}`)
 }
@@ -216,10 +228,11 @@ async function choose(name){
   assert.equal((await locate(c.name,'switch')).checked,'true')
 }
 async function expectText(pattern){
-  for(let i=0;i<100;i++){
+  const end=Date.now()+10_000
+  while(Date.now()<end){
     if(pattern.test(await reading()))return
     await controls()
-    await delay(60)
+    await painted()
   }
   throw Error('Missing text: '+pattern)
 }
@@ -232,7 +245,6 @@ async function visit(person){
   await send('Emulation.setDeviceMetricsOverride',{width,height:844,deviceScaleFactor:1,mobile:false})
   await send('Page.navigate',{url:url+'/'})
   await locate('Open a wallet')
-  await delay(160)
   if(person==='Alice')await shot('welcome')
   await fill('Your name',person)
   await key('Enter')
@@ -299,11 +311,12 @@ async function issuanceOptions(){
   await use(/^Approve University degree/)
   await expectText(/Offer approved/)
   await go('Wallet')
-  for(let attempt=0;attempt<5;attempt++){
+  // The issuer has a clock of its own, and gives nothing before its second is over. So the wallet asks until then.
+  const end=Date.now()+10_000
+  while(Date.now()<end){
     await use(/^Check .*approval/)
     await expectText(/Saved to your wallet|Waiting for the issuer/)
     if(/Saved to your wallet/.test(await reading()))break
-    await delay(1500)
   }
   await expectText(/Saved to your wallet/)
   await shot('batch')
@@ -355,12 +368,12 @@ async function frameCost(){
   for(let i=0;i<25;i++){
     const {x,y}=i%2?one:two
     await send('Input.dispatchMouseEvent',{type:'mouseMoved',x,y})
-    await delay(18)
+    await painted()
   }
   await shot('hover')
   for(let i=0;i<10;i++){
     await send('Input.dispatchMouseEvent',{type:'mouseWheel',x:Math.round(width*.65),y:450,deltaX:0,deltaY:64})
-    await delay(24)
+    await painted()
   }
   const times=await evaluate('window.irisFrames.slice()')
   times.sort((a,b)=>a-b)

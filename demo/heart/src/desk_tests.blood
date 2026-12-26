@@ -120,7 +120,7 @@ priv fn check_questions() needs { Marrow, std.test.Asserts } {
     }
 }
 
-priv fn check_choices() needs { Marrow, std.test.Asserts } {
+priv fn check_choices() needs { Marrow, std.sys.Clock.TestControl, std.test.Asserts } {
     // A code that travels another way.
     let coded = well("ann", .FaberOffer, "{\"credential\":\"library\",\"claims\":${form("library")},\"has_code\":true}")
     let link = quoted(get(coded, "link"))
@@ -139,7 +139,7 @@ priv fn check_choices() needs { Marrow, std.test.Asserts } {
     assert no_from("bob", .FaberApprove, "{\"id\":\"$id\"}") == "404 not_found"
     let _ = well("ann", .FaberApprove, "{\"id\":\"$id\"}")
     // The issuer answers no sooner than it said.
-    std.sys.Clock.sleep(std.time.millis(1_100))
+    std.sys.Clock.Test.advance(std.time.seconds(ASK_AGAIN_S))
     std.test.assert_eq_str("approved", get(well("bob", .WaitingFetch, "{\"id\":\"$waiting\"}"), "cards.0.title"), "Library card")
     assert get(well("bob", .Waiting, "{}"), "waiting") == "[]" && no_from("bob", .WaitingFetch, "{\"id\":\"$waiting\"}") == "404 not_found"
 
@@ -399,14 +399,20 @@ test "an office and a wallet exchange credentials and proofs over a connection" 
 test "a person gets, shows, loses and talks at the desks" {
     provide { std.sys.Host, std.Log.Null, vial.Keys.Memory(), cannula.Cannula.Canned([]) } {
         let file = vial.sqlite([])?
-        provide { sql.sqlite.Open(file, trusted: true), Loop(file) } {
-            open_town()?
-            check_formats()
-            check_questions()
-            check_choices()
-            check_revocation()
-            check_refusals()
-            check_talks()
+        let today = std.sys.Clock.wall().ns.to_u64()
+        provide { std.sys.Clock.Test } {
+            // The database has the clock of the machine, so ours starts at the same time. It ticks, because lists sort by time.
+            std.sys.Clock.Test.advance(std.time.nanos(today))
+            std.sys.Clock.Test.set_step(std.time.millis(1))
+            provide { sql.sqlite.Open(file, trusted: true), Loop(file) } {
+                open_town()?
+                check_formats()
+                check_questions()
+                check_choices()
+                check_revocation()
+                check_refusals()
+                check_talks()
+            }
         }
     }
 }

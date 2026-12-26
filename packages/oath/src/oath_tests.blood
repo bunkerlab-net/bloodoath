@@ -27,9 +27,9 @@ priv layer Gossip(): synapse.Handlers needs { synapse.Handlers, genome.Resolvers
 }
 
 /// Every server takes 15 seconds, or as long as the caller waits, and then says nothing.
-priv layer Swamp(): cannula.Cannula needs { cannula.Cannula, std.sys.Clock } {
+priv layer Swamp(): cannula.Cannula needs { cannula.Cannula, std.sys.Clock.TestControl } {
     fn send(request: cannula.Request) -> cannula.Response fails { cannula.Fault } {
-        std.sys.Clock.sleep(std.time.millis(std.num.min(request.limit_ms, 15_000).to_i64()))
+        std.sys.Clock.Test.advance(std.time.millis(std.num.min(request.limit_ms, 15_000).to_i64()))
         cannula.Cannula.send(request)?
     }
     ..
@@ -139,7 +139,7 @@ priv fn check_limits(config: Config) needs { Body, cannula.Recorded } fails { sq
     assert std.sys.Clock.now() - start == 10_000_000_000 && cannula.Recorded.calls().len() == 3
 }
 
-priv fn check_all(is_slow: bool) needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.test.Asserts }
+priv fn check_all(is_slow: bool) needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
     fails { sql.Error, std.os.Errno, antibody.Fault, spleen.Fault, synapse.Fault, capsid.Error }
 {
     let config = Config.at("https://agent.example/")
@@ -170,11 +170,17 @@ test "strangers with slow servers don't hold a request" {
 
 test "requests, messages and work reach their packages" {
     provide { std.sys.Host } {
-        provide { sql.sqlite.Memory } { check_all(false)? }
+        // The database has the clock of the machine, so ours starts at the same time.
+        let today = std.time.nanos(std.sys.Clock.wall().ns.to_u64())
+        provide { sql.sqlite.Memory } {
+            provide { std.sys.Clock.Test } { std.sys.Clock.Test.advance(today); check_all(false)? }
+        }
         if vial.postgres_url() is .Some(url) {
             let pool = vial.postgres(url)?
             defer pool.close()
-            provide { sql.pg.Pooled(pool) } { check_all(false)? }
+            provide { sql.pg.Pooled(pool) } {
+                provide { std.sys.Clock.Test } { std.sys.Clock.Test.advance(today); check_all(false)? }
+            }
         }
     }
 }

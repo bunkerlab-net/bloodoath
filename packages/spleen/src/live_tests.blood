@@ -471,11 +471,11 @@ test "a used wrapping token and an expired JWT recover with a new file" {
                 (b.with_jwt("oath", jwt), jwt.clone(), "jwt-other", "jwt", "OpenBao refused the service account token"),
             ] {
                 std.sys.write_text(file, b.text(bad)?)?
-                provide { cannula.Cannula.Live(cannula.Config {}), Keys.Bao(config) } {
+                provide { std.sys.Clock.Test, cannula.Cannula.Live(cannula.Config {}), Keys.Bao(config) } {
                     assert why_not().starts_with(why)
                     assert !Access.is_ready()
                     std.sys.write_text(file, b.text(good)?)?
-                    std.sys.Clock.sleep(std.time.nanos(REST_NS))
+                    std.sys.Clock.Test.advance(std.time.nanos(REST_NS))
                     assert Access.is_ready()
                     let one = visit()?
                     assert Keys.create(one, .None, .Ed25519, .Sign)?.0.vault is .Transit
@@ -485,31 +485,40 @@ test "a used wrapping token and an expired JWT recover with a new file" {
     }
 }
 
-/// Signs for 8 seconds and returns how often that worked. It stops at the first fault.
-fn labor(tenant: plasma.Tenant, key: plasma.KeyRef, public: clot.Platelet) -> u64 needs { Keys, std.sys.Clock } fails { Fault, clot.Error } {
-    let end = std.sys.Clock.now() + 8_000_000_000
-    let done: u64 = 0
-    while std.sys.Clock.now() < end {
-        public.verify(.EdDSA, "message", Keys.sign(tenant, key, .EdDSA, "message")?)?
-        done += 1
-        std.sys.Clock.sleep(std.time.millis(5))
+/// OpenBao, except that it doesn't know the token of one call in the middle of the load. The refusal is a real one.
+layer Forgetful: cannula.Cannula needs { cannula.Cannula } {
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn send(request: cannula.Request) -> cannula.Response fails { cannula.Fault } {
+        if request.headers.get(TOKEN_HEADER).is_none() || calls.fetch_add(1, .AcqRel) != 40 { return cannula.Cannula.send(request)? }
+        let own = request.clone()
+        own.headers.set_bytes(TOKEN_HEADER, "b.gone") catch { _ => fail cannula.Fault.BadUrl }
+        let answer = cannula.Cannula.send(own)?
+        if answer.status == 403 { answer } else { fail cannula.Fault.Dropped }
     }
-    done
+    ..
+}
+
+const ROUNDS: u64 = 30
+
+/// Signs `ROUNDS` times, and the clock moves on by 50 ms each time. It stops at the first fault.
+fn labor(tenant: plasma.Tenant, key: plasma.KeyRef, public: clot.Platelet) -> u64 needs { Keys, std.sys.Clock.TestControl } fails { Fault, clot.Error } {
+    for _ in 0..ROUNDS {
+        public.verify(.EdDSA, "message", Keys.sign(tenant, key, .EdDSA, "message")?)?
+        std.sys.Clock.Test.advance(std.time.millis(50))
+    }
+    ROUNDS
 }
 
 test "a token that ends under load fails no call" {
     provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks } {
         if bench() is .Some(b) {
-            // Its lease is 3 seconds, so it ends or is renewed at least twice.
-            provide { cannula.Cannula.Live(cannula.Config {}), Keys.Bao(b.with_jwt("oath-brief", "${b.dir}/jwt")) } {
+            // Its lease is 3 seconds, and the 8 workers together spend 12. That is less than one call may take, so none times out.
+            provide { std.sys.Clock.Test, cannula.Cannula.Live(cannula.Config {}), Forgetful, Keys.Bao(b.with_jwt("oath-brief", "${b.dir}/jwt")) } {
                 let one = visit()?
                 let made = Keys.create(one, .None, .Ed25519, .Sign)?
                 let key = made.0
                 let public = public_part(made)?
-                for done in std.tasks.run_workers(8, |_w: u64| -> Option<u64> { try labor(one, key, public) }) { assert (done ?? 0) > 10 }
-                // Without anybody renewing it, it is really over.
-                std.sys.Clock.sleep(std.time.seconds(4))
-                assert Keys.sign(one, key, .EdDSA, "message")?.len() == 64
+                for done in std.tasks.run_workers(8, |_w: u64| -> Option<u64> { try labor(one, key, public) }) { assert done == .Some(ROUNDS) }
             }
         } else { assert_no_bench() }
     }

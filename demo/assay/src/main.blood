@@ -13,7 +13,7 @@ bundle Marrow = { cannula.Cannula, spleen.Keys, sql.Db, std.Log, std.sys.Clock, 
 bundle Host = { std.tasks.Tasks, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
 
 priv const WORKERS: u64 = 8
-/// How long the background loop rests if nothing waits.
+/// The longest rest of the background loop. A request ends it sooner, and an errand can be due later.
 priv const REST_MS: i64 = 50
 
 priv fn failed(status: u16) -> http.Response { http.Response.empty(status) }
@@ -61,10 +61,10 @@ priv fn work(a: Actor, file: str) -> bool needs { cannula.Cannula, spleen.Keys, 
     }
 }
 
-priv fn work_forever(a: Actor, file: str) needs { cannula.Cannula, spleen.Keys, std.Log, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn work_forever(a: Actor, file: str, wake: std.sync.Semaphore) needs { cannula.Cannula, spleen.Keys, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     while true {
         let did_one: Option<bool> = try work(a, file)
-        if !(did_one ?? false) { std.tasks.sleep(std.time.millis(REST_MS)) ?? () }
+        if !(did_one ?? false) { let _ = wake.acquire_timeout(1, std.time.millis(REST_MS)) }
     }
 }
 
@@ -79,15 +79,17 @@ priv layer Front(): http.Exchange {
     fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome { http.Outcome.Reply(failed(meta.match_status)) }
 }
 
-priv layer Hands(a: Actor, file: str): http.WorkerHandler needs { cannula.Cannula, spleen.Keys, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv layer Hands(a: Actor, file: str, wake: std.sync.Semaphore): http.WorkerHandler needs { cannula.Cannula, spleen.Keys, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let .Some(call) = call_of(req) else { return http.Outcome.Reply(failed(400)) }
         let made = try serve(a, file, call)
+        wake.release(1)
         http.Outcome.Reply(if move made is .Ok(reply) { reply } else { failed(503) })
     }
 }
 
-priv fn run(port: u16, url: str, hosts: Vec<str>) needs { Host, std.Log } fails { sql.Error, Broken, cannula.BadConfig } {
+/// A request releases `wake`, so that its errands are done at once.
+priv fn run(port: u16, url: str, hosts: Vec<str>, wake: std.sync.Semaphore) needs { Host, std.Log } fails { sql.Error, Broken, cannula.BadConfig } {
     let file = "/tmp/assay-$port-${std.sys.Clock.now()}.db"
     provide { cannula.Cannula.Live(cannula.Config { private_hosts: hosts.clone() }), vial.Keys.Memory() } {
         let a = provide { sql.sqlite.Open(file, trusted: true) } {
@@ -106,8 +108,8 @@ priv fn run(port: u16, url: str, hosts: Vec<str>) needs { Host, std.Log } fails 
         std.sys.Stdio.eprintln("Bloodoath listens on port $port")
         provide { http.SseHub.None, http.WorkerLane.FromPool(pool) } {
             scope {
-                let working = fork { work_forever(a, file) }
-                let handling = fork { provide { Hands(a, file) } { pool.run() } }
+                let working = fork { work_forever(a, file, wake) }
+                let handling = fork { provide { Hands(a, file, wake) } { pool.run() } }
                 provide { http.Ticker.None, http.PipeLane.None, Front() } {
                     // However it ends, the threads below have to end too.
                     let _: Option<()> = try server.run()
@@ -129,7 +131,7 @@ pub fn main() -> u8 {
             let url = std.sys.Env.var("PEER_URL") ?? "http://localhost:$port"
             // The other agent is on this machine or in this network, which Bloodoath does not call unless it is told to.
             let hosts = (std.sys.Env.var("PEER_HOSTS") ?? "localhost").split(",")
-            run(port.to_u16(), url, hosts) catch {
+            run(port.to_u16(), url, hosts, std.sync.Semaphore.new(0)) catch {
                 Broken { why } => { std.sys.Stdio.eprintln("assay: $why"); return 1 }
                 _ => { std.sys.Stdio.eprintln("assay: the database can't be used"); return 1 }
             }

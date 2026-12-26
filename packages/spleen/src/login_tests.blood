@@ -251,20 +251,22 @@ shareable service Matron {
     fn revoke()
 }
 
-/// An OpenBao for many threads. It accepts only the newest token, and a login takes a while.
+const CROWD: u64 = 20
+
+/// An OpenBao for many threads. It accepts only the newest token, and refuses nobody before everybody has asked.
 layer Busy: cannula.Cannula, Matron needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let ward: Ward = new_ward()
+    let refused: std.sync.Latch = std.sync.Latch.new(CROWD)
     fn logins() -> u64 { ward.logins.load(.Acquire) }
     fn revoke() { ward.good.store(99, .Release) }
     fn send(request: cannula.Request) -> cannula.Response fails { cannula.Fault } {
         if request.url.ends_with("/login") {
-            std.sys.Clock.sleep(std.time.millis(20))
             let n = ward.logins.fetch_add(1, .AcqRel) + 1
             ward.good.store(n, .Release)
             return cannula.Response { status: 200, headers: http.ClientHeaders.new(), body: std.bytes.of_str("{\"auth\":{\"client_token\":\"b.$n\",\"lease_duration\":600}}") }
         }
-        std.sys.Clock.sleep(std.time.millis(5))
         let is_good = request.headers.get("X-Vault-Token") == .Some("b.${ward.good.load(.Acquire)}")
+        if !is_good { refused.arrive_and_wait() }
         cannula.Response { status: if is_good { 404 } else { 403 }, headers: http.ClientHeaders.new(), body: std.bytes.of_str("{\"errors\":[]}") }
     }
     fn open(_request: cannula.Request) -> cannula.Socket fails { cannula.Fault } { fail cannula.Fault.BadUrl }
@@ -280,11 +282,11 @@ test "a burst of refused calls causes one login" {
         let config = Config { url: "http://bao.test", login: Login.kubernetes("oath", file) }
         provide { Busy, Keys.Bao(config) } {
             // Without any token they wait for the first login.
-            assert std.tasks.run_workers(20, |_w: u64| -> bool { ask() }).all({ ok => ok })
+            assert std.tasks.run_workers(CROWD, |_w: u64| -> bool { ask() }).all({ ok => ok })
             assert Matron.logins() == 1
             // Somebody revokes the token.
             Matron.revoke()
-            assert std.tasks.run_workers(20, |_w: u64| -> bool { ask() }).all({ ok => ok })
+            assert std.tasks.run_workers(CROWD, |_w: u64| -> bool { ask() }).all({ ok => ok })
             assert Matron.logins() == 2
         }
     }

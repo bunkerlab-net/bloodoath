@@ -26,15 +26,13 @@ docker run --detach --rm --name "$container" --publish 127.0.0.1::8200 --add-hos
 # Runs `sh` in the container, where `bao` has the root token.
 inside() { docker exec --interactive --env BAO_ADDR=http://127.0.0.1:8200 --env BAO_TOKEN="$root" "$container" sh -eu "$@"; }
 
-tries=0
+end=$((SECONDS + 60))
 until inside -c 'bao status' > /dev/null 2>&1; do
-    tries=$((tries + 1))
-    if [ "$tries" -gt 120 ]; then
+    if [ "$SECONDS" -ge "$end" ]; then
         echo "OpenBao did not start" >&2
         docker logs "$container" >&2
         exit 1
     fi
-    sleep 0.5
 done
 port="$(docker port "$container" 8200/tcp | sed -n '1s/.*://p')"
 echo "Testing on $(docker exec "$container" bao version), port $port"

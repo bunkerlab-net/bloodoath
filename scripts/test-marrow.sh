@@ -20,15 +20,13 @@ if [ -z "$container" ]; then
 fi
 
 # The image starts a temporary server first, which only listens on its Unix socket.
-tries=0
+end=$((SECONDS + 60))
 until docker exec "$container" pg_isready --quiet --host 127.0.0.1 --username postgres; do
-    tries=$((tries + 1))
-    if [ "$tries" -gt 120 ]; then
+    if [ "$SECONDS" -ge "$end" ]; then
         echo "PostgreSQL did not start" >&2
         docker logs "$container" >&2
         exit 1
     fi
-    sleep 0.5
 done
 
 # A container of CI also listens on IPv6, which is a second line.
