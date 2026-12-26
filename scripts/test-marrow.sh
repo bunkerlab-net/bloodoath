@@ -48,6 +48,9 @@ fi
 # One test looks for random safe primes, which sometimes takes minutes. Blood refuses a limit for a test that is not in
 # the run, so only a run of everything has it.
 limits=(--timeout 120)
+# The mathematics of AnonCreds is 5 times faster when it is optimized. Building that takes longer, so it only pays in CI,
+# which keeps what it has built.
+if [ -n "${GITHUB_ACTIONS:-}" ]; then limits+=(--release); fi
 if [ "$#" -eq 0 ]; then limits+=(--timeout 'antibody.a new key of a credential definition is valid=1200'); fi
 
 # Blood would otherwise repeat the verdict of a run without a database.
