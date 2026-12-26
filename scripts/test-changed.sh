@@ -24,7 +24,14 @@ for file in "$@" "${deleted[@]}"; do
             ;;
     esac
 done
-if $compile; then blood check; fi
+if $compile; then
+    blood check
+    # Only warnings make it fail. The rest is advice, which would hide them here.
+    if ! findings=$(blood lint 2>&1); then
+        grep -v ' advice lint' <<< "$findings"
+        exit 1
+    fi
+fi
 if [ "${#packages[@]}" -eq 0 ]; then exit 0; fi
 
 # `blood test` exits with 2 when a package has no tests, which is fine, but also when code does not

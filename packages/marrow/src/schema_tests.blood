@@ -8,6 +8,8 @@ test "PostgreSQL is either tested or reported as not tested" {
         } else {
             "PostgreSQL WAS NOT TESTED: run scripts/test-marrow.sh, or set OATH_TEST_PG_URL"
         })
+        // In CI there is no excuse.
+        assert vial.postgres_url().is_some() || std.sys.Env.var("GITHUB_ACTIONS").is_none()
     }
 }
 
@@ -25,7 +27,7 @@ test "the schema installs once and the database tells the time" {
             let pool = vial.postgres(url)?
             defer pool.close()
             provide { sql.pg.Pooled(pool) } { check_migrations()? }
-        }
+        } else { assert std.sys.Env.var("OATH_TEST_PG_URL").is_none() }
     }
 }
 
@@ -45,6 +47,6 @@ test "every foreign key has an index that starts with its columns" {
                     """)?
                 assert std.text.join(slow, ", ") == ""
             }
-        }
+        } else { assert std.sys.Env.var("OATH_TEST_PG_URL").is_none() }
     }
 }

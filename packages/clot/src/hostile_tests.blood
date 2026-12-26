@@ -270,11 +270,14 @@ test "random RSA numbers in a well-formed key file never trap" (seed: u64) {
         let seen: Set<str> = Set.new<str>()
         for _: u64 in 0..3 {
             let read = try Thrombin.from_der(odd_rsa_file(mut r))
-            if move read is .Ok(key) {
-                // The parts do not belong together, so the private operation must notice.
-                let made = try key.sign(.RS256, "message")
-                assert made == .Err(Error.Fault)
-                exercise_private(move key, mut r, mut seen)
+            match move read {
+                .Ok(key) => {
+                    // The parts do not belong together, so the private operation must notice.
+                    let made = try key.sign(.RS256, "message")
+                    assert made == .Err(Error.Fault)
+                    exercise_private(move key, mut r, mut seen)
+                }
+                .Err(why) => assert why is Error.BadKey { .. }
             }
         }
     }
@@ -360,6 +363,7 @@ test "hostile encrypted tokens never trap" (seed: u64) {
     provide { std.sys.Random.Live } {
         let r = std.rand.seeded(seed)
         for t in JWE_CASES {
+            assert (try Jwe.parse(t.b)).is_ok()
             // One damaged text, and one with a part that is damaged under its base64url.
             let parts: Vec<str> = t.b.split(".")
             let i = r.below(parts.len())

@@ -7,6 +7,11 @@ namespace spleen
 /// The server and the folder with the credentials, when there is one.
 struct Bench { url: str, dir: str }
 
+/// A test may only do nothing if nobody asked for OpenBao. With one of the two variables, somebody did.
+fn assert_no_bench() needs { std.sys.Env, std.test.Asserts } {
+    assert std.sys.Env.var("OATH_TEST_BAO_URL").is_none() && std.sys.Env.var("OATH_TEST_BAO_DIR").is_none()
+}
+
 fn bench() -> Option<Bench> needs { std.sys.Env } {
     let .Some(url) = std.sys.Env.var("OATH_TEST_BAO_URL") else { return .None }
     let .Some(dir) = std.sys.Env.var("OATH_TEST_BAO_DIR") else { return .None }
@@ -112,7 +117,7 @@ test "transit makes each kind of key for signatures" {
                     }
                 }
             }
-        }
+        } else { assert_no_bench() }
     }
 }
 
@@ -181,7 +186,7 @@ test "KV has each kind of private key that transit can't use" {
                 }
                 assert checked == 12
             }
-        }
+        } else { assert_no_bench() }
     }
 }
 
@@ -206,7 +211,7 @@ test "clearing a tenant deletes all its keys and no others" {
                 for key in made { assert (try Keys.public(two, key)) is .Err(.NotFound) }
                 assert Keys.public(one, other)?.is_some()
             }
-        }
+        } else { assert_no_bench() }
     }
 }
 
@@ -242,7 +247,7 @@ test "KV has shared keys" {
                 assert (try Keys.import_shared(one, .Some("jefe"), jefe, .Encrypt)) is .Err(.Duplicate)
                 assert (try Keys.import_shared(one, .None, jefe, .Agree)) is .Err(.WrongPurpose)
             }
-        }
+        } else { assert_no_bench() }
     }
 }
 
@@ -272,7 +277,7 @@ test "each kind of key can be imported" {
                     }
                 }
             }
-        }
+        } else { assert_no_bench() }
     }
 }
 
@@ -297,7 +302,7 @@ test "a secret comes back, and only a secret" {
                 defer large.wipe()
                 assert (try Keys.keep(one, .None, large)) is .Err(.Unsupported { .. })
             }
-        }
+        } else { assert_no_bench() }
     }
 }
 
@@ -317,7 +322,7 @@ test "an id can be long, and no id leads elsewhere" {
                     for vault in [plasma.Vault.Transit, .Kv] { assert (try Keys.public(one, plasma.KeyRef { vault, id: id.clone() })) is .Err(.NotFound) }
                 }
             }
-        }
+        } else { assert_no_bench() }
     }
 }
 
@@ -359,7 +364,7 @@ test "of twenty threads with one id, one gets the key" {
                     }
                 }
             }
-        }
+        } else { assert_no_bench() }
     }
 }
 
@@ -381,7 +386,7 @@ test "a claim without a key blocks its id until it is deleted" {
                 let age = (label.now ?? fail Fault.NotFound) - (unix_ms(label.made) ?? fail Fault.NotFound)
                 assert age > -2_000 && age < CLAIM_MS
             }
-        }
+        } else { assert_no_bench() }
     }
 }
 
@@ -412,7 +417,7 @@ test "a key without its metadata works and repairs itself" {
                 let (_, made) = pulp.shelve(one, key, .Some(.Encrypt), false, "0123456789abcdef")?
                 assert made != "2026-01-01T00:00:00Z" && Keys.public(one, key)?.is_none()
             }
-        }
+        } else { assert_no_bench() }
     }
 }
 
@@ -448,7 +453,7 @@ test "both logins work, and Bloodoath's own token can't export a key" {
                     assert cannula.Cannula.send(request)?.status == status
                 }
             }
-        }
+        } else { assert_no_bench() }
     }
 }
 
@@ -476,7 +481,7 @@ test "a used wrapping token and an expired JWT recover with a new file" {
                     assert Keys.create(one, .None, .Ed25519, .Sign)?.0.vault is .Transit
                 }
             }
-        }
+        } else { assert_no_bench() }
     }
 }
 
@@ -506,6 +511,6 @@ test "a token that ends under load fails no call" {
                 std.sys.Clock.sleep(std.time.seconds(4))
                 assert Keys.sign(one, key, .EdDSA, "message")?.len() == 64
             }
-        }
+        } else { assert_no_bench() }
     }
 }

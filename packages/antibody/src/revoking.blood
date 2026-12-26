@@ -82,10 +82,11 @@ priv fn now_seconds() -> u64 needs { std.sys.Clock } { (plasma.now_ms() / 1_000)
 
 /// Removes what an attempt that failed has left. If that fails too, the errand does it later.
 priv fn forget_registry(tenant: plasma.Tenant, private_id: str, key: plasma.KeyRef) needs { spleen.Keys, sql.Db } {
-    try {
+    // If this fails, the errand that calls [[check_registry]] does it later.
+    let _: Option<()> = try {
         forget_key(tenant, key)?
         let _ = marrow.record.delete<AnonCredsRevocationRegistryDefinitionPrivateRecord>(tenant, private_id)?
-    } catch { _ => {} }
+    }
 }
 
 /// Removes a registry that nobody finished, and its key. Safe to repeat. The record goes first, so if somebody finishes

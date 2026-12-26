@@ -300,8 +300,9 @@ fn roaming_cases(c: vein.vp.Cast, t: Town) needs { Stage } fails { vein.Error, s
         // Somebody else with a good token can't take a session over.
         let made = offer(c, by_code(.Some(OUTSIDE), false))?
         let state = made.session.body.authorization.clone() ?? SessionAuthorization {}
+        let issuer_state = vein.text_value(state.issuerState.clone() ?? "")
         let thieves: Vec<str> = []
-        for sub in ["erika", "mallory"] { thieves.push(token_by(c, o.key, "at+jwt", [("aud", vein.text_value(ISSUER)), ("sub", vein.text_value(sub)), ("scope", vein.text_value("degree")), ("issuer_state", vein.text_value(state.issuerState.clone() ?? ""))])?) }
+        for sub in ["erika", "mallory"] { thieves.push(token_by(c, o.key, "at+jwt", [("aud", vein.text_value(ISSUER)), ("sub", vein.text_value(sub)), ("scope", vein.text_value("degree")), ("issuer_state", issuer_state.clone())])?) }
         assert_fault("the first subject", post_json(config, "$ISSUER/credential", thieves[0], request_for("degree", [proof_by(c, c.holder, ISSUER, "old")?])), "400 invalid_nonce")
         assert_fault("the second subject", post_json(config, "$ISSUER/credential", thieves[1], request_for("degree", [proof_by(c, c.holder, ISSUER, nonce_of(config))?])), "400 credential_request_denied")
         assert_fault("the first subject again", post_json(config, "$ISSUER/credential", thieves[0], request_for("degree", [proof_by(c, c.holder, ISSUER, nonce_of(config))?])), "200 ")

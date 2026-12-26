@@ -14,7 +14,8 @@ priv fn text_of(r: http.Response) -> str { std.text.from_utf8_lossy(r.body.as_by
 
 /// The status and the name of the problem.
 priv fn verdict(r: http.Response) -> str {
-    let name = try { std.json.Cursor.new(r.body.as_bytes()).field("error")?.as_str()? } catch { std.json.Bad { .. } => "" }
+    let body = std.json.Value.parse(text_of(r)) ?? std.json.Value.Null
+    let name = if body.get_view("error") is .Some(own) { own.as_str() ?? "" } else { "" }
     "${r.status} $name"
 }
 

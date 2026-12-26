@@ -15,6 +15,7 @@ Bloodoath is a library for applications that issue, hold and verify digital cred
 mise install
 blood pkg fetch
 blood check
+blood lint
 blood test
 hk install --mise
 ```

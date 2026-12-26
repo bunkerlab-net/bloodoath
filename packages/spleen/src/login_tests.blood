@@ -35,10 +35,11 @@ fn ask() -> bool needs { Keys } { why_not() == "" }
 
 /// Why OpenBao gave no answer, or an empty text.
 fn why_not() -> str needs { Keys } {
-    try {
-        let _ = Keys.public(plasma.Tenant.root(), plasma.KeyRef { vault: .Transit, id: "a" })?
-        ""
-    } catch { Fault.Unavailable { why } => why, Fault.NotFound => "", fault => "$fault" }
+    match (try Keys.public(plasma.Tenant.root(), plasma.KeyRef { vault: .Transit, id: "a" })) {
+        .Ok(_) | .Err(Fault.NotFound) => ""
+        .Err(Fault.Unavailable { why }) => why.clone()
+        .Err(fault) => "$fault"
+    }
 }
 
 fn text_of(body: Vec<u8>) -> str { std.text.from_utf8_lossy(body.view_of()) }

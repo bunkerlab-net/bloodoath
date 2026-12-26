@@ -82,7 +82,8 @@ priv layer Front(): http.Exchange {
 priv layer Hands(a: Actor, file: str): http.WorkerHandler needs { cannula.Cannula, spleen.Keys, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let .Some(call) = call_of(req) else { return http.Outcome.Reply(failed(400)) }
-        http.Outcome.Reply(serve(a, file, call) catch { _ => failed(503) })
+        let made = try serve(a, file, call)
+        http.Outcome.Reply(if move made is .Ok(reply) { reply } else { failed(503) })
     }
 }
 
@@ -107,7 +108,10 @@ priv fn run(port: u16, url: str, hosts: Vec<str>) needs { Host, std.Log } fails 
             scope {
                 let working = fork { work_forever(a, file) }
                 let handling = fork { provide { Hands(a, file) } { pool.run() } }
-                provide { http.Ticker.None, http.PipeLane.None, Front() } { server.run() catch { _ => {} } }
+                provide { http.Ticker.None, http.PipeLane.None, Front() } {
+                    // However it ends, the threads below have to end too.
+                    let _: Option<()> = try server.run()
+                }
                 pool.close()
                 handling.join_ok()
                 working.join_ok()

@@ -18,7 +18,7 @@ priv fn act(pool: sql.pg.Pool, what: str, worker: u64) -> Option<bool>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
 {
     provide { sql.pg.Pooled(pool) } {
-        let won = try {
+        let won: Option<bool> = try {
             match what {
                 "migrate" => migrate()? > 0
                 "lease" => marrow.lease.acquire("job", "replica-$worker", 60_000)?.is_some()
@@ -33,8 +33,8 @@ priv fn act(pool: sql.pg.Pool, what: str, worker: u64) -> Option<bool>
                 }
                 _ => false
             }
-        } catch { _ => return .None }
-        .Some(won)
+        }
+        won
     }
 }
 
@@ -75,6 +75,6 @@ test "of many replicas, one wins" {
                 let count = (REPLICAS * 5).to_i64()
                 assert marrow.record.find_one<Tally>(one(), marrow.record.Query.tag("count", "$count"))?.is_some()
             }
-        }
+        } else { assert std.sys.Env.var("OATH_TEST_PG_URL").is_none() }
     }
 }

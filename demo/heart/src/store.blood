@@ -48,16 +48,21 @@ priv fn work_one(agent: oath.Config, lane: oath.Lane) -> bool needs { Marrow } f
     (lane is .Quick && delete_wallet()?) || work_for_oath(agent, lane)
 }
 
+priv fn cant_open(why: str) -> http.Response needs { std.Log } {
+    std.Log.warn("the SQLite file could not be opened for a request", [.Str("why", why)])
+    unavailable()
+}
+
 pub layer Store.Sqlite(path: str): Store needs { cannula.Cannula, spleen.Keys, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn migrate() -> u64 fails { sql.Error } { provide { sql.sqlite.Open(path, trusted: true) } { marrow.migrate()? + migrate_visitors()? } }
     fn count_lost() -> i64 fails { sql.Error } { provide { sql.sqlite.Open(path, trusted: true) } { marrow.outbox.count_lost()? } }
     fn sweep() -> i64 fails { sql.Error } { provide { sql.sqlite.Open(path, trusted: true) } { sweep_all()? } }
     fn work(agent: oath.Config, lane: oath.Lane) -> bool fails { sql.Error } { provide { sql.sqlite.Open(path, trusted: true) } { work_one(agent, lane)? } }
     fn attend(site: Site, agent: oath.Config, call: Call) -> http.Response {
-        try { provide { sql.sqlite.Open(path, trusted: true) } { answer(site, agent, call) } } catch { _ => unavailable() }
+        try { provide { sql.sqlite.Open(path, trusted: true) } { answer(site, agent, call) } } catch { e => cant_open("$e") }
     }
     fn serve(agent: oath.Config, call: vein.Call) -> http.Response {
-        try { provide { sql.sqlite.Open(path, trusted: true) } { ask_oath(agent, call) } } catch { _ => unavailable() }
+        try { provide { sql.sqlite.Open(path, trusted: true) } { ask_oath(agent, call) } } catch { e => cant_open("$e") }
     }
 }
 

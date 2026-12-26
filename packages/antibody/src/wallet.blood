@@ -21,8 +21,8 @@ pub fn store_link_secret(tenant: plasma.Tenant, link_secret_id: Option<str>, lin
     let key_id = "link-secret-${fresh_id()?}"
     let key = spleen.Keys.keep(tenant, .Some(key_id), sealed) catch { e => fail key_fault(e, "link secret") }
     let is_stored = false
-    // Nobody ever used the secret if its record could not be stored.
-    defer { if !is_stored { forget_key(tenant, key) catch { _ => {} } } }
+    // Nobody ever used the secret if its record could not be stored. One that can't be deleted either opens nothing.
+    defer { if !is_stored { let _ = try forget_key(tenant, key) } }
     for _ in 0..TRIES {
         if marrow.record.find_unique<AnonCredsLinkSecretRecord>(tenant, "linkSecretId", tag_text(name))?.is_some() { fail invalid("there is a link secret with the id $name") }
         let made = add_link_secret(tenant, fresh_id()?, name, key.text(), set_as_default) catch {

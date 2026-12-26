@@ -104,8 +104,9 @@ priv fn read_ask(request: std.json.Value, limits: receptor.Limits) -> DcqlAsk fa
 /// Whether two DIDs of a verifier have the same keys for messages. A verifier can name another DID of its own than the
 /// one in the connection.
 priv fn shares_keys(tenant: plasma.Tenant, theirs: str, audience: str) -> bool needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { synapse.Fault } {
-    let own = document_of(tenant, theirs)?.all_recipient_keys() catch { _ => return false }
-    let other = document_of(tenant, audience)?.all_recipient_keys() catch { _ => return false }
+    let (mine, other_side) = (document_of(tenant, theirs)?, document_of(tenant, audience)?)
+    let own = mine.all_recipient_keys() catch { genome.Fault.Invalid { .. } | genome.Fault.NotFound { .. } | genome.Fault.Unsupported { .. } => return false }
+    let other = other_side.all_recipient_keys() catch { genome.Fault.Invalid { .. } | genome.Fault.NotFound { .. } | genome.Fault.Unsupported { .. } => return false }
     !own.is_empty() && own.all({ key => other.any({ one => one.to_multikey() == key.to_multikey() }) })
 }
 

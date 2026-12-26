@@ -115,10 +115,11 @@ priv fn cache_key(kind: str, id: str) -> str { "$kind:${std.enc.hex_str(std.cryp
 priv fn cached<T: std.Json>(kind: str, id: str) -> Option<Found<T>> needs { sql.Db } fails { sql.Error } {
     let body = marrow.cache.get(plasma.Tenant.root(), CACHE, cache_key(kind, id))?
     let .Some(text) = body else { return .None }
-    let value = std.json.Value.parse(text) catch { _ => return .None }
+    let value = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
     let .Some(object) = value.get_view("object") else { return .None }
     let .Some(metadata) = value.get_view("metadata") else { return .None }
-    let thawed = read_value<T>(object.to_owned()) catch { _ => return .None }
+    let read = try read_value<T>(object.to_owned())
+    let .Ok(thawed) = move read else { return .None }
     .Some(Found { object: .Some(thawed), metadata: metadata.to_owned(), served_from_cache: true })
 }
 
