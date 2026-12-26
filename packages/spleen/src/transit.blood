@@ -7,7 +7,8 @@
 ///
 /// A replica can die between its claim and its key. A claim that is older than [[CLAIM_MS]] and has no key is
 /// therefore free, and `cas` lets one caller take it over. A call with a new login in the middle of it ends
-/// before that. A random id needs no claim, because nobody else can have it.
+/// before that. A key with a random id gets the same entry without these checks, because nobody else can have the
+/// id. So the KV engine has a list of all keys of a tenant, and [[Keys.clear]] finds them.
 namespace spleen
 
 const TRANSIT_MOUNT: str = "oath-transit"
@@ -72,12 +73,14 @@ priv fn Pulp.unclaim(p: Pulp, tenant: plasma.Tenant, key: plasma.KeyRef) needs {
     if is_free { p.remove(claim_path(tenant, key) ?? return) ?? () }
 }
 
-/// Makes a key by sending `body` to `path`, under a claim if the caller chose the id.
+/// Makes a key by sending `body` to `path`, after its entry in KV. That is a claim if the caller chose the id.
 priv fn Pulp.transit_make(p: Pulp, tenant: plasma.Tenant, key: plasma.KeyRef, is_chosen: bool, path: str, move body: Vec<u8>) -> cannula.Response
     needs { Hilum } fails { Fault }
 {
-    if is_chosen { p.claim(tenant, key)? }
-    errdefer { if is_chosen { p.unclaim(tenant, key) } }
+    if is_chosen { p.claim(tenant, key)? } else if p.put(claim_path(tenant, key)?, 0, "{}")?.is_none() {
+        fail Fault.Unavailable { why: "OpenBao did not take the entry of a new key" }
+    }
+    errdefer p.unclaim(tenant, key)
     let answer = p.call(.Post, path, move body)?
     if !answer.is_ok() { fail Fault.Unsupported { what: "a key that OpenBao does not take" } }
     answer

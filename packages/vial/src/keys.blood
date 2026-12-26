@@ -173,4 +173,13 @@ pub layer Keys.Memory(): spleen.Keys needs { std.sys.Random } {
         let name = slot(tenant, key)
         ring.all.with { mut all => all.remove(name).is_some() }
     }
+    fn clear(tenant: plasma.Tenant) -> u64 fails { spleen.Fault } {
+        if tenant.is_root() { fail spleen.Fault.Unsupported { what: "the root tenant" } }
+        let start = "${tenant.id()}/"
+        ring.all.with { mut all =>
+            let names = [name.clone() for name in all.keys_view() if name.starts_with(start)]
+            for name in names { let _ = all.remove(name) }
+            names.len()
+        }
+    }
 }

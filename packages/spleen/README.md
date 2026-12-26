@@ -26,6 +26,7 @@ certificate comes from a private authority, name that in `cannula.Config.authori
 | `Keys.sign`, `agree`, `encrypt`, `decrypt` | Use a key |
 | `Keys.keep`, `reveal` | Store a secret that only its owner understands, and give it back |
 | `Keys.delete` | Delete a key |
+| `Keys.clear` | Delete all keys of a tenant. Call it before `marrow.tenant.delete` |
 | `Access.is_ready` | Whether there is a valid token, for the readiness check |
 | `Access.is_reachable` | Whether OpenBao answers and is not sealed |
 | `Keys.Bao(config)` | The layer for both services. It fails with `BadConfig` |
@@ -43,16 +44,17 @@ caller or a text of OpenBao.
 | --- | --- | --- |
 | Ed25519, P-256, P-384, P-521 and RSA, for `Sign` | transit | `oath-transit/keys/<tenant>.<id>.k` |
 | Everything else | KV version 2 | `oath-kv/data/<tenant>/<id>` |
-| The claim on an id that a caller chose in transit | KV version 2 | `oath-kv/data/<tenant>/<id>.t` |
+| An empty entry for each key in transit, which is also the claim on an id that a caller chose | KV version 2 | `oath-kv/data/<tenant>/<id>.t` |
 
 A key in transit never leaves OpenBao. A key in KV is read for one operation and wiped. Its purpose is stored together
 with it and checked at each use, whatever the caller says.
 
 Nothing is cached, and that includes public keys. So most operations are one call to OpenBao. These need more:
 
-- `create` in transit with an id of the caller: 3. `import` to transit: 2, or 4 with such an id.
+- `create` in transit: 2, or 3 with an id of the caller. `import` to transit: 3, or 4 with such an id.
 - `create`, `import` and `keep` in KV: 2.
-- `delete`: 2 in KV. 4 in transit, or 6 with an id that a caller chose.
+- `delete`: 2 in KV, and 6 in transit.
+- `clear`: 2, and for each key one more than `delete`.
 
 Of any number of callers who create one id at the same time, one gets the key, and the others get `Duplicate`. OpenBao's
 transit engine doesn't promise that, so the claim in KV decides. If a replica dies between the claim and the key, the id
@@ -78,6 +80,7 @@ path "oath-transit/export/*" { capabilities = ["deny"] }
 path "oath-transit/backup/*" { capabilities = ["deny"] }
 path "oath-kv/data/*" { capabilities = ["create", "read", "update"] }
 path "oath-kv/metadata/*" { capabilities = ["create", "read", "update", "delete"] }
+path "oath-kv/metadata/+/" { capabilities = ["list"] }
 POLICY
 ```
 
@@ -157,7 +160,7 @@ can take up to 10 seconds, and other calls only look at the clock.
 - `is_ready` doesn't notice that OpenBao is gone or sealed while the token is valid, which can be for 10 minutes. Ask
   `is_reachable` too.
 - A call that times out may still have made its key. With an id of the caller, the next `create` then gives `Duplicate`.
-  With a random id, an unused key stays in OpenBao.
+  With a random id, an unused key stays in OpenBao until `clear` deletes it.
 - A caller who asks transit for a signature with an algorithm of another key gets `Unsupported`, but OpenBao has made a
   signature that nobody sees.
 - `cannula` opens a connection for each call, and does not wipe every copy of a request header, so parts of a token can

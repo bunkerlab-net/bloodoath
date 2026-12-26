@@ -185,6 +185,31 @@ test "KV has each kind of private key that transit can't use" {
     }
 }
 
+test "clearing a tenant deletes all its keys and no others" {
+    provide { std.sys.Host, std.Log.Null } {
+        if bench() is .Some(b) {
+            provide { cannula.Cannula.Live(cannula.Config {}), Keys.Bao(b.config()) } {
+                let one = visit()?
+                let two = plasma.Tenant.random()?
+                let (other, _) = Keys.create(one, .Some("mine"), .P256, .Sign)?
+                let secret = std.crypto.Secret.new(std.bytes.of_str("secret"))
+                defer secret.wipe()
+                let made: Vec<plasma.KeyRef> = [Keys.keep(two, .None, secret)?]
+                for (id, shape, purpose) in [(Option<str>.None, KeyShape.Ed25519, Purpose.Sign), (.Some("mine"), .P256, .Sign), (.None, .Rsa2048, .Sign), (.None, .X25519, .Agree), (.Some("shared"), .Aes256, .Encrypt)] {
+                    let (key, _) = Keys.create(two, id.clone(), shape, purpose)?
+                    made.push(key)
+                }
+                let own = clot.Thrombin.generate_ec(.P384)?
+                defer own.wipe()
+                made.push(Keys.import(two, .None, own, .Sign)?)
+                assert Keys.clear(two)? == made.len() && Keys.clear(two)? == 0
+                for key in made { assert (try Keys.public(two, key)) is .Err(.NotFound) }
+                assert Keys.public(one, other)?.is_some()
+            }
+        }
+    }
+}
+
 test "KV has shared keys" {
     provide { std.sys.Host, std.Log.Null } {
         if bench() is .Some(b) {
@@ -414,7 +439,9 @@ test "both logins work, and Oath's own token can't export a key" {
                 let name = "${one.id()}.${key.id}.k"
                 for (path, status) in [
                     ("oath-transit/keys/$name", 200u16), ("oath-transit/export/signing-key/$name", 403), ("oath-transit/backup/$name", 403),
-                    ("oath-transit/keys?list=true", 403), ("oath-kv/metadata/${one.id()}?list=true", 403), ("sys/mounts", 403),
+                    ("oath-transit/keys?list=true", 403), ("oath-kv/metadata?list=true", 403), ("sys/mounts", 403),
+                    // The names of one tenant's keys, for `clear`.
+                    ("oath-kv/metadata/${one.id()}/?list=true", 200),
                 ] {
                     let request = pulp.request(.Get, path, [])
                     request.headers.set_bytes(TOKEN_HEADER, token)?

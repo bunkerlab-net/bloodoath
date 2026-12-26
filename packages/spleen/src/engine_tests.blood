@@ -227,6 +227,40 @@ test "a deletion renews the claim, deletes the key, and then frees the id" {
     }
 }
 
+fn names(all: str) -> cannula.Reply { answer(200, "{\"data\":{\"keys\":$all}}") }
+
+test "clearing a tenant deletes what the list names, until the list is empty" {
+    let tenant = plasma.Tenant.parse("00112233445566778899aabbccddeeff") ?? plasma.Tenant.root()
+    let at = tenant.id()
+    let list = "GET oath-kv/metadata/$at/?list=true&limit=1000"
+    let gone = "DELETE oath-kv/metadata/$at"
+    provide { std.sys.Host, std.Log.Null } {
+        let replies: Vec<cannula.Reply> = [
+            granted("b.one"), names("[\"a\",\"b.t\"]"), metadata("null"), done(), done(),
+            // A claim whose key was never made.
+            metadata("null"), stored(), missing(), done(), done(), missing(),
+        ]
+        provide { std.sys.Clock.Test, std.sys.MemFs, cannula.Cannula.Canned(replies), Keys.Bao(by_jwt()) } {
+            std.sys.write_text(JWT_FILE, "jwt")?
+            assert Keys.clear(tenant)? == 1
+            assert calls() == [
+                list.clone(), "GET oath-kv/metadata/$at/a", "$gone/a", "$gone/a",
+                "GET oath-kv/metadata/$at/b.t", "POST oath-kv/data/$at/b.t", "GET oath-transit/keys/$at.b.k", "$gone/b.t", "$gone/b.t", list,
+            ]
+        }
+        // An entry of somebody else, and an answer without a list.
+        for reply in [names("[\"folder/\"]"), names("[7]"), answer(200, "{}"), answer(503, "")] {
+            provide { std.sys.Clock.Test, std.sys.MemFs, cannula.Cannula.Canned([granted("b.one"), reply.clone()]), Keys.Bao(by_jwt()) } {
+                std.sys.write_text(JWT_FILE, "jwt")?
+                assert (try Keys.clear(tenant)) is .Err(.Unavailable { .. }) && calls().len() == 1
+            }
+        }
+        provide { std.sys.Clock.Test, std.sys.MemFs, cannula.Cannula.Canned([]), Keys.Bao(by_jwt()) } {
+            assert (try Keys.clear(plasma.Tenant.root())) is .Err(.Unsupported { .. })
+        }
+    }
+}
+
 /// `r || s` as hex, or an empty text.
 priv fn raw_hex(der: str) -> str fails { std.Malformed } { if raw_signature(std.enc.hex_decode_vec(der)?, 2) is .Some(raw) { std.enc.hex_str(raw) } else { "" } }
 

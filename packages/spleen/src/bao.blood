@@ -30,6 +30,39 @@ priv fn Pulp.is_reachable(p: Pulp) -> bool needs { cannula.Cannula } {
     answer is .Ok(own) && own.status is 200 | 429 | 473
 }
 
+/// The names of at most 1,000 entries of a tenant.
+priv fn Pulp.entries(p: Pulp, tenant: plasma.Tenant) -> Vec<str> needs { Hilum } fails { Fault } {
+    let answer = p.call(.Get, "$KV_MOUNT/metadata/${tenant.id()}/?list=true&limit=1000", [])?
+    if answer.status == 404 { return [] }
+    read_names(answer.body) catch { std.json.Bad { .. } => fail senseless() }
+}
+
+priv fn read_names(body: [u8]) -> Vec<str> fails { std.json.Bad } {
+    let names = std.json.Cursor.new(body).field("data")?.field("keys")?
+    let out: Vec<str> = []
+    while names.next_elem()? is .Some(name) { out.push(name.as_str()?) }
+    out
+}
+
+/// Every key of a tenant has an entry in KV, also those in transit.
+priv fn Pulp.empty(p: Pulp, tenant: plasma.Tenant) -> u64 needs { Hilum } fails { Fault } {
+    if tenant.is_root() { fail Fault.Unsupported { what: "the root tenant" } }
+    let count: u64 = 0
+    while true {
+        let names = p.entries(tenant)?
+        if names.is_empty() { break }
+        for name in names {
+            let is_transit = name.ends_with(".t")
+            let id = if is_transit { name[..name.len() - 2].clone() } else { name.clone() }
+            let key = plasma.KeyRef.new(if is_transit { .Transit } else { .Kv }, id) ?? fail Fault.Unavailable { why: "OpenBao has an entry of this tenant that Oath did not write" }
+            if if is_transit { p.transit_delete(tenant, key)? } else { p.shelf_delete(tenant, key)? } { count += 1 }
+            // An entry without a version is still in the list, and the lines above leave it.
+            p.remove("${tenant.id()}/$name")?
+        }
+    }
+    count
+}
+
 /// [[Keys]] in OpenBao. It logs in with the first call, and not at the start, so an OpenBao that is not there
 /// yet doesn't stop the application.
 pub layer Keys.Bao(config: Config): Keys, Access needs { Hilum } fails { BadConfig } {
@@ -75,6 +108,7 @@ pub layer Keys.Bao(config: Config): Keys, Access needs { Hilum } fails { BadConf
     fn delete(tenant: plasma.Tenant, key: plasma.KeyRef) -> bool fails { Fault } {
         if key.vault is .Kv { pulp.shelf_delete(tenant, key)? } else { pulp.transit_delete(tenant, key)? }
     }
+    fn clear(tenant: plasma.Tenant) -> u64 fails { Fault } { pulp.empty(tenant)? }
     fn is_ready() -> bool { pulp.is_ready() }
     fn is_reachable() -> bool { pulp.is_reachable() }
 }
