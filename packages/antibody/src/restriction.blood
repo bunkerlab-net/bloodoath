@@ -142,47 +142,69 @@ priv fn attribute_in(tag: str, what: str) -> Option<str> {
     if name.contains(":") { .None } else { .Some(name) }
 }
 
-/// Whether one condition holds. Different from anoncreds-rs, a value of an attribute that the proof doesn't reveal
-/// is not taken for true, and a marker asks whether the schema has the attribute.
-priv fn Facts.has(f: Facts, tag: str, value: str) -> bool {
+/// The value of an attribute, by any spelling of its name, if the proof reveals it.
+priv fn Facts.value_of(f: Facts, name: str) -> Option<str> {
+    let wanted = common_name(name)
+    for key in f.revealed.keys_view() {
+        if common_name(key) != wanted { continue }
+        if f.revealed.get_view(key) is .Some(found) { return found.to_owned() }
+    }
+    .None
+}
+
+priv fn Facts.has_attribute(f: Facts, name: str) -> bool { f.schema.attr_names.any({ a => common_name(a) == common_name(name) }) }
+
+/// Whether one condition holds, or `None` if the verifier can't know: the proof keeps the value hidden, or nobody knows
+/// the tag. Different from anoncreds-rs, a hidden value is never taken for a right one, and a marker asks whether the
+/// schema has the attribute.
+priv fn Facts.has(f: Facts, tag: str, value: str) -> Option<bool> {
     match tag {
-        "schema_id" => f.schema_id == value
-        "schema_issuer_id" => f.schema.issuer_id == value
+        "schema_id" => .Some(f.schema_id == value)
+        "schema_issuer_id" => .Some(f.schema.issuer_id == value)
         // The old tags are for the old identifiers only.
-        "schema_issuer_did" => f.schema.issuer_id == value && is_legacy_did(value)
-        "schema_name" => f.schema.name == value
-        "schema_version" => f.schema.version == value
-        "cred_def_id" => f.cred_def_id == value
-        "issuer_id" => f.issuer_id == value
-        "issuer_did" => f.issuer_id == value && is_legacy_did(value)
-        "rev_reg_id" => f.rev_reg_id == .Some(value.clone())
+        "schema_issuer_did" => .Some(f.schema.issuer_id == value && is_legacy_did(value))
+        "schema_name" => .Some(f.schema.name == value)
+        "schema_version" => .Some(f.schema.version == value)
+        "cred_def_id" => .Some(f.cred_def_id == value)
+        "issuer_id" => .Some(f.issuer_id == value)
+        "issuer_did" => .Some(f.issuer_id == value && is_legacy_did(value))
+        "rev_reg_id" => .Some(f.rev_reg_id == .Some(value.clone()))
         _ => {
             if attribute_in(tag, "value") is .Some(name) {
-                if f.revealed.get_view(name) is .Some(found) { return found.to_owned() == .Some(value.clone()) }
-                return false
+                if f.value_of(name) is .Some(found) { return .Some(found == value) }
+                return if f.has_attribute(name) { .None } else { .Some(false) }
             }
-            let .Some(name) = attribute_in(tag, "marker") else { return false }
-            value != "1" || f.schema.attr_names.any({ a => common_name(a) == common_name(name) })
+            let .Some(name) = attribute_in(tag, "marker") else { return .None }
+            .Some(value != "1" || f.has_attribute(name))
         }
     }
 }
 
 priv fn is_legacy_did(text: str) -> bool { is_unqualified_did(text) && !text.starts_with("did:") }
 
-priv fn Condition.holds(c: Condition, facts: Facts) -> bool {
+priv fn opposite(state: Option<bool>) -> Option<bool> { if state is .Some(yes) { .Some(!yes) } else { .None } }
+
+/// Whether one of them holds. What is unknown counts only if none does.
+priv fn any_of(states: [Option<bool>]) -> Option<bool> {
+    if states.any({ s => s == .Some(true) }) { return .Some(true) }
+    if states.any({ s => s.is_none() }) { .None } else { .Some(false) }
+}
+
+/// Whether a condition holds. The opposite of something unknown is unknown, so `$neq` and `$not` don't make it true.
+priv fn Condition.state(c: Condition, facts: Facts) -> Option<bool> {
     match c {
-        .All(parts) => parts.all({ p => p.holds(facts) })
-        .Any(parts) => parts.any({ p => p.holds(facts) })
-        .Not(inner) => !inner.view().holds(facts)
+        .All(parts) => opposite(any_of([opposite(p.state(facts)) for p in parts]))
+        .Any(parts) => any_of([p.state(facts) for p in parts])
+        .Not(inner) => opposite(inner.view().state(facts))
         .Is { tag, value } => facts.has(tag, value)
-        .IsNot { tag, value } => !facts.has(tag, value)
-        .In { tag, values } => values.any({ v => facts.has(tag, v) })
-        .Unsupported => false
+        .IsNot { tag, value } => opposite(facts.has(tag, value))
+        .In { tag, values } => any_of([facts.has(tag, v) for v in values])
+        .Unsupported => .None
     }
 }
 
 /// Whether the credential fulfills the restriction.
-fn Restriction.holds(r: Restriction, facts: Facts) -> bool { r.condition.holds(facts) }
+fn Restriction.holds(r: Restriction, facts: Facts) -> bool { r.condition.state(facts) == .Some(true) }
 
 priv fn Condition.names(c: Condition, mut out: Set<str>) {
     match c {

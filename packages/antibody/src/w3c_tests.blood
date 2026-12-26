@@ -79,6 +79,18 @@ test "a W3C presentation must prove its revocation status" {
     std.test.assert_eq("late", w3c_verdict(r.presentation_w3c, late, r.published()?), "Presentation does not contain attribute sex")
 }
 
+test "a restriction with a negated value needs the value" {
+    let r = provide { std.sys.Host } { recorded()? }
+    let published = r.published()?
+    let quiet = with_member(r.presentation_small_w3c, "credentialSubject", std.json.Value.parse("{\"salary\":true}")?)
+    for text in ["{\"attr::employer::value\":{\"$$neq\":\"Horus\"}}", "{\"$$not\":{\"attr::employer::value\":\"Horus\"}}"] {
+        let asked = r.asked_small.clone()
+        asked.requested_attributes.insert("employer", RequestedAttribute { name: .Some("employer"), restrictions: .Some(Restriction.of(std.json.Value.parse(text)?)?) })
+        std.test.assert_eq("shown", w3c_verdict(r.presentation_small_w3c, asked, published), "")
+        std.test.assert_eq("hidden", w3c_verdict(quiet, asked, published), "Presentation does not contain attribute employer")
+    }
+}
+
 /// The text of a point has a counter of AMCL before each coordinate, 1 or 2, which says nothing about the point and
 /// is not in the bytes of the W3C form.
 priv fn without_carry(json: str) -> str { json.replace(" 2 ", " 1 ").replace("\"2 ", "\"1 ") }

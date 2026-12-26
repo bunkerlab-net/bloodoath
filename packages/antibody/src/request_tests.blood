@@ -196,6 +196,24 @@ test "restrictions are checked as in anoncreds-rs" {
     assert std.json.encode(std.json.decode<Restriction>(text)?) == text
 }
 
+test "a condition on a hidden value fails, also when it is negated" {
+    for text in [
+        r#"{"attr::zip::value":{"$neq":"value"}}"#, r#"{"$not":{"attr::zip::value":"value"}}"#, r#"{"attr::ZIP::value":{"$neq":"value"}}"#,
+        r#"{"$not":{"attr::zip::value":{"$in":["value"]}}}"#, r#"{"$not":{"$not":{"attr::zip::value":"value"}}}"#,
+        r#"{"$not":{"$and":[{"attr::zip::value":"value"},{"schema_id":"123"}]}}"#, r#"{"$not":{"$or":[{"attr::zip::value":"value"},{"schema_id":"no"}]}}"#,
+        // Nobody knows these.
+        r#"{"$not":{"schema_version":{"$gt":"1"}}}"#, r#"{"attr::a:b::value":{"$neq":"value"}}"#, r#"{"shema_id":{"$neq":"1"}}"#,
+    ] { std.test.assert_eq(text, holds(text, .None)?, false) }
+    // What the verifier knows decides.
+    for text in [
+        r#"{"$not":{"$and":[{"attr::zip::value":"value"},{"schema_id":"no"}]}}"#, r#"{"$or":[{"attr::zip::value":{"$neq":"value"}},{"schema_id":"123"}]}"#,
+        r#"{"attr::city::value":{"$neq":"value"}}"#,
+    ] { std.test.assert_eq(text, holds(text, .None)?, true) }
+    for text in [r#"{"attr::Zip::value":{"$neq":"value"}}"#, r#"{"$not":{"attr::zip::value":{"$in":["value","x"]}}}"#] {
+        assert holds(text, .Some("other"))? && !holds(text, .Some("value"))?
+    }
+}
+
 test "MessagePack is read and written, and damaged data are refused" {
     // Numbers at the edges of their sizes, from the table in the specification of MessagePack.
     for pair in [("0", "00"), ("127", "7f"), ("128", "cc80"), ("255", "ccff"), ("256", "cd0100"), ("65535", "cdffff"), ("65536", "ce00010000"), ("4294967296", "cf0000000100000000"),
