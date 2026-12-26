@@ -111,8 +111,16 @@ priv fn run(port: u16, url: str, hosts: Vec<str>, wake: std.sync.Semaphore) need
                 let working = fork { work_forever(a, file, wake) }
                 let handling = fork { provide { Hands(a, file, wake) } { pool.run() } }
                 provide { http.Ticker.None, http.PipeLane.None, Front() } {
-                    // However it ends, the threads below have to end too.
-                    let _: Option<()> = try server.run()
+                    // However it ends, the threads below have to end too, so its failure is only logged.
+                    try {
+                        server.run()?
+                    } catch {
+                        std.sys.IoError { kind, .. } => std.Log.error("assay: the server stopped", [.Str("why", kind.message())])
+                        conflict => {
+                            let why = "$conflict"
+                            std.Log.error("assay: two routes conflict", [.Str("why", why)])
+                        }
+                    }
                 }
                 pool.close()
                 handling.join_ok()
