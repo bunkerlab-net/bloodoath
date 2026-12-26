@@ -79,13 +79,14 @@ priv fn send(config: Config, media: str, body: [u8]) -> u16 needs { Body } {
 }
 
 /// A message for a new key of ours, from nobody.
-priv fn seal_for_us(kind: str) -> Vec<u8> needs { spleen.Keys, sql.Db, std.sys.Random } fails { std.os.Errno, spleen.Fault, synapse.Fault } {
-    let tenant = plasma.Tenant.random()?
+priv fn seal_for_us(kind: str) -> Vec<u8> needs { spleen.Keys, sql.Db, std.sys.Random } fails { std.os.Errno, spleen.Fault, synapse.Fault } { std.bytes.of_str(seal_for(plasma.Tenant.random()?, kind)?) }
+
+priv fn seal_for(tenant: plasma.Tenant, kind: str) -> str needs { spleen.Keys, sql.Db, std.sys.Random } fails { std.os.Errno, spleen.Fault, synapse.Fault } {
     let (key, public) = spleen.Keys.create(tenant, .None, .Ed25519, .SignAndAgree)?
     let own = public ?? fail spleen.Fault.NotFound
     synapse.expect_key(tenant, key, own)?
     let plain = std.bytes.of_str(synapse.Message.new(kind)?.to_value().encode())
-    std.bytes.of_str(synapse.pack_v1(plasma.Tenant.random()?, plain, [own], .None)?)
+    synapse.pack_v1(plasma.Tenant.random()?, plain, [own], .None)?
 }
 
 priv fn check_messages(config: Config) needs { Body } fails { std.os.Errno, spleen.Fault, synapse.Fault } {
@@ -123,11 +124,19 @@ priv fn check_work(config: Config) needs { Body } fails { sql.Error, std.os.Errn
     let _ = sweep()?
 }
 
-/// A request that needs five slow servers waits for all of them together, and not for each.
-priv fn check_limits(config: Config) needs { Body, cannula.Recorded } fails { std.os.Errno, spleen.Fault, synapse.Fault } {
+/// A request or an errand that needs five slow servers waits for all of them together, and not for each.
+priv fn check_limits(config: Config) needs { Body, cannula.Recorded } fails { sql.Error, std.os.Errno, spleen.Fault, synapse.Fault } {
     let start = std.sys.Clock.now()
     assert send(config, synapse.V1_MEDIA, seal_for_us(GOSSIP)?) == 200
     assert std.sys.Clock.now() - start == 20_000_000_000 && cannula.Recorded.calls().len() == 2
+
+    let tenant = plasma.Tenant.random()?
+    let _ = marrow.outbox.put(tenant, nerve.PICKED_ERRAND, seal_for(tenant, GOSSIP)?, 0)?
+    let short = config.clone()
+    short.errand_limit_ms = 10_000
+    let start = std.sys.Clock.now()
+    assert work(short, .Quick)?
+    assert std.sys.Clock.now() - start == 10_000_000_000 && cannula.Recorded.calls().len() == 3
 }
 
 priv fn check_all(is_slow: bool) needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.test.Asserts }
