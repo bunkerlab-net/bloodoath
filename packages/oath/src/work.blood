@@ -1,0 +1,54 @@
+/// Work in the background: messages to send, keys to delete, and long jobs.
+namespace oath
+
+/// The time for one message. It can have ten ways to its receiver, and each may take 15 seconds.
+priv const MESSAGE_TTL_MS: i64 = 180_000
+
+/// Work of one kind waits only for others of its kind.
+@derive(Copy, Eq, Show)
+pub enum Lane {
+    /// Messages, and keys to delete. An errand takes seconds.
+    Quick,
+    /// Credential definitions and status lists of AnonCreds. An errand can take minutes, and needs the processor.
+    Long,
+}
+
+/// Does what waits in a lane, at most one errand of each package, and returns whether there was any. Each replica runs
+/// a loop for each lane. It calls this again at once after `true`, and after a second or two after `false`.
+///
+/// An errand that fails is tried again later. It fails here only if the database does.
+pub fn work(config: Config, lane: Lane) -> bool needs { Body } fails { sql.Error } {
+    if lane is .Long { return work_long()? }
+    let has_sent = send_message(config)?
+    let has_cleaned = clean_sessions()?
+    has_sent || has_cleaned
+}
+
+priv fn work_long() -> bool needs { antibody.Registries, spleen.Keys, sql.Db, std.sys.Random } fails { sql.Error } {
+    let .Some(errand) = marrow.outbox.take(antibody.errands(), antibody.ERRAND_TTL_MS)? else { return false }
+    antibody.work(errand)?
+    true
+}
+
+priv fn send_message(config: Config) -> bool needs { synapse.Wire } fails { sql.Error } {
+    let .Some(errand) = marrow.outbox.take(synapse.ERRANDS, MESSAGE_TTL_MS)? else { return false }
+    let sent = try synapse.run_errand(config.didcomm, errand)
+    if sent is .Err(why) {
+        if why is .Database(e) { fail e }
+        std.Log.warn("could not send a message", [.Str("error.type", why.name()), .Str("oath.errand", errand.id.clone()), .Int("oath.attempts", errand.attempts)])
+    }
+    true
+}
+
+priv fn clean_sessions() -> bool needs { spleen.Keys, sql.Db } fails { sql.Error } {
+    let did_any = false
+    if marrow.outbox.take(vein.errands(), vein.ERRAND_TTL_MS)? is .Some(errand) { vein.work(errand)?; did_any = true }
+    if marrow.outbox.take(capsid.errands(), capsid.ERRAND_TTL_MS)? is .Some(errand) { capsid.work(errand)?; did_any = true }
+    did_any
+}
+
+/// Removes some of what has expired, and returns how many rows went. Call it once a minute, and again at once if it
+/// is not 0.
+pub fn sweep() -> i64 needs { sql.Db } fails { sql.Error } { marrow.sweep.run(SWEEP_BATCH)? }
+
+priv const SWEEP_BATCH: i64 = 500

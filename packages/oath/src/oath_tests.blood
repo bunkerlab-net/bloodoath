@@ -1,0 +1,133 @@
+/// The parts together, as an application joins them. What each part does is tested in its own package.
+namespace oath
+
+priv const PING: str = "https://didcomm.org/trust_ping/1.0/ping"
+
+/// Takes pings and answers nothing.
+priv layer Pings(): synapse.Handlers needs { synapse.Handlers } {
+    fn handles(kind: synapse.MessageType) -> bool { kind.protocol.name == "trust_ping" || synapse.Handlers.handles(kind) }
+    fn handle(_inbound: synapse.Inbound) -> Option<synapse.Outbound> fails { synapse.Fault } { .None }
+    fn welcome(inbound: synapse.Inbound) -> Option<str> fails { synapse.Fault } { synapse.Handlers.welcome(inbound)? }
+}
+
+priv layer Door(is_ready: bool, is_reachable: bool): spleen.Access {
+    fn is_ready() -> bool { is_ready }
+    fn is_reachable() -> bool { is_reachable }
+}
+
+priv fn get(config: Config, path: str) -> Option<Reply> needs { Body } { answer(config, vein.Call { method: "GET", path: path.clone() }) }
+
+priv fn text_of(reply: Option<Reply>) -> str { if reply is .Some(own) { if own.status == 200 { own.body.to_str() ?? "" } else { "" } } else { "" } }
+
+priv fn check_files(config: Config) needs { Body, genome.Registrars, std.test.Asserts } fails { sql.Error, std.os.Errno, antibody.Fault } {
+    let tenant = plasma.Tenant.random()?
+    let made = genome.create(tenant, genome.CreateOptions { method: .Some("webvh"), domain: .Some("agent.example"), path: .Some("/dids/alice/") })
+    let did = made.did_state.did.clone() ?? ""
+    assert did.ends_with(":agent.example:dids:alice")
+
+    let log = get(config, "/dids/alice/did.jsonl")
+    assert text_of(log).contains(did)
+    assert (log.map({ move r => r.headers.contains(("Access-Control-Allow-Origin", "*")) && r.headers.contains(("Content-Type", "text/jsonl")) }) ?? false)
+    assert text_of(get(config, "/dids/alice/did.json")).contains("\"id\":\"did:web:agent.example:dids:alice\"")
+    for path in ["/dids/alice/did-witness.json", "/dids/bob/did.jsonl", "/did.jsonl", "/dids/alice/", "/", "", "/tails/", "/tails/abc", "/dids/alice/resources/zQm", "/elsewhere"] {
+        std.test.assert_eq(path, get(config, path).is_none(), true)
+    }
+    assert answer(config, vein.Call { method: "POST", path: "/dids/alice/did.jsonl" }).is_none()
+
+    // A schema of AnonCreds is a file beside the log.
+    let schema = antibody.new_schema(did, "person", "1.0", ["name", "age"])?
+    let id = antibody.register_schema(tenant, schema, std.json.Value.Null)?.id ?? ""
+    let name = id[(id.rfind("/") ?? 0) + 1..].clone()
+    assert text_of(get(config, "/dids/alice/resources/$name")).contains("\"attrNames\":[\"name\",\"age\"]")
+
+    let file = std.bytes.of_str("a tails file")
+    let hash = marrow.tails.put(file)?
+    assert text_of(get(config, "/tails/$hash")) == "a tails file" && config.tails_url() == "https://agent.example/tails"
+
+    // Unknown requests of a verifier still belong to the verifier's paths.
+    assert (get(config, "/oid4vp/nobody/authorization-requests/none").map({ move r => r.status }) ?? 0) == 404
+}
+
+priv fn send(config: Config, media: str, body: [u8]) -> u16 needs { Body } {
+    let reply = answer(config, vein.Call { method: "POST", path: "/didcomm", headers: [("content-type", media.clone())], body: body.to_vec() })
+    reply.map({ move r => r.status }) ?? 0
+}
+
+priv fn check_messages(config: Config) needs { Body } fails { std.os.Errno, spleen.Fault, synapse.Fault } {
+    let tenant = plasma.Tenant.random()?
+    let (key, public) = spleen.Keys.create(tenant, .None, .Ed25519, .SignAndAgree)?
+    let own = public ?? fail spleen.Fault.NotFound
+    synapse.expect_key(tenant, key, own)?
+    let ping = std.bytes.of_str(synapse.Message.new(PING)?.to_value().encode())
+    let sealed = std.bytes.of_str(synapse.pack_v1(plasma.Tenant.random()?, ping, [own], .None)?)
+    assert send(config, synapse.V1_MEDIA, sealed) == 200
+    // The second copy is no error, or its sender would try again.
+    assert send(config, synapse.V1_MEDIA, sealed) == 200
+    assert send(config, "text/plain", sealed) == 415 && send(config, synapse.V1_MEDIA, std.bytes.of_str("{}")) == 400
+    // v2 is off, as in Credo.
+    assert send(config, synapse.V2_ENCRYPTED_MEDIA, sealed) == 415
+    assert get(config, "/didcomm").is_none()
+}
+
+priv fn check_work(config: Config) needs { Body } fails { sql.Error, std.os.Errno, capsid.Error, synapse.Fault } {
+    let tenant = plasma.Tenant.random()?
+    assert !work(config, .Quick)? && !work(config, .Long)?
+
+    let wanted = capsid.Wanted { space: "org.iso.18013.5.1", items: [("family_name", false)] }
+    let (made, _) = capsid.create_dc_api_session(tenant, capsid.SessionDraft { documents: [("org.iso.18013.5.1.mDL", [wanted])] })?
+    let key = plasma.KeyRef.parse(made.body.sessionKeyId) ?? fail sql.Error.NotFound
+    assert !work(config, .Quick)?
+    let _ = sql"UPDATE oath_outbox SET run_at = 0".exec()?
+    // Each lane does its own work.
+    assert !work(config, .Long)? && work(config, .Quick)? && (try spleen.Keys.public(tenant, key)) is .Err(.NotFound)
+
+    // A message that can't be sent does not stop the loop. It is not tried again, because nobody is there.
+    let _ = synapse.post(tenant, synapse.Outbound { message: synapse.Message.new(PING)?, connection_id: .Some("nobody") })?
+    assert work(config, .Quick)? && !work(config, .Quick)?
+    // Nor does a long job that nobody can read. That one is tried again, so it is not lost yet.
+    let _ = marrow.outbox.put(tenant, antibody.errands()[0].clone(), "{", 0)?
+    assert !work(config, .Quick)? && work(config, .Long)? && !work(config, .Long)?
+    provide { Door(true, true) } { assert examine() == Health { has_database: true, has_openbao: true, lost_errands: 1 } && examine().is_ready() }
+    provide { Door(true, false) } { assert !examine().is_ready() }
+    provide { Door(false, true) } { assert !examine().is_ready() }
+    let _ = sweep()?
+}
+
+priv fn check_all() needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { sql.Error, std.os.Errno, antibody.Fault, spleen.Fault, synapse.Fault, capsid.Error }
+{
+    let config = Config.at("https://agent.example/")
+    let _ = migrate()?
+    provide { std.Log.Null, vial.Keys.Memory(), cannula.Cannula.Canned([]) } {
+        provide { genome.Resolvers.Builtin(genome.Config { public_url: .Some(config.public_url.clone()) }), genome.Registrars.Builtin() } {
+            provide {
+                antibody.Registries.WebVh(), serum.TypeMetadata.Https(), tissue.Contexts.Bundled(), tissue.Grafts.Nothing(),
+                vein.Trusts.Unset(), vein.vp.Vetting.Nothing(), synapse.Handlers.Nothing(),
+            } {
+                provide { Pings() } {
+                    check_files(config)?
+                    check_messages(config)?
+                    check_work(config)?
+                }
+            }
+        }
+    }
+}
+
+test "requests, messages and work reach their packages" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } { check_all()? }
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_all()? }
+        }
+    }
+}
+
+test "an application below a path keeps it in every address" {
+    let config = Config.at("http://localhost:8080/agent")
+    assert config.didcomm.endpoints == ["http://localhost:8080/agent/didcomm", "ws://localhost:8080/agent/didcomm"]
+    assert config.verifier.base_url == "http://localhost:8080/agent/oid4vp" && config.tails_url() == "http://localhost:8080/agent/tails"
+    assert split_url(config.public_url) == ("http://localhost:8080", "/agent") && split_url("https://a.example") == ("https://a.example", "")
+}

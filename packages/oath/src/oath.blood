@@ -1,0 +1,60 @@
+/// What an application calls. It brings the database, OpenBao, the HTTP server and the threads.
+namespace oath
+
+/// What the functions of this package need. The README lists the layers for it.
+pub bundle Body = {
+    antibody.Registries, cannula.Cannula, genome.Resolvers, serum.TypeMetadata, spleen.Keys, sql.Db, std.Log,
+    std.sys.Clock, std.sys.Random, synapse.Handlers, tissue.Contexts, tissue.Grafts, vein.Trusts, vein.vp.Vetting,
+}
+
+pub struct Config {
+    /// Where others reach this application, such as `https://example.com`. It can have a path.
+    pub public_url: str,
+    /// Below `public_url`. It takes DIDComm messages over HTTP, and the application can take WebSockets there too.
+    pub didcomm_path: str = "/didcomm",
+    /// Below `public_url`. Tails files of revocation registries are there.
+    pub tails_path: str = "/tails",
+    pub didcomm: synapse.Config,
+    pub verifier: vein.vp.Config,
+}
+
+priv fn without_slash(text: str) -> str { if text.ends_with("/") { without_slash(text[..text.len() - 1].clone()) } else { text.clone() } }
+
+/// The usual settings: verifiers are at `/oid4vp`, and messages come over HTTP and WebSocket. All other settings have
+/// the defaults of Credo.
+pub fn Config.at(public_url: str) -> Config {
+    let base = without_slash(public_url)
+    let http = "$base/didcomm"
+    let socket = if http.starts_with("https://") { "wss://${http[8..]}" } else if http.starts_with("http://") { "ws://${http[7..]}" } else { "" }
+    Config {
+        public_url: base.clone(),
+        didcomm: synapse.Config { endpoints: if socket.is_empty() { [http] } else { [http, socket] } },
+        verifier: vein.vp.Config { base_url: "$base/oid4vp" },
+    }
+}
+
+/// The `tails_url` for revocation registries, whose files [[answer]] serves.
+pub fn Config.tails_url(c: Config) -> str { plasma.join_uri(c.public_url, [c.tails_path.clone()]) }
+
+/// Creates and changes the tables. Call it before serving. On PostgreSQL, use `marrow.migrate_postgres`, which waits
+/// without a time limit while another replica migrates.
+pub fn migrate() -> u64 needs { sql.Db } fails { sql.Error } { marrow.migrate()? }
+
+@derive(Copy, Eq, Show)
+pub struct Health {
+    /// The database answers and has its tables.
+    pub has_database: bool,
+    /// OpenBao answers, is not sealed, and lets Oath in.
+    pub has_openbao: bool,
+    /// Errands that failed for good. Somebody should look at them.
+    pub lost_errands: i64,
+}
+
+pub fn Health.is_ready(h: Health) -> bool { h.has_database && h.has_openbao }
+
+/// Asks the database and OpenBao. This also renews the token in time, so one background task calls it every few
+/// seconds, and the probes read its last result.
+pub fn examine() -> Health needs { spleen.Access, sql.Db } {
+    let lost: Option<i64> = try marrow.outbox.count_lost()
+    Health { has_database: lost.is_some(), has_openbao: spleen.Access.is_ready() && spleen.Access.is_reachable(), lost_errands: lost ?? 0 }
+}

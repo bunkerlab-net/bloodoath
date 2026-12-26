@@ -1,0 +1,75 @@
+/// Requests: from the application's HTTP server to the package that answers them.
+namespace oath
+
+/// The largest body that any path takes. Stop reading there, and answer with 413.
+pub const MAX_BODY: u64 = vein.MAX_BODY
+
+pub struct Reply {
+    pub status: u16,
+    pub headers: Vec<(str, str)> = [],
+    pub body: Vec<u8> = [],
+}
+
+/// Public files that a script on any website may read. The specification of did:webvh asks for that.
+priv fn public_file(media: str, caching: str, move body: Vec<u8>) -> Reply {
+    Reply { status: 200, headers: [("Content-Type", media.clone()), ("Cache-Control", caching.clone()), ("Access-Control-Allow-Origin", "*")], body }
+}
+
+/// The database did not answer, so the other side should come back.
+priv fn later() -> Reply { Reply { status: 503, headers: [("Cache-Control", "no-store"), ("Retry-After", "1")] } }
+
+/// The scheme, host and port of a URL, and its path without a slash at the end.
+priv fn split_url(url: str) -> (str, str) {
+    let start = (url.find("://") catch { std.NotFound { .. } => return ("", "") }) + 3
+    let rest = url[start..]
+    let end = rest.find("/") catch { std.NotFound { .. } => return (url.clone(), "") }
+    (url[..start + end].clone(), without_slash(rest[end..].clone()))
+}
+
+/// Answers a request, or gives `.None` if the path is not one of ours. It waits for the database, OpenBao and other
+/// servers, so call it on a worker thread.
+///
+/// It has the endpoints of verifiers, DIDComm over HTTP, tails files, and the files of `did:webvh` DIDs, which can be
+/// anywhere on the host.
+pub fn answer(config: Config, call: vein.Call) -> Option<Reply> needs { Body } {
+    if vein.vp.answer(config.verifier, call) is .Some(own) {
+        return .Some(Reply { status: own.status, headers: own.headers.clone(), body: std.bytes.of_str(own.body) })
+    }
+    let (origin, folder) = split_url(config.public_url)
+    if call.method == "POST" && call.path == "$folder${config.didcomm_path}" { return .Some(take_message(config, call)) }
+    if call.method != "GET" { return .None }
+    let made = try find_file(origin, "$folder${config.tails_path}/", call.path)
+    match move made { .Ok(found) => found, .Err(_) => .Some(later()) }
+}
+
+priv fn take_message(config: Config, call: vein.Call) -> Reply needs { synapse.Wire } {
+    let taken = try synapse.receive_http(config.didcomm, call.header("Content-Type") ?? "", call.body)
+    match taken {
+        .Ok(.Some(own)) => Reply { status: 200, headers: [("Content-Type", own.media.clone()), ("Cache-Control", "no-store")], body: std.bytes.of_str(own.body) }
+        .Ok(.None) => Reply { status: 200 }
+        .Err(why) => {
+            // The sender does not learn why. It may be somebody who tries out keys.
+            std.Log.info("refused a message", [.Str("error.type", why.name())])
+            if why.is_temporary() { later() } else { Reply { status: why.status() } }
+        }
+    }
+}
+
+priv fn find_file(origin: str, tails: str, path: str) -> Option<Reply> needs { sql.Db } fails { sql.Error } {
+    if path.starts_with(tails) {
+        let .Some(file) = marrow.tails.find(path[tails.len()..].clone())? else { return .None }
+        // The name is the hash of the file, so it never changes.
+        return .Some(public_file("application/octet-stream", "public, max-age=31536000, immutable", move file))
+    }
+    let url = "$origin$path"
+    let name = path[(path.rfind("/") catch { std.NotFound { .. } => return .None }) + 1..].clone()
+    if name == "did.jsonl" || name == "did.json" || name == "did-witness.json" {
+        let .Some(own) = genome.find_hosted(url)? else { return .None }
+        let (media, text) = if name == "did.jsonl" { ("text/jsonl", genome.hosted_log(own.tenant, own.did)?) }
+            else if name == "did.json" { ("application/did+json", genome.hosted_did_web(own.tenant, own.did)?) }
+            else { ("application/json", genome.hosted_witness_file(own.tenant, own.did)?) }
+        return if text is .Some(found) { .Some(public_file(media, "no-cache", std.bytes.of_str(found))) } else { .None }
+    }
+    if !path.contains("/resources/") { return .None }
+    if antibody.find_attested_resource(url)? is .Some(text) { .Some(public_file("application/json", "no-cache", std.bytes.of_str(text))) } else { .None }
+}

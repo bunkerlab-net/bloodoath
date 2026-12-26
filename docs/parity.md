@@ -6,7 +6,7 @@ The README of each package lists what it refuses although Credo 0.7.5 accepts it
 Every function takes the tenant where Credo has an agent context. Constructors and `config` are left out, because Oath has
 layers and values in their place.
 
-Still missing here: the DIDComm protocols, OpenID4VC, and the ledger packages, which Oath leaves out.
+Still missing here: the DIDComm protocols, OpenID4VCI, and the ledger packages, which Oath leaves out.
 
 ## Records and tenants
 
@@ -134,3 +134,21 @@ chooses with `?` or `try`.
 | `AnonCredsApi.updateRevocationStatusList` | `antibody.revoke` |
 | `AnonCredsApi.getCredential` | `antibody.get_credential` |
 | `AnonCredsApi.getCredentials` | `antibody.get_credentials` |
+
+## OpenID4VP
+
+| Credo | Oath |
+| --- | --- |
+| `OpenId4VcVerifierApi.createVerifier` | `vein.vp.create_verifier` |
+| `OpenId4VcVerifierApi.getVerifierByVerifierId` | `vein.vp.find_verifier` |
+| `OpenId4VcVerifierApi.getAllVerifiers` | `marrow.record.search` with `vein.vp.OpenId4VcVerifierRecord` |
+| `OpenId4VcVerifierApi.updateVerifierMetadata` | `vein.vp.update_verifier` |
+| `OpenId4VcVerifierApi.createAuthorizationRequest` | `vein.vp.create_request` |
+| `OpenId4VcVerifierApi.verifyAuthorizationResponse` | `vein.vp.verify_response` |
+| `OpenId4VcVerifierApi.getVerifiedAuthorizationResponse` | `vein.vp.verified_response` |
+| `OpenId4VcVerifierApi.getVerificationSessionById` | `vein.vp.find_session` |
+| `OpenId4VcVerifierApi.findVerificationSessionsByQuery` | `vein.vp.search_sessions` |
+| `OpenId4VcVerifierApi.deleteVerificationSessionById` | `vein.vp.delete_session` |
+| `OpenId4VcHolderApi.resolveOpenId4VpAuthorizationRequest` | `vein.vp.resolve` |
+| `OpenId4VcHolderApi.acceptOpenId4VpAuthorizationRequest` | `vein.vp.accept` |
+| `OpenId4VcHolderApi.selectCredentialsForDcqlRequest`, `selectCredentialsForPresentationExchangeRequest` | `vein.vp.Matches.select` |

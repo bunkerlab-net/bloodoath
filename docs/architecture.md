@@ -33,8 +33,9 @@ Oath is a library. It has no `main`, opens no port, reads no environment variabl
 | Provides the database connection as `sql.Db`, and OpenBao through `spleen` | Stores records and uses keys through them |
 | Fills in `oath.Config`, wherever its values come from | Has Credo's defaults for everything that Credo has one for |
 | Calls `oath.migrate` before it serves requests | Creates and changes its tables |
-| Runs the HTTP server, and passes on the requests for Oath's paths | Answers them |
-| Runs `oath.work` in a task on each replica | Sends what is in the outbox, finishes long jobs, and removes what has expired |
+| Runs the HTTP server, and gives the requests for Oath's paths to `oath.answer` | Answers them |
+| Runs `oath.work` in two loops on each replica, one for quick errands and one for long jobs | Sends what is in the outbox, deletes keys that have no use any more, and finishes long jobs |
+| Calls `oath.sweep` once a minute | Removes what has expired |
 | Provides `std.Log` | Writes to it |
 | Calls `oath.examine` for its health checks | Says whether the database and OpenBao answer |
 
