@@ -58,6 +58,7 @@ The record becomes `ready`, `failed` with a reason, or `waiting` if the registry
 | `create_link_secret`, `store_link_secret`, `link_secret_of`, `get_link_secret_ids` | Link secrets. The first one is the default |
 | `create_credential_request(tenant, offer, options)` | Gives the request, and the metadata to keep for it |
 | `store_credential`, `store_w3c_credential` | Check a credential and store it |
+| `prepare_credential`, `prepare_w3c_credential` | Check a credential and give its record, for a caller that stores it in a transaction of its own |
 | `get_credential`, `get_raw_credential`, `get_credentials`, `delete_credential` | Stored credentials |
 | `credentials_for_request`, `credentials_for_referent`, `select_credentials` | What fits a request |
 | `create_proof`, `create_w3c_proof` | Answer a request |

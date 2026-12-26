@@ -97,8 +97,9 @@ pub fn create_credential_request(tenant: plasma.Tenant, offer: CredentialOffer, 
     new_request(definition, link, name, offer, options.use_legacy_prover_did)?
 }
 
-/// Checks a credential from an issuer and stores it. Returns its id.
-pub fn store_credential(tenant: plasma.Tenant, credential: Credential, metadata: CredentialRequestMetadata) -> str
+/// Checks a credential from an issuer, and gives the record for it, which is not stored yet. For a caller that stores it
+/// in the transaction of a larger step.
+pub fn prepare_credential(tenant: plasma.Tenant, credential: Credential, metadata: CredentialRequestMetadata) -> AnonCredsCredentialRecord
     needs { Registries, spleen.Keys, sql.Db, std.sys.Random } fails { sql.Error, Fault }
 {
     let definition = fetch_credential_definition(tenant, credential.cred_def_id)?
@@ -123,23 +124,40 @@ pub fn store_credential(tenant: plasma.Tenant, credential: Credential, metadata:
         if is_unqualified_did(schema_issuer_id) { schema_issuer_id = to_qualified(schema_issuer_id, network)? }
     }
     let revocation_id: Option<str> = if done.revocation_index() is .Some(index) { .Some("$index") } else { .None }
-    let id = fresh_id()?
-    let record = AnonCredsCredentialRecord {
+    AnonCredsCredentialRecord {
         credential: done, credential_revocation_id: revocation_id, link_secret_id: metadata.link_secret_name.clone(), method_name: method_of(issuer_id)?,
         issuer_id, schema_name: schema.name.clone(), schema_version: schema.version.clone(), schema_issuer_id,
     }
+}
+
+/// Checks a credential from an issuer and stores it. Returns its id.
+pub fn store_credential(tenant: plasma.Tenant, credential: Credential, metadata: CredentialRequestMetadata) -> str
+    needs { Registries, spleen.Keys, sql.Db, std.sys.Random } fails { sql.Error, Fault }
+{
+    let record = prepare_credential(tenant, credential, metadata)?
+    let id = fresh_id()?
     let _ = marrow.record.create<AnonCredsCredentialRecord>(tenant, id, move record)?
     id
+}
+
+/// [[prepare_credential]] for a credential in the W3C form.
+pub fn prepare_w3c_credential(tenant: plasma.Tenant, document: std.json.Value, metadata: CredentialRequestMetadata) -> AnonCredsCredentialRecord
+    needs { Registries, spleen.Keys, sql.Db, std.sys.Random } fails { sql.Error, Fault }
+{
+    let credential = credential_from_w3c(document)?
+    let definition = fetch_credential_definition(tenant, credential.cred_def_id)?
+    if !says(document, "issuer", definition.issuer_id) { fail invalid("the credential has another issuer than its credential definition") }
+    prepare_credential(tenant, credential, metadata)?
 }
 
 /// [[store_credential]] for a credential in the W3C form.
 pub fn store_w3c_credential(tenant: plasma.Tenant, document: std.json.Value, metadata: CredentialRequestMetadata) -> str
     needs { Registries, spleen.Keys, sql.Db, std.sys.Random } fails { sql.Error, Fault }
 {
-    let credential = credential_from_w3c(document)?
-    let definition = fetch_credential_definition(tenant, credential.cred_def_id)?
-    if !says(document, "issuer", definition.issuer_id) { fail invalid("the credential has another issuer than its credential definition") }
-    store_credential(tenant, credential, metadata)?
+    let record = prepare_w3c_credential(tenant, document, metadata)?
+    let id = fresh_id()?
+    let _ = marrow.record.create<AnonCredsCredentialRecord>(tenant, id, move record)?
+    id
 }
 
 /// What an application shows of a credential.
