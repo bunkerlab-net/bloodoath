@@ -99,6 +99,23 @@ During a rolling update the old replicas still run on the new schema, so add fir
 - Times are milliseconds since 1970 by the database's clock.
 - Every foreign key has an index that starts with its columns. A test checks this.
 
+**Blood's SQLite reads the whole table for a join or a subquery with `IN`**, whatever the indexes are. So a statement that runs
+for each request reads one table by its key there, as `record.find_unique` does. PostgreSQL has no such problem once it has
+statistics, which it collects by itself.
+
+Opening a SQLite file reads the whole log of recent changes, and so does the first statement after a change by another
+connection. So a server keeps one connection open in a `marrow.Ventricle`, and gives each request `marrow.Ventricle.Db`:
+
+```blood
+let ventricle = marrow.Ventricle.new()
+defer ventricle.release()
+scope {
+    let running = fork { ventricle.run(path) }
+    defer { ventricle.close(); running.join_ok() }
+    // In each worker: provide { marrow.Ventricle.Db(ventricle) } { .. }
+}
+```
+
 Blood's SQLite supports a correlated subquery only on one column of the outer table, and no `WITH RECURSIVE`. Use
 `IN (SELECT ...)`.
 

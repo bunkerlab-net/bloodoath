@@ -42,7 +42,13 @@ priv fn serve_stored(config: Config, assets: Vec<Asset>) needs { Host, cannula.C
         .Sqlite(path) => {
             std.Log.warn("SQLite supports one replica only, use PostgreSQL for high availability")
             prepare_file(path)?
-            provide { Store.Sqlite(path) } { circulate(config, assets)? }
+            let ventricle = marrow.Ventricle.new()
+            defer ventricle.release()
+            scope {
+                let running = fork { ventricle.run(path) }
+                defer { ventricle.close(); running.join_ok() }
+                provide { Store.Sqlite(ventricle) } { circulate(config, assets)? }
+            }
         }
         .Postgres(url) => {
             let pool = sql.pg.Pool.open_url(url) catch { _ => fail arrest("OATH_DB_URL is not a valid PostgreSQL URL") }

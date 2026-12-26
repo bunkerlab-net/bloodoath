@@ -1,0 +1,187 @@
+/// A SQLite connection that stays open.
+///
+/// Whenever Blood opens a SQLite file, and after each change by another connection, it reads the whole log of recent
+/// changes again. With a connection for each request, that takes nearly all of the time. So a server has one connection
+/// that lives as long as it does.
+///
+/// Blood lets no worker thread use the `sql.Db` of another one. The connection therefore has a thread of its own, which
+/// does what others ask for. Whoever needs the database has it for one statement or one transaction.
+namespace marrow
+
+/// How long to wait for the connection, as long as SQLite waits for a lock.
+priv const BORROW: std.time.Duration = std.time.Duration { ns: sql.sqlite.DEFAULT_BUSY_TIMEOUT_MS.to_i64() * 1_000_000 }
+
+/// What the connection can do: the operations of `sql.Db`.
+priv enum Request {
+    Run { tx: sql.TxScope, kind: sql.BatchKind, text: str, params: Vec<sql.Val>, stmt_id: u64 },
+    Batch { tx: sql.TxScope, ops: Vec<sql.BatchOp> },
+    Script { text: str },
+    Begin { mode: sql.TxMode },
+    Commit { id: u64 },
+    Rollback { id: u64 },
+}
+
+priv enum Finding {
+    One { out: sql.BatchOut },
+    Many { outs: Vec<sql.BatchOut> },
+    Began { id: u64 },
+    Done,
+    Failed { problem: sql.Error },
+}
+
+/// The way to the connection. [[Ventricle.run]] keeps it open. Each request gets one finding.
+pub struct Ventricle {
+    priv requests: std.sync.Channel<Request>,
+    priv findings: std.sync.Channel<Finding>,
+    /// One permit, for whoever has the connection.
+    priv free: std.sync.Shared<std.sync.Semaphore>,
+}
+
+pub fn Ventricle.new() -> Ventricle {
+    Ventricle { requests: std.sync.Channel.new<Request>(1), findings: std.sync.Channel.new<Finding>(1), free: std.sync.Shared.new(std.sync.Semaphore.new(1)) }
+}
+
+/// Lets [[Ventricle.run]] return. Call it when nobody needs the database any more.
+pub fn Ventricle.close(v: Ventricle) { std.sync.Channel.close(v.requests) }
+
+pub fn Ventricle.release(move v: Ventricle) {
+    let Ventricle { requests, findings, free } = move v
+    std.sync.Shared.release(move free)
+    std.sync.Channel.release(move requests)
+    std.sync.Channel.release(move findings)
+}
+
+/// Creates a file for its owner only, because the database holds credentials. One that exists stays as it is.
+pub fn create_private_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+        std.sys.Fs.close(move file)?
+    } catch { std.sys.IoError { kind, path: at } => if !(kind is .Exists) { fail std.sys.IoError { kind, path: at } } }
+}
+
+/// Serves the file at `path` until [[Ventricle.close]]. It opens when it is first needed, and again after it failed.
+pub fn Ventricle.run(v: Ventricle, path: str) needs { std.sys.Fs, std.sys.Clock } {
+    while v.next() is .Some(request) {
+        // Blood would let everybody read the files that it creates. If this fails, opening the file fails too.
+        for ending in ["", "-wal", "-shm"] { let _ = (try create_private_file("$path$ending")).ok() }
+        // It is our own file, so the check of every page is not needed.
+        try { provide { sql.sqlite.Open(path, trusted: true) } { v.work(request) } } catch { problem => v.answer(.Failed { problem }) }
+    }
+}
+
+priv fn Ventricle.next(v: Ventricle) -> Option<Request> { (try std.sync.Channel.recv(v.requests)).ok() }
+
+priv fn Ventricle.answer(v: Ventricle, move finding: Finding) { let _ = v.findings.try_send(move finding) }
+
+/// Uses the open file, until the server stops or the file fails.
+priv fn Ventricle.work(v: Ventricle, first: Request) needs { sql.Db } {
+    let request = first.clone()
+    loop {
+        let finding = request.perform()
+        let is_broken = finding is .Failed { problem } && problem is .Connection | .Internal | .Transaction
+        v.answer(move finding)
+        if is_broken { return }
+        let .Some(following) = v.next() else { return }
+        request = following
+    }
+}
+
+priv fn Request.perform(r: Request) -> Finding needs { sql.Db } {
+    try {
+        match r {
+            .Run { tx, kind, text, params, stmt_id } => Finding.One { out: sql.Db.run(tx, kind, text, params, stmt_id)? },
+            .Batch { tx, ops } => .Many { outs: sql.Db.run_batch(tx, ops)? },
+            .Script { text } => { sql.Db.exec_script(text)?; .Done }
+            .Begin { mode } => .Began { id: sql.Db.begin(mode)? },
+            .Commit { id } => { sql.Db.commit(id)?; .Done }
+            .Rollback { id } => { sql.Db.rollback(id)?; .Done }
+        }
+    } catch { problem => .Failed { problem } }
+}
+
+priv fn Ventricle.borrow(v: Ventricle) fails { sql.Error } {
+    if !std.sync.Shared.with(v.free, { own => own.acquire_timeout(1, BORROW) }) { fail sql.Error.Busy }
+}
+
+priv fn Ventricle.give_back(v: Ventricle) { std.sync.Shared.with(v.free, { own => own.release(1) }) }
+
+/// Only for whoever has the connection.
+priv fn Ventricle.ask(v: Ventricle, move request: Request) -> Finding {
+    if move v.requests.try_send(move request) is .Err(_) { return .Failed { problem: .Connection } }
+    std.sync.Channel.recv(v.findings) catch { std.sync.ChannelClosed { .. } => .Failed { problem: .Connection } }
+}
+
+/// Asks in the open transaction of the caller, or borrows the connection.
+priv fn Ventricle.send(v: Ventricle, held: std.sync.Mutex<Option<u64>>, tx: sql.TxScope, move request: Request) -> Finding fails { sql.Error } {
+    let finding = match tx {
+        .In(id) => { must_hold(held, id)?; v.ask(move request) }
+        .Auto => {
+            v.borrow()?
+            let found = v.ask(move request)
+            v.give_back()
+            found
+        }
+    }
+    if finding is .Failed { problem } { fail problem }
+    finding
+}
+
+priv fn must_hold(held: std.sync.Mutex<Option<u64>>, id: u64) fails { sql.Error } {
+    if held.with({ mut h => h }) != .Some(id) { fail sql.Error.Transaction }
+}
+
+priv fn Ventricle.begin(v: Ventricle, held: std.sync.Mutex<Option<u64>>, mode: sql.TxMode) -> u64 fails { sql.Error } {
+    // The second one would wait for the first, and the first for whoever asks.
+    if held.with({ mut h => h.is_some() }) { fail sql.Error.Busy }
+    v.borrow()?
+    match v.ask(.Begin { mode }) {
+        .Began { id } => { held.with { mut h => h = .Some(id) }; id }
+        .Failed { problem } => { v.give_back(); fail problem }
+        _ => { v.give_back(); fail sql.Error.Internal }
+    }
+}
+
+/// Ends the transaction, and lets others have the connection.
+priv fn Ventricle.end(v: Ventricle, held: std.sync.Mutex<Option<u64>>) {
+    held.with { mut h => h = .None }
+    v.give_back()
+}
+
+priv fn Ventricle.commit(v: Ventricle, held: std.sync.Mutex<Option<u64>>, id: u64) fails { sql.Error } {
+    must_hold(held, id)?
+    // After a failure the caller still has to roll back.
+    if v.ask(.Commit { id }) is .Failed { problem } { fail problem }
+    v.end(held)
+}
+
+priv fn Ventricle.rollback(v: Ventricle, held: std.sync.Mutex<Option<u64>>, id: u64) fails { sql.Error } {
+    must_hold(held, id)?
+    let finding = v.ask(.Rollback { id })
+    v.end(held)
+    if finding is .Failed { problem } { fail problem }
+}
+
+/// Ends a transaction that its request left open.
+priv fn end_open(v: Ventricle, move held: std.sync.Mutex<Option<u64>>) {
+    let .Some(id) = std.sync.Mutex.into_inner(move held) else { return }
+    let _ = v.ask(.Rollback { id })
+    v.give_back()
+}
+
+/// The database for one request or one task.
+pub layer Ventricle.Db(v: Ventricle): sql.Db {
+    let held: std.sync.Mutex<Option<u64>> = std.sync.Mutex.new<Option<u64>>(.None)
+    defer end_open(v, move held)
+
+    fn dialect() -> sql.Dialect { .Sqlite }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        match v.send(held, tx, .Run { tx, kind, text: s.clone(), params: params.to_vec(), stmt_id })? { .One { out } => out, _ => fail sql.Error.Internal }
+    }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        match v.send(held, tx, .Batch { tx, ops: ops.to_vec() })? { .Many { outs } => outs, _ => fail sql.Error.Internal }
+    }
+    fn exec_script(s: str) fails { sql.Error } { let _ = v.send(held, .Auto, .Script { text: s.clone() })? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { v.begin(held, mode)? }
+    fn commit(tx_id: u64) fails { sql.Error } { v.commit(held, tx_id)? }
+    fn rollback(tx_id: u64) fails { sql.Error } { v.rollback(held, tx_id)? }
+}

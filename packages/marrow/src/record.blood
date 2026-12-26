@@ -147,6 +147,11 @@ pub fn find<T: Kept + std.Json>(tenant: plasma.Tenant, id: str) -> Option<Record
 
 /// The record that has this unique value.
 pub fn find_unique<T: Kept + std.Json>(tenant: plasma.Tenant, name: str, value: str) -> Option<Record<T>> needs { sql.Db } fails { sql.Error } {
+    // Blood's SQLite reads the whole table for a join.
+    if sql.Db.dialect() is .Sqlite {
+        let id = sql"SELECT record_id FROM oath_record_unique WHERE tenant_id = ${tenant.id()} AND kind = ${kind_of<T>()} AND name = $name AND value = $value".scalar_opt<str>()?
+        return if id is .Some(own) { find<T>(tenant, own)? } else { .None }
+    }
     let row = sql"""
         SELECT ${columns()} FROM oath_record_unique u CROSS JOIN oath_record r
         WHERE u.tenant_id = ${tenant.id()} AND u.kind = ${kind_of<T>()} AND u.name = $name AND u.value = $value AND ${owned<T>(tenant)} AND r.id = u.record_id
@@ -185,8 +190,53 @@ priv fn Query.anchor(q: Query) -> Option<(str, str)> {
     }
 }
 
+/// Splits a query into the tags that every match has, and what else it asks for.
+priv fn Query.split(q: Query, mut tags: Vec<(str, str)>, mut rest: Vec<Query>) {
+    match q {
+        .Tag { name, value } => tags.push((name.clone(), value.clone()))
+        .All(parts) => for p in parts { p.split(mut tags, mut rest) }
+        _ => rest.push(q.clone())
+    }
+}
+
+/// How many records a tag may have for [[narrow]] to look at each.
+priv const FEW: u64 = 20
+
+@derive(sql.Row)
+priv struct Tagged { record_id: str }
+
+/// The records that have all of these tags, if one of the tags has few records.
+priv fn narrow(tenant: str, kind: str, tags: [(str, str)]) -> Option<Vec<str>> needs { sql.Db } fails { sql.Error } {
+    let fewest: Option<Vec<Tagged>> = .None
+    for tag in tags {
+        let ids = sql"SELECT record_id FROM oath_record_tag WHERE tenant_id = $tenant AND kind = $kind AND name = ${tag.0} AND value = ${tag.1} LIMIT ${FEW.to_i64() + 1}".query_as<Tagged>()?
+        let most = if fewest is .Some(known) { known.len() } else { FEW + 1 }
+        if ids.len() < most { fewest = .Some(ids) }
+    }
+    let .Some(some) = fewest else { return .None }
+    let out: Vec<str> = []
+    for one in some {
+        let id = one.record_id
+        let has_all = true
+        for tag in tags {
+            if has_all && sql"SELECT 1 FROM oath_record_tag WHERE tenant_id = $tenant AND kind = $kind AND record_id = $id AND name = ${tag.0} AND value = ${tag.1}".scalar_opt<i64>()?.is_none() { has_all = false }
+        }
+        if has_all { out.push(id.clone()) }
+    }
+    .Some(out)
+}
+
 /// `FROM` and `WHERE` for the records that match.
-priv fn source<T: Kept>(tenant: plasma.Tenant, query: Query) -> sql.Query {
+priv fn source<T: Kept>(tenant: plasma.Tenant, query: Query) -> sql.Query needs { sql.Db } fails { sql.Error } {
+    // As above, and also for a subquery. So it gets the ids of the records.
+    if sql.Db.dialect() is .Sqlite {
+        let tags: Vec<(str, str)> = []
+        let rest: Vec<Query> = []
+        query.split(mut tags, mut rest)
+        if narrow(tenant.id(), T.kind(), tags)? is .Some(ids) {
+            return sql"FROM oath_record r WHERE ${owned<T>(tenant)} AND ${marrow.among(sql.frag("r.id"), ids)} AND ${Query.All(rest).clause(tenant.id(), kind_of<T>())}"
+        }
+    }
     let own = sql"${owned<T>(tenant)} AND ${query.clause(tenant.id(), kind_of<T>())}"
     if query.anchor() is .Some(tag) {
         // SQLite keeps the order of a `CROSS JOIN`. PostgreSQL chooses one itself.
@@ -201,7 +251,7 @@ priv fn source<T: Kept>(tenant: plasma.Tenant, query: Query) -> sql.Query {
 
 /// The records that match, the newest first. A damaged cursor finds nothing, as in Credo.
 pub fn search<T: Kept + std.Json>(tenant: plasma.Tenant, query: Query, page: Page) -> Vec<Record<T>> needs { sql.Db } fails { sql.Error } {
-    let from = source<T>(tenant, query)
+    let from = source<T>(tenant, query)?
     if page.after is .Some(text) {
         let .Some(at) = read_cursor(text) else { return [] }
         from = sql"$from AND (r.created_at < ${at.0} OR (r.created_at = ${at.0} AND r.id > ${at.1}))"
@@ -223,7 +273,7 @@ pub fn search<T: Kept + std.Json>(tenant: plasma.Tenant, query: Query, page: Pag
 }
 
 pub fn count<T: Kept>(tenant: plasma.Tenant, query: Query) -> u64 needs { sql.Db } fails { sql.Error } {
-    sql"SELECT count(*) ${source<T>(tenant, query)}".scalar<u64>()?
+    sql"SELECT count(*) ${source<T>(tenant, query)?}".scalar<u64>()?
 }
 
 /// Stores a record that the caller read earlier and changed. Fails with [[marrow.Conflict]] if somebody

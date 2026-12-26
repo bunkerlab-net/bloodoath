@@ -19,7 +19,7 @@ pub fn emit(tenant: plasma.Tenant, topic: str, record_id: str, body: str) needs 
     let _ = sql"""
         INSERT INTO oath_event (id, tenant_id, topic, record_id, body, created_at)
         SELECT ${plasma.new_id()?}, ${tenant.id()}, $topic, $record_id, $body, CASE WHEN last.at < last.now THEN last.now ELSE last.at + 1 END
-        FROM (SELECT COALESCE(MAX(created_at), 0) AS at, ${marrow.clock()} AS now FROM oath_event WHERE tenant_id = ${tenant.id()}) AS last
+        FROM (SELECT COALESCE((SELECT created_at FROM oath_event WHERE tenant_id = ${tenant.id()} ORDER BY created_at DESC LIMIT 1), 0) AS at, ${marrow.clock()} AS now) AS last
         """.exec()?
 }
 

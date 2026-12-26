@@ -1,5 +1,5 @@
-/// The database for the background tasks and the workers. Blood does not let threads share `sql.Db`, so each use has
-/// its own.
+/// The database for the background tasks and the workers. Blood does not let threads share `sql.Db`, so each use takes a
+/// connection from the pool of PostgreSQL, or has the one of SQLite for a moment.
 namespace heart
 
 pub shareable service Store {
@@ -23,17 +23,9 @@ priv const SWEEP_BATCH: i64 = 500
 /// A query that waits longer than this fails, so that a frozen database can't hold a task.
 priv const READ_TIMEOUT_MS: u64 = 10_000
 
-/// Creates the file for its owner only, because the database holds credentials.
-priv fn create_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    try {
-        let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
-        std.sys.Fs.close(move file)?
-    } catch { std.sys.IoError { kind, path: at } => if !(kind is .Exists) { fail std.sys.IoError { kind, path: at } } }
-}
-
 /// Makes sure that the SQLite file is there and can be opened. A problem here can't go away by itself.
 fn prepare_file(path: str) needs { std.sys.Fs, std.sys.Clock } fails { Arrest } {
-    create_file(path) catch { std.sys.IoError { kind, .. } => fail arrest("could not create the SQLite file $path: ${kind.message()}") }
+    marrow.create_private_file(path) catch { std.sys.IoError { kind, .. } => fail arrest("could not create the SQLite file $path: ${kind.message()}") }
     try {
         provide { sql.sqlite.Open(path, trusted: true) } { let _ = sql"SELECT count(*) FROM sqlite_master".scalar<i64>()? }
     } catch { e => fail arrest("could not open the SQLite file $path: $e") }
@@ -48,22 +40,13 @@ priv fn work_one(agent: oath.Config, lane: oath.Lane) -> bool needs { Marrow } f
     (lane is .Quick && delete_wallet(agent)?) || work_for_oath(agent, lane)
 }
 
-priv fn cant_open(why: str) -> http.Response needs { std.Log } {
-    std.Log.warn("the SQLite file could not be opened for a request", [.Str("why", why)])
-    unavailable()
-}
-
-pub layer Store.Sqlite(path: str): Store needs { cannula.Cannula, spleen.Keys, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    fn migrate() -> u64 fails { sql.Error } { provide { sql.sqlite.Open(path, trusted: true) } { marrow.migrate()? + migrate_visitors()? } }
-    fn count_lost() -> i64 fails { sql.Error } { provide { sql.sqlite.Open(path, trusted: true) } { marrow.outbox.count_lost()? } }
-    fn sweep() -> i64 fails { sql.Error } { provide { sql.sqlite.Open(path, trusted: true) } { sweep_all()? } }
-    fn work(agent: oath.Config, lane: oath.Lane) -> bool fails { sql.Error } { provide { sql.sqlite.Open(path, trusted: true) } { work_one(agent, lane)? } }
-    fn attend(site: Site, agent: oath.Config, call: Call) -> http.Response {
-        try { provide { sql.sqlite.Open(path, trusted: true) } { answer(site, agent, call) } } catch { e => cant_open("$e") }
-    }
-    fn serve(agent: oath.Config, call: vein.Call) -> http.Response {
-        try { provide { sql.sqlite.Open(path, trusted: true) } { ask_oath(agent, call) } } catch { e => cant_open("$e") }
-    }
+pub layer Store.Sqlite(ventricle: marrow.Ventricle): Store needs { cannula.Cannula, spleen.Keys, std.Log, std.sys.Clock, std.sys.Random } {
+    fn migrate() -> u64 fails { sql.Error } { provide { marrow.Ventricle.Db(ventricle) } { marrow.migrate()? + migrate_visitors()? } }
+    fn count_lost() -> i64 fails { sql.Error } { provide { marrow.Ventricle.Db(ventricle) } { marrow.outbox.count_lost()? } }
+    fn sweep() -> i64 fails { sql.Error } { provide { marrow.Ventricle.Db(ventricle) } { sweep_all()? } }
+    fn work(agent: oath.Config, lane: oath.Lane) -> bool fails { sql.Error } { provide { marrow.Ventricle.Db(ventricle) } { work_one(agent, lane)? } }
+    fn attend(site: Site, agent: oath.Config, call: Call) -> http.Response { provide { marrow.Ventricle.Db(ventricle) } { answer(site, agent, call) } }
+    fn serve(agent: oath.Config, call: vein.Call) -> http.Response { provide { marrow.Ventricle.Db(ventricle) } { ask_oath(agent, call) } }
 }
 
 /// `url` is for the migrations of Bloodoath, which take a connection of their own without a time limit.

@@ -38,8 +38,8 @@ priv fn respond(a: Actor, call: vein.Call) -> http.Response needs { Acting } {
 }
 
 /// Answers a request with the layers of the agent, on a connection of its own to the database.
-priv fn serve(a: Actor, file: str, call: vein.Call) -> http.Response needs { cannula.Cannula, spleen.Keys, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
-    provide { sql.sqlite.Open(file, trusted: true) } {
+priv fn serve(a: Actor, ventricle: marrow.Ventricle, call: vein.Call) -> http.Response needs { cannula.Cannula, spleen.Keys, std.Log, std.sys.Clock, std.sys.Random } {
+    provide { marrow.Ventricle.Db(ventricle) } {
         provide { cannula.Cannula.Budgeted(), genome.Resolvers.Builtin(genome.Config { public_url: .Some(a.config.public_url.clone()) }), genome.Registrars.Builtin() } {
             provide {
                 antibody.Registries.WebVh(), serum.TypeMetadata.Https(), tissue.Contexts.Bundled(), tissue.Grafts.Nothing(), Trusts.Everybody(), vein.vp.Vetting.Nothing(),
@@ -50,8 +50,8 @@ priv fn serve(a: Actor, file: str, call: vein.Call) -> http.Response needs { can
 }
 
 /// Does one errand, and returns whether there was one.
-priv fn work(a: Actor, file: str) -> bool needs { cannula.Cannula, spleen.Keys, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
-    provide { sql.sqlite.Open(file, trusted: true) } {
+priv fn work(a: Actor, ventricle: marrow.Ventricle) -> bool needs { cannula.Cannula, spleen.Keys, std.Log, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    provide { marrow.Ventricle.Db(ventricle) } {
         provide { cannula.Cannula.Budgeted(), genome.Resolvers.Builtin(genome.Config { public_url: .Some(a.config.public_url.clone()) }) } {
             provide {
                 antibody.Registries.WebVh(), serum.TypeMetadata.Https(), tissue.Contexts.Bundled(), tissue.Grafts.Nothing(), Trusts.Everybody(), vein.vp.Vetting.Nothing(),
@@ -61,9 +61,9 @@ priv fn work(a: Actor, file: str) -> bool needs { cannula.Cannula, spleen.Keys, 
     }
 }
 
-priv fn work_forever(a: Actor, file: str, wake: std.sync.Semaphore) needs { cannula.Cannula, spleen.Keys, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn work_forever(a: Actor, ventricle: marrow.Ventricle, wake: std.sync.Semaphore) needs { cannula.Cannula, spleen.Keys, std.Log, std.sys.Clock, std.sys.Random } {
     while true {
-        let did_one: Option<bool> = try work(a, file)
+        let did_one: Option<bool> = try work(a, ventricle)
         if !(did_one ?? false) { let _ = wake.acquire_timeout(1, std.time.millis(REST_MS)) }
     }
 }
@@ -79,20 +79,30 @@ priv layer Front(): http.Exchange {
     fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome { http.Outcome.Reply(failed(meta.match_status)) }
 }
 
-priv layer Hands(a: Actor, file: str, wake: std.sync.Semaphore): http.WorkerHandler needs { cannula.Cannula, spleen.Keys, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv layer Hands(a: Actor, ventricle: marrow.Ventricle, wake: std.sync.Semaphore): http.WorkerHandler needs { cannula.Cannula, spleen.Keys, std.Log, std.sys.Clock, std.sys.Random } {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let .Some(call) = call_of(req) else { return http.Outcome.Reply(failed(400)) }
-        let made = try serve(a, file, call)
+        let made = serve(a, ventricle, call)
         wake.release(1)
-        http.Outcome.Reply(if move made is .Ok(reply) { reply } else { failed(503) })
+        http.Outcome.Reply(made)
+    }
+}
+
+priv fn run(port: u16, url: str, hosts: Vec<str>) needs { Host, std.Log } fails { sql.Error, Broken, cannula.BadConfig } {
+    let file = "/tmp/assay-$port-${std.sys.Clock.now()}.db"
+    let ventricle = marrow.Ventricle.new()
+    defer ventricle.release()
+    scope {
+        let beating = fork { ventricle.run(file) }
+        defer { ventricle.close(); beating.join_ok() }
+        listen(ventricle, port, url, hosts, std.sync.Semaphore.new(0))?
     }
 }
 
 /// A request releases `wake`, so that its errands are done at once.
-priv fn run(port: u16, url: str, hosts: Vec<str>, wake: std.sync.Semaphore) needs { Host, std.Log } fails { sql.Error, Broken, cannula.BadConfig } {
-    let file = "/tmp/assay-$port-${std.sys.Clock.now()}.db"
+priv fn listen(ventricle: marrow.Ventricle, port: u16, url: str, hosts: Vec<str>, wake: std.sync.Semaphore) needs { Host, std.Log } fails { sql.Error, Broken, cannula.BadConfig } {
     provide { cannula.Cannula.Live(cannula.Config { private_hosts: hosts.clone() }), vial.Keys.Memory() } {
-        let a = provide { sql.sqlite.Open(file, trusted: true) } {
+        let a = provide { marrow.Ventricle.Db(ventricle) } {
             let _ = oath.migrate()?
             provide { genome.Resolvers.Builtin(genome.Config {}), genome.Registrars.Builtin() } {
                 begin(url) catch {
@@ -108,8 +118,8 @@ priv fn run(port: u16, url: str, hosts: Vec<str>, wake: std.sync.Semaphore) need
         std.sys.Stdio.eprintln("Bloodoath listens on port $port")
         provide { http.SseHub.None, http.WorkerLane.FromPool(pool) } {
             scope {
-                let working = fork { work_forever(a, file, wake) }
-                let handling = fork { provide { Hands(a, file, wake) } { pool.run() } }
+                let working = fork { work_forever(a, ventricle, wake) }
+                let handling = fork { provide { Hands(a, ventricle, wake) } { pool.run() } }
                 provide { http.Ticker.None, http.PipeLane.None, Front() } {
                     // However it ends, the threads below have to end too, so its failure is only logged.
                     try {
@@ -139,7 +149,7 @@ pub fn main() -> u8 {
             let url = std.sys.Env.var("PEER_URL") ?? "http://localhost:$port"
             // The other agent is on this machine or in this network, which Bloodoath does not call unless it is told to.
             let hosts = (std.sys.Env.var("PEER_HOSTS") ?? "localhost").split(",")
-            run(port.to_u16(), url, hosts, std.sync.Semaphore.new(0)) catch {
+            run(port.to_u16(), url, hosts) catch {
                 Broken { why } => { std.sys.Stdio.eprintln("assay: $why"); return 1 }
                 _ => { std.sys.Stdio.eprintln("assay: the database can't be used"); return 1 }
             }

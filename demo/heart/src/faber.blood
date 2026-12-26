@@ -22,7 +22,13 @@ struct Course {
     fields: Vec<Field>,
 }
 
-priv fn field(name: str, label: str, sample: str, kind: str = "text") -> Field { Field { name: name.clone(), label: label.clone(), kind: kind.clone(), sample: sample.clone() } }
+/// How the page asks for a value.
+@derive(Copy)
+priv enum Input { Text, Date, Number }
+
+priv fn field(name: str, label: str, sample: str, kind: Input = .Text) -> Field {
+    Field { name: name.clone(), label: label.clone(), kind: match kind { .Text => "text", .Date => "date", .Number => "number" }, sample: sample.clone() }
+}
 
 /// The format of the student card, which only a connection can carry.
 const ANONCREDS: str = "anoncreds"
@@ -39,17 +45,17 @@ fn courses() -> Vec<Course> {
         Course {
             id: "degree", title: "University degree", format: "dc+sd-jwt", format_name: "SD-JWT VC", can_be_revoked: true,
             about: "The holder can show each claim on its own, for example the degree without the name.",
-            fields: [given.clone(), family.clone(), field("degree", "Degree", "Bachelor of Science"), field("graduated", "Graduated", "2026-06-30", "date")],
+            fields: [given.clone(), family.clone(), field("degree", "Degree", "Bachelor of Science"), field("graduated", "Graduated", "2026-06-30", .Date)],
         },
         Course {
             id: "transcript", title: "Transcript of records", format: "dc+sd-jwt", format_name: "SD-JWT VC", can_be_revoked: true, needs: .Some("degree"),
             about: "Faber can ask to see the degree before it issues this one.",
-            fields: [given.clone(), family.clone(), field("grade", "Grade", "1.7", "number")],
+            fields: [given.clone(), family.clone(), field("grade", "Grade", "1.7", .Number)],
         },
         Course {
             id: "licence", title: "Driving licence", format: "mso_mdoc", format_name: "mdoc (ISO 18013-5)", can_be_revoked: true,
             about: "The format of mobile driving licences. It also says whether the holder is over 18, without the date of birth.",
-            fields: [given.clone(), family.clone(), field("birth_date", "Date of birth", "1998-04-12", "date"), field("document_number", "Number", "F-123456")],
+            fields: [given.clone(), family.clone(), field("birth_date", "Date of birth", "1998-04-12", .Date), field("document_number", "Number", "F-123456")],
         },
         Course {
             id: "library", title: "Library card", format: "jwt_vc_json", format_name: "W3C credential 1.1, JWT",
@@ -64,12 +70,12 @@ fn courses() -> Vec<Course> {
         Course {
             id: "membership", title: "Alumni membership", format: "vc+sd-jwt", format_name: "W3C credential 2.0, SD-JWT",
             about: "The current W3C data model, with claims that can be shown one by one.",
-            fields: [field("name", "Name", "Erika Mustermann"), field("since", "Member since", "2026-07-01", "date")],
+            fields: [field("name", "Name", "Erika Mustermann"), field("since", "Member since", "2026-07-01", .Date)],
         },
         Course {
             id: STUDENT, title: "Student card", format: ANONCREDS, format_name: "AnonCreds", can_be_revoked: true,
             about: "The holder can prove to be over 18 without showing the date of birth. Two proofs with it can't be linked.",
-            fields: [given.clone(), family.clone(), field("birth_date", "Date of birth", "2001-02-03", "date"), field("student_number", "Student number", "0815")],
+            fields: [given.clone(), family.clone(), field("birth_date", "Date of birth", "2001-02-03", .Date), field("student_number", "Student number", "0815")],
         },
     ]
 }
@@ -144,7 +150,7 @@ priv fn take_place(office: Office, course: Course) -> (str, u64) needs { sql.Db 
         n += 1
         if marrow.record.find<ListRecord>(office.tenant, id)? is .Some(own) { if own.body.next >= PLACES { continue } } else {
             // Another replica can make it at the same moment. Then the change below finds that one.
-            let _: Option<marrow.record.Record<ListRecord>> = try marrow.record.create(office.tenant, id, new_list())
+            let _is_ours = try { marrow.record.create(office.tenant, id, new_list())?.version == 1 } catch { sql.Error.UniqueViolation => false, e => fail e }
         }
         let list = marrow.record.change<ListRecord>(office.tenant, id, |mut own| -> () { own.next += 1 })?
         if list.body.next <= PLACES { return (id, list.body.next - 1) }
@@ -188,10 +194,14 @@ priv fn sign_list(agent: oath.Config, office: Office, id: str, move own: marrow.
     let text = match made { .Jwt(jwt) => jwt.clone(), .Cwt(bytes) => std.enc.base64_str(bytes, .Standard) }
     own.body.token = .Some(text.clone())
     own.body.signedAt = now_ms
-    // The token is good even if it can't be kept, because the list changed meanwhile or the database failed. Whoever
-    // asks next gets a new one.
-    let _: Option<()> = try marrow.record.save(office.tenant, mut own)
+    let _is_kept = keep_token(office, move own) catch { e => fail serum.Error.Database(e) }
     text
+}
+
+/// Returns `false` if the list changed meanwhile. The token is good all the same, and whoever asks next gets a new one.
+priv fn keep_token(office: Office, move own: marrow.record.Record<ListRecord>) -> bool needs { sql.Db } fails { sql.Error } {
+    marrow.record.save(office.tenant, mut own) catch { marrow.Conflict { .. } => return false, _ => ? }
+    true
 }
 
 // Offers

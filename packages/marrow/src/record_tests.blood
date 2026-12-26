@@ -98,6 +98,14 @@ priv fn check_queries() needs { sql.Db, std.test.Asserts } fails { sql.Error } {
     }
     assert (try find_one<Note>(own, red)) is .Err(.UniqueViolation)
     assert find_one<Note>(own, blue)?.is_some() && find_one<Note>(own, Query.tag("text", "z"))?.is_none()
+
+    // A search starts differently with a tag that many records have, whichever comes first.
+    for i in 0..FEW + 5 { let _ = create(own, "m$i", note("many", ["red"], .None))? }
+    let _ = create(tenant("2"), "a", note("x", ["red", "blue"], .None))?
+    let many = Query.tag("text", "many")
+    assert ids(search<Note>(own, .All([red.clone(), blue.clone()]), Page {})?) == "a" && ids(search<Note>(own, .All([blue.clone(), red.clone()]), Page {})?) == "a"
+    assert count<Note>(own, .All([red.clone(), many.clone()]))? == FEW + 5 && count<Note>(own, .All([many.clone(), x.clone()]))? == 0
+    assert ids(search<Note>(own, .All([red.clone(), .Any([blue.clone(), Query.tag("text", "y")])]), Page {})?) == "a c"
 }
 
 priv fn order(page: Page) -> str needs { sql.Db } fails { sql.Error } { std.text.join([r.id.clone() for r in search<Note>(tenant("1"), .Every, page)?], "") }
