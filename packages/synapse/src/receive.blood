@@ -302,9 +302,24 @@ struct Handled {
 @derive(Copy, Eq)
 enum WayBack { Nothing, OneAnswer, Lasting }
 
+/// How often a message is handled when others change the same record first, before its sender has to come back.
+priv const TRIES: u64 = 5
+
 /// Opens a letter, hands it to the handlers, and stores what follows from it.
+///
+/// Two messages of one sender often arrive together, and Credo sends none again. So whichever loses is handled again here.
 fn take_in(owner: Option<plasma.Tenant>, config: Config, letter: Letter, connection_id: Option<str>, way: WayBack) -> Handled needs { Wire } fails { Fault } {
     let tenant = owner ?? tenant_of(letter)?
+    for _ in 0..TRIES {
+        let made = take_in_once(tenant, config, letter, connection_id, way)?
+        if move made is .Some(handled) { return handled }
+    }
+    fail Fault.Conflict
+}
+
+/// `.None` if another message was faster and nothing of this one is left. While somebody else handles a copy of the same
+/// message, it fails, because then nothing is to be done.
+priv fn take_in_once(tenant: plasma.Tenant, config: Config, letter: Letter, connection_id: Option<str>, way: WayBack) -> Option<Handled> needs { Wire } fails { Fault } {
     let unpacked = unpack(tenant, config, letter, connection_id)?
     let inbound = unpacked.inbound
     check_attachments(inbound.message, config)?
@@ -317,10 +332,12 @@ fn take_in(owner: Option<plasma.Tenant>, config: Config, letter: Letter, connect
     match result {
         .Ok(reply) => {
             let answer = finish_answer(config, inbound, reply)?
-            Handled { inbound, answer }
+            .Some(Handled { inbound, answer })
         }
         .Err(e) => {
-            if !inbound.claim.is_empty() { if e.is_temporary() { release(inbound)? } else { inbound.settle() ?? {} } }
+            if inbound.claim.is_empty() { fail e }
+            if e.is_temporary() { release(inbound)? } else { inbound.settle() ?? {} }
+            if e is .Conflict { return .None }
             fail e
         }
     }

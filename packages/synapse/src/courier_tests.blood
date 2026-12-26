@@ -11,6 +11,7 @@ const LOOK: str = "https://example.org/test/1.0/look"
 const STORED: str = "https://example.org/test/1.0/stored-answer"
 const FAILS: str = "https://example.org/test/1.0/fails"
 const BUSY: str = "https://example.org/test/1.0/busy"
+const OVERTAKEN: str = "https://example.org/test/1.0/overtaken"
 
 /// What the other agent answers to a `POST`.
 priv fn carry(config: Config, request: cannula.Request) -> cannula.Response needs { Wire } {
@@ -117,6 +118,16 @@ layer Protocols(): Handlers needs { sql.Db, std.sys.Random } {
         }
         if m.is(FAILS) { fail Fault.Problem { code: "not-today", why: "come back tomorrow" } }
         if m.is(BUSY) { fail Fault.Conflict }
+        if m.is(OVERTAKEN) {
+            // Twice, another message changes the connection first.
+            let before = notes(inbound.tenant, "overtaken") catch { e => fail Fault.Database(e) }
+            if before.count({ n => n == m.id() }) < 2 {
+                marrow.event.emit(inbound.tenant, "overtaken", "", m.id()) catch { _ => fail Fault.Undeliverable { why: "the test could not count", is_final: true } }
+                fail Fault.Conflict
+            }
+            note(inbound, "arrived")?
+            return .None
+        }
         let parts = m.kind().split("/")
         note(inbound, parts[parts.len() - 1])?
         .None

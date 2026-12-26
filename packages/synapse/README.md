@@ -71,6 +71,9 @@ A message is claimed for 60 seconds before its handler runs, and remembered for 
 sender can send it again when the claim is over. While somebody is at it, the answer is 503. Credo handles a message as
 often as it arrives.
 
+Two messages of one sender can arrive together and change the same record. The one that loses changes nothing and is handled
+again at once, up to five times, because Credo never sends a message again. After that the answer is 503.
+
 An id counts for its sender only, so nobody can use up the ids of somebody else.
 
 ## What Credo 0.7.5 accepts and this refuses

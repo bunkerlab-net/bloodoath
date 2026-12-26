@@ -188,6 +188,10 @@ priv fn refusals(version: Version) needs { Stage } fails { Fault, sql.Error, spl
     // A handler that is busy lets the sender try the same message again.
     let busy = sealed(a, "ab-$name", message(BUSY)?)?
     for _ in 0..2 { assert (try deliver_to(version, busy)) is .Err(.Conflict) }
+    // Messages can overtake each other, and Credo never sends one again.
+    let overtaken = message(OVERTAKEN)?
+    deliver_to(version, sealed(a, "ab-$name", overtaken)?)?
+    assert notes(b, "arrived")?.count({ n => n == overtaken.id() }) == 1
     // For the wrong tenant there is no key.
     assert (try receive_http(BOTH, media_of(version), text, .Some(a.clone()))) is .Err(.NoRecipient)
     assert (try receive_http(BOTH, "text/plain", text)) is .Err(.UnsupportedMedia)
