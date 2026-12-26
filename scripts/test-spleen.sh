@@ -88,7 +88,7 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=kubernetes -CA "$wor
     -addext subjectAltName=DNS:kubernetes.default.svc -addext basicConstraints=critical,CA:FALSE \
     -keyout "$work/cluster/server.pem" -out "$work/cluster/server.crt" 2>> "$work/log"
 docker run --detach --rm --name "$container-cluster" --network "container:$container" --volume "$work/cluster:/cluster:ro" \
-    --entrypoint timeout docker.io/alpine/socat:1.8.0.3 1800 \
+    --entrypoint timeout docker.io/alpine/socat:1.8.1.3 1800 \
     socat OPENSSL-LISTEN:8443,bind=127.0.0.1,fork,reuseaddr,cert=/cluster/server.crt,key=/cluster/server.pem,verify=0 EXEC:/cluster/review > /dev/null
 docker cp --quiet "$work/ca.crt" "$container:/tmp/ca.crt"
 docker cp --quiet "$work/cluster.pub" "$container:/tmp/cluster.pub"

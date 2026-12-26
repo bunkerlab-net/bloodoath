@@ -8,7 +8,7 @@ cd "$(dirname "$0")/.."
 
 mkdir -p target
 scripts/heavy.sh blood build demo/titer --release -o target/titer >&2
-(cd demo/assay/peer && pnpm install --frozen-lockfile --silent)
+(cd demo/assay/peer && bun install --frozen-lockfile --silent)
 
 # The lock keeps builds of other worktrees away while something is measured.
 measure() {

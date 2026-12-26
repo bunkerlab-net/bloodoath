@@ -14,12 +14,12 @@ If a case fails, see first whether Credo passes it with itself:
 
 ```sh
 cd demo/assay/peer
-pnpm install --frozen-lockfile
-pnpm run self-test
+bun install --frozen-lockfile
+bun run self-test
 ```
 
 The peer runs without Askar: records are in memory, and `peer/src/keys.ts` adds the one cipher that Credo has in Askar
 only and DIDComm v1 needs. Both agents trust every certificate and keep their keys in memory, and whoever reaches the
 port can use them, so they are for tests only.
 
-`@hyperledger/anoncreds-nodejs` downloads its library when it is installed. No other package may run a script then.
+`@hyperledger/anoncreds-nodejs` downloads its library when it is installed. No other package may run a script then. Bun installs the packages, and Credo runs in Node, which it is made for.

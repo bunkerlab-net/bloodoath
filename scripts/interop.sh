@@ -8,5 +8,5 @@ trap 'rm -rf -- "$work"' EXIT
 
 scripts/heavy.sh blood build assay.main --dev -o "$work/assay"
 cd demo/assay/peer
-pnpm install --frozen-lockfile --silent
+bun install --frozen-lockfile --silent
 node src/interop.ts "$work/assay"
