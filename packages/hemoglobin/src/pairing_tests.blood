@@ -38,3 +38,21 @@ test "Miller lines and tower squares agree with dense products" {
         assert x.public_power(Scalar { w: ORDER }, true).eq(x.public_power(Scalar { w: ORDER }, false))
     }
 }
+
+test "windowed point multiplication agrees with bitwise addition" {
+    for e in [scalar(0), scalar(1), scalar(15), scalar(1).neg(), Scalar { w: ORDER }] {
+        let g = G1 {}
+        let h = G2 {}
+        for j: u64 in 0..256 {
+            let i = 255 - j
+            g = g.add(g)
+            h = h.add(h)
+            if (e.w[i / 64] >> (i % 64)) & 1 != 0 {
+                g = g.add(GENERATOR)
+                h = h.add(TWIST)
+            }
+        }
+        assert GENERATOR.mul(e).eq(g)
+        assert TWIST.mul(e).eq(h)
+    }
+}

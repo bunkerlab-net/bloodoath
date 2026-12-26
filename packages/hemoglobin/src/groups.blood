@@ -18,8 +18,7 @@ fn G1.affine(a: G1) -> G1 {
     G1 { x: a.x.mul(t), y: a.y.mul(t), z: ONE }
 }
 fn G1.valid(a: G1) -> bool {
-    let b = fp(2)
-    !a.infinity() && a.y.sq().mul(a.z).eq(a.x.sq().mul(a.x).add(a.z.sq().mul(a.z).mul(b)))
+    !a.infinity() && a.y.sq().mul(a.z).eq(a.x.sq().mul(a.x).add(a.z.sq().mul(a.z).double()))
 }
 fn G1.neg(a: G1) -> G1 { G1 { x: a.x, y: a.y.neg(), z: a.z } }
 fn G1.sub(a: G1, b: G1) -> G1 { a.add(b.neg()) }
@@ -33,25 +32,46 @@ fn G1.add(a: G1, b: G1) -> G1 {
     let xy = a.x.add(a.y).mul(b.x.add(b.y)).sub(xx).sub(yy)
     let yz = a.y.add(a.z).mul(b.y.add(b.z)).sub(yy).sub(zz)
     let xz = a.x.add(a.z).mul(b.x.add(b.z)).sub(xx).sub(zz)
-    let curve = fp(2)
-    let triple = curve.double().add(curve)
     let l = xx.double().add(xx)
-    let m = zz.mul(triple)
-    let n = xz.mul(triple)
+    let m = zz.mul(SIX)
+    let n = xz.mul(SIX)
     G1 {
         x: xy.mul(yy.sub(m)).sub(n.mul(yz)),
         y: l.mul(n).add(yy.sub(m).mul(yy.add(m))),
         z: yz.mul(yy.add(m)).add(l.mul(xy)),
     }
 }
+// Renes-Costello-Batina doubling for a = 0. SIX is 3b in Montgomery form.
+priv const SIX: F = F { w: [0x40fffffffffffcf5, 0x71b6fffffffffcda, 0x2d9f967ffffffea8, 0xd54e723bfffffb9] }
+fn G1.double(a: G1) -> G1 {
+    let yy = a.y.sq()
+    let eight = yy.double().double().double()
+    let m = a.z.sq().mul(SIX)
+    let t = yy.sub(m.double().add(m))
+    G1 { x: a.x.mul(a.y).double().mul(t), y: t.mul(yy.add(m)).add(m.mul(eight)), z: a.y.mul(a.z).mul(eight) }
+}
 fn G1.mul(a: G1, e: Scalar) -> G1 {
+    let table: [G1; 16] = [G1 {}; 16]
+    defer {
+        for i: u64 in 0..16 {
+            std.mem.volatile_zero_slice(mut table[i].x.w)
+            std.mem.volatile_zero_slice(mut table[i].y.w)
+            std.mem.volatile_zero_slice(mut table[i].z.w)
+        }
+    }
+    table[1] = a
+    for i: u64 in 2..16 { table[i] = table[i - 1].add(a) }
     let r = G1 {}
-    for j: u64 in 0..256 {
-        let i = 255 - j
-        let bit = (e.w[i / 64] >> (i % 64)) & 1
-        r = r.add(r)
-        let s = r.add(a)
-        r = G1 { x: r.x.pick(s.x, bit), y: r.y.pick(s.y, bit), z: r.z.pick(s.z, bit) }
+    for j: u64 in 0..64 {
+        let i = 63 - j
+        let d = ((e.w[i / 16] >> (4 * (i % 16))) & 15).black_box()
+        for _: u64 in 0..4 { r = r.double() }
+        let p = G1 {}
+        for k: u64 in 1..16 {
+            let b = std.crypto.ct_is_zero_u64(d ^ k)
+            p = G1 { x: p.x.pick(table[k].x, b), y: p.y.pick(table[k].y, b), z: p.z.pick(table[k].z, b) }
+        }
+        r = r.add(p)
     }
     r
 }
@@ -80,25 +100,53 @@ fn G2.add(a: G2, b: G2) -> G2 {
     let xy = a.x.add(a.y).mul(b.x.add(b.y)).sub(xx).sub(yy)
     let yz = a.y.add(a.z).mul(b.y.add(b.z)).sub(yy).sub(zz)
     let xz = a.x.add(a.z).mul(b.x.add(b.z)).sub(xx).sub(zz)
-    let curve = F2 { a: ONE, b: ONE.neg() }
-    let triple = curve.double().add(curve)
     let l = xx.double().add(xx)
-    let m = zz.mul(triple)
-    let n = xz.mul(triple)
+    let m = zz.triple_twist()
+    let n = xz.triple_twist()
     G2 {
         x: xy.mul(yy.sub(m)).sub(n.mul(yz)),
         y: l.mul(n).add(yy.sub(m).mul(yy.add(m))),
         z: yz.mul(yy.add(m)).add(l.mul(xy)),
     }
 }
+// Multiplication by 3b on the twist, where b = 1-u.
+fn F2.triple_twist(x: F2) -> F2 {
+    let t = F2 { a: x.a.add(x.b), b: x.b.sub(x.a) }
+    t.double().add(t)
+}
+fn G2.double(a: G2) -> G2 {
+    let yy = a.y.sq()
+    let eight = yy.double().double().double()
+    let m = a.z.sq().triple_twist()
+    let t = yy.sub(m.double().add(m))
+    G2 { x: a.x.mul(a.y).double().mul(t), y: t.mul(yy.add(m)).add(m.mul(eight)), z: a.y.mul(a.z).mul(eight) }
+}
+fn F2.wipe(mut x: F2) {
+    std.mem.volatile_zero_slice(mut x.a.w)
+    std.mem.volatile_zero_slice(mut x.b.w)
+}
 fn G2.mul(a: G2, e: Scalar) -> G2 {
+    let table: [G2; 16] = [G2 {}; 16]
+    defer {
+        for i: u64 in 0..16 {
+            table[i].x.wipe()
+            table[i].y.wipe()
+            table[i].z.wipe()
+        }
+    }
+    table[1] = a
+    for i: u64 in 2..16 { table[i] = table[i - 1].add(a) }
     let r = G2 {}
-    for j: u64 in 0..256 {
-        let i = 255 - j
-        let bit = (e.w[i / 64] >> (i % 64)) & 1
-        r = r.add(r)
-        let s = r.add(a)
-        r = G2 { x: r.x.pick(s.x, bit), y: r.y.pick(s.y, bit), z: r.z.pick(s.z, bit) }
+    for j: u64 in 0..64 {
+        let i = 63 - j
+        let d = ((e.w[i / 16] >> (4 * (i % 16))) & 15).black_box()
+        for _: u64 in 0..4 { r = r.double() }
+        let p = G2 {}
+        for k: u64 in 1..16 {
+            let b = std.crypto.ct_is_zero_u64(d ^ k)
+            p = G2 { x: p.x.pick(table[k].x, b), y: p.y.pick(table[k].y, b), z: p.z.pick(table[k].z, b) }
+        }
+        r = r.add(p)
     }
     r
 }
