@@ -68,7 +68,11 @@ fn begin(url: str) -> Actor needs { Marrow, genome.Resolvers, genome.Registrars 
     config.verifier.allows_http = true
     config.didcomm.auto_accept_connections = true
     config.didcomm.wire.is_mediator = true
+    config.didcomm.wire.didcomm_versions = [.V1, .V2]
+    config.didcomm.auto_create_connection_on_first_message = true
     config.didcomm.auto_accept_credentials = .Always
+    config.didcomm.credential_formats = [.AnonCreds, .SdJwtVc]
+    config.didcomm.proof_formats = [.AnonCreds, .Dcql]
     config.didcomm.auto_accept_mediation_requests = true
     let tenant = plasma.Tenant.random()?
     let (did, kid) = new_did(tenant, .Ed25519)?
@@ -118,6 +122,14 @@ layer Trusts.Everybody(): vein.Trusts {
     fn trusted(_tenant: plasma.Tenant, signer: vein.Signer, _cause: vein.Cause) -> Option<Vec<serum.TrustedIssuer>> fails { vein.Error } {
         if signer is .X509 { chain } { .Some([serum.TrustedIssuer.X509(capsid.Trust { issuance: [chain[chain.len() - 1].clone()] })]) } else { .None }
     }
+}
+
+/// Takes every offer, and binds an SD-JWT VC to the DID of the agent. Nothing else would say which key to prove.
+layer Choosing.Own(a: Actor): nerve.Choices {
+    fn credential(_tenant: plasma.Tenant, _exchange_id: str, exchange: nerve.CredentialRecord, _data: std.json.Value) -> nerve.CredentialChoice fails { synapse.Fault } {
+        if exchange.state == nerve.OFFER_RECEIVED { .Accept(nerve.CredentialAnswer { sd_jwt_vc_proof: .Some(.Did { did_url: a.kid.clone() }) }) } else { .Rules }
+    }
+    fn proof(_tenant: plasma.Tenant, _exchange_id: str, _exchange: nerve.ProofRecord, _data: std.json.Value) -> nerve.ProofChoice fails { synapse.Fault } { .Rules }
 }
 
 /// Makes a new key for each credential, as `receive` of the peer does.

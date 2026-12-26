@@ -1,5 +1,6 @@
 // Credo's key service for Node, with the one cipher that DIDComm v1 needs. Credo has it only in Askar, which Bloodoath does
-// not use, not even in tests. It is `crypto_box` of libsodium, and `crypto_box_seal` if there is no sender.
+// not use, not even in tests. It is `crypto_box` of libsodium, and `crypto_box_seal` if there is no sender. The peer for the
+// 0.8 alpha links to this file.
 import { createHash, randomBytes } from 'node:crypto'
 import { type AgentContext, Kms } from '@credo-ts/core'
 import { NodeInMemoryKeyManagementStorage, NodeKeyManagementService } from '@credo-ts/node'
@@ -62,9 +63,11 @@ export class PeerKeys extends NodeKeyManagementService {
     const secret = await this.#secret(context, agreement.keyId)
     const sealed = new Uint8Array(options.encrypted)
     let plain: Uint8Array | null
-    if (agreement.externalPublicJwk) {
+    // Credo 0.8 has another name for it.
+    const { externalPublicJwk, senderPublicJwk = externalPublicJwk } = agreement as { externalPublicJwk?: Kms.KmsJwkPublic; senderPublicJwk?: Kms.KmsJwkPublic }
+    if (senderPublicJwk) {
       if (!options.decryption.iv) throw new Kms.KeyManagementError('the iv is missing')
-      plain = nacl.box.open(sealed, new Uint8Array(options.decryption.iv), publicBytes(agreement.externalPublicJwk), secret)
+      plain = nacl.box.open(sealed, new Uint8Array(options.decryption.iv), publicBytes(senderPublicJwk), secret)
     } else {
       const [ephemeral, rest] = [sealed.slice(0, 32), sealed.slice(32)]
       plain = nacl.box.open(rest, sealNonce(ephemeral, nacl.box.keyPair.fromSecretKey(secret).publicKey), ephemeral, secret)

@@ -1,4 +1,5 @@
-/// What a test can tell the agent: the actions of `peer/src/main.ts`, with the same names, inputs and answers.
+/// What a test can tell the agent: the actions of `peer/src/main.ts` and `alpha/src/main.ts`, with the same names, inputs and
+/// answers.
 namespace assay
 
 /// What an action needs. `oath.Body` has the services, and the other two are the wallet's.
@@ -114,10 +115,13 @@ priv fn resolve(a: Actor, own: std.json.Value) -> std.json.Value needs { Acting 
 
 priv fn invite(a: Actor, own: std.json.Value) -> std.json.Value needs { Acting } fails { Failure } {
     let protocol = if text_in(own, "protocol") == .Some("connections") { nerve.CONNECTIONS } else { nerve.DID_EXCHANGE }
+    let version: synapse.Version = if text_in(own, "version") == .Some("v2") { .V2 } else { .V1 }
     try {
         let mediator = text_in(own, "mediationId")
-        let routing: Option<nerve.Routing> = if mediator.is_some() { .Some(nerve.create_routing(a.tenant, a.config.didcomm, .V1, mediator)?) } else { .None }
-        let made = nerve.create_invitation(a.tenant, a.config.didcomm, nerve.InvitationOptions { label: .Some("oath"), handshake_protocols: [protocol.clone()], version: .Some(.V1), routing })?
+        let routing: Option<nerve.Routing> = if mediator.is_some() { .Some(nerve.create_routing(a.tenant, a.config.didcomm, version, mediator)?) } else { .None }
+        let options = nerve.InvitationOptions { label: .Some("oath"), version: .Some(version), routing }
+        if version is .V1 { options.handshake_protocols = [protocol.clone()] }
+        let made = nerve.create_invitation(a.tenant, a.config.didcomm, options)?
         object([("url", said(made.body.invitation()?.to_url("https://oath.example", a.config.didcomm)?)), ("oobId", said(made.id))])
     } catch { e => fail of_synapse(e) }
 }
@@ -131,7 +135,8 @@ priv fn join(a: Actor, own: std.json.Value) -> std.json.Value needs { Acting } f
 priv fn connections(a: Actor, own: std.json.Value) -> std.json.Value needs { Acting } fails { Failure } {
     let query: marrow.record.Query = if text_in(own, "oobId") is .Some(id) { .tag("outOfBandId", id) } else { .Every }
     let all = nerve.find_connections(a.tenant, query) catch { e => fail of_synapse(e) }
-    genome.list_value([object([("id", said(one.id)), ("state", said(one.body.state)), ("theirLabel", said_if(one.body.theirLabel)), ("isReady", genome.bool_value(one.body.is_ready()))]) for one in all])
+    genome.list_value([object([("id", said(one.id)), ("state", said(one.body.state)), ("theirLabel", said_if(one.body.theirLabel)), ("isReady", genome.bool_value(one.body.is_ready())),
+        ("version", said(one.body.version().text())), ("did", said_if(one.body.did)), ("theirDid", said_if(one.body.theirDid))]) for one in all])
 }
 
 priv fn mediate(a: Actor, own: std.json.Value) -> std.json.Value needs { Acting } fails { Failure } {
@@ -148,7 +153,7 @@ priv fn mediation(a: Actor, own: std.json.Value) -> std.json.Value needs { Actin
 
 priv fn pick_up(a: Actor, own: std.json.Value) -> std.json.Value needs { Acting } fails { Failure } {
     let connection = need(own, "connectionId")?
-    let version: nerve.PickupVersion = if text_in(own, "version") == .Some("v1") { .V1 } else { .V2 }
+    let version: nerve.PickupVersion = match text_in(own, "version") ?? "v2" { "v1" => .V1, "v4" => .V4, _ => .V2 }
     let _ = nerve.pick_up(a.tenant, a.config.didcomm, connection, .Some(version)) catch { e => fail of_synapse(e) }
     object([])
 }
@@ -165,9 +170,41 @@ priv fn messages(a: Actor, own: std.json.Value) -> std.json.Value needs { Acting
     genome.list_value([object([("role", said(one.body.role)), ("content", said(one.body.content))]) for one in all])
 }
 
-// AnonCreds
+priv fn rotate(a: Actor, own: std.json.Value) -> std.json.Value needs { Acting } fails { Failure } {
+    let connection = need(own, "connectionId")?
+    object([("newDid", said(nerve.rotate(a.tenant, a.config.didcomm, connection) catch { e => fail of_synapse(e) }))])
+}
 
-priv fn of_antibody(e: antibody.Fault) -> Failure { Failure { why: "$e" } }
+// SD-JWT VC and DCQL over a connection
+
+priv fn award(a: Actor, own: std.json.Value) -> std.json.Value needs { Acting } fails { Failure } {
+    let connection = need(own, "connectionId")?
+    let credential = object([("vct", said("urn:peer:degree")), ("iss", said(a.did)), ("degree", said("bachelor")), ("name", said("Alice"))])
+    let offer = nerve.SdJwtVcOffer {
+        credential, binding_required: true, signed_attachment: .Some(nerve.ProofDemand { did_methods: ["key"], algs: ["EdDSA"], allows_jwk: true }),
+        claims: [genome.texts_value(["degree"]), genome.texts_value(["name"])],
+    }
+    let made = nerve.offer_credential(a.tenant, a.config.didcomm, connection, nerve.CredentialOffers { sd_jwt_vc: .Some(offer) }) catch { e => fail of_synapse(e) }
+    object([("exchangeId", said(made.id))])
+}
+
+/// The settings take every offer, so there is only to see whether one came.
+priv fn take(a: Actor, own: std.json.Value) -> std.json.Value needs { Acting } fails { Failure } {
+    let connection = need(own, "connectionId")?
+    let all = nerve.find_credential_exchanges(a.tenant, .tag("connectionId", connection)) catch { e => fail of_synapse(e) }
+    object([("took", genome.bool_value(!all.is_empty()))])
+}
+
+priv fn question(a: Actor, own: std.json.Value) -> std.json.Value needs { Acting } fails { Failure } {
+    let connection = need(own, "connectionId")?
+    let query = std.json.Value.parse("""
+        {"credentials":[{"id":"degree","format":"dc+sd-jwt","meta":{"vct_values":[${said(need(own, "vct")?).encode()}]},"claims":[{"path":["degree"]}]}]}
+        """) catch { _ => fail Failure { why: "the query can't be made" } }
+    let made = nerve.request_proof(a.tenant, a.config.didcomm, connection, nerve.ProofDemands { dcql: .Some(nerve.DcqlDemand { query }) }, nerve.ProofOptions { auto_accept: .Some(.Always) }) catch { e => fail of_synapse(e) }
+    object([("exchangeId", said(made.id))])
+}
+
+// AnonCreds
 
 /// Publishes a school with its own DID. The keys are a slow errand, which nobody else here does.
 priv fn open_school(a: Actor) -> std.json.Value needs { Acting } fails { Failure } {
@@ -270,6 +307,10 @@ priv fn act(a: Actor, name: str, own: std.json.Value) -> std.json.Value needs { 
         "pickUp" => pick_up(a, own)?
         "write" => write(a, own)?
         "messages" => messages(a, own)?
+        "rotate" => rotate(a, own)?
+        "award" => award(a, own)?
+        "take" => take(a, own)?
+        "question" => question(a, own)?
         "openSchool" => open_school(a)?
         "enroll" => enroll(a, own)?
         "enrolled" => enrolled(a, own)?

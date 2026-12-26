@@ -2,30 +2,9 @@
 // the same actions. So one list of cases tests Credo with Credo, Credo with Bloodoath, and Bloodoath with Credo.
 import assert from 'node:assert/strict'
 import type { Actions } from './main.ts'
+import { asker, tester, until } from './tools.ts'
 
-/** What an action answers, after its way through JSON. */
-type Answer<N extends keyof Actions> = Awaited<ReturnType<Actions[N]>>
-
-const ask = async <N extends keyof Actions>(url: string, name: N, own: object = {}, seconds = 30): Promise<Answer<N>> => {
-  const response = await fetch(`${url}/do/${name}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(own),
-    signal: AbortSignal.timeout(seconds * 1_000),
-  })
-  const body = await response.json()
-  if (!response.ok) throw new Error(`${name}: ${body.error}`)
-  return body
-}
-
-const until = async <T>(what: string, look: () => Promise<T | undefined | false>): Promise<T> => {
-  const end = Date.now() + 10_000
-  while (Date.now() < end) {
-    const found = await look()
-    if (found) return found
-  }
-  throw new Error(`${what} did not happen in 10 seconds`)
-}
+const ask = asker<Actions>()
 
 /** Connects two agents, and returns the id that the connection has on each side. */
 async function connect(host: string, guest: string, own: object = {}): Promise<[string, string]> {
@@ -46,20 +25,9 @@ const w3c = (format: string, types: string[]) => ({ credentials: [{ id: 'degree'
 const nobody = { credentials: [{ id: 'other', format: 'dc+sd-jwt', meta: { vct_values: ['https://peer.example/other'] } }] }
 const definition = { id: 'degree', input_descriptors: [{ id: 'degree', constraints: { fields: [{ path: ['$.vct'], filter: { type: 'string', const: vct } }] } }] }
 
-/** Issues to `wallet` and asks it, and connects both. Prints a line for each case, and returns how many failed. `ONLY` picks the
- * cases whose name has this text. */
+/** Issues to `wallet` and asks it, and connects both. Prints a line for each case, and returns how many failed. */
 export async function play(wallet: string, issuer: string): Promise<number> {
-  let failed = 0
-  const test = async (name: string, run: () => Promise<void>) => {
-    if (!name.includes(process.env.ONLY ?? '')) return
-    try {
-      await run()
-      console.log(`  pass ${name}`)
-    } catch (error) {
-      failed++
-      console.log(`  FAIL ${name}: ${error instanceof Error ? error.message : error}`)
-    }
-  }
+  const { test, failed } = tester()
 
   await test('each resolves the DID of the other', async () => {
     for (const [one, other] of [
@@ -183,5 +151,5 @@ export async function play(wallet: string, issuer: string): Promise<number> {
       assert.notEqual((await ask(issuer, 'inspected', { exchangeId: second.asked })).isVerified, true)
     })
 
-  return failed
+  return failed()
 }

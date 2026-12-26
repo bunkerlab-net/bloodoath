@@ -4,11 +4,10 @@
 //
 // `POST /do/<name>` with JSON calls one of the functions in `actions`, and answers with JSON. A failure is status 500 with
 // its message. Everybody who reaches it can use the agent, so it belongs on a test network only.
-import { once } from 'node:events'
 import { DidCommAutoAcceptProof, DidCommHandshakeProtocol } from '@credo-ts/didcomm'
-import express from 'express'
 import { CONFIGURATIONS, type Peer, present, receive, startAgent } from './agent.ts'
 import { openSchool, revoke, type School } from './school.ts'
+import { serveActions } from './tools.ts'
 
 type VciVersion = 'v1' | 'v1.draft15' | 'v1.draft11-14'
 type VpVersion = 'v1' | 'v1.draft24' | 'v1.draft21'
@@ -178,30 +177,7 @@ const actions = {
 export type Actions = typeof actions
 
 /** Serves a new agent, and returns when it is ready. */
-export async function serve(port: number, url: string) {
-  const app = express()
-  const peer = await startAgent(app, url)
-  app.get('/ready', (_request, response) => void response.send('ready'))
-  app.post('/do/:name', express.json({ limit: '5mb' }), async (request, response) => {
-    const act = Object.hasOwn(actions, request.params.name) ? (actions as Record<string, (peer: Peer, own: unknown) => Promise<unknown>>)[request.params.name] : undefined
-    if (!act) return void response.status(404).json({ error: `no action ${request.params.name}` })
-    try {
-      response.json(await act(peer, request.body ?? {}))
-    } catch (error) {
-      const cause = error instanceof Error && error.cause instanceof Error ? ` (${error.cause.message})` : ''
-      response.status(500).json({ error: `${error instanceof Error ? error.message : error}${cause}` })
-    }
-  })
-  const server = app.listen(port)
-  await once(server, 'listening')
-  return {
-    stop: async () => {
-      server.closeAllConnections()
-      server.close()
-      await peer.agent.shutdown()
-    },
-  }
-}
+export const serve = (port: number, url: string) => serveActions<Peer>(port, actions, (app) => startAgent(app, url))
 
 if (import.meta.main) {
   const port = Number(process.env.PORT ?? 4000)
