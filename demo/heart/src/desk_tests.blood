@@ -75,6 +75,7 @@ priv fn obtain(who: str, course: str) -> str needs { Marrow, std.test.Asserts } 
 
 priv fn check_formats() needs { Marrow, std.test.Asserts } {
     for course in courses() {
+        if course.format == ANONCREDS { continue }
         let made = well("ann", .FaberOffer, "{\"credential\":\"${course.id}\",\"claims\":${form(course.id)},\"way\":\"openid\"}")
         let link = quoted(get(made, "link"))
         let seen = well("bob", .WalletRead, "{\"text\":$link}")
@@ -95,6 +96,7 @@ priv fn check_formats() needs { Marrow, std.test.Asserts } {
 priv fn check_questions() needs { Marrow, std.test.Asserts } {
     for one in questions() {
         let course = course_named(one.course)
+        if course.format == ANONCREDS { continue }
         let claim = if course.id == "licence" { "age_over_18" } else { course.fields[course.fields.len() - 1].name.clone() }
         let languages: Vec<str> = if course.format == "vc+sd-jwt" { ["dcql"] } else { ["dcql", "pex"] }
         for language in languages {
@@ -203,6 +205,7 @@ priv fn check_refusals() needs { Marrow, std.test.Asserts } {
         assert no_from("ann", action, own) == "404 not_found"
     }
     assert !is_adult("2008-12-27", "2026-12-26T00:00:00Z") && is_adult("2008-12-26", "2026-12-26T00:00:00Z") && !is_adult("", "2026-12-26T00:00:00Z")
+    assert adult_since(1_798_243_200_000) == 20_081_226
     assert is_date("2026-12-26") && !is_date("2026-13-01") && !is_date("26.12.2026")
 }
 
@@ -265,6 +268,128 @@ priv fn open_town() needs { Marrow, std.test.Asserts } fails { sql.Error, std.os
     let first = (find_office(FABER)? ?? fail sql.Error.NotFound).did.clone()
     settle()
     assert (find_office(FABER)? ?? fail sql.Error.NotFound).did == first
+}
+
+/// A key for the student card, so that no test looks for safe primes. It is one that `antibody` recorded for tests, with the
+/// names of our attributes in the same order.
+priv fn give_key() needs { Marrow, std.sys.Fs } fails { sql.Error } {
+    let made: Option<()> = try {
+        let office = find_office(FABER)? ?? fail sql.Error.NotFound
+        let card = marrow.record.find<StudentCard>(office.tenant, STUDENT)? ?? fail sql.Error.NotFound
+        let wish = antibody.find_credential_definition(office.tenant, card.body.record)? ?? fail sql.Error.NotFound
+        let all = std.json.Value.parse(std.sys.Fs.read_text("packages/antibody/testdata/rust.json")?)?
+        let id = "did:webvh:QmRecordedByAnoncredsRs:issuer.example/resources/person-definition"
+        let key = member_of(member_of(all, "keys"), id)
+        let public = member_of(member_of(all, "definitions"), id)
+        let rename = [("\"age\"", "\"birth_date\""), ("\"firstname\"", "\"family_name\""), ("\"height\"", "\"given_name\""), ("\"sex\"", "\"student_number\"")]
+        let (private, rest) = (member_of(member_of(key, "private"), "value").encode(), "{\"public\":{\"p_key\":${member_of(member_of(public, "value"), "primary").encode()},\"r_key\":${member_of(member_of(public, "value"), "revocation").encode()}},\"proof\":${member_of(key, "proof").encode()}}")
+        for one in rename { private = private.replace(one.0, one.1); rest = rest.replace(one.0, one.1) }
+        let out: Vec<u8> = []
+        for shift in [24u64, 16, 8, 0] { out.push(((private.len() >> shift) & 255).to_u8()) }
+        out.push_bytes(std.bytes.of_str(private))
+        out.push_bytes(std.bytes.of_str(rest))
+        let place = plasma.KeyRef.parse(wish.body.key ?? "") ?? fail sql.Error.NotFound
+        let sealed = std.crypto.Secret.new(out)
+        defer sealed.wipe()
+        let _ = spleen.Keys.keep(office.tenant, .Some(place.id.clone()), sealed)?
+    }
+    if made.is_none() { fail sql.Error.NotFound }
+}
+
+priv fn newest(who: str) -> std.json.Value needs { Marrow, std.test.Asserts } { settle(); well(who, .Inbox, "{}") }
+
+/// Gets a credential over the connection.
+priv fn receive(who: str, course: str, claims: str) -> str needs { Marrow, std.test.Asserts } {
+    let offer = well(who, .FaberOffer, "{\"credential\":\"$course\",\"claims\":$claims,\"way\":\"didcomm\"}")
+    let box = newest(who)
+    std.test.assert_eq_str("offer $course", "${get(box, "items.0.kind")}, ${get(box, "items.0.from")}, ${get(box, "items.0.title")}, ${get(box, "items.0.state")}, ${get(box, "items.0.can_answer")}, ${get(offer, "link")}", "offer, Faber College, ${course_named(course).title}, open, true, null")
+    let id = "{\"id\":\"${get(box, "items.0.id")}\"}"
+    // Nobody else sees it.
+    assert no_from("eve", .InboxAccept, id) == "404 not_found"
+    let _ = well(who, .InboxAccept, id)
+    std.test.assert_eq_str("received $course", "${get(newest(who), "items.0.state")} ${get(well(who, .FaberOffers, "{}"), "offers.0.state")}", "done accepted")
+    get(offer, "id")
+}
+
+/// Acme asks, and the wallet answers with the first credential that it is offered, or says no.
+priv fn answer_acme(who: str, question: str, claims: str, says_yes: bool) -> std.json.Value needs { Marrow, std.test.Asserts } {
+    let _ = well(who, .AcmeAsk, "{\"question\":\"$question\",\"claims\":$claims,\"way\":\"didcomm\"}")
+    let box = newest(who)
+    std.test.assert_eq_str("asked $question", "${get(box, "items.0.kind")}, ${get(box, "items.0.from")}, ${get(box, "items.0.can_answer")}", "request, Acme, true")
+    let picks: Vec<str> = []
+    for one in genome.elements(member_of(genome.elements(member_of(box, "items"))[0], "asks")) { picks.push("{\"ask\":\"${get(one, "id")}\",\"shelf\":\"${get(one, "options.0.shelf")}\",\"id\":\"${get(one, "options.0.id")}\"}") }
+    let _ = well(who, if says_yes { Action.InboxAccept } else { Action.InboxDecline }, "{\"id\":\"${get(box, "items.0.id")}\",\"picks\":[${std.text.join(picks, ",")}]}")
+    settle()
+    genome.elements(member_of(well(who, .AcmeRequests, "{}"), "requests"))[0].clone()
+}
+
+priv fn check_letters(who: str, version: str) needs { Marrow, std.test.Asserts } {
+    assert no_from(who, .FaberOffer, "{\"credential\":\"degree\",\"claims\":${form("degree")},\"way\":\"didcomm\"}") == "409 not_connected"
+    assert no_from(who, .FaberOffer, "{\"credential\":\"library\",\"claims\":${form("library")},\"way\":\"didcomm\"}") == "400 bad_request"
+    for office in ["faber", "acme"] { let _ = well(who, .OfficeConnect, "{\"office\":\"$office\",\"version\":\"$version\"}") }
+    settle()
+
+    // An SD-JWT VC, of which Acme sees what it asked for.
+    let _ = receive(who, "degree", form("degree"))
+    let seen = answer_acme(who, "degree", "[\"degree\"]", true)
+    std.test.assert_eq_str("degree $version", "${get(seen, "state")} ${get(seen, "claims")}", "verified [{\"name\":\"degree\",\"label\":\"Degree\",\"value\":\"Bachelor of Science\"}]")
+    std.test.assert_eq_str("no $version", get(answer_acme(who, "degree", "[]", false), "state"), "declined")
+
+    // A student card proves the age, and Acme does not learn the date of birth.
+    let card = receive(who, "student", form("student"))
+    let mine = genome.elements(member_of(well(who, .Cards, "{}"), "cards")).filter({ one => get(one, "shelf") == ANONCREDS })[0].clone()
+    let place = "{\"shelf\":\"anoncreds\",\"id\":\"${get(mine, "id")}\"}"
+    std.test.assert_eq_str("card $version", "${get(mine, "title")}, ${get(mine, "issuer")}, ${get(mine, "claims.2.value")}, ${get(well(who, .CardCheck, place), "status")}", "Student card, Faber College, 2001-02-03, valid")
+    let proof = answer_acme(who, "student", "[]", true)
+    std.test.assert_eq_str("age $version", "${get(proof, "state")} ${get(proof, "claims.0.name")} ${proof.encode().contains("2001")}", "verified age_over_18 false")
+    let named = answer_acme(who, "student", "[\"family_name\"]", true)
+    std.test.assert_eq_str("name $version", "${get(named, "state")} ${get(named, "claims.0.value")} ${named.encode().contains("2001") || named.encode().contains("Erika")}", "verified Mustermann false")
+
+    // Faber takes the card back and says so, and it proves nothing any more.
+    let _ = well(who, .FaberRevoke, "{\"id\":\"$card\"}")
+    let told = newest(who).encode()
+    assert told.contains("The issuer has revoked it. Faber took the card back.")
+    std.test.assert_eq_str("revoked $version", "${get(well(who, .CardCheck, place), "status")} ${get(well(who, .FaberOffers, "{}"), "offers.0.state")}", "revoked revoked")
+    let _ = well(who, .AcmeAsk, "{\"question\":\"student\",\"claims\":[],\"way\":\"didcomm\"}")
+    assert get(newest(who), "items.0.can_answer") == "false"
+}
+
+/// A card of somebody who is too young. The wallet can't make the proof, whatever it says before.
+priv fn check_young() needs { Marrow, std.test.Asserts } {
+    for office in ["faber", "acme"] { let _ = well("carl", .OfficeConnect, "{\"office\":\"$office\",\"version\":\"v1\"}") }
+    settle()
+    let _ = receive("carl", "student", form("student").replace("2001-02-03", "2015-02-03"))
+    let _ = well("carl", .AcmeAsk, "{\"question\":\"student\",\"claims\":[],\"way\":\"didcomm\"}")
+    let id = get(newest("carl"), "items.0.id")
+    std.test.assert_eq_str("young", no_from("carl", .InboxAccept, "{\"id\":\"$id\"}"), "422 refused")
+    settle()
+    assert get(well("carl", .AcmeRequests, "{}"), "requests.0.state") == "asked"
+
+    // Faber decides later here too.
+    let slow = well("carl", .FaberOffer, "{\"credential\":\"degree\",\"claims\":${form("degree")},\"way\":\"didcomm\",\"is_deferred\":true}")
+    let _ = well("carl", .InboxAccept, "{\"id\":\"${get(newest("carl"), "items.0.id")}\"}")
+    std.test.assert_eq_str("waits", "${get(newest("carl"), "items.0.state")} ${get(well("carl", .FaberOffers, "{}"), "offers.0.state")} ${get(well("carl", .FaberOffers, "{}"), "offers.0.can_approve")}", "waiting waiting true")
+    let _ = well("carl", .FaberApprove, "{\"id\":\"${get(slow, "id")}\"}")
+    std.test.assert_eq_str("approved", get(newest("carl"), "items.0.state"), "done")
+}
+
+@tag("slow")
+test "an office and a wallet exchange credentials and proofs over a connection" {
+    provide { std.sys.Host, std.Log.Null, vial.Keys.Memory(), cannula.Cannula.Canned([]) } {
+        let file = vial.sqlite([])?
+        provide { sql.sqlite.Open(file, trusted: true), Loop(file) } {
+            open_town()?
+            // Nobody can offer a student card before Faber has made what it needs.
+            assert !well("ann", .FaberCatalog, "{}").encode().contains("Student card") && !well("ann", .AcmeCatalog, "{}").encode().contains("over 18?\",\"about\":\"A student")
+            assert work_for_oath(agent_at(TOWN), .Long)
+            give_key()?
+            for _ in 0..20 { if !work_for_oath(agent_at(TOWN), .Long) { break } }
+            assert well("ann", .FaberCatalog, "{}").encode().contains("Student card")
+            check_letters("ann", "v1")
+            check_letters("bob", "v2")
+            check_young()
+        }
+    }
 }
 
 test "a person gets, shows, loses and talks at the desks" {

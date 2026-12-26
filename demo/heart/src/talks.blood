@@ -14,12 +14,14 @@ priv fn version_named(name: str) -> synapse.Version fails { BadCall } { match na
 
 priv fn version_name(own: synapse.Version) -> str { if own is .V2 { "v2" } else { "v1" } }
 
+/// How the person sees the other side.
+fn connection_name(own: synapse.ConnectionRecord) -> str { if office_of(own) is .Some(id) { office_name(id) } else { own.theirLabel.clone() ?? own.alias.clone() ?? "Somebody" } }
+
 priv fn connection_view(tenant: plasma.Tenant, own: marrow.record.Record<synapse.ConnectionRecord>) -> ConnectionView needs { sql.Db } fails { synapse.Fault } {
     let mediation: Option<str> = .None
     for role in [synapse.RECIPIENT, synapse.MEDIATOR] { if nerve.find_mediation_by_connection(tenant, own.id, role)? is .Some(it) { mediation = .Some(it.body.state.clone()) } }
-    let name = if office_of(own.body) is .Some(id) { office_name(id) } else { own.body.theirLabel.clone() ?? own.body.alias.clone() ?? "Somebody" }
     ConnectionView {
-        id: own.id.clone(), name, version: version_name(own.body.version()), state: own.body.state.clone(),
+        id: own.id.clone(), name: connection_name(own.body), version: version_name(own.body.version()), state: own.body.state.clone(),
         is_ready: own.body.is_ready(), mediation, created_at: own.created_at,
     }
 }
@@ -69,7 +71,9 @@ priv fn connect_office(agent: oath.Config, tenant: plasma.Tenant, name: str, off
         nerve.delete_connection(tenant, agent.didcomm, old.id)?
     }
     let made = nerve.create_invitation(own.tenant, agent.didcomm, invitation_options(office_name(office), version, .None))?
-    let _ = nerve.receive_invitation(tenant, agent.didcomm, made.body.invitation()?, nerve.AcceptOptions { label: name.clone(), alias: .Some(office_alias(office)) })?
+    let line = nerve.receive_invitation(tenant, agent.didcomm, made.body.invitation()?, nerve.AcceptOptions { label: name.clone(), alias: .Some(office_alias(office)) })?.connection
+    // Version 2 has no handshake, so the office learns of the connection from the first message.
+    if version is .V2 && line is .Some(it) { let _ = nerve.send_ping(tenant, it.id)? }
     done()
 }
 

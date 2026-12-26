@@ -18,7 +18,7 @@ struct Card {
     status: str,
 }
 
-const SHELVES: [str; 4] = ["sd-jwt", "mdoc", "w3c", "w3c-v2"]
+const SHELVES: [str; 5] = ["sd-jwt", "mdoc", "w3c", "w3c-v2", "anoncreds"]
 
 fn shelf_text(own: vein.vp.Shelf) -> str { match own { .SdJwtVc => "sd-jwt", .Mdoc => "mdoc", .W3c => "w3c", .W3cV2 => "w3c-v2" } }
 
@@ -139,6 +139,7 @@ priv fn seconds_in(own: std.json.Value, name: str) -> Option<i64> { if own.get_v
 
 /// The card of a credential. It asks nobody whether the credential was revoked.
 fn card_of(tenant: plasma.Tenant, shelf: str, id: str, now_ms: i64) -> Option<Card> needs { sql.Db } fails { sql.Error } {
+    if shelf == ANONCREDS { return student_card_in(tenant, id)? }
     let .Some(own) = describe(tenant, shelf, id)? else { return .None }
     let (issuer, issued_at, expires_at, has_status) = match own.format {
         .MsoMdoc => {

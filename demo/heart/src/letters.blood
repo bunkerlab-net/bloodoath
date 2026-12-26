@@ -1,0 +1,413 @@
+/// What travels over a person's connection with an office: the offers and requests of the desks, and the inbox of the wallet.
+///
+/// Both sides are agents of this server, and neither knows that. Everything goes through DIDComm.
+namespace heart
+
+/// The office's end of a person's connection with it, or `.None` if there is none that is ready.
+priv fn office_end(office: Office, tenant: plasma.Tenant) -> Option<str> needs { sql.Db } fails { synapse.Fault } {
+    let .Some(own) = office_line(tenant, office.id)? else { return .None }
+    let .Some(did) = own.body.did else { return .None }
+    for one in nerve.find_connections(office.tenant, .tag("theirDid", did))? { if one.body.is_ready() { return .Some(one.id.clone()) } }
+    .None
+}
+
+priv fn not_connected(office: Office) -> http.Response { problem(409, "not_connected", "Connect your wallet with ${office_name(office.id)} first. If you just did, try again in a moment.") }
+
+priv fn member_of(own: std.json.Value, name: str) -> std.json.Value { if own.get_view(name) is .Some(found) { found.to_owned() } else { std.json.Value.Null } }
+
+// The student card
+
+/// The card is an AnonCreds credential. It needs a definition and a revocation registry, which take long to make, so Faber
+/// does that in the background after it has opened.
+@derive(std.Json)
+struct StudentCard {
+    /// The record of the credential definition.
+    record: str,
+    definition: Option<str> = .None,
+    /// `.None` while there is no registry with free places.
+    registry: Option<str> = .None,
+    /// How many registries there were.
+    series: u64 = 0,
+}
+
+impl marrow.record.Kept for StudentCard {
+    fn kind() -> str { "DemoStudentCardRecord" }
+    fn tags(_x: Self) -> Vec<(str, str)> { [] }
+    fn uniques(_x: Self) -> Vec<(str, str)> { [] }
+}
+
+const STUDENT: str = "student"
+/// Places in one revocation registry. When it is full, there is a new one.
+priv const SEATS: u32 = 500
+priv const PREPARING_MS: i64 = 600_000
+
+/// The definition and the registry of the student card, if both are there.
+fn student_card(office: Office) -> Option<(str, str)> needs { sql.Db } fails { sql.Error } {
+    let .Some(own) = marrow.record.find<StudentCard>(office.tenant, STUDENT)? else { return .None }
+    let (.Some(definition), .Some(registry)) = (own.body.definition, own.body.registry) else { return .None };
+    .Some((definition.clone(), registry.clone()))
+}
+
+/// Does the next step for the student card, and returns whether there was one. Only one replica does it at a time.
+fn prepare_student_card(agent: oath.Config) -> bool needs { oath.Body } fails { sql.Error } {
+    let .Some(office) = find_office(FABER)? else { return false }
+    if student_card(office)?.is_some() { return false }
+    let holder = plasma.new_id() catch { std.os.Errno { .. } => return false }
+    let .Some(lease) = marrow.lease.acquire("demo-student-card", holder, PREPARING_MS)? else { return false }
+    let did_step = try { next_step(agent, office)? } catch {
+        antibody.Fault.Invalid { why } | antibody.Fault.NotFound { why } | antibody.Fault.Rejected { why } | antibody.Fault.Full { why } | antibody.Fault.Busy { why } | antibody.Fault.Unavailable { why } => {
+            std.Log.warn("the student card could not be prepared, trying again", [.Str("why", why)])
+            false
+        }
+        std.os.Errno { .. } => false
+        _ => ?
+    }
+    marrow.lease.release(lease)?
+    did_step
+}
+
+priv fn missing(why: Option<str>) -> antibody.Fault { antibody.Fault.Rejected { why: why.clone() ?? "the registry gave no id" } }
+
+priv fn next_step(agent: oath.Config, office: Office) -> bool needs { oath.Body } fails { antibody.Fault, sql.Error, std.os.Errno } {
+    let options = genome.empty_object()
+    let .Some(own) = marrow.record.find<StudentCard>(office.tenant, STUDENT)? else {
+        let course = find_course(STUDENT) ?? return false
+        let schema = antibody.register_schema(office.tenant, antibody.new_schema(office.did, "student", "1.0", [one.name.clone() for one in course.fields])?, options)?
+        let made = antibody.create_credential_definition(office.tenant, antibody.NewDefinition { issuer_id: office.did.clone(), schema_id: schema.id ?? fail missing(schema.reason), tag: "demo", support_revocation: true, options })?
+        let _ = marrow.record.create(office.tenant, STUDENT, StudentCard { record: made.id.clone() })?
+        return true
+    }
+    if own.body.registry.is_some() { return false }
+    let .Some(found) = antibody.find_credential_definition(office.tenant, own.body.record)? else { return false }
+    let .Some(definition) = found.body.credential_definition_id else { return false }
+    if !found.body.is(.Ready) { return false }
+    let made = antibody.register_revocation_registry(office.tenant, antibody.NewRevocationRegistry {
+        issuer_id: office.did.clone(), cred_def_id: definition.clone(), tag: "seats-${own.body.series}", max_cred_num: SEATS, tails_url: secure_url(agent.tails_url()), options,
+    })?
+    let registry = made.id ?? fail missing(made.reason)
+    let _ = marrow.record.change<StudentCard>(office.tenant, STUDENT, |mut it| -> () {
+        it.definition = .Some(definition.clone())
+        it.registry = .Some(registry.clone())
+        it.series += 1
+    })?
+    true
+}
+
+/// An AnonCreds attribute that somebody wants to compare must be a number, so a date is one too: `20001231`.
+priv fn as_number(date: str) -> str { date.replace("-", "") }
+
+priv fn as_date(number: str) -> str { if number.len() == 8 { "${number[..4]}-${number[4..6]}-${number[6..]}" } else { number.clone() } }
+
+/// The claims of a student card as lines.
+fn student_claims(values: [(str, str)]) -> Vec<Claim> {
+    let out: Vec<Claim> = []
+    if find_course(STUDENT) is .Some(course) {
+        for one in course.fields { for value in values { if value.0 == one.name { out.push(Claim { name: one.name.clone(), label: one.label.clone(), value: if one.kind == "date" { as_date(value.1) } else { value.1.clone() } }) } } }
+    }
+    out
+}
+
+priv fn pairs_of(all: std.Map<str, str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for name in all.keys_view() { if all.get_view(name) is .Some(value) { out.push((name.clone(), "$value")) } }
+    out
+}
+
+/// The AnonCreds credentials of a wallet, or the one with this id.
+fn student_card_in(tenant: plasma.Tenant, id: str) -> Option<Card> needs { sql.Db } fails { sql.Error } {
+    let own = antibody.get_credential(tenant, id) catch { antibody.Fault.NotFound { .. } | antibody.Fault.Invalid { .. } | antibody.Fault.Rejected { .. } | antibody.Fault.Full { .. } | antibody.Fault.Busy { .. } | antibody.Fault.Unavailable { .. } => return .None, _ => ? }
+    let issuer = own.credential_definition_id.split("/")[0].clone();
+    .Some(Card {
+        id: id.clone(), shelf: ANONCREDS, format: "AnonCreds", title: "Student card", issuer: issuer_name(issuer)?, claims: student_claims(pairs_of(own.attributes)),
+        issued_at: .Some(own.created_at), expires_at: .None, status: if own.revocation_registry_id.is_some() { "unknown" } else { "valid" },
+    })
+}
+
+/// Whether the newest status list has the credential as revoked. `.None` if the list can't be had.
+fn is_student_card_revoked(tenant: plasma.Tenant, id: str, now_ms: i64) -> Option<bool> needs { oath.Body } fails { sql.Error } {
+    let made: Option<bool> = try {
+        let own = antibody.get_credential(tenant, id)?
+        let (.Some(registry), .Some(index)) = (own.revocation_registry_id, own.credential_revocation_id) else { return .None }
+        let at = std.num.parse_u64(index) ?? return .None
+        let found = antibody.get_revocation_status_list(tenant, registry, (now_ms / 1_000).to_u64(), antibody.ResolutionOptions {})?
+        let list = found.object ?? return .None
+        if at >= list.revocation_list.len() { return .None }
+        list.revocation_list[at] == 1
+    }
+    made
+}
+
+// Faber's offers
+
+/// Offers a credential over the connection `end`, and gives the id of the exchange.
+priv fn send_offer(agent: oath.Config, office: Office, end: str, course: Course, own: OfferRecord) -> str needs { oath.Body } fails { sql.Error, synapse.Fault, vein.Error } {
+    let want = nerve.CredentialOffers {}
+    if course.format == ANONCREDS {
+        let (definition, registry) = student_card(office)? ?? fail synapse.Fault.Refused { why: "Faber is still preparing the student cards. Try again in a few minutes." }
+        let pairs: Vec<(str, str)> = []
+        for one in course.fields { let text = genome.member_text(own.claims, one.name) ?? ""; pairs.push((one.name.clone(), if one.kind == "date" { as_number(text) } else { text })) }
+        want.anoncreds = .Some(nerve.AnonCredsOffer { credential_definition_id: definition, attributes: nerve.preview_of(pairs), revocation_registry_definition_id: .Some(registry) })
+    } else {
+        let credential = sd_jwt_payload(agent, course, own, marrow.database_time()?)?
+        genome.put_member(mut credential, "iss", genome.text_value(office.did))
+        want.sd_jwt_vc = .Some(nerve.SdJwtVcOffer {
+            credential, binding_required: true, signed_attachment: .Some(nerve.ProofDemand { allows_jwk: true }), claims: [genome.texts_value([one.name.clone()]) for one in course.fields],
+        })
+    }
+    // With `Never`, the request waits until somebody at the desk approves.
+    nerve.offer_credential(office.tenant, agent.didcomm, end, want, nerve.CredentialOptions { auto_accept: .Some(if own.isDeferred { .Never } else { .Always }) })?.id
+}
+
+/// Makes an offer from the form and sends it to the person's own wallet.
+fn faber_send(agent: oath.Config, tenant: plasma.Tenant, office: Office, course: Course, move own: OfferRecord) -> http.Response needs { oath.Body } fails { sql.Error, std.os.Errno, synapse.Fault, vein.Error } {
+    let .Some(end) = office_end(office, tenant)? else { return not_connected(office) }
+    let made = try { send_offer(agent, office, end, course, own)? } catch {
+        synapse.Fault.Refused { why } if course.format == ANONCREDS && why.contains("no free") => {
+            // The background makes another registry.
+            let _ = marrow.record.change<StudentCard>(office.tenant, STUDENT, |mut it| -> () { it.registry = .None })?
+            return problem(503, "unavailable", "Faber has run out of student cards and is getting new ones. Try again in a few minutes.")
+        }
+        _ => ?
+    }
+    own.exchange = .Some(made)
+    let id = plasma.new_id()?
+    let _ = marrow.record.create(office.tenant, id, move own)?
+    say(MadeOffer { id, link: .None, code: .None })
+}
+
+/// What became of an offer over a connection.
+fn sent_offer_state(office: Office, own: OfferRecord) -> (str, Option<str>) needs { sql.Db } fails { synapse.Fault } {
+    if own.isRevoked { return ("revoked", .None) }
+    let found: Option<marrow.record.Record<nerve.CredentialRecord>> = if own.exchange is .Some(id) { nerve.find_credential_exchange(office.tenant, id)? } else { .None }
+    let .Some(it) = found else { return ("failed", .Some("The offer ended.")) }
+    match it.body.state {
+        "offer-sent" => ("offered", .None)
+        "request-received" => ("waiting", .None)
+        "credential-issued" => ("issued", .None)
+        "done" => ("accepted", .None)
+        _ => ("refused", it.body.errorMessage.clone())
+    }
+}
+
+/// Takes a student card back, and tells its holder.
+fn revoke_student_card(agent: oath.Config, office: Office, exchange: str) needs { oath.Body } fails { sql.Error, std.os.Errno, synapse.Fault } {
+    let own = nerve.find_credential_exchange(office.tenant, exchange)? ?? fail synapse.Fault.NotFound { what: "the exchange" }
+    let place = member_of(own.body.metadata, "_anoncreds/credential")
+    let (.Some(registry), .Some(index)) = (genome.member_text(place, "revocationRegistryId"), genome.member_text(place, "credentialRevocationId")) else { fail synapse.Fault.Refused { why: "This card has no place in a registry." } }
+    let at = std.num.parse_u32(index) ?? fail synapse.Fault.Refused { why: "This card has no place in a registry." }
+    let _ = antibody.revoke(office.tenant, registry, [at], []) catch {
+        antibody.Fault.Invalid { why } | antibody.Fault.NotFound { why } | antibody.Fault.Rejected { why } | antibody.Fault.Full { why } => fail synapse.Fault.Refused { why }
+        antibody.Fault.Busy { .. } | antibody.Fault.Unavailable { .. } => fail synapse.Fault.Conflict
+        _ => ?
+    }
+    nerve.send_revocation_notification(office.tenant, agent.didcomm, .Exchange(exchange.clone()), nerve.RevocationNote { comment: .Some("Faber took the card back.") })?
+}
+
+// Acme's requests
+
+/// `20081226` for somebody who becomes 18 on 26 December 2026. If the date can't be read, nobody is old enough.
+fn adult_since(now_ms: i64) -> i32 {
+    let today = std.num.parse_i32(as_number(plasma.iso_time(now_ms)[..10].clone())) ?? 180_000
+    today - 180_000
+}
+
+/// The referents in a request for a student card: what is shown, and what is only proved.
+priv const SHOWN: str = "shown"
+priv const ADULT: str = "adult"
+
+/// Asks over the person's connection with Acme. Without claims, a student card proves only the age.
+fn acme_send(agent: oath.Config, tenant: plasma.Tenant, office: Office, course: Course, claims: Vec<str>, move own: AskRecord) -> http.Response needs { oath.Body } fails { sql.Error, std.os.Errno, BadCall, synapse.Fault } {
+    let .Some(end) = office_end(office, tenant)? else { return not_connected(office) }
+    let want = nerve.ProofDemands {}
+    if course.format == ANONCREDS {
+        let .Some(faber) = find_office(FABER)? else { return unavailable() }
+        let (definition, _) = student_card(faber)? ?? return problem(503, "unavailable", "Faber is still preparing the student cards. Try again in a few minutes.")
+        let now_ms = marrow.database_time()?
+        let now_s = (now_ms / 1_000).to_u64()
+        // Only a card of Faber counts, and it must not be revoked now. Without `from`, a proof about an older status would do.
+        let only = "\"restrictions\":[{\"cred_def_id\":${genome.text_value(definition).encode()}}]"
+        let demand = nerve.AnonCredsProofDemand { name: "Student at Faber", version: "1.0", non_revoked: .Some(antibody.Interval { from: .Some(now_s), to: .Some(now_s) }) }
+        if !claims.is_empty() { demand.requested_attributes.insert(SHOWN.clone(), std.json.decode<antibody.RequestedAttribute>("{\"names\":${genome.texts_value(claims).encode()},$only}") catch { _ => fail BadCall {} }) }
+        demand.requested_predicates.insert(ADULT.clone(), std.json.decode<antibody.RequestedPredicate>("{\"name\":\"birth_date\",\"p_type\":\"<=\",\"p_value\":${adult_since(now_ms)},$only}") catch { _ => fail BadCall {} })
+        want.anoncreds = .Some(demand)
+    } else {
+        want.dcql = .Some(nerve.DcqlDemand { query: dcql_for(course, claims) catch { _ => fail BadCall {} } })
+    }
+    own.exchange = .Some(nerve.request_proof(office.tenant, agent.didcomm, end, want, nerve.ProofOptions { auto_accept: .Some(.Always) })?.id)
+    let id = plasma.new_id()?
+    let _ = marrow.record.create(office.tenant, id, move own)?
+    say(MadeAsk { id, link: .None })
+}
+
+/// Fills in what became of a request over a connection.
+fn see_answer(agent: oath.Config, office: Office, exchange: str, mut view: AskView) needs { oath.Body } fails { synapse.Fault } {
+    let .Some(own) = nerve.find_proof_exchange(office.tenant, exchange)? else { view.message = .Some("The request ended."); return }
+    if own.body.isVerified == .Some(true) {
+        view.state = "verified"
+        view.checks = all_checks()
+        view.claims = presented_claims(member_of(nerve.proof_format_data(office.tenant, agent.didcomm, exchange)?, "presentation"))
+        if view.language == ANONCREDS { view.claims.push(Claim { name: "age_over_18", label: "Over 18", value: "Yes, proved without the date of birth" }) }
+        return
+    }
+    if own.body.isVerified == .Some(false) { view.refuse(own.body.errorMessage ?? "The answer was refused."); return }
+    if own.body.state == nerve.ABANDONED || own.body.state == nerve.DECLINED { view.state = "declined"; view.message = .Some("The holder said no."); return }
+    view.state = "asked"
+}
+
+/// The claims in a verified presentation.
+priv fn presented_claims(own: std.json.Value) -> Vec<Claim> {
+    let out: Vec<Claim> = []
+    let tokens = member_of(member_of(own, "dcql"), "vp_token")
+    if tokens.is_object() {
+        for name in genome.member_names(tokens) {
+            for one in genome.elements(member_of(tokens, name)) {
+                let read = try { serum.SdJwtVc.parse(one.as_str() ?? "")?.describe("shown", [], true)? }
+                if read is .Ok(good) { out.append_move(claims_of(good.format, good.claims)) }
+            }
+        }
+    }
+    let values = member_of(member_of(member_of(member_of(own, ANONCREDS), "requested_proof"), "revealed_attr_groups"), SHOWN)
+    let named = member_of(values, "values")
+    if named.is_object() { out.append_move(student_claims([(name.clone(), genome.member_text(member_of(named, name), "raw") ?? "") for name in genome.member_names(named)])) }
+    out
+}
+
+// The inbox
+
+@derive(std.Json)
+priv struct Letter {
+    id: str, kind: str, from: str, connection_id: str, title: str, claims: Vec<Claim>, asks: Vec<Asked>, can_answer: bool, can_decline: bool, state: str, message: Option<str>, created_at: i64,
+}
+@derive(std.Json)
+priv struct Letters { items: Vec<Letter> }
+
+priv fn sender_name(tenant: plasma.Tenant, connection: Option<str>) -> str needs { sql.Db } fails { synapse.Fault } {
+    let .Some(id) = connection else { return "Somebody" }
+    let found = synapse.find_connection(tenant, id)?
+    if found is .Some(own) { connection_name(own.body) } else { "Somebody who left" }
+}
+
+/// The states of both kinds of exchange, in the words of the page.
+priv fn letter_state(state: str) -> str {
+    match state {
+        "offer-received" | "request-received" => "open"
+        "request-sent" | "presentation-sent" => "waiting"
+        "credential-received" | "done" => "done"
+        "declined" => "declined"
+        _ => "failed"
+    }
+}
+
+priv fn offer_letter(agent: oath.Config, tenant: plasma.Tenant, own: marrow.record.Record<nerve.CredentialRecord>) -> Letter needs { sql.Db } fails { synapse.Fault } {
+    let offer = member_of(nerve.credential_format_data(tenant, agent.didcomm, own.id)?, "offer")
+    let credential = member_of(member_of(offer, "sdJwtVc"), "credential")
+    let (title, claims) = if credential.is_object() { (title_of([genome.member_text(credential, "vct") ?? ""]), claims_of(.SdJwtDc, credential)) } else {
+        ("Student card", student_claims([(one.name.clone(), one.value.clone()) for one in own.body.credentialAttributes ?? []]))
+    }
+    let state = letter_state(own.body.state)
+    let note: Option<str> = if own.body.revocationNotification is .Some(it) { .Some("The issuer has revoked it. ${it.comment ?? ""}") } else { own.body.errorMessage.clone() }
+    Letter {
+        id: own.id.clone(), kind: "offer", from: sender_name(tenant, own.body.connectionId)?, connection_id: own.body.connectionId.clone() ?? "", title, claims, asks: [], can_answer: state == "open", can_decline: state == "open",
+        state, message: note, created_at: own.created_at,
+    }
+}
+
+/// One question for each part of a request. A student card answers all parts of its request together.
+priv fn student_asks(tenant: plasma.Tenant, found: antibody.CredentialsForRequest) -> Vec<Asked> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<Asked> = []
+    for one in found.attributes { out.push(Asked { id: one.0.clone(), title: "Student card", is_needed: true, options: student_options(tenant, one.1, false)? }) }
+    for one in found.predicates { out.push(Asked { id: one.0.clone(), title: "Proof of age", is_needed: true, options: student_options(tenant, one.1, true)? }) }
+    out
+}
+
+priv fn student_options(tenant: plasma.Tenant, matches: [antibody.CredentialMatch], is_proof: bool) -> Vec<Disclosure> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<Disclosure> = []
+    for one in matches {
+        let .Some(card) = student_card_in(tenant, one.info.credential_id)? else { continue }
+        out.push(Disclosure {
+            shelf: ANONCREDS, id: card.id.clone(), title: card.title.clone(), issuer: card.issuer.clone(), shows: if is_proof { [] } else { card.claims.clone() },
+            proves: if is_proof { ["Over 18, without the date of birth"] } else { [] },
+        })
+    }
+    out
+}
+
+priv fn request_letter(agent: oath.Config, tenant: plasma.Tenant, own: marrow.record.Record<nerve.ProofRecord>, now_ms: i64) -> Letter needs { oath.Body } fails { sql.Error, synapse.Fault } {
+    let state = letter_state(own.body.state)
+    let request = member_of(nerve.proof_format_data(tenant, agent.didcomm, own.id)?, "request")
+    let is_student = member_of(request, ANONCREDS).is_object()
+    let asks: Vec<Asked> = []
+    if state == "open" {
+        let found = nerve.proof_candidates(tenant, agent.didcomm, own.id)?
+        if found.anoncreds is .Some(it) { asks = student_asks(tenant, it)? }
+        if found.dcql is .Some(it) {
+            let query = receptor.dcql.parse(member_of(member_of(request, "dcql"), "dcql_query"), receptor.Limits {}) catch { _ => fail synapse.Fault.Malformed { why: "the question can't be read" } }
+            asks = dcql_asks(tenant, query, it, now_ms)?
+        }
+        if is_student { hide_others(mut asks, member_of(request, ANONCREDS)) }
+    }
+    let has_all = !asks.is_empty() && asks.all({ one => !one.is_needed || !one.options.is_empty() })
+    Letter {
+        id: own.id.clone(), kind: "request", from: sender_name(tenant, own.body.connectionId)?, connection_id: own.body.connectionId.clone() ?? "",
+        title: if is_student { genome.member_text(member_of(request, ANONCREDS), "name") ?? "Student card" } else if asks.is_empty() { "Request for proof" } else { asks[0].title.clone() },
+        claims: [], asks, can_answer: state == "open" && has_all, can_decline: state == "open", state, message: own.body.errorMessage.clone(), created_at: own.created_at,
+    }
+}
+
+/// Leaves only the claims that the request names.
+priv fn hide_others(mut asks: Vec<Asked>, request: std.json.Value) {
+    let wanted = genome.elements(member_of(member_of(member_of(request, "requested_attributes"), SHOWN), "names"))
+    for i in 0..asks.len() { for j in 0..asks[i].options.len() { asks[i].options[j].shows = [one.clone() for one in asks[i].options[j].shows if wanted.any({ name => name.as_str() == .Some(one.name.clone()) })] } }
+}
+
+fn inbox(agent: oath.Config, tenant: plasma.Tenant) -> http.Response needs { oath.Body } fails { sql.Error, synapse.Fault } {
+    let now_ms = marrow.database_time()?
+    let out: Vec<Letter> = []
+    for own in nerve.find_credential_exchanges(tenant, .tag("role", nerve.HOLDER))? { out.push(offer_letter(agent, tenant, own)?) }
+    for own in nerve.find_proof_exchanges(tenant, .tag("role", nerve.PROVER))? { out.push(request_letter(agent, tenant, own, now_ms)?) }
+    out.sort_by_key({ one => -one.created_at })
+    say(Letters { items: out })
+}
+
+priv fn accept_letter_offer(agent: oath.Config, tenant: plasma.Tenant, id: str) needs { oath.Body } fails { synapse.Fault } {
+    // Each credential gets a key of its own, as in `Binding.Fresh`. An AnonCreds credential does not use it.
+    let offer = member_of(nerve.credential_format_data(tenant, agent.didcomm, id)?, "offer")
+    let proof: Option<nerve.HolderProof> = if member_of(offer, "sdJwtVc").is_object() {
+        let (key, _) = spleen.Keys.create(tenant, .None, .P256, .Sign) catch { e => fail synapse.Fault.Key(e) };
+        .Some(.Key(key))
+    } else { .None }
+    let _ = nerve.accept_credential_offer(tenant, agent.didcomm, id, nerve.CredentialAnswer { sd_jwt_vc_proof: proof, auto_accept: .Some(.Always) })?
+}
+
+/// The person's choice for a student card. Each part needs the time of the status list that was looked at.
+priv fn student_choice(found: antibody.CredentialsForRequest, picks: Vec<Picked>) -> antibody.Selection fails { BadCall } {
+    let out = antibody.select_credentials(found) catch { _ => fail BadCall {} }
+    for one in picks {
+        for part in found.attributes { if part.0 == one.ask { for it in part.1 { if it.info.credential_id == one.id { put_choice(mut out.attributes, part.0, it) } } } }
+        for part in found.predicates { if part.0 == one.ask { for it in part.1 { if it.info.credential_id == one.id { put_choice(mut out.predicates, part.0, it) } } } }
+    }
+    out
+}
+
+priv fn put_choice(mut all: Vec<(str, antibody.Chosen)>, referent: str, it: antibody.CredentialMatch) {
+    for i in 0..all.len() { if all[i].0 == referent { all[i] = (referent.clone(), antibody.Chosen { credential_id: it.info.credential_id.clone(), timestamp: it.timestamp }) } }
+}
+
+priv fn accept_letter_request(agent: oath.Config, tenant: plasma.Tenant, id: str, picks: Vec<Picked>) needs { oath.Body } fails { BadCall, synapse.Fault } {
+    let found = nerve.proof_candidates(tenant, agent.didcomm, id)?
+    let answer = nerve.ProofAnswer { auto_accept: .Some(.Always) }
+    if !picks.is_empty() {
+        if found.anoncreds is .Some(it) { answer.anoncreds = .Some(student_choice(it, picks)?) } else { answer.dcql = .Some([nerve.ShownCredential { query_id: one.ask.clone(), credential_id: one.id.clone() } for one in picks]) }
+    }
+    let _ = nerve.accept_proof_request(tenant, agent.didcomm, id, answer)?
+}
+
+fn answer_letter(agent: oath.Config, tenant: plasma.Tenant, id: str, picks: Vec<Picked>, says_yes: bool) -> http.Response needs { oath.Body } fails { BadCall, synapse.Fault } {
+    let no: Option<str> = .Some("The holder said no.")
+    if nerve.find_credential_exchange(tenant, id)?.is_some() {
+        if says_yes { accept_letter_offer(agent, tenant, id)? } else { let _ = nerve.decline_credential_offer(tenant, agent.didcomm, id, no)? }
+    } else if nerve.find_proof_exchange(tenant, id)?.is_some() {
+        if says_yes { accept_letter_request(agent, tenant, id, picks)? } else { let _ = nerve.decline_proof_request(tenant, agent.didcomm, id, no)? }
+    } else { return problem(404, "not_found", "This is gone.") }
+    done()
+}

@@ -50,6 +50,7 @@ priv fn ids_on(tenant: plasma.Tenant, shelf: str) -> Vec<str> needs { sql.Db } f
     match shelf {
         "sd-jwt" => [one.id.clone() for one in marrow.record.search<serum.SdJwtVcRecord>(tenant, .Every, page)?]
         "mdoc" => [one.id.clone() for one in marrow.record.search<capsid.MdocRecord>(tenant, .Every, page)?]
+        "anoncreds" => [one.id.clone() for one in marrow.record.search<antibody.AnonCredsCredentialRecord>(tenant, .Every, page)?]
         "w3c" => [one.id.clone() for one in marrow.record.search<tissue.W3cCredentialRecord>(tenant, .Every, page)?]
         _ => [one.id.clone() for one in marrow.record.search<tissue.W3cV2CredentialRecord>(tenant, .Every, page)?]
     }
@@ -68,6 +69,10 @@ priv fn check_card(tenant: plasma.Tenant, shelf: str, id: str) -> http.Response 
     let now_ms = marrow.database_time()?
     let .Some(card) = card_of(tenant, shelf, id, now_ms)? else { return problem(404, "not_found", "This credential is gone.") }
     if card.status != "unknown" { return say(card) }
+    if shelf == ANONCREDS {
+        card.status = if is_student_card_revoked(tenant, id, now_ms)? is .Some(is_over) { if is_over { "revoked" } else { "valid" } } else { "unknown" }
+        return say(card)
+    }
     let moment = capsid.Moment { now_ms }
     let fault: Option<str> = match shelf {
         "sd-jwt" => {
@@ -111,6 +116,7 @@ priv fn remove_card(agent: oath.Config, tenant: plasma.Tenant, shelf: str, id: s
         "mdoc" => marrow.record.delete<capsid.MdocRecord>(tenant, id)?
         "w3c" => marrow.record.delete<tissue.W3cCredentialRecord>(tenant, id)?
         "w3c-v2" => marrow.record.delete<tissue.W3cV2CredentialRecord>(tenant, id)?
+        "anoncreds" => antibody.delete_credential(tenant, id)?
         _ => false
     }
     if !was_there { return problem(404, "not_found", "This credential is gone.") }
@@ -205,30 +211,34 @@ priv fn disclosure(tenant: plasma.Tenant, id: str, shown: Option<std.json.Value>
     .None
 }
 
+/// The questions of a DCQL query with the credentials that fit.
+fn dcql_asks(tenant: plasma.Tenant, asked: receptor.dcql.Query, result: receptor.dcql.QueryResult, now_ms: i64) -> Vec<Asked> needs { sql.Db } fails { sql.Error } {
+    let asks: Vec<Asked> = []
+    for query in asked.credentials {
+        let options: Vec<Disclosure> = []
+        if result.match_of(query.id) is .Some(found) {
+            for one in found.valid_credentials {
+                let sets = one.claims.valid_claim_sets
+                // A credential in one piece is shown as a whole, whatever was asked for.
+                let shown: Option<std.json.Value> = if query.format is .JwtVcJson | .LdpVc { .None } else if sets.is_empty() { .Some(genome.empty_object()) } else { .Some(sets[0].output.clone()) }
+                if disclosure(tenant, one.record, shown, now_ms)? is .Some(good) { options.push(good) }
+            }
+        }
+        let types: Vec<str> = match query.meta {
+            .SdJwt { vct_values } => vct_values.clone() ?? []
+            .Mdoc { doctype_value } => if doctype_value is .Some(name) { [name.clone()] } else { [] }
+            .W3c { type_values, .. } => if type_values.is_empty() { [] } else { type_values[0].clone() }
+        }
+        asks.push(Asked { id: query.id.clone(), title: title_of(types), is_needed: asked.credential_sets.is_none(), options })
+    }
+    asks
+}
+
 /// The questions of a request with the credentials that fit.
 fn request_seen(tenant: plasma.Tenant, own: vein.vp.Resolved) -> RequestSeen needs { sql.Db } fails { sql.Error } {
     let now_ms = marrow.database_time()?
-    let asks: Vec<Asked> = []
+    let asks: Vec<Asked> = if own.matches.dcql is .Some(it) { dcql_asks(tenant, it.query, it.result, now_ms)? } else { [] }
     let purpose: Option<str> = .None
-    if own.matches.dcql is .Some(it) {
-        for query in it.query.credentials {
-            let options: Vec<Disclosure> = []
-            if it.result.match_of(query.id) is .Some(found) {
-                for one in found.valid_credentials {
-                    let sets = one.claims.valid_claim_sets
-                    // A credential in one piece is shown as a whole, whatever was asked for.
-                    let shown: Option<std.json.Value> = if query.format is .JwtVcJson | .LdpVc { .None } else if sets.is_empty() { .Some(genome.empty_object()) } else { .Some(sets[0].output.clone()) }
-                    if disclosure(tenant, one.record, shown, now_ms)? is .Some(good) { options.push(good) }
-                }
-            }
-            let types: Vec<str> = match query.meta {
-                .SdJwt { vct_values } => vct_values.clone() ?? []
-                .Mdoc { doctype_value } => if doctype_value is .Some(name) { [name.clone()] } else { [] }
-                .W3c { type_values, .. } => if type_values.is_empty() { [] } else { type_values[0].clone() }
-            }
-            asks.push(Asked { id: query.id.clone(), title: title_of(types), is_needed: it.query.credential_sets.is_none(), options })
-        }
-    }
     if own.matches.presentation_exchange is .Some(it) {
         purpose = it.result.purpose.clone()
         for requirement in it.result.requirements {
@@ -394,6 +404,8 @@ fn about_wallet(agent: oath.Config, tenant: plasma.Tenant, action: Action, wish:
         }
         .Waiting => say(WaitingViews { waiting: [WaitingView { id: one.id.clone(), title: one.body.title.clone(), issuer: one.body.issuer.clone(), since: one.created_at } for one in marrow.record.search<WaitingRecord>(tenant, .Every, marrow.record.Page {})?] })
         .WaitingFetch => fetch_waiting(agent, tenant, need(wish.id)?)?
+        .Inbox => inbox(agent, tenant)?
+        .InboxAccept | .InboxDecline => answer_letter(agent, tenant, need(wish.id)?, wish.picks ?? [], action is .InboxAccept)?
         _ => fail BadCall {}
     }
 }

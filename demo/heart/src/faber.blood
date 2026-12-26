@@ -24,6 +24,8 @@ struct Course {
 
 priv fn field(name: str, label: str, sample: str, kind: str = "text") -> Field { Field { name: name.clone(), label: label.clone(), kind: kind.clone(), sample: sample.clone() } }
 
+/// The format of the student card, which only a connection can carry.
+const ANONCREDS: str = "anoncreds"
 const DEGREE_TYPE: str = "urn:oath:demo:degree"
 priv const TRANSCRIPT_TYPE: str = "urn:oath:demo:transcript"
 const LICENCE_TYPE: str = "org.iso.18013.5.1.mDL"
@@ -64,8 +66,16 @@ fn courses() -> Vec<Course> {
             about: "The current W3C data model, with claims that can be shown one by one.",
             fields: [field("name", "Name", "Erika Mustermann"), field("since", "Member since", "2026-07-01", "date")],
         },
+        Course {
+            id: STUDENT, title: "Student card", format: ANONCREDS, format_name: "AnonCreds", can_be_revoked: true,
+            about: "The holder can prove to be over 18 without showing the date of birth. Two proofs with it can't be linked.",
+            fields: [given.clone(), family.clone(), field("birth_date", "Date of birth", "2001-02-03", "date"), field("student_number", "Student number", "0815")],
+        },
     ]
 }
+
+/// How a credential can reach a wallet.
+fn ways_for(course: Course) -> Vec<str> { match course.format { "anoncreds" => ["didcomm"], "dc+sd-jwt" => ["openid", "didcomm"], _ => ["openid"] } }
 
 fn find_course(id: str) -> Option<Course> {
     for one in courses() { if one.id == id { return .Some(one.clone()) } }
@@ -76,6 +86,7 @@ fn find_course(id: str) -> Option<Course> {
 fn course_configurations() -> std.json.Value fails { std.json.Bad } {
     let out = std.json.object()
     for one in courses() {
+        if one.format == ANONCREDS { continue }
         let (kind, methods, algorithms) = match one.format {
             "dc+sd-jwt" => ("\"vct\":\"${if one.id == "degree" { DEGREE_TYPE } else { TRANSCRIPT_TYPE }}\"", "\"jwk\",\"did:key\",\"did:jwk\"", "\"ES256\",\"EdDSA\"")
             "mso_mdoc" => ("\"doctype\":\"$LICENCE_TYPE\"", "\"cose_key\"", "\"ES256\"")
@@ -176,7 +187,10 @@ struct OfferRecord {
     isDeferred: bool = false,
     isApproved: bool = false,
     isRevoked: bool = false,
+    /// The session of OpenID4VCI, or empty.
     sessionId: str,
+    /// The exchange, if the offer went over a connection.
+    exchange: Option<str> = .None,
     link: Option<str> = .None,
     code: Option<str> = .None,
 }
@@ -192,11 +206,14 @@ priv struct CourseView { id: str, title: str, format: str, about: str, ways: Vec
 @derive(std.Json)
 priv struct Courses { credentials: Vec<CourseView> }
 
-fn faber_catalog() -> http.Response {
+/// The student card is there as soon as Faber has prepared it.
+fn faber_catalog() -> http.Response needs { sql.Db } fails { sql.Error } {
+    let .Some(office) = find_office(FABER)? else { return unavailable() }
+    let has_cards = student_card(office)?.is_some()
     say(Courses { credentials: [CourseView {
-        id: one.id.clone(), title: one.title.clone(), format: one.format_name.clone(), about: one.about.clone(), ways: ["openid"], can_be_revoked: one.can_be_revoked, needs: one.needs.clone(),
+        id: one.id.clone(), title: one.title.clone(), format: one.format_name.clone(), about: one.about.clone(), ways: ways_for(one), can_be_revoked: one.can_be_revoked, needs: one.needs.clone(),
         claims: one.fields.clone(),
-    } for one in courses()] })
+    } for one in courses() if has_cards || one.format != ANONCREDS] })
 }
 
 /// How long an offer is good for.
@@ -227,18 +244,23 @@ fn is_date(text: str) -> bool {
 }
 
 @derive(std.Json)
-priv struct MadeOffer { id: str, link: Option<str>, code: Option<str> }
+struct MadeOffer { id: str, link: Option<str>, code: Option<str> }
 
-fn faber_offer(agent: oath.Config, owner: str, wish: Wish) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, BadCall, vein.Error } {
+/// `tenant` is the owner's wallet, which gets an offer over a connection.
+fn faber_offer(agent: oath.Config, tenant: plasma.Tenant, owner: str, wish: Wish) -> http.Response needs { oath.Body } fails { sql.Error, std.os.Errno, BadCall, vein.Error, synapse.Fault } {
     let course = find_course(need(wish.credential)?) ?? fail BadCall {}
+    let way = wish.way.clone() ?? "openid"
+    if !ways_for(course).contains(way) { fail BadCall {} }
     let claims = read_claims(course, wish.claims ?? genome.empty_object())?
     let .Some(office) = find_office(FABER)? else { return unavailable() }
     if marrow.record.count<OfferRecord>(office.tenant, .tag("owner", owner))? >= MAX_OFFERS { return problem(409, "too_many", "Remove some of your $MAX_OFFERS offers first.") }
-    let place: Option<u64> = if course.can_be_revoked {
+    let place: Option<u64> = if course.can_be_revoked && course.format != ANONCREDS {
         let list = marrow.record.change<ListRecord>(office.tenant, list_of(course), |mut own| -> () { own.next += 1 })?
         if list.body.next > PLACES { return unavailable() };
         .Some(list.body.next - 1)
     } else { .None }
+    let record = OfferRecord { owner: owner.clone(), course: course.id.clone(), title: course.title.clone(), way: way.clone(), claims, place, isDeferred: wish.is_deferred ?? false, sessionId: "" }
+    if way == "didcomm" { return faber_send(agent, tenant, office, course, move record)? }
     let id = plasma.new_id()?
     let notes: std.Map<str, std.json.Value> = std.Map.new()
     notes.insert("offer", genome.text_value(id))
@@ -250,10 +272,10 @@ fn faber_offer(agent: oath.Config, owner: str, wish: Wish) -> http.Response need
         authorization_code: if shows_first { .Some(vein.vci.AuthorizationCodeFlow { requires_presentation: true }) } else { .None },
     }
     let made = vein.vci.create_credential_offer(office.tenant, agent.issuer, FABER, draft)?
-    let _ = marrow.record.create(office.tenant, id, OfferRecord {
-        owner: owner.clone(), course: course.id.clone(), title: course.title.clone(), way: "openid", claims, place, isDeferred: wish.is_deferred ?? false,
-        sessionId: made.session.id.clone(), link: .Some(made.credential_offer.clone()), code: made.tx_code.clone(),
-    })?
+    record.sessionId = made.session.id.clone()
+    record.link = .Some(made.credential_offer.clone())
+    record.code = made.tx_code.clone()
+    let _ = marrow.record.create(office.tenant, id, move record)?
     say(MadeOffer { id, link: .Some(made.credential_offer.clone()), code: made.tx_code.clone() })
 }
 
@@ -286,18 +308,22 @@ priv fn offer_state(own: OfferRecord, session: Option<vein.vci.OpenId4VcIssuance
     }
 }
 
-fn faber_offers(owner: str) -> http.Response needs { sql.Db } fails { sql.Error, vein.Error } {
+fn faber_offers(owner: str) -> http.Response needs { sql.Db } fails { sql.Error, vein.Error, synapse.Fault } {
     let .Some(office) = find_office(FABER)? else { return unavailable() }
     let now_ms = marrow.database_time()?
     let out: Vec<OfferView> = []
     for own in marrow.record.search<OfferRecord>(office.tenant, .tag("owner", owner), marrow.record.Page {})? {
-        let session = vein.vci.find_session(office.tenant, own.body.sessionId)?
-        let (state, message) = offer_state(own.body, if session is .Some(found) { .Some(found.body.clone()) } else { .None }, now_ms)
+        let is_sent = own.body.way == "didcomm"
+        let (state, message) = if is_sent { sent_offer_state(office, own.body)? } else {
+            let session = vein.vci.find_session(office.tenant, own.body.sessionId)?
+            offer_state(own.body, if session is .Some(found) { .Some(found.body.clone()) } else { .None }, now_ms)
+        }
         let is_out = state == "issued" || state == "accepted"
         out.push(OfferView {
             id: own.id.clone(), title: own.body.title.clone(), way: own.body.way.clone(), state: state.clone(), message,
             link: if state == "offered" { own.body.link.clone() } else { .None }, code: if state == "offered" || state == "opened" { own.body.code.clone() } else { .None },
-            can_approve: own.body.isDeferred && !own.body.isApproved && state != "failed", can_revoke: is_out && own.body.place.is_some(), created_at: own.created_at,
+            can_approve: own.body.isDeferred && !own.body.isApproved && (if is_sent { state == "waiting" } else { state != "failed" }),
+            can_revoke: is_out && (own.body.place.is_some() || own.body.course == STUDENT), created_at: own.created_at,
         })
     }
     out.sort_by_key({ one => -one.created_at })
@@ -310,19 +336,24 @@ priv fn own_offer(office: Office, owner: str, id: str) -> Option<marrow.record.R
     if found is .Some(own) && own.body.owner == owner { .Some(own.clone()) } else { .None }
 }
 
-fn faber_change(owner: str, action: Action, id: str) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error, vein.Error } {
+fn faber_change(agent: oath.Config, owner: str, action: Action, id: str) -> http.Response needs { oath.Body } fails { sql.Error, std.os.Errno, vein.Error, synapse.Fault } {
     let .Some(office) = find_office(FABER)? else { return unavailable() }
     let .Some(own) = own_offer(office, owner, id)? else { return problem(404, "not_found", "This offer is not yours, or it is gone.") }
     match action {
-        .FaberApprove => { let _ = marrow.record.change<OfferRecord>(office.tenant, id, |mut it| -> () { it.isApproved = true })? }
+        .FaberApprove => {
+            if own.body.exchange is .Some(exchange) { let _ = nerve.accept_credential_request(office.tenant, agent.didcomm, exchange)? }
+            let _ = marrow.record.change<OfferRecord>(office.tenant, id, |mut it| -> () { it.isApproved = true })?
+        }
         .FaberRevoke => {
-            let .Some(place) = own.body.place else { return problem(409, "not_revocable", "This credential has no status, so it can't be revoked.") }
-            let course = find_course(own.body.course) ?? return unavailable()
-            let _ = marrow.record.change<ListRecord>(office.tenant, list_of(course), |mut it| -> () { if !it.revoked.contains(place) { it.revoked.push(place) }; it.token = .None })?
+            if own.body.exchange is .Some(exchange) && own.body.course == STUDENT { revoke_student_card(agent, office, exchange)? } else {
+                let .Some(place) = own.body.place else { return problem(409, "not_revocable", "This credential has no status, so it can't be revoked.") }
+                let course = find_course(own.body.course) ?? return unavailable()
+                let _ = marrow.record.change<ListRecord>(office.tenant, list_of(course), |mut it| -> () { if !it.revoked.contains(place) { it.revoked.push(place) }; it.token = .None })?
+            }
             let _ = marrow.record.change<OfferRecord>(office.tenant, id, |mut it| -> () { it.isRevoked = true })?
         }
         _ => {
-            let _ = vein.vci.delete_session(office.tenant, own.body.sessionId, false)?
+            if own.body.exchange is .Some(exchange) { nerve.delete_credential_exchange(office.tenant, exchange, false)? } else { let _ = vein.vci.delete_session(office.tenant, own.body.sessionId, false)? }
             let _ = marrow.record.delete<OfferRecord>(office.tenant, id)?
         }
     }
@@ -343,6 +374,19 @@ priv fn form_of(tenant: plasma.Tenant, session: marrow.record.Record<vein.vci.Op
 
 priv const YEAR_MS: i64 = 31_536_000_000
 
+/// The claims of an SD-JWT VC, without its issuer and its holder.
+fn sd_jwt_payload(agent: oath.Config, course: Course, own: OfferRecord, now_ms: i64) -> std.json.Value fails { vein.Error } {
+    let payload = own.claims.clone()
+    genome.put_member(mut payload, "vct", genome.text_value(if course.id == "degree" { DEGREE_TYPE } else { TRANSCRIPT_TYPE }))
+    genome.put_member(mut payload, "iat", std.json.Value.from_i64(now_ms / 1_000 - 1))
+    genome.put_member(mut payload, "exp", std.json.Value.from_i64((now_ms + YEAR_MS) / 1_000))
+    if own.place is .Some(place) {
+        let status = std.json.Value.parse("{\"status_list\":{\"idx\":$place,\"uri\":\"${list_url(agent, "did")}\"}}") catch { _ => fail fault("the status could not be written") }
+        genome.put_member(mut payload, "status", status)
+    }
+    payload
+}
+
 priv fn credential_for(agent: oath.Config, office: Office, course: Course, own: OfferRecord, key: vein.vci.BoundKey, now_ms: i64) -> vein.vci.Draft fails { vein.Error } {
     let claims = own.claims
     if course.format == "mso_mdoc" {
@@ -356,14 +400,7 @@ priv fn credential_for(agent: oath.Config, office: Office, course: Course, own: 
         return .Mdoc { draft, key: office.key.clone(), chain: office.chain.clone() }
     }
     if course.format == "dc+sd-jwt" {
-        let payload = claims.clone()
-        genome.put_member(mut payload, "vct", genome.text_value(if course.id == "degree" { DEGREE_TYPE } else { TRANSCRIPT_TYPE }))
-        genome.put_member(mut payload, "iat", std.json.Value.from_i64(now_ms / 1_000 - 1))
-        genome.put_member(mut payload, "exp", std.json.Value.from_i64((now_ms + YEAR_MS) / 1_000))
-        if own.place is .Some(place) {
-            let status = std.json.Value.parse("{\"status_list\":{\"idx\":$place,\"uri\":\"${list_url(agent, "did")}\"}}") catch { _ => fail fault("the status could not be written") }
-            genome.put_member(mut payload, "status", status)
-        }
+        let payload = sd_jwt_payload(agent, course, own, now_ms)?
         let frame = std.json.object()
         frame.push("_sd", genome.texts_value([one.name.clone() for one in course.fields]))
         return .SdJwtVc { payload, issuer: .Did { did_url: office.did_url.clone() }, holder: .Some(key.holder()?), frame: .Some(frame.finish()) }

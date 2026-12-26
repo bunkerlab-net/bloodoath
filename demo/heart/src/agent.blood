@@ -13,6 +13,8 @@ fn agent_at(public_url: str) -> oath.Config {
     config.didcomm.auto_accept_mediation_requests = true
     config.didcomm.auto_create_connection_on_first_message = true
     config.didcomm.spoken = nerve.Spoken { action_menu: true, question_answer: true, drpc: true }
+    config.didcomm.credential_formats = [.AnonCreds, .DataIntegrity, .JsonLd, .W3cV2SdJwt, .SdJwtVc]
+    config.didcomm.proof_formats = [.AnonCreds, .PresentationExchange, .Dcql]
     // Only for a demo on one machine.
     let is_plain = config.public_url.starts_with("http://")
     config.issuer.allows_http = is_plain
@@ -43,8 +45,8 @@ priv fn in_oath(agent: oath.Config, job: Job) -> Done needs { Marrow } fails { s
                         .Answered(oath.answer(agent, call))
                     }
                     .Errand(lane) => {
-                        let has_opened = if lane is .Quick { open_offices(agent)? } else { false }
-                        .Worked(oath.work(agent, lane)? || has_opened)
+                        // Making the student card is long work, and Oath's own long work goes first.
+                        .Worked(oath.work(agent, lane)? || (if lane is .Quick { open_offices(agent)? } else { prepare_student_card(agent)? }))
                     }
                     .Person { tenant, owner, name, action, wish } => .Said(at_desk(agent, tenant, owner, name, action, wish)?)
                 }
@@ -55,15 +57,15 @@ priv fn in_oath(agent: oath.Config, job: Job) -> Done needs { Marrow } fails { s
 
 priv fn at_desk(agent: oath.Config, tenant: plasma.Tenant, owner: str, name: str, action: Action, wish: Wish) -> http.Response needs { Purse } fails { sql.Error, std.os.Errno, BadCall, vein.Error, synapse.Fault } {
     match action {
-        .FaberCatalog => faber_catalog()
-        .FaberOffer => faber_offer(agent, owner, wish)?
+        .FaberCatalog => faber_catalog()?
+        .FaberOffer => faber_offer(agent, tenant, owner, wish)?
         .FaberOffers => faber_offers(owner)?
-        .FaberApprove | .FaberRevoke | .FaberRemove => faber_change(owner, action, need(wish.id)?)?
-        .AcmeCatalog => acme_catalog()
-        .AcmeAsk => acme_ask(agent, owner, wish)?
+        .FaberApprove | .FaberRevoke | .FaberRemove => faber_change(agent, owner, action, need(wish.id)?)?
+        .AcmeCatalog => acme_catalog()?
+        .AcmeAsk => acme_ask(agent, tenant, owner, wish)?
         .AcmeRequests => acme_requests(agent, owner)?
         .AcmeRemove => acme_remove(owner, need(wish.id)?)?
-        .Cards | .CardCheck | .CardRemove | .WalletRead | .OfferAccept | .RequestAnswer | .RequestDecline | .Waiting | .WaitingFetch => about_wallet(agent, tenant, action, wish)?
+        .Cards | .CardCheck | .CardRemove | .WalletRead | .OfferAccept | .RequestAnswer | .RequestDecline | .Waiting | .WaitingFetch | .Inbox | .InboxAccept | .InboxDecline => about_wallet(agent, tenant, action, wish)?
         _ => about_talks(agent, tenant, name, action, wish)?
     }
 }

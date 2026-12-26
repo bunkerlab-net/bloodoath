@@ -14,11 +14,12 @@ fn questions() -> Vec<Question> {
         Question { id: "library", title: "Show your library card", about: "This format has one signature for everything, so you see the whole card.", course: "library", claim: "member" },
         Question { id: "badge", title: "Show your course badge", about: "A JSON-LD credential, which is also shown as a whole.", course: "badge", claim: "course" },
         Question { id: "member", title: "Are you an alumni member?", about: "A W3C credential of version 2.0, claim by claim.", course: "membership", claim: "since" },
+        Question { id: "student", title: "Are you a student over 18?", about: "A student card proves the age without the date of birth, and also without any claim that you choose.", course: STUDENT, claim: "" },
     ]
 }
 
 @derive(std.Json)
-struct AskRecord { owner: str, question: str, title: str, way: str, language: str, sessionId: str, link: Option<str> = .None }
+struct AskRecord { owner: str, question: str, title: str, way: str, language: str, sessionId: str, exchange: Option<str> = .None, link: Option<str> = .None }
 
 impl marrow.record.Kept for AskRecord {
     fn kind() -> str { "DemoAskRecord" }
@@ -40,14 +41,17 @@ priv fn claims_for(course: Course, suggested: str) -> Vec<NamedClaim> {
     out
 }
 
-/// Presentation Exchange has no name for the SD-JWT of W3C credentials.
-priv fn languages_for(course: Course) -> Vec<str> { if course.format == "vc+sd-jwt" { ["dcql"] } else { ["dcql", "pex"] } }
+/// Presentation Exchange has no name for the SD-JWT of W3C credentials, and AnonCreds has requests of its own.
+priv fn languages_for(course: Course) -> Vec<str> { match course.format { "vc+sd-jwt" => ["dcql"], "anoncreds" => [ANONCREDS], _ => ["dcql", "pex"] } }
 
-fn acme_catalog() -> http.Response {
+fn acme_catalog() -> http.Response needs { sql.Db } fails { sql.Error } {
+    let .Some(faber) = find_office(FABER)? else { return unavailable() }
+    let has_cards = student_card(faber)?.is_some()
     let out: Vec<QuestionView> = []
     for one in questions() {
         if find_course(one.course) is .Some(course) {
-            out.push(QuestionView { id: one.id.clone(), title: one.title.clone(), about: one.about.clone(), languages: languages_for(course), ways: ["openid"], claims: claims_for(course, one.claim), proves: [] })
+            if course.format == ANONCREDS && !has_cards { continue }
+            out.push(QuestionView { id: one.id.clone(), title: one.title.clone(), about: one.about.clone(), languages: languages_for(course), ways: ways_for(course), claims: claims_for(course, one.claim), proves: if course.format == ANONCREDS { ["Over 18, without the date of birth"] } else { [] } })
         }
     }
     say(QuestionViews { questions: out })
@@ -105,16 +109,19 @@ priv fn object_of(members: Vec<(str, std.json.Value)>) -> std.json.Value {
 }
 
 @derive(std.Json)
-priv struct MadeAsk { id: str, link: Option<str> }
+struct MadeAsk { id: str, link: Option<str> }
 
 const MAX_ASKS: u64 = 200
 
-fn acme_ask(agent: oath.Config, owner: str, wish: Wish) -> http.Response needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, BadCall, vein.Error } {
+/// `tenant` is the owner's wallet, which gets a request over a connection.
+fn acme_ask(agent: oath.Config, tenant: plasma.Tenant, owner: str, wish: Wish) -> http.Response needs { oath.Body } fails { sql.Error, std.os.Errno, BadCall, vein.Error, synapse.Fault } {
     let id = need(wish.question)?
     let all = questions()
     let at = all.find_index({ one => one.id == id }) ?? fail BadCall {}
     let course = find_course(all[at].course) ?? fail BadCall {}
-    let language = wish.language.clone() ?? "dcql"
+    let language = wish.language.clone() ?? languages_for(course)[0].clone()
+    let way = wish.way.clone() ?? "openid"
+    if !ways_for(course).contains(way) { fail BadCall {} }
     if !languages_for(course).contains(language) { fail BadCall {} }
     let known = claims_for(course, "")
     let claims: Vec<str> = []
@@ -124,6 +131,11 @@ fn acme_ask(agent: oath.Config, owner: str, wish: Wish) -> http.Response needs {
     if course.format == "mso_mdoc" && claims.is_empty() { claims.push("age_over_18") }
     let .Some(office) = find_office(ACME)? else { return unavailable() }
     if marrow.record.count<AskRecord>(office.tenant, .tag("owner", owner))? >= MAX_ASKS { return problem(409, "too_many", "Remove some of your $MAX_ASKS requests first.") }
+    let record = AskRecord { owner: owner.clone(), question: id, title: all[at].title.clone(), way: way.clone(), language: language.clone(), sessionId: "" }
+    if way == "didcomm" {
+        if language == "pex" { return problem(422, "refused", "Over a connection, this credential can only be asked for with DCQL.") }
+        return acme_send(agent, tenant, office, course, claims, move record)?
+    }
     let is_dcql = language == "dcql"
     let query = try { if is_dcql { dcql_for(course, claims)? } else { pex_for(course, claims)? } }
     let .Ok(asked) = query else { fail BadCall {} }
@@ -132,16 +144,18 @@ fn acme_ask(agent: oath.Config, owner: str, wish: Wish) -> http.Response needs {
         signer: .Did { did_url: office.did_url.clone() }, dcql: if is_dcql { .Some(asked.clone()) } else { .None }, presentation_exchange: if is_dcql { .None } else { .Some(asked.clone()) },
         version: if is_dcql { .V1 } else { .Draft24 },
     })?
-    let record = plasma.new_id()?
+    let key = plasma.new_id()?
     let link = made.authorization_request.clone()
-    let _ = marrow.record.create(office.tenant, record, AskRecord { owner: owner.clone(), question: id, title: all[at].title.clone(), way: "openid", language, sessionId: made.session.id.clone(), link: .Some(link.clone()) })?
-    say(MadeAsk { id: record, link: .Some(link) })
+    record.sessionId = made.session.id.clone()
+    record.link = .Some(link.clone())
+    let _ = marrow.record.create(office.tenant, key, move record)?
+    say(MadeAsk { id: key, link: .Some(link) })
 }
 
 @derive(std.Json)
 struct Check { name: str, is_passed: bool, detail: Option<str> }
 @derive(std.Json)
-priv struct AskView { id: str, title: str, way: str, language: str, state: str, link: Option<str>, checks: Vec<Check>, claims: Vec<Claim>, message: Option<str>, created_at: i64 }
+struct AskView { id: str, title: str, way: str, language: str, state: str, link: Option<str>, checks: Vec<Check>, claims: Vec<Claim>, message: Option<str>, created_at: i64 }
 @derive(std.Json)
 priv struct AskViews { requests: Vec<AskView> }
 
@@ -168,7 +182,17 @@ priv fn failed_check(why: str) -> u64 {
     else { 5 }
 }
 
-fn acme_requests(agent: oath.Config, owner: str) -> http.Response needs { sql.Db, serum.TypeMetadata, tissue.Contexts } fails { sql.Error, vein.Error } {
+fn all_checks() -> Vec<Check> { [Check { name: name.clone(), is_passed: true, detail: .None } for name in CHECKS] }
+
+/// Says why an answer was refused, for people first and then for developers.
+fn AskView.refuse(mut v: AskView, why: str) {
+    let at = failed_check(why)
+    v.state = "refused"
+    v.checks = [Check { name: CHECKS[at].clone(), is_passed: false, detail: .Some(why.clone()) }]
+    v.message = .Some(REASONS[at].clone())
+}
+
+fn acme_requests(agent: oath.Config, owner: str) -> http.Response needs { oath.Body } fails { sql.Error, vein.Error, synapse.Fault } {
     let .Some(office) = find_office(ACME)? else { return unavailable() }
     let now_ms = marrow.database_time()?
     let out: Vec<AskView> = []
@@ -176,20 +200,16 @@ fn acme_requests(agent: oath.Config, owner: str) -> http.Response needs { sql.Db
         let view = AskView {
             id: own.id.clone(), title: own.body.title.clone(), way: own.body.way.clone(), language: own.body.language.clone(), state: "refused", link: .None, checks: [], claims: [], message: .None, created_at: own.created_at,
         }
-        if vein.vp.find_session(office.tenant, own.body.sessionId)? is .Some(session) {
+        if own.body.exchange is .Some(exchange) { see_answer(agent, office, exchange, mut view)? } else if vein.vp.find_session(office.tenant, own.body.sessionId)? is .Some(session) {
             match session.body.state {
                 .ResponseVerified => {
                     view.state = "verified"
-                    view.checks = [Check { name: name.clone(), is_passed: true, detail: .None } for name in CHECKS]
+                    view.checks = all_checks()
                     view.claims = shown_claims(vein.vp.verified_response(office.tenant, agent.verifier, session.id)?)
                 }
                 .Error => {
                     let why = session.body.errorMessage ?? "The answer was refused."
-                    if why.starts_with("access_denied") { view.state = "declined"; view.message = .Some("The holder said no.") } else {
-                        let at = failed_check(why)
-                        view.checks = [Check { name: CHECKS[at].clone(), is_passed: false, detail: .Some(why.clone()) }]
-                        view.message = .Some(REASONS[at].clone())
-                    }
+                    if why.starts_with("access_denied") { view.state = "declined"; view.message = .Some("The holder said no.") } else { view.refuse(why) }
                 }
                 _ => if session.body.expiresAt < plasma.iso_time(now_ms) { view.message = .Some("Nobody answered in time.") } else {
                     view.state = if session.body.state is .RequestCreated { "asked" } else { "opened" }
@@ -211,11 +231,11 @@ priv fn shown_claims(own: vein.vp.Verified) -> Vec<Claim> {
     out
 }
 
-fn acme_remove(owner: str, id: str) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error, vein.Error } {
+fn acme_remove(owner: str, id: str) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error, vein.Error, synapse.Fault } {
     let .Some(office) = find_office(ACME)? else { return unavailable() }
     let found = marrow.record.find<AskRecord>(office.tenant, id)?
     if found is .Some(own) && own.body.owner == owner {
-        let _ = vein.vp.delete_session(office.tenant, own.body.sessionId)?
+        if own.body.exchange is .Some(exchange) { nerve.delete_proof_exchange(office.tenant, exchange)? } else { let _ = vein.vp.delete_session(office.tenant, own.body.sessionId)? }
         let _ = marrow.record.delete<AskRecord>(office.tenant, id)?
         return done()
     }
