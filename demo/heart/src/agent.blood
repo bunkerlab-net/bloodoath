@@ -10,6 +10,9 @@ fn agent_at(public_url: str) -> oath.Config {
     let config = oath.Config.at(public_url)
     config.didcomm.wire.didcomm_versions = [.V1, .V2]
     config.didcomm.wire.is_mediator = true
+    // Anybody can make wallets here, so each gets little room for messages that wait.
+    config.didcomm.wire.max_queued_messages = 200
+    config.didcomm.wire.max_queued_bytes = 1_048_576
     config.didcomm.auto_accept_mediation_requests = true
     config.didcomm.auto_create_connection_on_first_message = true
     config.didcomm.spoken = nerve.Spoken { action_menu: true, question_answer: true, drpc: true }
@@ -26,6 +29,8 @@ fn agent_at(public_url: str) -> oath.Config {
 priv enum Job {
     Request(vein.Call),
     Errand(oath.Lane),
+    /// Deletes what the offices have of the owner of this wallet.
+    Farewell(plasma.Tenant),
     /// `owner` is the visitor's own tenant again, for the records at the desks. `name` is how others see them.
     Person { tenant: plasma.Tenant, owner: str, name: str, action: Action, wish: Wish },
 }
@@ -48,7 +53,12 @@ priv fn in_oath(agent: oath.Config, job: Job) -> Done needs { Marrow } fails { s
                         // Making the student card is long work, and Bloodoath's own long work goes first.
                         .Worked(oath.work(agent, lane)? || (if lane is .Quick { open_offices(agent)? } else { prepare_student_card(agent)? }))
                     }
-                    .Person { tenant, owner, name, action, wish } => .Said(at_desk(agent, tenant, owner, name, action, wish)?)
+                    .Person { tenant, owner, name, action, wish } => {
+                        cannula.Budget.begin(agent.request_limit_ms)
+                        defer cannula.Budget.end()
+                        .Said(at_desk(agent, tenant, owner, name, action, wish)?)
+                    }
+                    .Farewell(wallet) => { forget_person(agent, wallet)?; .Worked(true) }
                 }
             }
         }

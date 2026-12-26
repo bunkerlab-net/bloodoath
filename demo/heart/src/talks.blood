@@ -24,7 +24,22 @@ priv fn version_named(name: str) -> synapse.Version fails { BadCall } { match na
 priv fn version_name(own: synapse.Version) -> str { if own is .V2 { "v2" } else { "v1" } }
 
 /// How the person sees the other side.
-fn connection_name(own: synapse.ConnectionRecord) -> str { if office_of(own) is .Some(id) { office_name(id) } else { own.theirLabel.clone() ?? own.alias.clone() ?? "Somebody" } }
+fn connection_name(own: synapse.ConnectionRecord) -> str { if office_of(own) is .Some(id) { office_name(id) } else { label_of_stranger(if own.theirLabel.is_some() { own.theirLabel.clone() } else { own.alias.clone() }) } }
+
+/// The name that somebody chose for themselves. It can't pass as that of an office.
+fn label_of_stranger(label: Option<str>) -> str {
+    let name: str = label ?? return "Somebody"
+    let small = std.text.lower(name)
+    if small.contains("faber") || small.contains("acme") { stranger("Somebody", .Some(name.clone())) } else { name.clone() }
+}
+
+/// Deletes the office's end of a wallet's connection with it.
+fn end_at_office(agent: oath.Config, own: synapse.ConnectionRecord) needs { synapse.Tools } fails { sql.Error, synapse.Fault } {
+    let .Some(id) = office_of(own) else { return }
+    let .Some(office) = find_office(id)? else { return }
+    let .Some(did) = own.did.clone() else { return }
+    for one in nerve.find_connections(office.tenant, .tag("theirDid", did))? { nerve.delete_connection(office.tenant, agent.didcomm, one.id)? }
+}
 
 priv fn connection_view(tenant: plasma.Tenant, own: marrow.record.Record<synapse.ConnectionRecord>) -> ConnectionView needs { sql.Db } fails { synapse.Fault } {
     let mediation: Option<str> = .None
@@ -78,7 +93,10 @@ priv fn connect_office(agent: oath.Config, tenant: plasma.Tenant, name: str, off
     let old = office_line(tenant, office)?
     if old is .Some(line) && line.body.version() == version { return done() }
     if !may_do(tenant, office, MAX_MOVES)? { return problem(429, "too_many", "You have connected with this office $MAX_MOVES times today. Try again tomorrow.") }
-    if old is .Some(line) { nerve.delete_connection(tenant, agent.didcomm, line.id)? }
+    if old is .Some(line) {
+        end_at_office(agent, line.body)?
+        nerve.delete_connection(tenant, agent.didcomm, line.id)?
+    }
     let made = nerve.create_invitation(own.tenant, agent.didcomm, invitation_options(office_name(office), version, .None))?
     let line = nerve.receive_invitation(tenant, agent.didcomm, made.body.invitation()?, nerve.AcceptOptions { label: name.clone(), alias: .Some(office_alias(office)) })?.connection
     // Version 2 has no handshake, so the office learns of the connection from the first message.
@@ -161,6 +179,9 @@ priv fn answer_call(tenant: plasma.Tenant, id: str, result: str) -> http.Respons
     done()
 }
 
+priv const MAX_WRITTEN: u64 = 4_096
+priv const MAX_SENT: u64 = 200
+
 /// `name` is how the person appears to others.
 fn about_talks(agent: oath.Config, tenant: plasma.Tenant, name: str, action: Action, wish: Wish) -> http.Response needs { synapse.Tools } fails { sql.Error, std.os.Errno, BadCall, synapse.Fault } {
     let config = agent.didcomm
@@ -190,6 +211,10 @@ fn about_talks(agent: oath.Config, tenant: plasma.Tenant, name: str, action: Act
     }
     let id = need(wish.id)?
     if synapse.find_connection(tenant, id)?.is_none() { return problem(404, "not_found", "This connection is gone.") }
+    if !(action is .ConnectionEnd | .ConnectionTalk) {
+        if (wish.text ?? "").len() > MAX_WRITTEN { return problem(400, "too_long", "A message has at most $MAX_WRITTEN bytes.") }
+        if !may_do(tenant, "send", MAX_SENT)? { return problem(429, "too_many", "You have sent $MAX_SENT messages today. Try again tomorrow.") }
+    }
     match action {
         .ConnectionEnd => nerve.hangup(tenant, config, id, true)?
         .ConnectionTalk => return talk(tenant, id)?

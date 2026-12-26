@@ -159,8 +159,35 @@ priv fn check_choices() needs { Marrow, std.sys.Clock.TestControl, std.test.Asse
 }
 
 /// A credential that was revoked is still in the wallet, and no verifier takes it.
+priv fn fill_lists() needs { Marrow, std.test.Asserts } {
+    let is_done: Option<()> = try {
+        let office = find_office(FABER)? ?? return
+        for id in LISTS { let _ = marrow.record.change<ListRecord>(office.tenant, id, |mut own| -> () { own.next = PLACES })? }
+    }
+    assert is_done.is_some()
+}
+
+/// What the offices know about the owner of a wallet goes with it.
+priv fn check_farewell() needs { Marrow, std.test.Asserts } {
+    let is_done: Option<()> = try {
+        let wallet = sql"SELECT tenant_id FROM visitor WHERE name = 'ann'".scalar<str>()?
+        let (faber, acme) = (find_office(FABER)? ?? return, find_office(ACME)? ?? return)
+        assert !marrow.record.search<OfferRecord>(faber.tenant, .tag("owner", wallet), marrow.record.Page {})?.is_empty()
+        assert !marrow.record.search<AskRecord>(acme.tenant, .tag("owner", wallet), marrow.record.Page {})?.is_empty()
+        let _ = well("ann", .Leave, "{}")
+        let _ = sql"UPDATE oath_outbox SET run_at = 0".exec()?
+        for _ in 0..20 { if !delete_wallet(agent_at(TOWN))? { break } }
+        assert marrow.record.search<OfferRecord>(faber.tenant, .tag("owner", wallet), marrow.record.Page {})?.is_empty()
+        assert marrow.record.search<AskRecord>(acme.tenant, .tag("owner", wallet), marrow.record.Page {})?.is_empty()
+        assert sql"SELECT COUNT(*) FROM oath_record WHERE tenant_id = $wallet".scalar<i64>()? == 0
+    }
+    assert is_done.is_some()
+}
+
 priv fn check_revocation() needs { Marrow, std.test.Asserts } {
-    for (course, question, claim) in [("degree", "degree", "degree"), ("licence", "adult", "age_over_18")] {
+    for (course, question, claim, is_full) in [("degree", "degree", "degree", false), ("licence", "adult", "age_over_18", false), ("degree", "degree", "degree", true), ("licence", "adult", "age_over_18", true)] {
+        // A list without a free place is followed by another one.
+        if is_full { fill_lists() }
         let offer = obtain("carl", course)
         let cards = well("carl", .Cards, "{}")
         let place = "{\"shelf\":\"${get(cards, "cards.0.shelf")}\",\"id\":\"${get(cards, "cards.0.id")}\"}"
@@ -206,6 +233,7 @@ priv fn check_refusals() needs { Marrow, std.test.Asserts } {
     assert !is_adult("2008-12-27", "2026-12-26T00:00:00Z") && is_adult("2008-12-26", "2026-12-26T00:00:00Z") && !is_adult("", "2026-12-26T00:00:00Z")
     // A name that somebody chose never stands alone.
     std.test.assert_eq_str("stranger", stranger("nobody.example", .Some("Acme")), "nobody.example, who goes by \"Acme\"")
+    std.test.assert_eq_str("label", "${label_of_stranger(.Some("Faber College"))}, ${label_of_stranger(.Some("Bob"))}, ${label_of_stranger(.None)}", "Somebody, who goes by \"Faber College\", Bob, Somebody")
     assert adult_since(1_798_243_200_000) == 20_081_226
     assert is_date("2026-12-26") && !is_date("2026-13-01") && !is_date("26.12.2026")
 }
@@ -412,6 +440,7 @@ test "a person gets, shows, loses and talks at the desks" {
                 check_revocation()
                 check_refusals()
                 check_talks()
+                check_farewell()
             }
         }
     }

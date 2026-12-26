@@ -81,7 +81,7 @@ These functions need `oath.Body`. From the outside to the inside:
 | `serum.TypeMetadata` | `TypeMetadata.Https()` |
 | `tissue.Contexts` | `Contexts.Bundled()`, and `Contexts.Remote()` inside of it to load others |
 | `tissue.Grafts` | `Grafts.Nothing()` |
-| `vein.Trusts` | `Trusts.Unset()`, `Trusts.Certificates(roots)`, or the application's own |
+| `vein.Trusts` | `Trusts.Unset()`, `Trusts.Certificates(roots)`, or the application's own. With `Unset`, a verifier accepts a credential of any DID, as Credo does, so look at the issuer |
 | `vein.vp.Vetting` | `Vetting.Nothing()`, or the application's own |
 | `vein.vci.Issuing` | The application's own, which makes the credentials. `Issuing.Nothing()` for an application that issues none |
 | `vein.vci.Authorizing` | `Authorizing.Nothing()`, or the application's own |

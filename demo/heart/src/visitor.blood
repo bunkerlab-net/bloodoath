@@ -26,8 +26,17 @@ fn Site.is_own_request(s: Site, origin: Option<str>, host: Option<str>, content_
     let kind = std.text.ascii_lower_str((content_type ?? "").split(";")[0].trim())
     let .Some(from) = origin_of(origin ?? "") else { return false }
     let to = std.text.ascii_lower_str(host ?? "")
-    let is_here = from == s.origin || (!to.is_empty() && (from == "http://$to" || from == "https://$to"))
+    let is_here = from == s.origin || (is_local(from) && (from == "http://$to" || from == "https://$to"))
     is_here && kind == "application/json"
+}
+
+/// Whether only this machine or its own network can give the host this name: an address, a name without a dot, or one of mDNS. A
+/// site on the internet can point any other name of its own at this server, and its page would then pass as ours.
+priv fn is_local(origin: str) -> bool {
+    let made = try std.url.parse(origin)
+    let .Ok(own) = made else { return false }
+    let is_v4 = own.host.split(".").len() == 4 && own.host.split(".").all({ one => !one.is_empty() && one.len() <= 3 && std.bytes.of_str(one).all({ b => b >= '0' && b <= '9' }) })
+    is_v4 || own.host.contains(":") || !own.host.contains(".") || own.host.ends_with(".local")
 }
 
 const COOKIE: str = "oath_wallet"
@@ -88,6 +97,11 @@ fn check_name(text: str) -> Option<str> {
     if count == 0 || count > 64 { .None } else { .Some(name) }
 }
 
+/// Nobody signs in, so without a limit a stranger could fill the database and OpenBao.
+const MAX_VISITORS: i64 = 5_000
+
+fn count_visitors() -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT COUNT(*) FROM visitor".scalar<i64>()? }
+
 /// Makes a wallet, and returns the token that opens it.
 fn begin_visit(name: str) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
     let token = std.enc.base64_str(std.sys.Random.bytes(32)?, .UrlNoPad)
@@ -118,13 +132,16 @@ fn find_visitor(token: str) -> Option<Visitor> needs { sql.Db } fails { sql.Erro
 /// The kind of the errand in `marrow`'s outbox that deletes a wallet.
 priv const WALLET_ERRAND: str = "demo-delete-wallet"
 priv const ERRAND_TTL_MS: i64 = 300_000
+/// Longer than any request, so that none of the visitor's still runs and makes a key after the deletion.
+priv const LEAVING_MS: i64 = 120_000
+priv const AGAIN_MS: i64 = 600_000
 
 /// Ends a visit. The wallet goes later, because its keys are in OpenBao. The errand is stored together with the deletion.
 fn end_visit(tenant_id: str) needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
     sql.tx_write(|mut tx: sql.Tx| -> () {
         provide { sql.InTx(tx.id()) } {
             // Two replicas can do this at once, and only one of them finds the row.
-            if sql"DELETE FROM visitor WHERE tenant_id = $tenant_id".exec()? > 0 { let _ = marrow.outbox.put(plasma.Tenant.root(), WALLET_ERRAND, tenant_id, 0)? }
+            if sql"DELETE FROM visitor WHERE tenant_id = $tenant_id".exec()? > 0 { let _ = marrow.outbox.put(plasma.Tenant.root(), WALLET_ERRAND, tenant_id, LEAVING_MS)? }
         }
     })?
 }
@@ -138,14 +155,29 @@ fn sweep_visitors(batch: i64) -> i64 needs { sql.Db, std.sys.Random } fails { sq
     count
 }
 
-/// Deletes a wallet: the keys first, because only the tenant says where they are. Safe to repeat. Returns whether there was
-/// one to delete.
-fn delete_wallet() -> bool needs { spleen.Keys, sql.Db } fails { sql.Error } {
+/// Deletes a wallet: what the offices have of its owner, then the keys, because only the tenant says where they are. Safe to
+/// repeat, and it is repeated until it works, because nobody else would find the wallet again. Returns whether there was one to
+/// delete.
+fn delete_wallet(agent: oath.Config) -> bool needs { Marrow } fails { sql.Error } {
     let .Some(errand) = marrow.outbox.take([WALLET_ERRAND], ERRAND_TTL_MS)? else { return false }
     let .Some(wallet) = plasma.Tenant.parse(errand.body) else { marrow.outbox.abandon(errand)?; return true }
     if wallet.is_root() { marrow.outbox.abandon(errand)?; return true }
-    if (try spleen.Keys.clear(wallet)).is_err() { marrow.outbox.fail_errand(errand)?; return true }
-    marrow.tenant.delete(wallet)?
+    try {
+        let _ = in_oath(agent, .Farewell(wallet.clone()))?
+        spleen.Keys.clear(wallet)?
+        marrow.tenant.delete(wallet)?
+    } catch { _ => {
+        std.Log.warn("a wallet could not be deleted, trying again later")
+        let _ = marrow.outbox.put(plasma.Tenant.root(), WALLET_ERRAND, errand.body, AGAIN_MS) catch { std.os.Errno { .. } => { marrow.outbox.fail_errand(errand)?; return true }, _ => ? }
+    } }
     let _ = marrow.outbox.finish(errand)?
     true
+}
+
+/// Deletes the offers, requests and connections that the offices have with the owner of this wallet, and what was issued or shown
+/// in them.
+fn forget_person(agent: oath.Config, wallet: plasma.Tenant) needs { oath.Body } fails { sql.Error, std.os.Errno, vein.Error, synapse.Fault } {
+    forget_offers(agent, wallet.id())?
+    forget_requests(wallet.id())?
+    for own in nerve.find_connections(wallet)? { end_at_office(agent, own.body)? }
 }

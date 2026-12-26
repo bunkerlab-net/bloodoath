@@ -132,9 +132,28 @@ impl marrow.record.Kept for ListRecord {
     fn uniques(_x: Self) -> Vec<(str, str)> { [] }
 }
 
-fn start_lists(tenant: plasma.Tenant) needs { sql.Db } fails { sql.Error } { for id in LISTS { let _ = marrow.record.create(tenant, id, ListRecord { next: 0, revoked: [], token: .None })? } }
+priv fn new_list() -> ListRecord { ListRecord { next: 0, revoked: [], token: .None } }
+
+fn start_lists(tenant: plasma.Tenant) needs { sql.Db } fails { sql.Error } { for id in LISTS { let _ = marrow.record.create(tenant, id, new_list())? } }
+
+/// A free place and the list that it is in. A full list stays, because verifiers still ask for it, and the next one is `did-2`.
+priv fn take_place(office: Office, course: Course) -> (str, u64) needs { sql.Db } fails { sql.Error } {
+    let n: u64 = 1
+    loop {
+        let id = if n == 1 { list_of(course) } else { "${list_of(course)}-$n" }
+        n += 1
+        if marrow.record.find<ListRecord>(office.tenant, id)? is .Some(own) { if own.body.next >= PLACES { continue } } else {
+            // Another replica can make it at the same moment. Then the change below finds that one.
+            let _: Option<marrow.record.Record<ListRecord>> = try marrow.record.create(office.tenant, id, new_list())
+        }
+        let list = marrow.record.change<ListRecord>(office.tenant, id, |mut own| -> () { own.next += 1 })?
+        if list.body.next <= PLACES { return (id, list.body.next - 1) }
+    }
+}
 
 priv fn list_of(course: Course) -> str { if course.format == "mso_mdoc" { "certificate" } else { "did" } }
+
+priv fn is_signed_by_did(id: str) -> bool { id.starts_with("did") }
 
 priv fn list_url(agent: oath.Config, id: str) -> str { "${secure_url(agent.public_url)}/offices/faber/status/$id" }
 
@@ -151,7 +170,7 @@ fn status_file(agent: oath.Config, path: str) -> Option<http.Response> needs { M
         std.Log.warn("the status list could not be signed", [.Str("error.type", kind)])
         return .Some(unavailable())
     } }
-    let out = if id == "did" { http.Response.text(200, text).with_content_type("application/statuslist+jwt") } else {
+    let out = if is_signed_by_did(id) { http.Response.text(200, text).with_content_type("application/statuslist+jwt") } else {
         let bytes = std.enc.base64_decode_vec(text, .Standard) catch { std.Malformed { .. } => return .Some(unavailable()) }
         http.Response.bytes(200, bytes).with_content_type("application/statuslist+cwt")
     };
@@ -161,10 +180,11 @@ fn status_file(agent: oath.Config, path: str) -> Option<http.Response> needs { M
 priv fn sign_list(agent: oath.Config, office: Office, id: str, move own: marrow.record.Record<ListRecord>) -> str needs { spleen.Keys, genome.Resolvers, sql.Db, std.sys.Clock } fails { serum.Error } {
     let list = serum.StatusList.new(PLACES, 1)?
     for place in own.body.revoked { list.set(place, 1)? }
-    let signer: serum.ListSigner = if id == "did" { .Did { did_url: office.did_url.clone() } } else { .X5c { chain: office.chain.clone(), key: office.key.clone() } }
+    let is_jwt = is_signed_by_did(id)
+    let signer: serum.ListSigner = if is_jwt { .Did { did_url: office.did_url.clone() } } else { .X5c { chain: office.chain.clone(), key: office.key.clone() } }
     // Without a `ttl` nobody keeps the list, so a revocation counts at once.
     let now_ms = marrow.database_time() catch { e => fail serum.Error.Database(e) }
-    let made = serum.create_status_list(office.tenant, serum.ListDraft { uri: list_url(agent, id), list, signer, format: if id == "did" { .Jwt } else { .Cwt }, issued_at_ms: now_ms - 1_000, expires_at_ms: .Some(now_ms + LIST_MS) })?
+    let made = serum.create_status_list(office.tenant, serum.ListDraft { uri: list_url(agent, id), list, signer, format: if is_jwt { .Jwt } else { .Cwt }, issued_at_ms: now_ms - 1_000, expires_at_ms: .Some(now_ms + LIST_MS) })?
     let text = match made { .Jwt(jwt) => jwt.clone(), .Cwt(bytes) => std.enc.base64_str(bytes, .Standard) }
     own.body.token = .Some(text.clone())
     own.body.signedAt = now_ms
@@ -183,8 +203,9 @@ struct OfferRecord {
     title: str,
     way: str,
     claims: std.json.Value,
-    /// Its place in the status list.
+    /// Its place in a status list, and the id of that list.
     place: Option<u64> = .None,
+    list: Option<str> = .None,
     isDeferred: bool = false,
     isApproved: bool = false,
     isRevoked: bool = false,
@@ -257,12 +278,11 @@ fn faber_offer(agent: oath.Config, tenant: plasma.Tenant, owner: str, wish: Wish
     let claims = read_claims(course, wish.claims ?? genome.empty_object())?
     let .Some(office) = find_office(FABER)? else { return unavailable() }
     if count_offers(office, owner)? >= MAX_OFFERS { return problem(409, "too_many", "You have $MAX_OFFERS offers, with those that you removed today. Remove some, and try again tomorrow.") }
-    let place: Option<u64> = if course.can_be_revoked && course.format != ANONCREDS {
-        let list = marrow.record.change<ListRecord>(office.tenant, list_of(course), |mut own| -> () { own.next += 1 })?
-        if list.body.next > PLACES { return unavailable() };
-        .Some(list.body.next - 1)
-    } else { .None }
-    let record = OfferRecord { owner: owner.clone(), course: course.id.clone(), title: course.title.clone(), way: way.clone(), claims, place, isDeferred: wish.is_deferred ?? false, sessionId: "" }
+    let (list, place): (Option<str>, Option<u64>) = if course.can_be_revoked && course.format != ANONCREDS {
+        let (id, at) = take_place(office, course)?;
+        (.Some(id), .Some(at))
+    } else { (.None, .None) }
+    let record = OfferRecord { owner: owner.clone(), course: course.id.clone(), title: course.title.clone(), way: way.clone(), claims, place, list, isDeferred: wish.is_deferred ?? false, sessionId: "" }
     if way == "didcomm" { return faber_send(agent, tenant, office, course, move record)? }
     let id = plasma.new_id()?
     let notes: std.Map<str, std.json.Value> = std.Map.new()
@@ -280,6 +300,17 @@ fn faber_offer(agent: oath.Config, tenant: plasma.Tenant, owner: str, wish: Wish
     record.code = made.tx_code.clone()
     let _ = marrow.record.create(office.tenant, id, move record)?
     say(MadeOffer { id, link: .Some(made.credential_offer.clone()), code: made.tx_code.clone() })
+}
+
+/// Deletes this person's offers, with their sessions and exchanges. Safe to repeat.
+fn forget_offers(agent: oath.Config, owner: str) needs { oath.Body } fails { sql.Error, vein.Error, synapse.Fault } {
+    let .Some(office) = find_office(FABER)? else { return }
+    for own in marrow.record.search<OfferRecord>(office.tenant, .tag("owner", owner), marrow.record.Page {})? {
+        if own.body.exchange is .Some(exchange) {
+            if nerve.find_credential_exchange(office.tenant, exchange)?.is_some() { nerve.delete_credential_exchange(office.tenant, exchange, nerve.DeleteCredentialOptions { deletes_credentials: false })? }
+        } else { let _ = vein.vci.delete_session(office.tenant, own.body.sessionId, false)? }
+        let _ = marrow.record.delete<OfferRecord>(office.tenant, own.id)?
+    }
 }
 
 /// Each keeps a session and a place in a list.
@@ -363,7 +394,7 @@ fn faber_change(agent: oath.Config, owner: str, action: Action, id: str) -> http
             if own.body.exchange is .Some(exchange) && own.body.course == STUDENT { revoke_student_card(agent, office, exchange)? } else {
                 let .Some(place) = own.body.place else { return problem(409, "not_revocable", "This credential has no status, so it can't be revoked.") }
                 let course = find_course(own.body.course) ?? return unavailable()
-                let _ = marrow.record.change<ListRecord>(office.tenant, list_of(course), |mut it| -> () { if !it.revoked.contains(place) { it.revoked.push(place) }; it.token = .None })?
+                let _ = marrow.record.change<ListRecord>(office.tenant, own.body.list ?? list_of(course), |mut it| -> () { if !it.revoked.contains(place) { it.revoked.push(place) }; it.token = .None })?
             }
             let _ = marrow.record.change<OfferRecord>(office.tenant, id, |mut it| -> () { it.isRevoked = true })?
         }
@@ -396,7 +427,7 @@ fn sd_jwt_payload(agent: oath.Config, course: Course, own: OfferRecord, now_ms: 
     genome.put_member(mut payload, "iat", std.json.Value.from_i64(now_ms / 1_000 - 1))
     genome.put_member(mut payload, "exp", std.json.Value.from_i64((now_ms + YEAR_MS) / 1_000))
     if own.place is .Some(place) {
-        let status = std.json.Value.parse("{\"status_list\":{\"idx\":$place,\"uri\":\"${list_url(agent, "did")}\"}}") catch { _ => fail fault("the status could not be written") }
+        let status = std.json.Value.parse("{\"status_list\":{\"idx\":$place,\"uri\":\"${list_url(agent, own.list ?? "did")}\"}}") catch { _ => fail fault("the status could not be written") }
         genome.put_member(mut payload, "status", status)
     }
     payload
@@ -410,7 +441,7 @@ priv fn credential_for(agent: oath.Config, office: Office, course: Course, own: 
         items.push(("age_over_18", cbor.Value.Bool { v: is_adult(genome.member_text(claims, "birth_date") ?? "", plasma.iso_time(now_ms)) }))
         let draft = capsid.Draft {
             doc_type: LICENCE_TYPE, spaces: [capsid.Elements { space: LICENCE_SPACE, items }], device_key: key.key(), valid_until: now_ms + YEAR_MS, signed: .Some(now_ms - 1_000), valid_from: .Some(now_ms - 1_000),
-            status: if own.place is .Some(place) { .Some(capsid.Status { list: .Some(capsid.StatusListEntry { uri: list_url(agent, "certificate"), index: place }) }) } else { .None },
+            status: if own.place is .Some(place) { .Some(capsid.Status { list: .Some(capsid.StatusListEntry { uri: list_url(agent, own.list ?? "certificate"), index: place }) }) } else { .None },
         }
         return .Mdoc { draft, key: office.key.clone(), chain: office.chain.clone() }
     }

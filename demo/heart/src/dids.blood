@@ -110,7 +110,9 @@ priv fn change_did(tenant: plasma.Tenant, did: str, website: Option<str>) -> htt
 
 /// What a signed-in person does with DIDs. `tenant` is their wallet, so nobody reaches the DIDs of somebody else.
 fn about_dids(agent: oath.Config, tenant: plasma.Tenant, action: Action, wish: Wish) -> http.Response needs { Marrow } fails { sql.Error, BadCall } {
-    provide { genome.Resolvers.Builtin(genome.Config { public_url: .Some(agent.public_url.clone()) }), genome.Registrars.Builtin() } {
+    provide { cannula.Cannula.Budgeted(), genome.Resolvers.Builtin(genome.Config { public_url: .Some(agent.public_url.clone()) }), genome.Registrars.Builtin() } {
+        cannula.Budget.begin(agent.request_limit_ms)
+        defer cannula.Budget.end()
         match action {
             .Dids => say(OwnDids { dids: [OwnDid.of(own) for own in genome.get_created_dids(tenant, .None, .None)?] })
             .DidCreate => create_did(agent, tenant, wish)?

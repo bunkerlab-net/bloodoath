@@ -14,6 +14,11 @@ pub enum Action {
     ConnectionMenuRequest, ConnectionMenuSend, ConnectionMenuPick, ConnectionCall, ConnectionCallAnswer, ConnectionMediate,
 }
 
+/// Whether it only reads our own database. Everything else can wait for a server that a stranger chose.
+fn Action.is_quick(a: Action) -> bool {
+    a is .Me | .Visit | .Leave | .Dids | .Cards | .Waiting | .FaberCatalog | .FaberOffers | .AcmeCatalog | .Offices | .Connections | .ConnectionTalk
+}
+
 pub struct Route { pub method: http.Method, pub path: str, pub action: Action }
 
 priv fn post(path: str, action: Action) -> Route { Route { method: .Post, path: "/demo/api/$path", action } }
@@ -84,7 +89,7 @@ struct Wish {
 }
 
 /// Something in the request is missing or has another type.
-@derive(Copy)
+@derive(Copy, std.Show)
 struct BadCall {}
 
 fn need(own: Option<str>) -> str fails { BadCall } { if own is .Some(text) { text.clone() } else { fail BadCall {} } }
@@ -130,6 +135,7 @@ priv fn act(site: Site, agent: oath.Config, call: Call) -> http.Response needs {
         // A second wallet would leave the first one without anybody who can open it.
         if visitor is .Some(_) { return problem(409, "has_wallet", "This browser has a wallet already. Reload the page to open it.") }
         let .Some(name) = check_name(need(wish.name)?) else { return problem(400, "bad_name", "A name has 1 to 64 characters.") }
+        if count_visitors()? >= MAX_VISITORS { return problem(503, "full", "This demo has no room for another wallet now. Try again tomorrow.") }
         return done().with_header("Set-Cookie", site.cookie(begin_visit(name)?))
     }
     let .Some(own) = visitor else { return problem(401, "no_wallet", "Open a wallet first.").with_header("Set-Cookie", site.cookie("")) }

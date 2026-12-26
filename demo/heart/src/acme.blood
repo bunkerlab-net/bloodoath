@@ -238,6 +238,17 @@ priv fn shown_claims(own: vein.vp.Verified) -> Vec<Claim> {
     out
 }
 
+/// Deletes this person's requests, with what was shown to them. Safe to repeat.
+fn forget_requests(owner: str) needs { oath.Body } fails { sql.Error, vein.Error, synapse.Fault } {
+    let .Some(office) = find_office(ACME)? else { return }
+    for own in marrow.record.search<AskRecord>(office.tenant, .tag("owner", owner), marrow.record.Page {})? {
+        if own.body.exchange is .Some(exchange) {
+            if nerve.find_proof_exchange(office.tenant, exchange)?.is_some() { nerve.delete_proof_exchange(office.tenant, exchange)? }
+        } else { let _ = vein.vp.delete_session(office.tenant, own.body.sessionId)? }
+        let _ = marrow.record.delete<AskRecord>(office.tenant, own.id)?
+    }
+}
+
 fn acme_remove(owner: str, id: str) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error, vein.Error, synapse.Fault } {
     let .Some(office) = find_office(ACME)? else { return unavailable() }
     let found = marrow.record.find<AskRecord>(office.tenant, id)?

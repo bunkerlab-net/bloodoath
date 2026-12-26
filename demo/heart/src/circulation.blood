@@ -123,7 +123,9 @@ priv fn work_regularly(halt: Halt, agent: oath.Config, lane: oath.Lane) needs { 
 priv const WORKERS: u64 = 12
 /// How many of them are always left for the API of the page. A request for Bloodoath can wait long for a server that a stranger
 /// chose.
-priv const KEPT_FREE: u64 = 4
+priv const KEPT_FREE: u64 = 5
+/// How many calls of the page may wait for other servers at once. It is less than `KEPT_FREE`, so that the page always opens.
+priv const OUTWARD: u64 = 3
 /// Requests that may wait for one of them. More get status 503.
 priv const QUEUED: u64 = 128
 
@@ -186,13 +188,13 @@ priv fn Listener.close(move l: Listener) needs { std.sys.Net } {
 }
 
 /// Serves the public port together with its workers, which end after the last request. Returns why it stopped, or `""`.
-priv fn serve_public(listener: Listener, pool: http.WorkerPool, turnstile: Turnstile, site: Site, agent: oath.Config, assets: Vec<Asset>) -> str
+priv fn serve_public(listener: Listener, pool: http.WorkerPool, turnstile: Turnstile, outward: Turnstile, site: Site, agent: oath.Config, assets: Vec<Asset>) -> str
     needs { Store, pulse.Vitals, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     let api = routes()
     provide { http.SseHub.None, http.WorkerLane.FromPool(pool) } {
         scope {
-            let working = fork { provide { Capillaries(site, agent, api, turnstile) } { pool.run() } }
+            let working = fork { provide { Capillaries(site, agent, api, turnstile, outward) } { pool.run() } }
             let fault = provide { PublicValves(assets, api) } { listener.run() }
             pool.close()
             working.join_ok()
@@ -233,6 +235,7 @@ pub fn circulate(config: Config, assets: Vec<Asset>)
     let pool = open_workers(workers)?
     defer pool.release()
     let turnstile = Turnstile.new(std.num.max(workers.saturating_sub(KEPT_FREE), 1))
+    let outward = Turnstile.new(OUTWARD)
     let halt = Halt.new()
     defer Halt.close(move halt)
     let doomed = Halt.new()
@@ -247,7 +250,7 @@ pub fn circulate(config: Config, assets: Vec<Asset>)
         let sweeping = fork { sweep_regularly(halt) }
         let working = fork { work_side_by_side(halt, config.agent) }
         let labouring = fork { work_regularly(halt, config.agent, .Long) }
-        let serving = fork { serve_public(public, pool, turnstile, config.site, config.agent, assets) }
+        let serving = fork { serve_public(public, pool, turnstile, outward, config.site, config.agent, assets) }
         std.Log.info("serving", [.Uint("server.port", public.handle.port().to_u64()), .Uint("oath.management.port", management.handle.port().to_u64())])
 
         while !management.handle.is_done() && !public.handle.is_done() && !doomed.is_requested() {

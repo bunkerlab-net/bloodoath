@@ -93,9 +93,15 @@ fn title_of(types: [str]) -> str {
     if types.is_empty() { "Credential" } else { types[types.len() - 1].clone() }
 }
 
+/// The office that has this certificate, or whom it names. Anybody can write the name of an office into a certificate.
+priv fn certificate_name(own: clot.Certificate) -> str needs { sql.Db } fails { sql.Error, clot.Error } {
+    for id in [FABER, ACME] { if find_office(id)? is .Some(office) && office.chain[0].equals(own) { return office_name(id) } }
+    stranger("Somebody", .Some(own.subject_text()?))
+}
+
 /// The name of an office, or the DID or name as it is.
 fn issuer_name(id: str) -> str needs { sql.Db } fails { sql.Error } {
-    for office in [FABER, ACME] { if find_office(office)? is .Some(own) && (own.did == id || own.plain_did == id || id.ends_with("CN=${office_name(office)}")) { return office_name(office) } }
+    for office in [FABER, ACME] { if find_office(office)? is .Some(own) && (own.did == id || own.plain_did == id) { return office_name(office) } }
     id.clone()
 }
 
@@ -145,7 +151,7 @@ fn card_of(tenant: plasma.Tenant, shelf: str, id: str, now_ms: i64) -> Option<Ca
     let (issuer, issued_at, expires_at, has_status) = match own.format {
         .MsoMdoc => {
             let .Some(record) = marrow.record.find<capsid.MdocRecord>(tenant, id)? else { return .None }
-            let read: Option<(str, i64, i64, bool)> = try { let mdoc = record.body.first()?; (mdoc.chain()?[0].subject_text()?, mdoc.object.validity.signed, mdoc.object.validity.until, mdoc.object.status.is_some()) }
+            let read: Option<(str, i64, i64, bool)> = try { let mdoc = record.body.first()?; (certificate_name(mdoc.chain()?[0])?, mdoc.object.validity.signed, mdoc.object.validity.until, mdoc.object.status.is_some()) }
             let .Some(it) = read else { return .None };
             (it.0.clone(), Option.Some(it.1), Option.Some(it.2), it.3)
         }

@@ -95,7 +95,10 @@ test "a wallet goes with its keys when its visitor leaves or stays away" {
         assert verdict(ask("bob", .Me, "")) == "401 no_wallet"
         assert sweep_visitors(100)? == 1 && sweep_visitors(100)? == 0
 
-        assert delete_wallet()? && delete_wallet()? && !delete_wallet()?
+        // A request of the visitor may still run and make a key, so nothing goes before that is over.
+        assert !delete_wallet(agent_at(SITE))?
+        let _ = sql"UPDATE oath_outbox SET run_at = 0".exec()?
+        assert delete_wallet(agent_at(SITE))? && delete_wallet(agent_at(SITE))? && !delete_wallet(agent_at(SITE))?
         for i in 0..3 {
             let is_there = i == 2
             assert (count_dids(wallets[i])? > 0) == is_there
@@ -103,6 +106,29 @@ test "a wallet goes with its keys when its visitor leaves or stays away" {
         }
         assert ask("carl", .Me, "").status == 200
     }
+}
+
+test "a full demo takes nobody else, and lets its visitors go on" {
+    provide { std.sys.Host, std.Log.Null, sql.sqlite.Memory, vial.Keys.Memory(), cannula.Cannula.Canned([]) } {
+        let _ = marrow.migrate()?
+        let _ = migrate_visitors()?
+        add_visitor("ann", "ann")?
+        assert ask("nobody", .Visit, "{\"name\":\"Bob\"}").status == 204
+        for i in 0..MAX_VISITORS { let _ = sql"INSERT INTO visitor (token_hash, tenant_id, name, seen_at) VALUES (${"h$i"}, ${"t$i"}, 'x', 1)".exec()? }
+        assert verdict(ask("nobody", .Visit, "{\"name\":\"Carl\"}")) == "503 full"
+        assert ask("ann", .Me, "").status == 200
+    }
+}
+
+test "a page of another site is not ours, whatever name it gives this machine" {
+    let site = Site { origin: SITE }
+    for (host, is_ours) in [
+        ("192.168.1.7:8080", true), ("[fd00::7]:8080", true), ("tower:8080", true), ("tower.local:8080", true), ("localhost:8080", true),
+        // The name of a site on the internet that points at this machine.
+        ("evil.example:8080", false), ("192.168.1.7.evil.example:8080", false), ("1.2.3.4x:8080", false),
+    ] { std.test.assert_eq_str(host, "${site.is_own_request(.Some("http://$host"), .Some(host.clone()), .Some("application/json"))}", "$is_ours") }
+    // The public URL may have any name.
+    assert site.is_own_request(.Some(SITE), .Some("proxy.internal.example"), .Some("application/json"))
 }
 
 /// The value of a member, such as `didState.did`.

@@ -373,6 +373,9 @@ fn inbox(agent: oath.Config, tenant: plasma.Tenant) -> http.Response needs { oat
 }
 
 priv fn accept_letter_offer(agent: oath.Config, tenant: plasma.Tenant, id: str) needs { oath.Body } fails { synapse.Fault } {
+    // An offer that was answered before must not leave another key behind.
+    let .Some(own) = nerve.find_credential_exchange(tenant, id)? else { fail synapse.Fault.NotFound { what: "the offer" } }
+    if letter_state(own.body.state) != "open" { fail synapse.Fault.Repeated }
     // Each credential gets a key of its own, as in `Binding.Fresh`. An AnonCreds credential does not use it.
     let offer = member_of(nerve.credential_format_data(tenant, agent.didcomm, id)?, "offer")
     let proof: Option<nerve.HolderProof> = if member_of(offer, "sdJwtVc").is_object() {

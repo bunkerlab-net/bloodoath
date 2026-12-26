@@ -79,7 +79,7 @@ fn Turnstile.enter(t: Turnstile) -> bool {
 fn Turnstile.leave(t: Turnstile) { let _ = t.inside.fetch_sub(1, .AcqRel) }
 
 /// Answers the API and Bloodoath's requests on a worker thread, which may wait for the database.
-pub layer Capillaries(site: Site, agent: oath.Config, api: Vec<Route>, turnstile: Turnstile): http.WorkerHandler needs { Store, pulse.Vitals } {
+pub layer Capillaries(site: Site, agent: oath.Config, api: Vec<Route>, turnstile: Turnstile, outward: Turnstile): http.WorkerHandler needs { Store, pulse.Vitals } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         // The tables may not exist yet.
         if !pulse.Vitals.is_started() { return http.Outcome.Reply(unavailable()) }
@@ -90,6 +90,8 @@ pub layer Capillaries(site: Site, agent: oath.Config, api: Vec<Route>, turnstile
             return http.Outcome.Reply(Store.serve(agent, call))
         }
         let .Some(route) = api.get_view((meta.route_id - API).to_u64()) else { return http.Outcome.Reply(refuse(404)) }
+        if !route.action.is_quick() && !outward.enter() { return http.Outcome.Reply(unavailable().with_header("Retry-After", "1")) }
+        defer { if !route.action.is_quick() { outward.leave() } }
         http.Outcome.Reply(Store.attend(site, agent, Call {
             action: route.action, cookie: req.header("Cookie") ?? "", origin: req.header("Origin"), host: req.header("Host"), content_type: req.header("Content-Type"),
             body: std.slice.to_vec(req.body_bytes()),
