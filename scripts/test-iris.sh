@@ -48,6 +48,8 @@ const card={id:'credential',shelf:'sd',format,title,issuer,claims:[claim],status
 const request={verifier:'Acme',is_verified:true,purpose:'Confirm a graduate’s qualification.',can_answer:true,asks:[{id:'a',title:'Degree',is_needed:true,options:[{...card,shows:[claim],proves:[]}]}]}
 let cards,offers,requests
 let messages
+let disabled
+const requestLink='openid4vp:request?request_uri=https://acme.example/'+('q'.repeat(240))
 const peer={id:'peer',name:'Faber College',version:'v2',state:'connected',is_ready:true,created_at:1700000000000}
 function api(path,b) {
   switch(path) {
@@ -56,7 +58,7 @@ function api(path,b) {
     case 'wallet/waiting': return {waiting:[]}
     case 'wallet/inbox': return {items:[]}
     case 'wallet/read':
-      if(b.text==='openid4vp:request')return {kind:'request',request}
+      if(b.text===requestLink)return {kind:'request',request}
       assert.equal(b.text,'openid-credential-offer:degree')
       return {kind:'offer',offer:{issuer,credentials:[{title,format}],asks_first:false}}
     case 'wallet/accept-offer':
@@ -64,11 +66,18 @@ function api(path,b) {
       cards=[card]; offers[0].state='accepted'; offers[0].can_revoke=true; return {cards,waiting:0}
     case 'wallet/answer-request':
       assert.deepEqual(b,{text:requests[0].link,picks:[{ask:'a',shelf:'sd',id:card.id}]})
+      if(card.status==='revoked'){
+        Object.assign(requests[0],{state:'refused',message:'The college revoked this diploma.',checks:[{name:'Status',is_passed:false}]})
+        return {is_accepted:false,message:requests[0].message}
+      }
       Object.assign(requests[0],{state:'verified',claims:[claim],checks:[{name:'Signature',is_passed:true},{name:'Status',is_passed:true}]})
       return {is_accepted:true,message:'The degree matches.'}
     case 'offices': return {offices:[{id:'faber',name:issuer,did:'did:web:faber'},{id:'acme',name:'Acme',did:'did:web:acme'}]}
     case 'faber/catalog': return {credentials:[course]}
     case 'faber/offers': return {offers}
+    case 'faber/revoke':
+      assert.equal(b.id,offers[0].id); card.status='revoked'
+      Object.assign(offers[0],{state:'revoked',can_revoke:false}); return
     case 'faber/offer':
       assert.deepEqual(b,{credential:'diploma',claims:{degree:'Biology'},way:'openid',flow:'code-in-link',has_code:false,is_deferred:false})
       offers=[{id:'offer',title,way:b.way,link:'openid-credential-offer:degree',state:'offered',can_approve:false,can_revoke:false,created_at:1700000000000}]
@@ -77,7 +86,7 @@ function api(path,b) {
     case 'acme/requests': return {requests}
     case 'acme/ask':
       assert.deepEqual(b,{question:'study',claims:['degree'],way:'openid',language:'dcql'})
-      requests=[{...b,id:'request',title:question.title,link:'openid4vp:request',state:'asked',checks:[],claims:[],created_at:1700000000000}]
+      requests=[{...b,id:'request',title:question.title,link:requestLink,state:'asked',checks:[],claims:[],created_at:1700000000000}]
       return {id:'request',link:requests[0].link}
     case 'connections': return {connections:[peer]}
     case 'connections/invite': assert.deepEqual(b,{version:'v1',protocol:'connections'}); return {link:'https://example.org/?oob=invitation'}
@@ -96,7 +105,8 @@ function api(path,b) {
     case 'sign-in/start': return {challenge:'AAAAAAAAAAAAAAAAAAAAAA',userVerification:'required'}
     case 'sign-in/finish': assert(b.answer.response.signature); signed=true; return
     case 'passkeys/remove': passkeys=passkeys.filter(k=>k.id!==b.id); return
-    case 'people': return {people:[{id:'b',username:'bob',name:'Bob',is_admin:false,is_disabled:false}]}
+    case 'people': return {people:[{id:'b',username:'bob',name:'Bob',is_admin:false,is_disabled:disabled}]}
+    case 'people/disable': assert.equal(b.id,'b'); disabled=true; return
     case 'dids': return {dids:[]}
     case 'dids/create': assert.equal(b.method,'key'); return {didState:{did:'did:key:demo'}}
     case 'dids/resolve': return {didDocument:{id:b.id,verificationMethod:[]}}
@@ -166,10 +176,11 @@ async function use(name,role='button'){
   for(const type of ['mouseMoved','mousePressed','mouseReleased']) await send('Input.dispatchMouseEvent',{type,x:c.x,y:c.y,button:'left',clickCount:1})
 }
 async function fill(name,text){await use(name,'textbox'); await send('Input.insertText',{text})}
+const authenticator=()=>send('WebAuthn.addVirtualAuthenticator',{options:{protocol:'ctap2',ctap2Version:'ctap2_1',transport:'internal',hasResidentKey:true,hasUserVerification:true,isUserVerified:true,automaticPresenceSimulation:true}})
 async function test(){
   signed=false; passkeys=[]; calls=[]; cards=[]; offers=[]; requests=[]
-  messages=[]
-  const {authenticatorId}=await send('WebAuthn.addVirtualAuthenticator',{options:{protocol:'ctap2',ctap2Version:'ctap2_1',transport:'internal',hasResidentKey:true,hasUserVerification:true,isUserVerified:true,automaticPresenceSimulation:true}})
+  messages=[]; disabled=false; card.status='valid'
+  let {authenticatorId}=await authenticator()
   await send('Emulation.setDeviceMetricsOverride',{width,height:844,deviceScaleFactor:1,mobile:false})
   await send('Page.navigate',{url:url+'/'})
   await locate('Register with a passkey','button'); await delay(180); await shot('welcome')
@@ -183,20 +194,35 @@ async function test(){
   await use('View credential'); await locate('Check status','button'); await shot('credential')
   await use('Back to wallet'); await use('Show proof to Acme')
   await locate('Choose question','button'); await shot('acme')
-  await use('Choose question'); await use('Create request'); await use('Open in my wallet')
+  await use('Choose question'); await use('Create request'); await locate('Open in my wallet','button'); await shot('request')
+  await use('Open in my wallet')
   await use('Use this credential'); await shot('consent'); await use('Share selected details')
   await locate('View credential','button')
   assert.equal(requests[0].state,'verified')
   await go('Acme'); await use('Requests'); await locate('Remove request','button'); await shot('verified')
   assert.match(await evaluate('document.getElementById("reading").textContent'),/Verified[\s\S]*Passed: Signature/)
+  await go('Faber College'); await use('Offers'); await use('Revoke credential'); await use('Confirm')
+  await locate('Remove offer','button'); assert.equal(card.status,'revoked')
+  await go('Acme'); await use('Choose question'); await use('Create request'); await use('Open in my wallet')
+  await use('Use this credential'); await use('Share selected details')
+  await locate('View credential','button'); assert.equal(requests[0].state,'refused')
+  await go('Acme'); await use('Requests'); await locate('Remove request','button'); await shot('refused')
+  assert.match(await evaluate('document.getElementById("reading").textContent'),/Failed: Status/)
   await go('Account')
   await locate('Add a passkey','button'); await shot('account')
   if(width<840) await use('Menu')
   await use('Sign out'); await use('Sign in'); await locate('View credential','button')
+  await go('Account')
+  await send('WebAuthn.removeVirtualAuthenticator',{authenticatorId})
+  ;({authenticatorId}=await authenticator())
+  await fill('Passkey name','Second device'); await use('Add a passkey')
+  await use('Remove passkey'); await use('Confirm')
+  await locate('Add a passkey','button')
+  assert(calls.includes('passkeys/remove'))
   if(!process.env.IRIS_URL) {
     await go('People')
     await locate('Manage @bob','button'); await shot('people')
-    await use('Manage @bob'); await locate('Disable account','button')
+    await use('Manage @bob'); await use('Disable account'); await locate('Enable account','button')
   }
   await go('DIDs'); await locate('New DID','button'); await shot('dids')
   await use('New DID'); await use('Create DID'); await locate('Copy JSON','button')
@@ -211,6 +237,7 @@ async function test(){
   await use('Delivery and connection'); await use('Request mediation')
   await locate('End connection','button')
   assert(calls.includes('connections/mediate'))
+  await go('Sign out'); await locate('Register with a passkey','button')
   await send('WebAuthn.removeVirtualAuthenticator',{authenticatorId})
 }
 async function go(name){

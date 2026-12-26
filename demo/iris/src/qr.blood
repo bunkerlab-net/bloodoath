@@ -1,0 +1,169 @@
+/// Model 2, byte mode, correction level L. Two sizes keep the block layout
+/// small while covering both short links and inline offers up to 858 bytes.
+namespace iris
+
+struct Code { size: u64, modules: Vec<u8> }
+
+// Multiplication modulo x^8 + x^4 + x^3 + x^2 + 1.
+priv fn product(a: u8, b: u8) -> u8 {
+    let x = a.to_u16()
+    let y = b
+    let result = 0u16
+    while y != 0 {
+        if y & 1 == 1 { result = result ^ x }
+        y = y >> 1
+        x = x << 1
+        if x >= 256 { x = x ^ 285 }
+    }
+    result.to_u8()
+}
+
+fn generator(degree: u64) -> Vec<u8> {
+    let poly = Vec.filled(degree + 1, 0u8)
+    poly[0] = 1
+    let root = 1u8
+    for n in 0..degree {
+        let k = n + 1
+        while k > 0 {
+            poly[k] = poly[k] ^ product(poly[k - 1], root)
+            k -= 1
+        }
+        root = product(root, 2)
+    }
+    move poly
+}
+
+fn parity(data: [u8], poly: [u8]) -> Vec<u8> {
+    let n = poly.len - 1
+    let rem = Vec.filled(n, 0u8)
+    for byte in data {
+        let top = byte ^ rem[0]
+        for k in 0..n {
+            let next = if k + 1 == n { 0u8 } else { rem[k + 1] }
+            rem[k] = next ^ product(poly[k + 1], top)
+        }
+    }
+    move rem
+}
+
+priv fn words(link: str, large: bool) -> Vec<u8> {
+    let (capacity, n, blocks, small): (u64, u64, u64, u64) = if large { (861, 28, 8, 3) } else { (274, 18, 4, 2) }
+    let data: Vec<u8> = [0x40, (link.len() >> 4).to_u8()]
+    let carry = link.len().to_u8() << 4
+    let bytes: [u8] = link
+    for byte in bytes {
+        data.push(carry | (byte >> 4))
+        carry = byte << 4
+    }
+    data.push(carry)
+    let pad = 236u8
+    while data.len() < capacity { data.push(pad); pad = pad ^ 253 }
+
+    // Interleave equal positions from each block. Only the last blocks
+    // have an extra data word. Their correction words start together.
+    let poly = generator(n)
+    let out = Vec.filled(capacity + n * blocks, 0u8)
+    let width = capacity / blocks
+    let at = 0u64
+    for i in 0..blocks {
+        let len = if i < small { width } else { width + 1 }
+        for j in 0..width { out[j * blocks + i] = data[at + j] }
+        if i >= small { out[width * blocks + i - small] = data[at + width] }
+        let check = parity(data.view_of()[at..at + len], poly.view_of())
+        for j in 0..n { out[capacity + j * blocks + i] = check[j] }
+        at += len
+    }
+    move out
+}
+
+priv fn Code.put(mut c: Code, x: u64, y: u64, dark: bool) {
+    c.modules[y * c.size + x] = if dark { 1u8 } else { 0u8 }
+}
+
+priv fn Code.square(mut c: Code, x: u64, y: u64, radius: u64, dark: bool) {
+    let left = if x >= radius { x - radius } else { 0u64 }
+    let top = if y >= radius { y - radius } else { 0u64 }
+    for j in top..std.num.min(c.size, y + radius + 1) {
+        for i in left..std.num.min(c.size, x + radius + 1) { c.put(i, j, dark) }
+    }
+}
+
+priv fn Code.patterns(mut c: Code, centers: [u64], version: str) {
+    let n = c.size
+    for i in 0..n { c.put(6, i, i % 2 == 0); c.put(i, 6, i % 2 == 0) }
+    for pos in [(3u64, 3u64), (n - 4, 3u64), (3u64, n - 4)] {
+        for i in 0..4u64 { c.square(pos.0, pos.1, 4 - i, i % 2 == 1) }
+    }
+    for x in centers {
+        for y in centers {
+            if (x == 6 && (y == 6 || y == n - 7)) || (y == 6 && x == n - 7) { continue }
+            for i in 0..3u64 { c.square(x, y, 2 - i, i % 2 == 0) }
+        }
+    }
+    let info: [u8] = version
+    for i in 0..18u64 {
+        let x = n - 11 + i % 3
+        let y = i / 3
+        c.put(x, y, info[17 - i] == '1')
+        c.put(y, x, info[17 - i] == '1')
+    }
+    // Both copies of the format string for level L, mask 0.
+    let format: [u8] = "111011111000100"
+    for i in 0..15u64 {
+        let dark = format[14 - i] == '1'
+        if i < 6 { c.put(8, i, dark) }
+        else if i < 8 { c.put(8, i + 1, dark) }
+        else if i == 8 { c.put(7, 8, dark) }
+        else { c.put(14 - i, 8, dark) }
+        if i < 8 { c.put(n - 1 - i, 8, dark) } else { c.put(8, n - 15 + i, dark) }
+    }
+    c.put(8, n - 8, true)
+}
+
+fn qr(link: str) -> Option<Code> {
+    if link.is_empty() || link.len() > 858 { return .None }
+    let large = link.len() > 271
+    let n = if large { 97u64 } else { 57u64 }
+    let c = Code { size: n, modules: Vec.filled(n * n, 2u8) }
+    if large { c.patterns([6, 34, 62, 90], "010100100110100110") }
+    else { c.patterns([6, 28, 50], "001010010011010011") }
+    let data = words(link, large)
+    let bit = 0u64
+    let x = n - 1
+    let up = true
+    while x > 0 {
+        if x == 6 { x -= 1 }
+        for row in 0..n {
+            let y = if up { n - row - 1 } else { row }
+            for d in 0..2u64 {
+                let col = x - d
+                if c.modules[y * n + col] != 2 { continue }
+                let black = bit < data.len() * 8 && (data[bit / 8] & (128u8 >> (bit % 8).to_u8())) != 0
+                c.put(col, y, black != ((col + y) % 2 == 0))
+                bit += 1
+            }
+        }
+        if x <= 2 { break }
+        x -= 2
+        up = !up
+    }
+    .Some(move c)
+}
+
+fn draw_code(mut v: ui.View<Msg>, c: Code) {
+    let unit = if c.size == 57 { 4.0f32 } else { 3.0f32 }
+    let side = (c.size + 8).to_f32() * unit
+    let black = ink(0)
+    v.col("qr", ui.Box { w: .Fixed(side), h: .Fixed(side), style: paper(mut v, 0xffffff) }) { mut v =>
+        for y in 0..c.size {
+            let x = 0u64
+            while x < c.size {
+                if c.modules[y * c.size + x] != 1 { x += 1; continue }
+                let start = x
+                while x < c.size && c.modules[y * c.size + x] == 1 { x += 1 }
+                let at = ui.Rect.new((start + 4).to_f32() * unit, (y + 4).to_f32() * unit, (x - start).to_f32() * unit, unit)
+                let _ = v.paint_rect(ui.PaintRect { at, fill: black })
+            }
+        }
+    }
+}
