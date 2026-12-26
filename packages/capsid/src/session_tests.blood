@@ -113,12 +113,24 @@ priv fn check_ends() needs { sql.Db, spleen.Keys, std.sys.Random, std.test.Asser
     assert failed(late.report) == ["The session must not have expired"] && late.session.body.state == .Error
     assert late.session.body.errorMessage == .Some("The mdoc DC API verification session has expired at 2020-01-01T00:00:00.000Z")
 
-    // The key goes with the session, unless somebody wants to keep it.
+    // The session ended, so its key goes, and the record stays.
     let key = plasma.KeyRef.parse(made.body.sessionKeyId) ?? fail spleen.Fault.NotFound
-    assert delete_dc_api_session(s.tenant, made.id, false)? && (try spleen.Keys.public(s.tenant, key)).is_err() && !delete_dc_api_session(s.tenant, made.id, false)?
-    let (kept, _) = create_dc_api_session(s.tenant, ask(["family_name"]))?
-    let other = plasma.KeyRef.parse(kept.body.sessionKeyId) ?? fail spleen.Fault.NotFound
-    assert delete_dc_api_session(s.tenant, kept.id, true)? && spleen.Keys.public(s.tenant, other)?.is_some()
+    assert spleen.Keys.public(s.tenant, key)?.is_some()
+    let ended = marrow.outbox.take(errands(), ERRAND_TTL_MS)? ?? fail sql.Error.NotFound
+    work(ended)?
+    assert (try spleen.Keys.public(s.tenant, key)) is .Err(.NotFound) && marrow.record.find<MdocVerificationSessionRecord>(s.tenant, made.id)?.is_some()
+    // The one for the end of its time still waits, and then finds nothing to delete.
+    assert marrow.outbox.take(errands(), ERRAND_TTL_MS)?.is_none()
+    let _ = sql"UPDATE oath_outbox SET run_at = 0".exec()?
+    work(marrow.outbox.take(errands(), ERRAND_TTL_MS)? ?? fail sql.Error.NotFound)?
+    assert sql"SELECT count(*) FROM oath_outbox".scalar<i64>()? == 0
+    assert delete_dc_api_session(s.tenant, made.id)? && !delete_dc_api_session(s.tenant, made.id)?
+
+    // A session that nobody answers keeps its key until it expires, or until somebody deletes it.
+    let (quiet, _) = create_dc_api_session(s.tenant, ask(["family_name"]))?
+    let other = plasma.KeyRef.parse(quiet.body.sessionKeyId) ?? fail spleen.Fault.NotFound
+    assert marrow.outbox.take(errands(), ERRAND_TTL_MS)?.is_none() && spleen.Keys.public(s.tenant, other)?.is_some()
+    assert delete_dc_api_session(s.tenant, quiet.id)? && (try spleen.Keys.public(s.tenant, other)).is_err()
 
     // What is no answer at all ends the session as well.
     let (bad, _) = create_dc_api_session(s.tenant, ask(["family_name"]))?

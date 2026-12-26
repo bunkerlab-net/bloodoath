@@ -64,7 +64,8 @@ if !report.is_valid() { show(report.checks) }
   counts once: the second one fails with `WrongState`, also if two replicas get it at the same time.
 - `origin` must come from the browser or from the application's own settings, never from the other side.
 - Each change of a session writes the event `Mdoc.VerificationSessionStateChanged`, in the same transaction.
-- The session's key stays until `delete_dc_api_session`, as in Credo. Nobody deletes old sessions by themselves.
+- The key of a session is deleted when the session ends, or a minute after it expires. Credo keeps it until somebody
+  deletes it. The application takes the kinds in `errands()` from the outbox and gives each to `work`. The records stay.
 - If the key service or the database does not answer, `verify_dc_api_response` fails and the session still waits.
   Every other failure ends it.
 

@@ -167,20 +167,38 @@ priv fn begin(tenant: plasma.Tenant, draft: SessionDraft, move definition: Reque
         sessionKeyId: key.text(), expiresAt: time_text(now + draft.expires_in_s * 1_000, true),
     }
     let id = plasma.new_id() catch { std.os.Errno { .. } => fail Error.Crypto(.NoEntropy) };
-    (store_new(tenant, id, record)?, DcApiRequest { deviceRequest: request, encryptionInfo: info })
+    (store_new(tenant, id, record, draft.expires_in_s * 1_000 + KEY_SLACK_MS)?, DcApiRequest { deviceRequest: request, encryptionInfo: info })
 }
 
 priv fn announce(tenant: plasma.Tenant, own: marrow.record.Record<MdocVerificationSessionRecord>, previous: Option<SessionState>) needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
     marrow.event.emit(tenant, SESSION_CHANGED, own.id, std.json.encode(StateChanged { verificationSession: own.body.clone(), previousState: previous }))?
 }
 
-/// The record and its event are one transaction.
-priv fn store_new(tenant: plasma.Tenant, id: str, record: MdocVerificationSessionRecord) -> marrow.record.Record<MdocVerificationSessionRecord> needs { sql.Db, std.sys.Random } fails { Error } {
+/// The errand that deletes the key of a session.
+priv const KEY_ERRAND: str = "capsid.session-key"
+/// An answer may still be on its way when a session expires.
+priv const KEY_SLACK_MS: i64 = 60_000
+
+/// The errands of this package, for `marrow.outbox.take`.
+pub fn errands() -> Vec<str> { [KEY_ERRAND.clone()] }
+
+/// How long to take an errand for, in milliseconds.
+pub const ERRAND_TTL_MS: i64 = 60_000
+
+/// Deletes the key of a session that has ended, and reports it to the outbox. It is no failure if it is gone already.
+pub fn work(errand: marrow.outbox.Errand) needs { spleen.Keys, sql.Db } fails { sql.Error } {
+    let (.Some(tenant), .Some(key)) = (plasma.Tenant.parse(errand.tenant_id), plasma.KeyRef.parse(errand.body)) else { marrow.outbox.abandon(errand)?; return }
+    if (try spleen.Keys.delete(tenant, key)).is_ok() { let _ = marrow.outbox.finish(errand)? } else { marrow.outbox.fail_errand(errand)? }
+}
+
+/// The record, its event and the end of its key are one transaction.
+priv fn store_new(tenant: plasma.Tenant, id: str, record: MdocVerificationSessionRecord, key_lasts_ms: i64) -> marrow.record.Record<MdocVerificationSessionRecord> needs { sql.Db, std.sys.Random } fails { Error } {
     try {
         sql.tx_write(|mut tx: sql.Tx| -> marrow.record.Record<MdocVerificationSessionRecord> {
             provide { sql.InTx(tx.id()) } {
                 let own = marrow.record.create(tenant, id, record.clone())?
                 announce(tenant, own, .None)?
+                let _ = marrow.outbox.put(tenant, KEY_ERRAND, record.sessionKeyId, key_lasts_ms)?
                 own
             }
         })?
@@ -198,6 +216,7 @@ priv fn finish(tenant: plasma.Tenant, record: marrow.record.Record<MdocVerificat
                 let own = record.clone()
                 marrow.record.save(tenant, mut own)?
                 announce(tenant, own, .Some(.RequestCreated))?
+                let _ = marrow.outbox.put(tenant, KEY_ERRAND, own.body.sessionKeyId, 0)?
                 own
             }
         })?
@@ -290,11 +309,11 @@ pub fn verify_dc_api_response(tenant: plasma.Tenant, id: str, response: DcApiRes
     Verdict { session: finish(tenant, own)?, report, response: if is_valid { move answer } else { .None }, matched }
 }
 
-/// Deletes a session, and its key unless `keeps_key`. Returns whether there was one.
-pub fn delete_dc_api_session(tenant: plasma.Tenant, id: str, keeps_key: bool) -> bool needs { sql.Db, spleen.Keys } fails { Error } {
+/// Deletes a session and its key. Returns whether there was one.
+pub fn delete_dc_api_session(tenant: plasma.Tenant, id: str) -> bool needs { sql.Db, spleen.Keys } fails { Error } {
     let found = marrow.record.find<MdocVerificationSessionRecord>(tenant, id) catch { e => fail Error.Database(e) }
     let .Some(own) = found else { return false }
     // The key goes first. After a failure the record is still there to try again.
-    if !keeps_key && plasma.KeyRef.parse(own.body.sessionKeyId) is .Some(key) { let _ = spleen.Keys.delete(tenant, key) catch { e => fail Error.Key(e) } }
+    if plasma.KeyRef.parse(own.body.sessionKeyId) is .Some(key) { let _ = spleen.Keys.delete(tenant, key) catch { e => fail Error.Key(e) } }
     marrow.record.delete<MdocVerificationSessionRecord>(tenant, id) catch { e => fail Error.Database(e) }
 }
