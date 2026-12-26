@@ -1,0 +1,602 @@
+/// Out-of-Band: making invitations, receiving them, and using a connection again. Credo's `DidCommOutOfBandApi`.
+namespace nerve
+
+pub const REUSE: str = "https://didcomm.org/out-of-band/1.1/handshake-reuse"
+pub const REUSE_ACCEPTED: str = "https://didcomm.org/out-of-band/1.1/handshake-reuse-accepted"
+
+/// Credo's `DidCommOutOfBandEventTypes`.
+pub const OUT_OF_BAND_STATE_CHANGED: str = "DidCommOutOfBandStateChanged"
+pub const HANDSHAKE_REUSED: str = "DidCommHandshakeReused"
+
+pub const OOB_SENDER: str = "sender"
+pub const OOB_RECEIVER: str = "receiver"
+
+pub const OOB_INITIAL: str = "initial"
+pub const OOB_AWAIT_RESPONSE: str = "await-response"
+pub const OOB_PREPARE_RESPONSE: str = "prepare-response"
+pub const OOB_DONE: str = "done"
+
+/// Credo's `DidCommOutOfBandRecord`.
+@derive(std.Json)
+pub struct OutOfBandRecord {
+    /// The invitation as Out-of-Band 1.1 or 2.0 writes it. Read it with [[OutOfBandRecord.invitation]].
+    pub outOfBandInvitation: std.json.Value,
+    pub role: str,
+    pub state: str,
+    pub invitationId: str,
+    pub alias: Option<str> = .None,
+    pub reusable: bool = false,
+    pub autoAcceptConnection: Option<bool> = .None,
+    pub mediatorId: Option<str> = .None,
+    /// The connection that we asked the sender to use again.
+    pub reuseConnectionId: Option<str> = .None,
+    /// Our keys in the services of an invitation of ours.
+    pub invitationInlineServiceKeys: Vec<OurKey> = [],
+    /// The keys of whoever sent the invitation, as fingerprints.
+    pub recipientKeyFingerprints: Vec<str> = [],
+    /// The threads of the messages in the invitation.
+    pub invitationRequestsThreadIds: Vec<str> = [],
+    /// The form that the invitation had, if it was an older one: [[InvitationKind.text]].
+    pub legacyInvitationType: Option<str> = .None,
+    /// Our key for the answer to an invitation without a connection.
+    pub recipientRouting: Option<Routing> = .None,
+    /// The first message that used an invitation which is only a DID of ours.
+    pub threadId: Option<str> = .None,
+    /// Our DID in an invitation of version 2, in its short form.
+    pub recipientDid: Option<str> = .None,
+    /// The application uses that DID for more than this invitation.
+    pub sharedRecipientDid: bool = false,
+    /// Nobody sent this invitation. Somebody used a public DID.
+    pub isImplicit: bool = false,
+    pub tags: Vec<synapse.Label> = [],
+}
+
+impl marrow.record.Kept for OutOfBandRecord {
+    fn kind() -> str { "OutOfBandRecord" }
+    fn tags(o: Self) -> Vec<(str, str)> {
+        let out = [(t.name.clone(), t.value.clone()) for t in o.tags]
+        out.push(("role", o.role.clone()))
+        out.push(("state", o.state.clone()))
+        out.push(("invitationId", o.invitationId.clone()))
+        if o.threadId is .Some(id) { out.push(("threadId", id.clone())) }
+        if o.recipientDid is .Some(did) { out.push(("recipientDid", did.clone())) }
+        if o.sharedRecipientDid { out.push(("sharedRecipientDid", "true")) }
+        if o.recipientRouting is .Some(own) { out.push(("recipientRoutingKeyFingerprint", own.recipient_key.key.clone())) }
+        for id in o.invitationRequestsThreadIds { out.push(("invitationRequestsThreadIds", id.clone())) }
+        for key in o.recipientKeyFingerprints { out.push(("recipientKeyFingerprints", key.clone())) }
+        let once: Vec<(str, str)> = []
+        for one in out { if !once.contains(one) { once.push(one.clone()) } }
+        once
+    }
+    /// An invitation is received once, also by two replicas. A public DID can be used again and again.
+    fn uniques(o: Self) -> Vec<(str, str)> { if o.isImplicit { [] } else { [("invitation", "${o.role} ${o.invitationId}")] } }
+}
+
+pub fn OutOfBandRecord.invitation(o: OutOfBandRecord) -> Invitation fails { synapse.Fault } {
+    let v = o.outOfBandInvitation.clone()
+    let is_v2 = genome.member_text(v, "@type").is_none()
+    // The id of an implicit invitation is a DID, which no message can have.
+    if o.isImplicit { genome.put_member(mut v, if is_v2 { "id" } else { "@id" }, genome.text_value("implicit-invitation")) }
+    let own = if is_v2 { read_v2(v)? } else { read_v1(v)? }
+    own.id = o.invitationId.clone()
+    if o.legacyInvitationType == .Some(InvitationKind.Connection.text()) { own.kind = .Connection }
+    if o.legacyInvitationType == .Some(InvitationKind.Connectionless.text()) { own.kind = .Connectionless }
+    own
+}
+
+priv fn record_of(v: Invitation, role: str, state: str) -> OutOfBandRecord fails { synapse.Fault } {
+    OutOfBandRecord {
+        outOfBandInvitation: v.to_value(), role: role.clone(), state: state.clone(), invitationId: v.id.clone(),
+        invitationRequestsThreadIds: [m.thread_id() for m in v.request_messages()?],
+        legacyInvitationType: if v.kind is .Connection | .Connectionless { .Some(v.kind.text()) } else { .None },
+    }
+}
+
+// Finding
+
+pub fn find_out_of_band(tenant: plasma.Tenant, id: str) -> Option<marrow.record.Record<OutOfBandRecord>> needs { sql.Db } fails { synapse.Fault } {
+    marrow.record.find<OutOfBandRecord>(tenant, id) catch { e => fail synapse.Fault.Database(e) }
+}
+
+pub fn find_out_of_bands(tenant: plasma.Tenant, query: marrow.record.Query = .Every, page: marrow.record.Page = marrow.record.Page {}) -> Vec<marrow.record.Record<OutOfBandRecord>> needs { sql.Db } fails { synapse.Fault } {
+    marrow.record.search<OutOfBandRecord>(tenant, query, page) catch { e => fail synapse.Fault.Database(e) }
+}
+
+priv fn find_by_invitation(tenant: plasma.Tenant, role: str, id: str, thread: Option<str>) -> Option<marrow.record.Record<OutOfBandRecord>> needs { sql.Db } fails { synapse.Fault } {
+    let all: Vec<marrow.record.Query> = [.tag("invitationId", id), .tag("role", role)]
+    if thread is .Some(own) { all.push(.tag("threadId", own)) }
+    let found = find_out_of_bands(tenant, .All(all), marrow.record.Page { limit: .Some(1) })?
+    if found.is_empty() { .None } else { .Some(found[0].clone()) }
+}
+
+pub fn find_by_received_invitation_id(tenant: plasma.Tenant, id: str) -> Option<marrow.record.Record<OutOfBandRecord>> needs { sql.Db } fails { synapse.Fault } { find_by_invitation(tenant, OOB_RECEIVER, id, .None)? }
+
+/// `thread` is needed if the invitation is a public DID, because each use of it has a record.
+pub fn find_by_created_invitation_id(tenant: plasma.Tenant, id: str, thread: Option<str> = .None) -> Option<marrow.record.Record<OutOfBandRecord>> needs { sql.Db } fails { synapse.Fault } { find_by_invitation(tenant, OOB_SENDER, id, thread)? }
+
+fn find_created_by_recipient_key(tenant: plasma.Tenant, key: clot.Platelet) -> Option<marrow.record.Record<OutOfBandRecord>> needs { sql.Db } fails { synapse.Fault } {
+    let query = marrow.record.Query.All([.tag("recipientKeyFingerprints", key.to_multikey()), .tag("role", OOB_SENDER)])
+    let found = [o.clone() for o in find_out_of_bands(tenant, query, marrow.record.Page { limit: .Some(20) })? if !o.body.isImplicit]
+    // Several invitations with one DID have the same key, and then only the thread could tell them apart.
+    if found.len() == 1 { .Some(found[0].clone()) } else { .None }
+}
+
+/// Deletes the record. The mediator forgets the keys of an invitation that no connection uses.
+pub fn delete_out_of_band(tenant: plasma.Tenant, config: Config, id: str) needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let own = find_out_of_band(tenant, id)? ?? fail synapse.Fault.NotFound { what: "the invitation" }
+    let used = marrow.record.count<synapse.ConnectionRecord>(tenant, .tag("outOfBandId", id)) catch { e => fail synapse.Fault.Database(e) }
+    if own.body.mediatorId is .Some(mediator) && !own.body.invitationInlineServiceKeys.is_empty() && (used == 0 || own.body.reusable) {
+        if find_mediation(tenant, mediator)? is .Some(mediation) {
+            if synapse.find_connection(tenant, mediation.body.connectionId)? is .Some(connection) {
+                let names = ["did:key:${k.key}" for k in own.body.invitationInlineServiceKeys]
+                let message = keylist_message(config, connection.body, is_mediation_v2(mediation.body), names, true)?
+                let _ = synapse.post(tenant, synapse.Outbound { message, connection_id: .Some(connection.id.clone()) }, 0)?
+            }
+        }
+    }
+    let _ = marrow.record.delete<OutOfBandRecord>(tenant, id) catch { e => fail synapse.Fault.Database(e) }
+}
+
+// Making invitations
+
+pub struct InvitationOptions {
+    pub label: Option<str> = .None,
+    /// Our own name for the connection.
+    pub alias: Option<str> = .None,
+    pub image_url: Option<str> = .None,
+    pub goal_code: Option<str> = .None,
+    pub goal: Option<str> = .None,
+    /// Without a handshake, the invitation needs `messages`, and makes no connection.
+    pub handshake: bool = true,
+    /// `DID_EXCHANGE` and `CONNECTIONS`. Empty means every one that we speak.
+    pub handshake_protocols: Vec<str> = [],
+    pub messages: Vec<synapse.Message> = [],
+    /// Several people can use the invitation. That excludes `messages`.
+    pub multi_use: bool = false,
+    pub auto_accept_connection: Option<bool> = .None,
+    pub routing: Option<Routing> = .None,
+    pub appended_attachments: Vec<synapse.Attachment> = [],
+    /// A DID of ours to put into the invitation, instead of new keys.
+    pub invitation_did: Option<str> = .None,
+    /// Version 2 if it is on and nothing here belongs to version 1, as in Credo 0.8.
+    pub version: Option<synapse.Version> = .None,
+}
+
+const NOTHING_IN_IT: str = "One or both of handshake_protocols and requests~attach MUST be included in the message."
+
+/// The protocols that can make a connection, in the order that we prefer.
+priv fn spoken_handshakes(config: Config) -> Vec<str> {
+    let out: Vec<str> = []
+    if config.spoken.did_exchange { out.push(DID_EXCHANGE.clone()) }
+    if config.spoken.connections { out.push(CONNECTIONS.clone()) }
+    out
+}
+
+/// Whether both are the same protocol, whatever the minor version.
+fn is_same_protocol(one: str, other: str) -> bool {
+    match (synapse.ProtocolUri.parse(one.replace(".x", ".0")), synapse.ProtocolUri.parse(other.replace(".x", ".0"))) { (.Some(a), .Some(b)) => synapse.supports_protocol(a, b), _ => false }
+}
+
+/// Makes an invitation and stores it. Give `OutOfBandRecord.invitation(..)` as a URL to whoever is invited.
+pub fn create_invitation(tenant: plasma.Tenant, config: Config, options: InvitationOptions = InvitationOptions {}) -> marrow.record.Record<OutOfBandRecord> needs { synapse.Tools } fails { synapse.Fault } {
+    let is_v1_only = !options.handshake_protocols.is_empty() || !options.messages.is_empty() || !options.appended_attachments.is_empty() || options.routing.is_some()
+    let version = options.version ?? (if config.wire.has(.V2) && !is_v1_only { synapse.Version.V2 } else { .V1 })
+    if !config.wire.has(version) { fail synapse.Fault.VersionOff { version } }
+    if options.multi_use && !options.messages.is_empty() { fail bad("Attribute 'multiUseInvitation' can not be 'true' when 'messages' is defined.") }
+    if options.routing.is_some() && options.invitation_did.is_some() { fail bad("Both 'routing' and 'invitationDid' cannot be provided at the same time.") }
+    let change = Change.new(tenant)
+    let body = if version is .V1 { new_v1(tenant, config, options, mut change)? } else { new_v2(tenant, config, options, mut change)? }
+    body.alias = options.alias.clone()
+    body.reusable = options.multi_use
+    body.autoAcceptConnection = .Some(options.auto_accept_connection ?? config.auto_accept_connections)
+    let id = new_id()?
+    change.new_invitation(id, body)
+    let _ = change.commit()?
+    find_out_of_band(tenant, id)? ?? fail synapse.Fault.NotFound { what: "the invitation" }
+}
+
+priv fn new_v1(tenant: plasma.Tenant, config: Config, options: InvitationOptions, mut change: Change) -> OutOfBandRecord needs { synapse.Tools } fails { synapse.Fault } {
+    if !options.handshake && options.messages.is_empty() { fail bad(NOTHING_IN_IT) }
+    if !options.handshake && !options.handshake_protocols.is_empty() { fail bad("Attribute 'handshake' can not be 'false' when 'handshakeProtocols' is defined.") }
+    let spoken = spoken_handshakes(config)
+    let protocols: Vec<str> = []
+    if options.handshake {
+        if options.handshake_protocols.is_empty() { protocols = spoken.clone() }
+        for wanted in options.handshake_protocols {
+            let found = [s.clone() for s in spoken if is_same_protocol(s, wanted)]
+            if found.is_empty() { fail refuse("a handshake protocol is not supported") }
+            protocols.push(found[0].clone())
+        }
+        if protocols.is_empty() { fail refuse("There is no handshake protocol supported. Agent can not create a connection.") }
+    }
+    let requests: Vec<synapse.Attachment> = []
+    for one in options.messages {
+        // The services of the invitation take the place of this.
+        let bare = one.to_value()
+        genome.remove_member(mut bare, "~service")
+        requests.push(synapse.Attachment.of_bytes(new_id()?, "application/json", bare.encode()))
+    }
+    let services: Vec<InvitationService> = []
+    let keys: Vec<OurKey> = []
+    let fingerprints: Vec<str> = []
+    let mediator: Option<str> = .None
+    if options.invitation_did is .Some(did) {
+        services.push(.Did(did.clone()))
+        fingerprints = [k.key.clone() for k in existing_did(tenant, did)?.signing_keys()?]
+    } else {
+        let routing = if options.routing is .Some(own) { own.clone() } else { create_routing(tenant, config)? }
+        mediator = routing.mediator_id.clone()
+        let index: u64 = 0
+        for endpoint in routing.endpoints {
+            services.push(.Inline(InlineService {
+                id: "#inline-$index", endpoint: endpoint.clone(), recipient_keys: ["did:key:${routing.recipient_key.key}"], routing_keys: ["did:key:$k" for k in routing.routing_keys],
+            }))
+            index += 1
+        }
+        keys.push(routing.recipient_key.clone())
+        fingerprints.push(routing.recipient_key.key.clone())
+        change.writes.push(.Expect(routing.recipient_key.clone()))
+    }
+    let v = Invitation {
+        id: new_id()?, label: options.label.clone(), goal_code: options.goal_code.clone(), goal: options.goal.clone(), accept: .Some(["didcomm/aip1", "didcomm/aip2;env=rfc19"]),
+        handshake_protocols: protocols, requests, services, image_url: options.image_url.clone(), appended: options.appended_attachments.clone(),
+    }
+    OutOfBandRecord { mediatorId: mediator, invitationInlineServiceKeys: keys, recipientKeyFingerprints: fingerprints, ..record_of(v, OOB_SENDER, OOB_AWAIT_RESPONSE)? }
+}
+
+priv fn new_v2(tenant: plasma.Tenant, config: Config, options: InvitationOptions, mut change: Change) -> OutOfBandRecord needs { synapse.Tools } fails { synapse.Fault } {
+    if !options.handshake_protocols.is_empty() { fail bad("DIDComm v2 has no handshake") }
+    let own = if options.invitation_did is .Some(did) { existing_did(tenant, did)? } else {
+        let routing = if options.routing is .Some(given) { given.clone() } else { create_routing(tenant, config, .V2)? }
+        did_v2(tenant, config, routing, config.peer_num_algo_for_v2_oob)?
+    }
+    let requests: Vec<synapse.Attachment> = []
+    for one in options.messages {
+        let bare = one.to_value()
+        genome.remove_member(mut bare, "~service")
+        requests.push(synapse.Attachment.of_json(new_id()?, synapse.Message.from_value(bare)?.to_v2(synapse.Headers {})))
+    }
+    if own.record.is_some() { change.our_did(own) }
+    let v = Invitation {
+        kind: .OutOfBandV2, id: new_id()?, goal_code: options.goal_code.clone(), goal: options.goal.clone(), accept: .Some(["didcomm/v2"]),
+        requests, services: [.Did(own.did())], appended: options.appended_attachments.clone(),
+    }
+    OutOfBandRecord {
+        mediatorId: own.mediator_id.clone(), recipientDid: .Some(genome.short_form_did(own.did())), sharedRecipientDid: options.invitation_did.is_some(),
+        recipientKeyFingerprints: [k.key.to_multikey() for k in own.document.agreement_keys()], ..record_of(v, OOB_SENDER, OOB_AWAIT_RESPONSE)?
+    }
+}
+
+/// An invitation in the form of Connections 1.0. Its URL has the parameter `c_i`.
+pub fn create_legacy_invitation(tenant: plasma.Tenant, config: Config, options: InvitationOptions = InvitationOptions {}) -> marrow.record.Record<OutOfBandRecord> needs { synapse.Tools } fails { synapse.Fault } {
+    let made = create_invitation(tenant, config, InvitationOptions { handshake: true, handshake_protocols: [CONNECTIONS], version: .Some(.V1), ..options.clone() })?
+    mark_as(tenant, made, .Connection)?
+}
+
+/// A message with `~service`, which makes no connection. Its URL has the parameter `d_m`.
+pub fn create_legacy_connectionless_invitation(tenant: plasma.Tenant, config: Config, message: synapse.Message, routing: Option<Routing> = .None) -> marrow.record.Record<OutOfBandRecord> needs { synapse.Tools } fails { synapse.Fault } {
+    let made = create_invitation(tenant, config, InvitationOptions { handshake: false, messages: [message.clone()], routing: routing.clone(), version: .Some(.V1) })?
+    mark_as(tenant, made, .Connectionless)?
+}
+
+priv fn mark_as(tenant: plasma.Tenant, own: marrow.record.Record<OutOfBandRecord>, kind: InvitationKind) -> marrow.record.Record<OutOfBandRecord> needs { sql.Db } fails { synapse.Fault } {
+    let name = kind.text()
+    marrow.record.change<OutOfBandRecord>(tenant, own.id, { mut o => o.legacyInvitationType = .Some(name.clone()) }) catch { e => fail synapse.Fault.Database(e) }
+}
+
+// Receiving invitations
+
+@derive(std.Json)
+pub struct AcceptOptions {
+    /// What we tell the other side about ourselves.
+    pub label: str = "",
+    pub alias: Option<str> = .None,
+    pub image_url: Option<str> = .None,
+    pub auto_accept_connection: Option<bool> = .Some(true),
+    /// Use the connection that an earlier invitation of the same sender made.
+    pub reuse_connection: bool = false,
+    pub routing: Option<Routing> = .None,
+    /// A DID of ours for the connection, instead of a new one.
+    pub our_did: Option<str> = .None,
+}
+
+/// What became of an invitation. `connection` is absent if the invitation needs none.
+pub struct Received {
+    pub out_of_band: marrow.record.Record<OutOfBandRecord>,
+    pub connection: Option<marrow.record.Record<synapse.ConnectionRecord>> = .None,
+}
+
+/// Stores an invitation of somebody else, and accepts it unless `accepts` is false.
+///
+/// A second invitation with the same id is refused.
+pub fn receive_invitation(tenant: plasma.Tenant, config: Config, v: Invitation, options: AcceptOptions = AcceptOptions {}, accepts: bool = true) -> Received needs { synapse.Tools } fails { synapse.Fault } {
+    receive_any(tenant, config, v, options, accepts, false)?
+}
+
+pub fn receive_invitation_from_url(tenant: plasma.Tenant, config: Config, url: str, options: AcceptOptions = AcceptOptions {}, accepts: bool = true) -> Received needs { synapse.Tools } fails { synapse.Fault } {
+    receive_any(tenant, config, Invitation.from_url(url, config)?, options, accepts, false)?
+}
+
+/// Connects to somebody whose public DID is known. `did` can be a DID URL that names one service. Without a version, it
+/// is the newest one that both sides have.
+pub fn receive_implicit_invitation(tenant: plasma.Tenant, config: Config, did: str, options: AcceptOptions = AcceptOptions {}, handshake_protocols: Vec<str> = [], version: Option<synapse.Version> = .None) -> Received
+    needs { synapse.Tools } fails { synapse.Fault }
+{
+    let wanted = if version is .Some(own) { own } else {
+        let all = [one for one in synapse.versions_of(tenant, did)? if config.wire.has(one)]
+        if all.is_empty() { fail refuse("the DID has no service for a version of DIDComm that is on") }
+        if all.contains(.V2) { synapse.Version.V2 } else { synapse.Version.V1 }
+    }
+    if wanted is .V2 {
+        if !handshake_protocols.is_empty() { fail bad("DIDComm v2 has no handshake") }
+        return receive_any(tenant, config, Invitation { kind: .OutOfBandV2, id: new_id()?, accept: .Some(["didcomm/v2"]), services: [.Did(did.clone())] }, options, true, true)?
+    }
+    let chosen: Vec<str> = []
+    for own in spoken_handshakes(config) {
+        let wants = if handshake_protocols.is_empty() { is_same_protocol(own, DID_EXCHANGE) } else {
+            let found = false
+            for one in handshake_protocols { if is_same_protocol(own, one) { found = true } }
+            found
+        }
+        if wants { chosen.push(own.clone()) }
+    }
+    if chosen.is_empty() { fail refuse("a handshake protocol is not supported") }
+    let label = if options.alias is .Some(own) { own.clone() } else { "" }
+    receive_any(tenant, config, Invitation { id: did.clone(), label: .Some(label), handshake_protocols: chosen, services: [.Did(did.clone())] }, options, true, true)?
+}
+
+priv fn receive_any(tenant: plasma.Tenant, config: Config, v: Invitation, options: AcceptOptions, accepts: bool, is_implicit: bool) -> Received needs { synapse.Tools } fails { synapse.Fault } {
+    let version = v.version()
+    if !config.wire.has(version) { fail synapse.Fault.VersionOff { version } }
+    if version is .V1 && v.handshake_protocols.is_empty() && v.requests.is_empty() { fail bad(NOTHING_IN_IT) }
+    if !is_implicit && find_by_received_invitation_id(tenant, v.id)?.is_some() { fail refuse("this invitation was received before. Invitations should have a unique id") }
+    if options.routing.is_some() && options.our_did.is_some() { fail bad("'routing' is disallowed when defining 'ourDid'") }
+    let routes = v.routes(tenant)?
+    let fingerprints: Vec<str> = []
+    for route in routes { for one in route.recipients { if !fingerprints.contains(one.key) { fingerprints.push(one.key.clone()) } } }
+    let body = OutOfBandRecord {
+        autoAcceptConnection: options.auto_accept_connection, recipientKeyFingerprints: fingerprints, isImplicit: is_implicit,
+        mediatorId: if options.routing is .Some(own) { own.mediator_id.clone() } else { .None }, recipientRouting: options.routing.clone(), ..record_of(v, OOB_RECEIVER, OOB_INITIAL)?
+    }
+    let id = new_id()?
+    let change = Change.new(tenant)
+    if options.routing is .Some(own) { if v.version() is .V1 && v.handshake_protocols.is_empty() { change.writes.push(.Expect(own.recipient_key.clone())) } }
+    change.new_invitation(id, body)
+    let _ = change.commit()?
+    if accepts { return accept_invitation(tenant, config, id, options)? }
+    Received { out_of_band: find_out_of_band(tenant, id)? ?? fail synapse.Fault.NotFound { what: "the invitation" } }
+}
+
+/// The rows of the outbox that [[run_errand]] does.
+///
+/// A message in an invitation, which waited for the connection.
+pub const ATTACHED_ERRAND: str = "nerve.attached"
+/// The other side did not accept in time that a connection is used again.
+pub const REUSE_ERRAND: str = "nerve.reuse"
+
+@derive(std.Json)
+struct Attached { outOfBandId: str, connectionId: Option<str> }
+
+@derive(std.Json)
+struct Unanswered { outOfBandId: str, reuseId: str, options: AcceptOptions }
+
+/// The message in an invitation is handled by a worker, when the connection for it is there.
+fn Change.attached(mut c: Change, own: marrow.record.Record<OutOfBandRecord>, connection_id: Option<str>) {
+    if own.body.role != OOB_RECEIVER || own.body.invitationRequestsThreadIds.is_empty() { return }
+    c.errand(ATTACHED_ERRAND, std.json.encode(Attached { outOfBandId: own.id.clone(), connectionId: connection_id.clone() }))
+}
+
+/// Accepts an invitation that was received with `accepts: false`. It sends the first message of the handshake, or
+/// hands the message in the invitation to its protocol.
+///
+/// With `reuse_connection`, it asks the sender whether they still know the connection. If they don't answer in
+/// `reuse_wait_ms`, a worker makes a new one.
+pub fn accept_invitation(tenant: plasma.Tenant, config: Config, out_of_band_id: str, options: AcceptOptions = AcceptOptions {}) -> Received needs { synapse.Tools } fails { synapse.Fault } {
+    let own = find_out_of_band(tenant, out_of_band_id)? ?? fail synapse.Fault.NotFound { what: "the invitation" }
+    if own.body.role != OOB_RECEIVER || own.body.state != OOB_INITIAL { fail refuse("this invitation was accepted before, or is ours") }
+    let v = own.body.invitation()?
+    if !config.wire.has(v.version()) { fail synapse.Fault.VersionOff { version: v.version() } }
+    let known: Option<marrow.record.Record<synapse.ConnectionRecord>> = if options.reuse_connection { find_reusable(tenant, v)? } else { .None }
+    let connection_id: Option<str> = .None
+    if v.version() is .V2 {
+        connection_id = .Some(accept_v2(tenant, config, own, v, options, known)?)
+    } else if known is .Some(connection) {
+        connection_id = .Some(connection.id.clone())
+        reuse(tenant, config, own, v, options, connection)?
+    } else if v.handshake_protocols.is_empty() {
+        let previous = own.body.state.clone()
+        own.body.state = OOB_PREPARE_RESPONSE
+        let change = Change.new(tenant)
+        if options.routing is .Some(routing) && own.body.recipientRouting.is_none() {
+            own.body.recipientRouting = .Some(routing.clone())
+            change.writes.push(.Expect(routing.recipient_key.clone()))
+        }
+        change.invitation(own, previous)
+        change.attached(own, .None)
+        let _ = change.commit()?
+    } else {
+        connection_id = .Some(shake_hands(tenant, config, own, v, options)?)
+    }
+    let connection: Option<marrow.record.Record<synapse.ConnectionRecord>> = if connection_id is .Some(id) { synapse.find_connection(tenant, id)? } else { .None }
+    Received { out_of_band: find_out_of_band(tenant, out_of_band_id)? ?? fail synapse.Fault.NotFound { what: "the invitation" }, connection }
+}
+
+/// A connection that works and came from the same sender. Every service of the invitation can find it.
+priv fn find_reusable(tenant: plasma.Tenant, v: Invitation) -> Option<marrow.record.Record<synapse.ConnectionRecord>> needs { sql.Db } fails { synapse.Fault } {
+    for did in v.known_dids()? {
+        let all = find_connections(tenant, .tag("invitationDid", genome.short_form_did(did)), marrow.record.Page { limit: .Some(20) })?
+        for one in all { if one.body.is_ready() && one.body.did.is_some() && one.body.theirDid.is_some() && one.body.version() == v.version() { return .Some(one.clone()) } }
+    }
+    .None
+}
+
+priv fn reuse(tenant: plasma.Tenant, config: Config, own: marrow.record.Record<OutOfBandRecord>, v: Invitation, options: AcceptOptions, connection: marrow.record.Record<synapse.ConnectionRecord>) needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let own = own.clone()
+    let previous = own.body.state.clone()
+    own.body.state = OOB_PREPARE_RESPONSE
+    let change = Change.new(tenant)
+    if v.requests.is_empty() {
+        let message = synapse.Message.new(REUSE)?
+        message.set_thread(synapse.Thread { thread_id: .Some(message.id()), parent_thread_id: .Some(v.id.clone()) })
+        own.body.reuseConnectionId = .Some(connection.id.clone())
+        change.send(synapse.Outbound { message: message.clone(), connection_id: .Some(connection.id.clone()) })
+        change.errand(REUSE_ERRAND, std.json.encode(Unanswered { outOfBandId: own.id.clone(), reuseId: message.id(), options: options.clone() }), config.reuse_wait_ms.to_i64())
+    } else { change.attached(own, .Some(connection.id.clone())) }
+    change.invitation(own, previous)
+    let _ = change.commit()?
+}
+
+/// Sends the first message of the first handshake protocol that both sides speak. The result is the new connection.
+fn shake_hands(tenant: plasma.Tenant, config: Config, own: marrow.record.Record<OutOfBandRecord>, v: Invitation, options: AcceptOptions) -> str needs { synapse.Tools } fails { synapse.Fault } {
+    let own = own.clone()
+    let protocol = ""
+    for one in spoken_handshakes(config) { if protocol.is_empty() && v.handshake_protocols.any({ p => is_same_protocol(one, p) }) { protocol = one.clone() } }
+    if protocol.is_empty() { fail refuse("none of the handshake protocols of the invitation is supported") }
+    let is_exchange = protocol == DID_EXCHANGE
+    if !is_exchange && options.our_did.is_some() { fail bad("Using an externally defined did for connections protocol is unsupported") }
+    let change = Change.new(tenant)
+    let id = new_id()?
+    let routing: Option<Routing> = if options.routing is .Some(given) { .Some(given.clone()) } else if own.body.recipientRouting is .Some(given) { .Some(given.clone()) } else if options.our_did.is_none() { .Some(create_routing(tenant, config, .V1, own.body.mediatorId)?) } else { .None }
+    let (message, ours) = if is_exchange { exchange_request(tenant, config, v, options, routing)? } else { old_request(tenant, v, options, routing ?? fail bad("Routing is required for connections protocol"))? }
+    let route = first_way(v.routes(tenant)?)?
+    let previous = own.body.state.clone()
+    own.body.state = OOB_PREPARE_RESPONSE
+    own.body.reuseConnectionId = .None
+    change.our_did(ours)
+    change.new_connection(id, synapse.ConnectionRecord {
+        state: synapse.REQUEST_SENT, role: synapse.REQUESTER, did: .Some(ours.did()), theirLabel: v.label.clone(), alias: options.alias.clone(), imageUrl: v.image_url.clone(),
+        autoAcceptConnection: options.auto_accept_connection, threadId: .Some(message.id()), mediatorId: ours.mediator_id.clone(), protocol: .Some(if is_exchange { DID_EXCHANGE_X } else { CONNECTIONS_X }),
+        outOfBandId: .Some(own.id.clone()), invitationDid: .Some(v.dids()?[0].clone()), didcommVersion: .Some(.V1),
+    })
+    change.invitation(own, previous)
+    change.send(synapse.Outbound { message, connection_id: .Some(id.clone()), route: .Some(route) })
+    let _ = change.commit()?
+    id
+}
+
+/// The first way that a message can be sent on. Somebody who only picks up messages can't get the first one.
+priv fn first_way(all: Vec<synapse.Route>) -> synapse.Route fails { synapse.Fault } {
+    for one in all { for scheme in ["http:", "https:", "ws:", "wss:"] { if std.text.lower(one.endpoint).starts_with(scheme) { return one.clone() } } }
+    fail refuse("the sender of the invitation has no endpoint that a message can be sent to")
+}
+
+/// Version 2 has no handshake. The connection is ready on our side, and the first message of any protocol tells the
+/// sender about it.
+priv fn accept_v2(tenant: plasma.Tenant, config: Config, own: marrow.record.Record<OutOfBandRecord>, v: Invitation, options: AcceptOptions, known: Option<marrow.record.Record<synapse.ConnectionRecord>>) -> str needs { synapse.Tools } fails { synapse.Fault } {
+    let own = own.clone()
+    let change = Change.new(tenant)
+    let from = v.from() ?? fail bad("the invitation has no from")
+    // Nobody knows the id of an invitation that was only a DID.
+    let parent: Option<str> = if own.body.isImplicit { .None } else { .Some(v.id.clone()) }
+    let id = ""
+    if known is .Some(connection) {
+        id = connection.id.clone()
+        let next = connection.clone()
+        next.body.nextParentThreadId = parent
+        change.connection(next, connection.body.state)
+    } else {
+        id = new_id()?
+        // A short form of a DID can only be read if its long form is known.
+        let document = synapse.remember_did(tenant, (genome.parse_did(from) ?? fail bad("the invitation has no DID")).did)?
+        let ours = if options.our_did is .Some(did) { existing_did(tenant, did)? } else {
+            let routing = if options.routing is .Some(given) { given.clone() } else if own.body.recipientRouting is .Some(given) { given.clone() } else { create_routing(tenant, config, .V2, own.body.mediatorId)? }
+            did_v2(tenant, config, routing, config.peer_num_algo_for_v2_oob)?
+        }
+        change.our_did(ours)
+        change.new_connection(id, synapse.ConnectionRecord {
+            state: synapse.COMPLETED, role: synapse.REQUESTER, did: .Some(ours.did()), theirDid: .Some(document.id()), alias: options.alias.clone(), autoAcceptConnection: options.auto_accept_connection,
+            mediatorId: ours.mediator_id.clone(), outOfBandId: .Some(own.id.clone()), invitationDid: .Some(document.id()), didcommVersion: .Some(.V2), nextParentThreadId: parent,
+        })
+    }
+    let previous = own.body.state.clone()
+    own.body.state = OOB_DONE
+    change.invitation(own, previous)
+    change.attached(own, .Some(id.clone()))
+    let _ = change.commit()?
+    id
+}
+
+// Using a connection again
+
+priv fn reused(mut change: Change, thread: str, connection_id: str, out_of_band_id: str) {
+    let body = std.json.object()
+    body.push("reuseThreadId", genome.text_value(thread))
+    body.push("connectionId", genome.text_value(connection_id))
+    body.push("outOfBandId", genome.text_value(out_of_band_id))
+    change.event(HANDSHAKE_REUSED, out_of_band_id, body.finish())
+}
+
+priv fn take_reuse(i: synapse.Inbound) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let connection = i.ready_connection()?
+    let parent = i.message.parent_thread_id() ?? fail bad("handshake-reuse message must have a parent thread id")
+    let own = find_by_created_invitation_id(i.tenant, parent)? ?? fail refuse("No out of band record found for handshake-reuse message")
+    if own.body.state != OOB_AWAIT_RESPONSE { fail refuse("the invitation was used before") }
+    if !own.body.invitationRequestsThreadIds.is_empty() { fail refuse("Handshake reuse should only be used when no requests are present") }
+    let change = Change.after(i)
+    reused(mut change, i.message.thread_id(), connection.id, own.id)
+    if !own.body.reusable {
+        own.body.state = OOB_DONE
+        change.invitation(own, OOB_AWAIT_RESPONSE)
+    }
+    let out = synapse.Message.new(REUSE_ACCEPTED)?
+    out.set_thread(synapse.Thread { thread_id: .Some(i.message.thread_id()), parent_thread_id: .Some(parent) })
+    change.reply(synapse.Outbound { message: out })
+    change.commit()?
+}
+
+priv fn take_reuse_accepted(i: synapse.Inbound) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let connection = i.ready_connection()?
+    let parent = i.message.parent_thread_id() ?? fail bad("handshake-reuse-accepted message must have a parent thread id")
+    let own = find_by_received_invitation_id(i.tenant, parent)? ?? fail refuse("No out of band record found for handshake-reuse-accepted message")
+    if own.body.state != OOB_PREPARE_RESPONSE { fail refuse("the invitation is not in the state for this") }
+    if own.body.reuseConnectionId != .Some(connection.id.clone()) { fail refuse("handshake-reuse-accepted is not in response to a handshake-reuse message.") }
+    let change = Change.after(i)
+    reused(mut change, i.message.thread_id(), connection.id, own.id)
+    own.body.state = OOB_DONE
+    change.invitation(own, OOB_PREPARE_RESPONSE)
+    change.commit()?
+}
+
+/// Makes a new connection, if nobody accepted that the old one is used again.
+fn give_up_reuse(tenant: plasma.Tenant, config: Config, body: str) needs { synapse.Tools } fails { synapse.Fault } {
+    let waiting: Unanswered = std.json.decode(body) catch { _ => fail bad("the errand can't be read") }
+    let .Some(own) = find_out_of_band(tenant, waiting.outOfBandId)? else { return }
+    if own.body.state != OOB_PREPARE_RESPONSE || own.body.reuseConnectionId.is_none() { return }
+    let v = own.body.invitation()?
+    if v.handshake_protocols.is_empty() { return }
+    let _ = shake_hands(tenant, config, own, v, waiting.options)?
+}
+
+/// Hands the first message of an invitation that we understand to its protocol. It names the invitation as its parent
+/// thread, so that the answer does too.
+fn run_attached(tenant: plasma.Tenant, config: Config, body: str) needs { synapse.Wire } fails { synapse.Fault } {
+    let waiting: Attached = std.json.decode(body) catch { _ => fail bad("the errand can't be read") }
+    let .Some(own) = find_out_of_band(tenant, waiting.outOfBandId)? else { return }
+    let v = own.body.invitation()?
+    for one in v.request_messages()? {
+        let .Some(kind) = synapse.MessageType.parse(one.kind()) else { continue }
+        if !synapse.Handlers.handles(kind) { continue }
+        let message = one.clone()
+        if (message.parent_thread_id() ?? v.id) != v.id { fail refuse("a message in the invitation names another parent thread") }
+        // The sender of an older invitation never saw this id.
+        if !(v.kind is .Connectionless) { message.set_parent_thread_id(v.id) }
+        synapse.receive_plain(tenant, config.wire, message.to_value(), waiting.connectionId)?
+        return
+    }
+    fail refuse("There is no message in requests~attach supported by agent.")
+}
+
+/// Out-of-Band 1.1. Version 2 has no messages for it: the first message names the invitation, and `welcome` of
+/// [[Connections]] makes the connection.
+pub layer OutOfBand(config: Config): synapse.Handlers needs { synapse.Wire } {
+    fn handles(kind: synapse.MessageType) -> bool { is_for_oob(config, kind) || synapse.Handlers.handles(kind) }
+    fn handle(inbound: synapse.Inbound) -> Option<synapse.Outbound> fails { synapse.Fault } {
+        let kind = synapse.MessageType.parse(inbound.message.kind()) ?? fail bad("the message has no type")
+        if !is_for_oob(config, kind) { return synapse.Handlers.handle(inbound)? }
+        inbound.demand_version([.V1])?
+        if inbound.message.is(REUSE) { take_reuse(inbound)? } else { take_reuse_accepted(inbound)? }
+    }
+    fn welcome(inbound: synapse.Inbound) -> Option<str> fails { synapse.Fault } { synapse.Handlers.welcome(inbound)? }
+}
+
+priv fn is_for_oob(config: Config, kind: synapse.MessageType) -> bool { config.spoken.out_of_band && (is_kind(kind, REUSE) || is_kind(kind, REUSE_ACCEPTED)) }

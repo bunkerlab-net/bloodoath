@@ -1,0 +1,150 @@
+/// Question Answer 1.0 (Aries RFC 0113): a question with the answers that may be chosen. Credo's `QuestionAnswerApi`.
+namespace nerve
+
+pub const QUESTION: str = "https://didcomm.org/questionanswer/1.0/question"
+pub const ANSWER: str = "https://didcomm.org/questionanswer/1.0/answer"
+
+pub const QUESTION_ANSWER_STATE_CHANGED: str = "QuestionAnswerStateChanged"
+
+pub const QUESTIONER: str = "questioner"
+pub const ANSWERER: str = "responder"
+
+pub const QUESTION_SENT: str = "question-sent"
+pub const QUESTION_RECEIVED: str = "question-received"
+pub const ANSWER_SENT: str = "answer-sent"
+pub const ANSWER_RECEIVED: str = "answer-received"
+
+@derive(std.Json, Eq, Show)
+pub struct ValidResponse { pub text: str }
+
+/// Credo's `QuestionAnswerRecord`.
+@derive(std.Json)
+pub struct QuestionAnswerRecord {
+    pub questionText: str,
+    pub questionDetail: Option<str> = .None,
+    pub validResponses: Vec<ValidResponse>,
+    pub connectionId: str,
+    pub role: str,
+    pub signatureRequired: bool = false,
+    pub state: str,
+    pub threadId: str,
+    pub response: Option<str> = .None,
+}
+
+impl marrow.record.Kept for QuestionAnswerRecord {
+    fn kind() -> str { "QuestionAnswerRecord" }
+    fn tags(q: Self) -> Vec<(str, str)> { [("connectionId", q.connectionId.clone()), ("role", q.role.clone()), ("state", q.state.clone()), ("threadId", q.threadId.clone())] }
+    /// A thread of a connection has one question, also if it arrives twice at once.
+    fn uniques(q: Self) -> Vec<(str, str)> { [("thread", "${q.connectionId} ${q.threadId}")] }
+}
+
+pub fn find_questions(tenant: plasma.Tenant, query: marrow.record.Query = .Every, page: marrow.record.Page = marrow.record.Page {}) -> Vec<marrow.record.Record<QuestionAnswerRecord>> needs { sql.Db } fails { synapse.Fault } {
+    marrow.record.search<QuestionAnswerRecord>(tenant, query, page) catch { e => fail synapse.Fault.Database(e) }
+}
+
+pub fn find_question(tenant: plasma.Tenant, id: str) -> Option<marrow.record.Record<QuestionAnswerRecord>> needs { sql.Db } fails { synapse.Fault } {
+    marrow.record.find<QuestionAnswerRecord>(tenant, id) catch { e => fail synapse.Fault.Database(e) }
+}
+
+priv fn find_question_by_thread(tenant: plasma.Tenant, connection_id: str, thread_id: str) -> Option<marrow.record.Record<QuestionAnswerRecord>> needs { sql.Db } fails { synapse.Fault } {
+    let all = find_questions(tenant, .All([.tag("connectionId", connection_id), .tag("threadId", thread_id)]), marrow.record.Page { limit: .Some(1) })?
+    if all.is_empty() { .None } else { .Some(all[0].clone()) }
+}
+
+priv fn Change.new_question(mut c: Change, id: str, body: QuestionAnswerRecord) {
+    c.state(QUESTION_ANSWER_STATE_CHANGED, "questionAnswerId", id, body.state, .None)
+    c.writes.push(.NewQuestion { id: id.clone(), body: body.clone() })
+}
+
+priv fn Change.question(mut c: Change, own: marrow.record.Record<QuestionAnswerRecord>, previous: str) {
+    c.state(QUESTION_ANSWER_STATE_CHANGED, "questionAnswerId", own.id, own.body.state, .Some(previous.clone()))
+    c.writes.push(.Question(own.clone()))
+}
+
+/// Asks the other side of a connection to choose one of `valid_responses`.
+pub fn send_question(tenant: plasma.Tenant, connection_id: str, question: str, valid_responses: [str], detail: Option<str> = .None) -> marrow.record.Record<QuestionAnswerRecord>
+    needs { sql.Db, std.sys.Random } fails { synapse.Fault }
+{
+    let connection = ready(tenant, connection_id)?
+    if connection.body.version() is .V2 { fail refuse("Question Answer 1.0 does not run over DIDComm v2") }
+    if valid_responses.len > MAX_ENTRIES { fail synapse.Fault.TooLarge { what: "valid_responses" } }
+    let message = synapse.Message.new(QUESTION)?
+    message.set_text("question_text", question)
+    if detail is .Some(text) { message.set_text("question_detail", text) }
+    message.set("signature_required", genome.bool_value(false))
+    let choices: Vec<std.json.Value> = []
+    for text in valid_responses {
+        let one = std.json.object()
+        one.push("text", genome.text_value(text))
+        choices.push(one.finish())
+    }
+    message.set("valid_responses", genome.list_value(move choices))
+    let id = new_id()?
+    let change = Change.new(tenant)
+    change.new_question(id, QuestionAnswerRecord {
+        questionText: question.clone(), questionDetail: detail.clone(), validResponses: [ValidResponse { text: t.clone() } for t in valid_responses],
+        connectionId: connection_id.clone(), role: QUESTIONER, state: QUESTION_SENT, threadId: message.thread_id(),
+    })
+    change.send(synapse.Outbound { message, connection_id: .Some(connection_id.clone()) })
+    let _ = change.commit()?
+    find_question(tenant, id)? ?? fail synapse.Fault.NotFound { what: "the question" }
+}
+
+/// Answers a question with one of the texts that it offers.
+pub fn send_answer(tenant: plasma.Tenant, question_id: str, response: str) -> marrow.record.Record<QuestionAnswerRecord> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let own = find_question(tenant, question_id)? ?? fail synapse.Fault.NotFound { what: "the question" }
+    if own.body.role != ANSWERER || own.body.state != QUESTION_RECEIVED { fail refuse("the question does not wait for an answer") }
+    if !own.body.validResponses.any({ r => r.text == response }) { fail bad("Response does not match valid responses") }
+    let _ = ready(tenant, own.body.connectionId)?
+    let message = synapse.Message.new(ANSWER)?
+    message.set_text("response", response)
+    message.set_thread_id(own.body.threadId)
+    own.body.response = .Some(response.clone())
+    own.body.state = ANSWER_SENT
+    let change = Change.new(tenant)
+    change.question(own, QUESTION_RECEIVED)
+    change.send(synapse.Outbound { message, connection_id: .Some(own.body.connectionId.clone()) })
+    let _ = change.commit()?
+    find_question(tenant, question_id)? ?? fail synapse.Fault.NotFound { what: "the question" }
+}
+
+priv fn take_question(i: synapse.Inbound) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let connection = i.ready_connection()?
+    let v = i.message.to_value()
+    if find_question_by_thread(i.tenant, connection.id, i.message.thread_id())?.is_some() { fail refuse("a question with this thread exists already") }
+    let choices: Vec<ValidResponse> = []
+    for one in list_of(v, "valid_responses")? ?? fail bad("valid_responses is missing") { choices.push(ValidResponse { text: need_text(one, "text")? }) }
+    let change = Change.after(i)
+    change.new_question(new_id()?, QuestionAnswerRecord {
+        questionText: need_text(v, "question_text")?, questionDetail: text_of(v, "question_detail")?, validResponses: choices,
+        connectionId: connection.id.clone(), role: ANSWERER, state: QUESTION_RECEIVED, threadId: i.message.thread_id(),
+    })
+    change.commit()?
+}
+
+/// Credo takes any text as the answer. Here it has to be one that the question offered.
+priv fn take_answer(i: synapse.Inbound) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let connection = i.ready_connection()?
+    let own = find_question_by_thread(i.tenant, connection.id, i.message.thread_id())? ?? fail refuse("there is no question with this thread")
+    if own.body.role != QUESTIONER || own.body.state != QUESTION_SENT { fail refuse("the question does not wait for an answer") }
+    let response = need_text(i.message.to_value(), "response")?
+    if !own.body.validResponses.any({ r => r.text == response }) { fail refuse("the question did not offer this answer") }
+    own.body.response = .Some(response)
+    own.body.state = ANSWER_RECEIVED
+    let change = Change.after(i)
+    change.question(own, QUESTION_SENT)
+    change.commit()?
+}
+
+pub layer Questions(config: Config): synapse.Handlers needs { synapse.Handlers, sql.Db, std.sys.Random } {
+    fn handles(kind: synapse.MessageType) -> bool { is_question(config, kind) || synapse.Handlers.handles(kind) }
+    fn handle(inbound: synapse.Inbound) -> Option<synapse.Outbound> fails { synapse.Fault } {
+        let kind = synapse.MessageType.parse(inbound.message.kind()) ?? fail bad("the message has no type")
+        if !is_question(config, kind) { return synapse.Handlers.handle(inbound)? }
+        inbound.demand_version([.V1])?
+        if kind.name == "question" { take_question(inbound)? } else { take_answer(inbound)? }
+    }
+    fn welcome(inbound: synapse.Inbound) -> Option<str> fails { synapse.Fault } { synapse.Handlers.welcome(inbound)? }
+}
+
+priv fn is_question(config: Config, kind: synapse.MessageType) -> bool { config.spoken.question_answer && (is_kind(kind, QUESTION) || is_kind(kind, ANSWER)) }

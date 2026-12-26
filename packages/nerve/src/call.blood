@@ -1,0 +1,170 @@
+/// DRPC 1.0 (Aries RFC 0804): JSON-RPC 2.0 over a connection. Credo's `DrpcApi`.
+///
+/// The application finds requests by their event or by [[find_calls]], and answers with [[send_drpc_response]]. Credo's
+/// `recvRequest` waits in memory, which another replica could not do for it.
+namespace nerve
+
+pub const DRPC_REQUEST: str = "https://didcomm.org/drpc/1.0/request"
+pub const DRPC_RESPONSE: str = "https://didcomm.org/drpc/1.0/response"
+
+pub const DRPC_REQUEST_STATE_CHANGED: str = "DrpcRequestStateChanged"
+pub const DRPC_RESPONSE_STATE_CHANGED: str = "DrpcResponseStateChanged"
+
+pub const DRPC_CLIENT: str = "client"
+pub const DRPC_SERVER: str = "server"
+
+pub const DRPC_REQUEST_SENT: str = "request-sent"
+pub const DRPC_REQUEST_RECEIVED: str = "request-received"
+pub const DRPC_COMPLETED: str = "completed"
+
+/// Credo's `DrpcErrorCode`.
+pub const DRPC_METHOD_NOT_FOUND: i64 = -32601
+pub const DRPC_PARSE_ERROR: i64 = -32700
+pub const DRPC_INVALID_REQUEST: i64 = -32600
+pub const DRPC_INVALID_PARAMS: i64 = -32602
+pub const DRPC_INTERNAL_ERROR: i64 = -32603
+pub const DRPC_SERVER_ERROR: i64 = -32000
+
+/// Credo's `DrpcRecord`. The request is there until the response is.
+@derive(std.Json)
+pub struct DrpcRecord {
+    pub request: Option<std.json.Value> = .None,
+    pub response: Option<std.json.Value> = .None,
+    pub connectionId: str,
+    pub role: str,
+    pub state: str,
+    pub threadId: str,
+}
+
+impl marrow.record.Kept for DrpcRecord {
+    fn kind() -> str { "DrpcRecord" }
+    fn tags(d: Self) -> Vec<(str, str)> { [("connectionId", d.connectionId.clone()), ("threadId", d.threadId.clone())] }
+    /// A thread of a connection has one call, also if it arrives twice at once.
+    fn uniques(d: Self) -> Vec<(str, str)> { [("thread", "${d.connectionId} ${d.threadId}")] }
+}
+
+pub fn find_calls(tenant: plasma.Tenant, query: marrow.record.Query = .Every, page: marrow.record.Page = marrow.record.Page {}) -> Vec<marrow.record.Record<DrpcRecord>> needs { sql.Db } fails { synapse.Fault } {
+    marrow.record.search<DrpcRecord>(tenant, query, page) catch { e => fail synapse.Fault.Database(e) }
+}
+
+pub fn find_call(tenant: plasma.Tenant, id: str) -> Option<marrow.record.Record<DrpcRecord>> needs { sql.Db } fails { synapse.Fault } {
+    marrow.record.find<DrpcRecord>(tenant, id) catch { e => fail synapse.Fault.Database(e) }
+}
+
+pub fn delete_call(tenant: plasma.Tenant, id: str) -> bool needs { sql.Db } fails { synapse.Fault } {
+    marrow.record.delete<DrpcRecord>(tenant, id) catch { e => fail synapse.Fault.Database(e) }
+}
+
+priv fn find_call_by_thread(tenant: plasma.Tenant, connection_id: str, thread_id: str) -> Option<marrow.record.Record<DrpcRecord>> needs { sql.Db } fails { synapse.Fault } {
+    let all = find_calls(tenant, .All([.tag("connectionId", connection_id), .tag("threadId", thread_id)]), marrow.record.Page { limit: .Some(1) })?
+    if all.is_empty() { .None } else { .Some(all[0].clone()) }
+}
+
+priv fn has(v: std.json.Value, name: str) -> bool { v.get_view(name).is_some() }
+
+priv fn is_request(v: std.json.Value) -> bool { v.is_object() && has(v, "jsonrpc") && has(v, "method") && has(v, "id") }
+
+/// An empty object answers a request that wants no answer.
+priv fn is_response(v: std.json.Value) -> bool {
+    if !v.is_object() { return false }
+    if v.len() == 0 { return true }
+    if !has(v, "jsonrpc") || !has(v, "id") { return false }
+    let .Some(error) = v.get_view("error") else { return true }
+    let own = error.to_owned()
+    own.is_object() && has(own, "code") && has(own, "message")
+}
+
+/// One of them, or a list with at least one. Credo also takes an empty list of requests, which JSON-RPC refuses.
+priv fn check(v: std.json.Value, is_answer: bool) fails { synapse.Fault } {
+    let all: Vec<std.json.Value> = if v.is_array() {
+        if v.len() > MAX_ENTRIES { fail synapse.Fault.TooLarge { what: "the number of calls" } }
+        genome.elements(v)
+    } else { [v.clone()] }
+    let is_good = !all.is_empty()
+    for one in all { if !(if is_answer { is_response(one) } else { is_request(one) }) { is_good = false } }
+    if !is_good { fail bad(if is_answer { "response is not a valid DrpcResponse" } else { "request is not a valid DrpcRequest" }) }
+}
+
+priv fn Change.call_state(mut c: Change, id: str, body: DrpcRecord, previous: Option<str>) {
+    c.state(if body.state == DRPC_COMPLETED { DRPC_RESPONSE_STATE_CHANGED } else { DRPC_REQUEST_STATE_CHANGED }, "drpcId", id, body.state, previous)
+}
+
+/// Sends one request of JSON-RPC, or a list of them. The response is in the record when the event
+/// [[DRPC_RESPONSE_STATE_CHANGED]] comes.
+pub fn send_drpc_request(tenant: plasma.Tenant, connection_id: str, request: std.json.Value) -> marrow.record.Record<DrpcRecord> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let connection = ready(tenant, connection_id)?
+    if connection.body.version() is .V2 { fail refuse("DRPC 1.0 does not run over DIDComm v2") }
+    check(request, false)?
+    let message = synapse.Message.new(DRPC_REQUEST)?
+    message.set("request", request)
+    let id = new_id()?
+    let body = DrpcRecord { request: .Some(request.clone()), connectionId: connection_id.clone(), role: DRPC_CLIENT, state: DRPC_REQUEST_SENT, threadId: message.thread_id() }
+    let change = Change.new(tenant)
+    change.call_state(id, body, .None)
+    change.writes.push(.NewCall { id: id.clone(), body })
+    change.send(synapse.Outbound { message, connection_id: .Some(connection_id.clone()) })
+    let _ = change.commit()?
+    find_call(tenant, id)? ?? fail synapse.Fault.NotFound { what: "the call" }
+}
+
+/// Answers a request that we received.
+pub fn send_drpc_response(tenant: plasma.Tenant, call_id: str, response: std.json.Value) -> marrow.record.Record<DrpcRecord> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let own = find_call(tenant, call_id)? ?? fail synapse.Fault.NotFound { what: "the call" }
+    if own.body.role != DRPC_SERVER || own.body.state != DRPC_REQUEST_RECEIVED { fail refuse("the call does not wait for a response") }
+    let _ = ready(tenant, own.body.connectionId)?
+    check(response, true)?
+    let message = synapse.Message.new(DRPC_RESPONSE)?
+    message.set("response", response)
+    message.set_thread_id(own.body.threadId)
+    let change = Change.new(tenant)
+    change.finish_call(mut own, response)
+    change.send(synapse.Outbound { message, connection_id: .Some(own.body.connectionId.clone()) })
+    let _ = change.commit()?
+    find_call(tenant, call_id)? ?? fail synapse.Fault.NotFound { what: "the call" }
+}
+
+priv fn Change.finish_call(mut c: Change, mut own: marrow.record.Record<DrpcRecord>, response: std.json.Value) {
+    let previous = own.body.state.clone()
+    own.body.response = .Some(response.clone())
+    own.body.request = .None
+    own.body.state = DRPC_COMPLETED
+    c.call_state(own.id, own.body, .Some(previous))
+    c.writes.push(.Call(own.clone()))
+}
+
+priv fn take_call(i: synapse.Inbound) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let connection = i.ready_connection()?
+    if find_call_by_thread(i.tenant, connection.id, i.message.thread_id())?.is_some() { fail refuse("a call with this thread exists already") }
+    let request = member(i.message.to_value(), "request") ?? fail bad("request is missing")
+    check(request, false)?
+    let id = new_id()?
+    let body = DrpcRecord { request: .Some(request), connectionId: connection.id.clone(), role: DRPC_SERVER, state: DRPC_REQUEST_RECEIVED, threadId: i.message.thread_id() }
+    let change = Change.after(i)
+    change.call_state(id, body, .None)
+    change.writes.push(.NewCall { id, body })
+    change.commit()?
+}
+
+priv fn take_call_response(i: synapse.Inbound) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let connection = i.ready_connection()?
+    let own = find_call_by_thread(i.tenant, connection.id, i.message.thread_id())? ?? fail refuse("there is no call with this thread")
+    if own.body.role != DRPC_CLIENT || own.body.state != DRPC_REQUEST_SENT { fail refuse("the call does not wait for a response") }
+    let response = member(i.message.to_value(), "response") ?? fail bad("response is missing")
+    check(response, true)?
+    let change = Change.after(i)
+    change.finish_call(mut own, response)
+    change.commit()?
+}
+
+pub layer Drpc(config: Config): synapse.Handlers needs { synapse.Handlers, sql.Db, std.sys.Random } {
+    fn handles(kind: synapse.MessageType) -> bool { is_call(config, kind) || synapse.Handlers.handles(kind) }
+    fn handle(inbound: synapse.Inbound) -> Option<synapse.Outbound> fails { synapse.Fault } {
+        let kind = synapse.MessageType.parse(inbound.message.kind()) ?? fail bad("the message has no type")
+        if !is_call(config, kind) { return synapse.Handlers.handle(inbound)? }
+        inbound.demand_version([.V1])?
+        if kind.name == "request" { take_call(inbound)? } else { take_call_response(inbound)? }
+    }
+    fn welcome(inbound: synapse.Inbound) -> Option<str> fails { synapse.Fault } { synapse.Handlers.welcome(inbound)? }
+}
+
+priv fn is_call(config: Config, kind: synapse.MessageType) -> bool { config.spoken.drpc && (is_kind(kind, DRPC_REQUEST) || is_kind(kind, DRPC_RESPONSE)) }

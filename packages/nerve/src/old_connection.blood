@@ -1,0 +1,205 @@
+/// Connections 1.0 (Aries RFC 0160), with DID documents from before DID Core. Credo turns them into a `did:peer:1`, so
+/// that everything else needs to know only one form.
+namespace nerve
+
+pub const OLD_REQUEST: str = "https://didcomm.org/connections/1.0/request"
+pub const OLD_RESPONSE: str = "https://didcomm.org/connections/1.0/response"
+pub const OLD_PROBLEM: str = "https://didcomm.org/connection/1.0/problem-report"
+
+priv const OLD_KEY: str = genome.ED25519_2018
+priv const OLD_AUTHENTICATION: str = "Ed25519SignatureAuthentication2018"
+/// What Credo keeps with a DID that came from an old document.
+priv const LEGACY_DID: str = "_internal/legacyDid"
+
+/// Some old DIDs have `;` in front of the id. If there is neither that nor `#`, the whole text is the id.
+fn normalize_id(full: str) -> str {
+    let mark = if full.contains("#") { "#" } else if full.contains(";") { ";" } else { return "#$full" }
+    let at = full.find(mark) catch { std.NotFound { .. } => return "#$full" }
+    "#${full[at + 1..]}"
+}
+
+/// Turns an old document into one of DID Core, with the DID that follows from it. The second part says which of the new
+/// ids an old id has become.
+fn convert_did_doc(v: std.json.Value) -> (genome.DidDocument, Vec<(str, str)>) fails { synapse.Fault } {
+    let keys = list_of(v, "publicKey", MAX_KEYS * 2)? ?? []
+    let authentication = list_of(v, "authentication", MAX_KEYS * 2)? ?? []
+    let services = list_of(v, "service", MAX_SERVICES)? ?? []
+    let names: Vec<(str, str)> = []
+    let made = try {
+        let document = genome.DidDocument.new("")
+        let added: Vec<str> = []
+        for one in authentication {
+            let own = one.clone()
+            let is_embedded = true
+            if text_of(one, "publicKey")? is .Some(reference) {
+                let found = [k.clone() for k in keys if genome.member_text(k, "id") == .Some(reference.clone())]
+                if found.is_empty() { fail bad("the DID document names a key that it does not have") }
+                own = found[0].clone()
+                is_embedded = false
+            }
+            if genome.member_text(own, "type") != .Some(OLD_KEY) || member(own, "publicKeyBase58").is_none() { continue }
+            let method = convert_key(own)?
+            names.push((normalize_id(need_text(own, "id")?), method.id.clone()))
+            document.add_reference(.Authentication, method.id)
+            if is_embedded && !added.contains(method.id) { added.push(method.id.clone()); document.add_verification_method(method) }
+        }
+        for own in keys {
+            if genome.member_text(own, "type") != .Some(OLD_KEY) || member(own, "publicKeyBase58").is_none() { continue }
+            let method = convert_key(own)?
+            names.push((normalize_id(need_text(own, "id")?), method.id.clone()))
+            if !added.contains(method.id) { added.push(method.id.clone()); document.add_verification_method(method) }
+        }
+        let all: Vec<genome.Service> = []
+        for one in services {
+            let own = genome.Service.from_value(one)?
+            if own.kind != genome.INDY_AGENT && own.kind != genome.DID_COMMUNICATION { continue }
+            if own.recipient_keys.len() > MAX_KEYS || (own.routing_keys ?? []).len() > MAX_KEYS { fail synapse.Fault.TooLarge { what: "the number of keys of a service" } }
+            own.id = normalize_id(own.id)
+            if own.kind == genome.DID_COMMUNICATION {
+                let recipients: Vec<str> = []
+                for id in own.recipient_keys {
+                    let found = [n.1.clone() for n in names if n.0 == normalize_id(id)]
+                    if found.is_empty() { fail bad("a service names a key that the DID document does not have") }
+                    recipients.push(found[0].clone())
+                }
+                own.recipient_keys = recipients
+            }
+            all.push(own)
+        }
+        // Credo adds them the other way round, and the DID depends on the order.
+        all.sort_by({ a, b => if a.priority < b.priority { .Less } else if a.priority > b.priority { .Greater } else { .Equal } })
+        all.reverse()
+        for one in all { document.add_service(one) }
+        document.set_id(genome.peer1_did(document.to_value()))
+        document
+    } catch {
+        genome.Fault.Invalid { .. } | genome.Fault.NotFound { .. } | genome.Fault.Unsupported { .. } => fail bad("the DID document can't be read")
+        e => fail e
+    }
+    (made, names)
+}
+
+priv fn convert_key(v: std.json.Value) -> genome.VerificationMethod fails { synapse.Fault } {
+    let verkey = need_text(v, "publicKeyBase58")?
+    let key = synapse.Address.of_verkey(verkey)?.platelet()?
+    if verkey.len() < 8 { fail bad("a key of the DID document can't be read") }
+    genome.VerificationMethod.ed25519_2018("#${verkey[0..8]}", "#id", key) catch { _ => fail bad("a key of the DID document can't be read") }
+}
+
+/// The old document of a new key, and the old DID in it.
+priv fn write_did_doc(services: [genome.ResolvedDidCommService]) -> std.json.Value fails { synapse.Fault } {
+    if services.len == 0 || services[0].recipient_keys.is_empty() { fail bad("the connection has no way to us") }
+    let key = services[0].recipient_keys[0].key.clone()
+    let verkey = synapse.Address.new(key, .None).verkey()?
+    let raw = plasma.base58_decode(verkey) catch { std.Malformed { .. } => fail bad("this is no key") }
+    let did = plasma.indy_did(raw) catch { std.Malformed { .. } => fail bad("this is no key") }
+    let public = std.json.object()
+    public.push("id", genome.text_value("$did#1"))
+    public.push("controller", genome.text_value(did))
+    public.push("type", genome.text_value(OLD_KEY))
+    public.push("publicKeyBase58", genome.text_value(verkey))
+    let own = std.json.object()
+    own.push("type", genome.text_value(OLD_AUTHENTICATION))
+    own.push("publicKey", genome.text_value("$did#1"))
+    let all: Vec<std.json.Value> = []
+    let index: u64 = 0
+    for one in services {
+        index += 1
+        let service = std.json.object()
+        service.push("id", genome.text_value("$did#IndyAgentService-$index"))
+        service.push("serviceEndpoint", genome.text_value(one.service_endpoint))
+        service.push("type", genome.text_value(genome.INDY_AGENT))
+        service.push("priority", std.json.Value.from_u64(index - 1))
+        service.push("recipientKeys", genome.texts_value([verkey.clone()]))
+        service.push("routingKeys", genome.texts_value([synapse.Address.new(k, .None).verkey()? for k in one.routing_keys]))
+        all.push(service.finish())
+    }
+    let out = std.json.object()
+    out.push("@context", genome.text_value(genome.DID_V1_CONTEXT))
+    out.push("id", genome.text_value(did))
+    out.push("publicKey", genome.list_value([public.finish()]))
+    out.push("service", genome.list_value(move all))
+    out.push("authentication", genome.list_value([own.finish()]))
+    out.finish()
+}
+
+/// `{ DID, DIDDoc }` with a new DID of ours.
+priv fn old_did(tenant: plasma.Tenant, services: [genome.ResolvedDidCommService], mediator_id: Option<str>) -> (std.json.Value, OurDid) needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let old = write_did_doc(services)?
+    let (document, names) = convert_did_doc(old)?
+    demand_unused(tenant, document)?
+    let key = services[0].recipient_keys[0].key_id.clone()
+    let keys: Vec<genome.DidDocumentKey> = [genome.DidDocumentKey { kms_key_id: key, relative_id: names[0].1.clone() }]
+    let record = genome.DidRecord.new(document.id(), .Created) catch { _ => fail synapse.Fault.Key(.Unavailable { why: "the system gave no random bytes" }) }
+    record.keys = keys.clone()
+    record.document = .Some(genome.DidDocument.from_value(document.to_value()) catch { _ => fail bad("the DID can't be made") })
+    record.set_metadata(LEGACY_DID, legacy_note(old))
+    let out = std.json.object()
+    out.push("DID", genome.text_value(need_text(old, "id")?))
+    out.push("DIDDoc", old)
+    (out.finish(), OurDid { document, keys, record: .Some(record), mediator_id: mediator_id.clone() })
+}
+
+priv fn legacy_note(old: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push("unqualifiedDid", genome.text_value(genome.member_text(old, "id") ?? ""))
+    out.push("didDocumentString", genome.text_value(old.encode()))
+    out.finish()
+}
+
+fn old_request(tenant: plasma.Tenant, v: Invitation, options: AcceptOptions, routing: Routing) -> (synapse.Message, OurDid) needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let (connection, ours) = old_did(tenant, services_of(routing)?, routing.mediator_id)?
+    let out = synapse.Message.new(OLD_REQUEST)?
+    out.set_text("label", options.label)
+    out.set("connection", connection)
+    if options.image_url is .Some(url) { out.set_text("imageUrl", url) }
+    out.set_thread(synapse.Thread { thread_id: .Some(out.id()), parent_thread_id: .Some(v.id.clone()) })
+    (out, ours)
+}
+
+fn old_response(tenant: plasma.Tenant, config: Config, body: OutOfBandRecord, connection: synapse.ConnectionRecord) -> (synapse.Message, OurDid) needs { synapse.Tools } fails { synapse.Fault } {
+    let (own, ours) = if keeps_invitation_keys(body) { old_did(tenant, own_services(body)?, body.mediatorId)? } else {
+        let routing = create_routing(tenant, config)?
+        old_did(tenant, services_of(routing)?, routing.mediator_id)?
+    }
+    let signer = invitation_keys(tenant, body)?[0].clone()
+    let out = synapse.Message.new(OLD_RESPONSE)?
+    out.set("connection~sig", synapse.sign_field(tenant, signer.reference()?, own)?)
+    out.set_thread_id(connection.threadId.clone() ?? fail refuse("the connection has no thread"))
+    (out, ours)
+}
+
+/// The document in `{ DID, DIDDoc }`.
+priv fn read_connection(v: std.json.Value, code: str) -> (genome.DidDocument, Option<std.json.Value>) fails { synapse.Fault } {
+    let did = need_text(v, "DID")?
+    let old = member(v, "DIDDoc") ?? fail problem(code, "Public DIDs are not supported yet")
+    if !old.is_object() { fail problem(code, "the DID document can't be read") }
+    // Some agents write one of them with a method.
+    if without_method(did) != without_method(genome.member_text(old, "id") ?? "") { fail problem(code, "the DID document is of another DID") }
+    let (document, _) = convert_did_doc(old)?
+    (document, .Some(old))
+}
+
+priv fn without_method(did: str) -> str { if did.starts_with("did:sov:") { did["did:sov:".len()..].clone() } else { did.clone() } }
+
+priv fn received_old(tenant: plasma.Tenant, document: genome.DidDocument, old: Option<std.json.Value>) -> Option<genome.DidRecord> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let .Some(record) = received_did(tenant, document)? else { return .None }
+    if old is .Some(own) { record.set_metadata(LEGACY_DID, legacy_note(own)) }
+    .Some(record)
+}
+
+fn take_old_request(config: Config, i: synapse.Inbound) -> Option<synapse.Outbound> needs { synapse.Tools } fails { synapse.Fault } {
+    let v = i.message.to_value()
+    let own = invited(i, CONNECTIONS)?
+    let (document, old) = read_connection(member(v, "connection") ?? fail bad("connection is missing"), REQUEST_NOT_ACCEPTED)?
+    admit(config, i, own, document, received_old(i.tenant, document, old)?, CONNECTIONS_X, text_of(v, "imageUrl")?)?
+}
+
+fn take_old_response(config: Config, i: synapse.Inbound) -> Option<synapse.Outbound> needs { synapse.Tools } fails { synapse.Fault } {
+    let own = requested(i, CONNECTIONS_X)?
+    let field = member(i.message.to_value(), "connection~sig") ?? fail bad("connection~sig is missing")
+    let (inner, signer) = synapse.open_signed_field(field) catch { _ => fail problem(RESPONSE_PROCESSING_ERROR, "Signature is not valid") }
+    if !signer.equals(own.inviters[0]) { fail problem(RESPONSE_NOT_ACCEPTED, "Connection object in connection response message is not signed with same key as recipient key in invitation") }
+    let (document, old) = read_connection(inner, RESPONSE_NOT_ACCEPTED)?
+    conclude(config, i, own, document, received_old(i.tenant, document, old)?)?
+}

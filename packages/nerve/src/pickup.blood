@@ -1,0 +1,433 @@
+/// Message Pickup 1.0 (Aries RFC 0212), 2.0 (Aries RFC 0685) and 4.0: how somebody without an endpoint gets the messages
+/// that a mediator keeps. Credo's `DidCommMessagePickupApi`. The queue is `marrow.pickup`.
+///
+/// Both sides stay without state. The mediator hides what it handed out for a minute, and deletes it when the receiver
+/// confirms it. The receiver stores each message as an errand together with the confirmation, and a worker opens it.
+namespace nerve
+
+pub const BATCH_PICKUP: str = "https://didcomm.org/messagepickup/1.0/batch-pickup"
+pub const BATCH: str = "https://didcomm.org/messagepickup/1.0/batch"
+pub const STATUS_REQUEST: str = "https://didcomm.org/messagepickup/2.0/status-request"
+pub const STATUS: str = "https://didcomm.org/messagepickup/2.0/status"
+pub const DELIVERY_REQUEST: str = "https://didcomm.org/messagepickup/2.0/delivery-request"
+pub const DELIVERY: str = "https://didcomm.org/messagepickup/2.0/delivery"
+pub const MESSAGES_RECEIVED: str = "https://didcomm.org/messagepickup/2.0/messages-received"
+pub const LIVE_DELIVERY_CHANGE: str = "https://didcomm.org/messagepickup/2.0/live-delivery-change"
+pub const STATUS_REQUEST_V4: str = "https://didcomm.org/message-pickup/4.0/status-request"
+pub const STATUS_V4: str = "https://didcomm.org/message-pickup/4.0/status"
+pub const DELIVERY_REQUEST_V4: str = "https://didcomm.org/message-pickup/4.0/delivery-request"
+pub const DELIVERY_V4: str = "https://didcomm.org/message-pickup/4.0/delivery"
+pub const MESSAGES_RECEIVED_V4: str = "https://didcomm.org/message-pickup/4.0/messages-received"
+pub const LIVE_DELIVERY_CHANGE_V4: str = "https://didcomm.org/message-pickup/4.0/live-delivery-change"
+pub const PICKUP_PROBLEM_V4: str = "https://didcomm.org/message-pickup/4.0/problem-report"
+
+/// Nothing is left in the queue. The event names the connection and the thread.
+pub const PICKUP_COMPLETED: str = "DidCommMessagePickupCompleted"
+priv const LIVE_MODE_NOT_SUPPORTED: str = "e.m.live-mode-not-supported"
+
+/// A message that a mediator kept for us, sealed.
+pub const PICKED_ERRAND: str = "nerve.picked"
+
+/// The most messages in one delivery, and how many ids one confirmation can have.
+priv const MAX_DELIVERY: u64 = 100
+priv const MAX_IDS: u64 = 1_000
+
+// The mediator's side
+
+priv fn put_back(tenant: plasma.Tenant, connection_id: str, all: [marrow.pickup.Queued]) needs { sql.Db } fails { synapse.Fault } {
+    if all.len == 0 { return }
+    marrow.pickup.put_back(tenant, connection_id, [m.id.clone() for m in all]) catch { e => fail synapse.Fault.Database(e) }
+}
+
+/// Takes messages from the queue, at most as many bytes as the receiver can read in one message. Sealed once more they
+/// grow by a third, or by 7/9 as base64 inside of base64. One message goes out in any case.
+priv fn take_queued(tenant: plasma.Tenant, config: Config, connection_id: str, recipient: Option<str>, limit: u64) -> Vec<marrow.pickup.Queued> needs { sql.Db } fails { synapse.Fault } {
+    let most = std.num.min(std.num.max(limit, 1), MAX_DELIVERY)
+    let all = marrow.pickup.take(tenant, connection_id, recipient, most.to_i64()) catch { e => fail synapse.Fault.Database(e) }
+    let size: u64 = 0
+    let end: u64 = 0
+    for one in all {
+        size += one.body.len()
+        if end > 0 && size > config.wire.max_message_bytes / 2 { break }
+        end += 1
+    }
+    put_back(tenant, connection_id, all[end..])?
+    all[0..end].to_vec()
+}
+
+priv fn waiting(i: synapse.Inbound, connection_id: str, recipient: Option<str>) -> u64 needs { sql.Db } fails { synapse.Fault } {
+    let count = marrow.pickup.count(i.tenant, connection_id, recipient) catch { e => fail synapse.Fault.Database(e) }
+    std.num.max(count, 0).to_u64()
+}
+
+/// The recipient that a request names, as the queue has it.
+priv fn recipient_of(v: std.json.Value, is_v4: bool) -> Option<str> fails { synapse.Fault } {
+    if is_v4 { return text_of(v, "recipient_did")? }
+    let .Some(key) = text_of(v, "recipient_key")? else { return .None }
+    .Some("did:key:${synapse.Address.of_verkey(key)?.key}")
+}
+
+/// Repeats the recipient of a message in the answer to it.
+priv fn copy_recipient(from: std.json.Value, mut to: synapse.Message, is_v4: bool) {
+    let name = if is_v4 { "recipient_did" } else { "recipient_key" }
+    if member(from, name) is .Some(value) { to.set(name, value) }
+}
+
+priv fn status_message(i: synapse.Inbound, is_v4: bool, count: u64) -> synapse.Message needs { std.sys.Random } fails { synapse.Fault } {
+    let out = synapse.Message.new(if is_v4 { STATUS_V4 } else { STATUS })?
+    out.set_thread_id(i.message.thread_id())
+    out.set("message_count", std.json.Value.from_u64(count))
+    out
+}
+
+priv fn delivery_message(all: [marrow.pickup.Queued], is_v4: bool) -> synapse.Message needs { std.sys.Random } fails { synapse.Fault } {
+    let out = synapse.Message.new(if is_v4 { DELIVERY_V4 } else { DELIVERY })?
+    for one in all {
+        let time = plasma.iso_time(one.received_at)
+        out.add_attachment(if is_v4 { synapse.Attachment { id: one.id.clone(), lastmod_time: .Some(time), base64: .Some(std.enc.base64_str(one.body, .UrlNoPad)) } } else {
+            synapse.Attachment { id: one.id.clone(), lastmod_time: .Some(time), json: .Some(std.json.Value.parse(one.body) catch { _ => fail bad("a message in the queue can't be read") }) }
+        })
+    }
+    out
+}
+
+/// Whether an answer can get to the other side at all. Pickup messages are never queued themselves.
+priv fn has_way(i: synapse.Inbound, c: synapse.ConnectionRecord) -> bool needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { synapse.Fault } {
+    if i.can_answer { return true }
+    let .Some(theirs) = c.theirDid else { return false }
+    synapse.routes_of(i.tenant, theirs, c.version())?.any({ r => r.endpoint != synapse.QUEUE })
+}
+
+/// Version 1.0 has no confirmation. So the messages leave the queue in the transaction that stores the answer.
+priv fn take_batch_pickup(config: Config, i: synapse.Inbound) -> Option<synapse.Outbound> needs { genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { synapse.Fault } {
+    let connection = i.ready_connection()?
+    if !has_way(i, connection.body)? { fail refuse("there is no way to deliver the messages") }
+    let all = take_queued(i.tenant, config, connection.id, .None, count_of(i.message.to_value(), "batch_size")? ?? fail bad("batch_size is missing"))?
+    let batch: Vec<std.json.Value> = []
+    for one in all {
+        let own = std.json.object()
+        own.push("id", genome.text_value(one.id))
+        own.push("message", std.json.Value.parse(one.body) catch { _ => fail bad("a message in the queue can't be read") })
+        batch.push(own.finish())
+    }
+    let out = synapse.Message.new(BATCH)?
+    out.set_thread_id(i.message.thread_id())
+    out.set("messages~attach", genome.list_value(move batch))
+    let change = Change.after(i)
+    change.writes.push(.Unqueue { connection_id: connection.id.clone(), ids: [m.id.clone() for m in all] })
+    change.reply(synapse.Outbound { message: out })
+    match try change.commit() {
+        .Ok(reply) => reply.clone()
+        .Err(e) => {
+            put_back(i.tenant, connection.id, all)?
+            fail e
+        }
+    }
+}
+
+priv fn take_status_request(i: synapse.Inbound, is_v4: bool) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let connection = i.ready_connection()?
+    let v = i.message.to_value()
+    let out = status_message(i, is_v4, waiting(i, connection.id, recipient_of(v, is_v4)?)?)?
+    copy_recipient(v, mut out, is_v4)
+    .Some(synapse.Outbound { message: out })
+}
+
+priv fn take_delivery_request(config: Config, i: synapse.Inbound, is_v4: bool) -> Option<synapse.Outbound> needs { genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { synapse.Fault } {
+    let connection = i.ready_connection()?
+    if !has_way(i, connection.body)? { fail refuse("there is no way to deliver the messages") }
+    let v = i.message.to_value()
+    let name = if is_v4 { "message_count_limit" } else { "limit" }
+    let all = take_queued(i.tenant, config, connection.id, recipient_of(v, is_v4)?, count_of(v, name)? ?? fail bad("$name is missing"))?
+    // Version 4.0 says with an empty delivery that nothing is left.
+    let out = if all.is_empty() && !is_v4 { status_message(i, false, 0)? } else { delivery_message(all, is_v4)? }
+    out.set_thread_id(i.message.thread_id())
+    copy_recipient(v, mut out, is_v4)
+    .Some(synapse.Outbound { message: out })
+}
+
+priv fn take_messages_received(i: synapse.Inbound, is_v4: bool) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let connection = i.ready_connection()?
+    let ids = texts_of(i.message.to_value(), "message_id_list", MAX_IDS)? ?? fail bad("message_id_list is missing")
+    // Before the count, because a message that was handed out more than a minute ago waits again. Deleting it twice has
+    // the same result as once, so it does not need the transaction of the answer.
+    if !ids.is_empty() { marrow.pickup.remove(i.tenant, connection.id, ids) catch { e => fail synapse.Fault.Database(e) } }
+    let change = Change.after(i)
+    if !is_v4 { change.reply(synapse.Outbound { message: status_message(i, false, waiting(i, connection.id, .None)?)? }) }
+    change.commit()?
+}
+
+/// Whether whoever holds the socket pushes messages on it. [[Socket]] does so after the answer to this.
+priv fn can_live(config: Config, i: synapse.Inbound) -> bool { i.is_lasting && !(config.wire.message_forwarding_strategy is .QueueOnly) }
+
+/// Credo 0.7.5 also says yes on a single HTTP request, and then never delivers anything.
+priv fn take_live_change(config: Config, i: synapse.Inbound, is_v4: bool) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let connection = i.ready_connection()?
+    let wants = flag_of(i.message.to_value(), "live_delivery")? ?? fail bad("live_delivery is missing")
+    if wants && is_v4 && !can_live(config, i) {
+        let report = synapse.Message.new(PICKUP_PROBLEM_V4)?
+        report.set_parent_thread_id(i.message.thread_id())
+        report.set_text("code", LIVE_MODE_NOT_SUPPORTED)
+        report.set_text("comment", "Connection does not support Live Delivery")
+        return .Some(synapse.Outbound { message: report })
+    }
+    let out = status_message(i, is_v4, waiting(i, connection.id, .None)?)?
+    out.set("live_delivery", genome.bool_value(wants && can_live(config, i)))
+    .Some(synapse.Outbound { message: out })
+}
+
+// The receiver's side
+
+/// How to ask a mediator for messages.
+@derive(Copy, Eq, Show)
+pub enum PickupVersion { V1, V2, V4 }
+
+/// Asks a mediator for the messages that it keeps, and gives the thread. They arrive by themselves, one delivery after
+/// the other. The event [[PICKUP_COMPLETED]] with this thread says that nothing is left.
+///
+/// Without a version, it is 2.0, or 4.0 over DIDComm v2. `recipient` is a key for 2.0 and a DID for 4.0.
+pub fn pick_up(tenant: plasma.Tenant, config: Config, connection_id: str, version: Option<PickupVersion> = .None, recipient: Option<str> = .None, batch_size: Option<u64> = .None) -> str needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let connection = ready(tenant, connection_id)?
+    let is_new = connection.body.version() is .V2
+    let own = version ?? (if is_new { PickupVersion.V4 } else { .V2 })
+    if (own is .V4) != is_new { fail refuse("this version of Message Pickup does not run over the DIDComm version of the connection") }
+    let message = synapse.Message.new(match own { .V1 => BATCH_PICKUP, .V2 => STATUS_REQUEST, .V4 => STATUS_REQUEST_V4 })?
+    if own is .V1 { message.set("batch_size", std.json.Value.from_u64(batch_size ?? config.maximum_batch_size)) }
+    if recipient is .Some(name) {
+        match own {
+            .V1 => fail bad("Message Pickup 1.0 can't ask for one recipient")
+            .V2 => message.set_text("recipient_key", synapse.Address.of_verkey(name)?.verkey()?)
+            .V4 => message.set_text("recipient_did", name)
+        }
+    }
+    message.set_return_route(.All)
+    let thread = message.thread_id()
+    let _ = synapse.post(tenant, synapse.Outbound { message, connection_id: .Some(connection_id.clone()) }, 0)?
+    thread
+}
+
+/// What a socket to a mediator is for.
+@derive(Copy, Eq, Show)
+pub enum LiveMode {
+    /// The live mode of Message Pickup 2.0, or of 4.0 over DIDComm v2.
+    Pickup,
+    /// A trust ping that asks for answers on the socket. Mediators with the strategy `DirectDelivery` then send every
+    /// message on it. Credo calls this strategy `Implicit`.
+    Implicit,
+}
+
+/// Opens a WebSocket to a mediator, and takes messages from it for up to `for_ms`. Run it again and again in a task of
+/// your own, on one replica at a time, for example under `marrow.lease`. The result is the number of messages that came.
+pub fn pick_up_live(tenant: plasma.Tenant, config: Config, connection_id: str, for_ms: u64, mode: LiveMode = .Pickup) -> u64 needs { synapse.Wire } fails { synapse.Fault } {
+    let connection = ready(tenant, connection_id)?
+    let message = if mode is .Implicit { ping_message(connection.body.version(), false, .None)? } else {
+        let out = synapse.Message.new(if connection.body.version() is .V2 { LIVE_DELIVERY_CHANGE_V4 } else { LIVE_DELIVERY_CHANGE })?
+        out.set("live_delivery", genome.bool_value(true))
+        out
+    }
+    message.set_return_route(.All)
+    let sealed = synapse.seal_on_socket(tenant, config.wire, connection_id, message, ["wss", "ws"])?
+    let socket = cannula.Cannula.open(cannula.Request.get(sealed.endpoint).at_most(config.wire.max_message_bytes)) catch { e => fail unsent(e) }
+    let result = try listen(tenant, config, mut socket, sealed.body, for_ms)
+    cannula.Cannula.close(move socket)
+    result?
+}
+
+priv fn unsent(e: cannula.Fault) -> synapse.Fault { synapse.Fault.Undeliverable { why: e.name(), is_final: false } }
+
+priv fn listen(tenant: plasma.Tenant, config: Config, mut socket: cannula.Socket, first: str, for_ms: u64) -> u64 needs { synapse.Wire } fails { synapse.Fault } {
+    cannula.Cannula.transmit(mut socket, .Text(first.clone())) catch { e => fail unsent(e) }
+    let end = plasma.now_ms() + for_ms.to_i64()
+    let count: u64 = 0
+    while true {
+        let left = end - plasma.now_ms()
+        if left <= 0 { return count }
+        // Pings are only answered while somebody listens.
+        let found = cannula.Cannula.receive(mut socket, std.num.min(left, 1_000).to_u64()) catch { e => fail unsent(e) }
+        let .Some(incoming) = found else { continue }
+        let bytes: Vec<u8> = match incoming {
+            .Closed { .. } => return count
+            .Message(.Text(text)) => std.bytes.of_str(text)
+            .Message(.Binary(own)) => own.clone()
+        }
+        count += 1
+        match try synapse.receive_sealed(tenant, config.wire, bytes) {
+            .Ok(_) | .Err(.Repeated) => {}
+            .Err(e) => std.Log.warn("nerve: a message from a mediator was refused", [.Str("why", e.name())])
+        }
+    }
+    count
+}
+
+priv fn completed(mut change: Change, i: synapse.Inbound, connection_id: str) { change.event(PICKUP_COMPLETED, connection_id, note_of(i, connection_id).finish()) }
+
+/// One sealed message inside of a delivery. What can't be read is confirmed too, because it would come again forever.
+priv fn Change.picked(mut c: Change, content: Option<std.json.Value>) {
+    if content is .Some(own) { if own.is_object() { c.errand(PICKED_ERRAND, own.encode()); return } }
+}
+
+priv fn delivery_request(config: Config, i: synapse.Inbound, count: u64, is_v4: bool) -> synapse.Message needs { std.sys.Random } fails { synapse.Fault } {
+    let out = synapse.Message.new(if is_v4 { DELIVERY_REQUEST_V4 } else { DELIVERY_REQUEST })?
+    out.set(if is_v4 { "message_count_limit" } else { "limit" }, std.json.Value.from_u64(std.num.min(count, config.maximum_batch_size)))
+    copy_recipient(i.message.to_value(), mut out, is_v4)
+    // The event at the end names the thread that the application knows.
+    out.set_thread_id(i.message.thread_id())
+    out.set_return_route(.All)
+    out
+}
+
+priv fn take_batch(config: Config, i: synapse.Inbound) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let connection = i.ready_connection()?
+    let all = list_of(i.message.to_value(), "messages~attach", MAX_DELIVERY)? ?? fail bad("messages~attach is missing")
+    let change = Change.after(i)
+    for one in all { change.picked(member(one, "message")) }
+    if all.is_empty() { completed(mut change, i, connection.id) } else {
+        let out = synapse.Message.new(BATCH_PICKUP)?
+        out.set("batch_size", std.json.Value.from_u64(config.maximum_batch_size))
+        out.set_thread_id(i.message.thread_id())
+        out.set_return_route(.All)
+        change.reply(synapse.Outbound { message: out })
+    }
+    change.commit()?
+}
+
+priv fn take_status(config: Config, i: synapse.Inbound, is_v4: bool) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let connection = i.ready_connection()?
+    let count = count_of(i.message.to_value(), "message_count")? ?? fail bad("message_count is missing")
+    let change = Change.after(i)
+    if count == 0 { completed(mut change, i, connection.id) } else { change.reply(synapse.Outbound { message: delivery_request(config, i, count, is_v4)? }) }
+    change.commit()?
+}
+
+priv fn take_delivery(config: Config, i: synapse.Inbound, is_v4: bool) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let connection = i.ready_connection()?
+    let all = i.message.attachments()?
+    if all.len() > MAX_DELIVERY { fail synapse.Fault.TooLarge { what: "the number of messages in a delivery" } }
+    let change = Change.after(i)
+    if all.is_empty() {
+        if !is_v4 { fail bad("the delivery has no attachments") }
+        completed(mut change, i, connection.id)
+        return change.commit()?
+    }
+    for one in all {
+        let read = try one.content_json()
+        change.picked(if read is .Ok(own) { .Some(own.clone()) } else { .None })
+    }
+    let out = synapse.Message.new(if is_v4 { MESSAGES_RECEIVED_V4 } else { MESSAGES_RECEIVED })?
+    out.set("message_id_list", genome.texts_value([a.id.clone() for a in all]))
+    out.set_thread_id(i.message.thread_id())
+    if !is_v4 { out.set_return_route(.All) }
+    change.reply(synapse.Outbound { message: out })
+    // Nobody answers a confirmation in version 4.0. So whoever asked goes on asking until a delivery is empty. In live
+    // mode nobody asked, and the delivery has a thread of its own.
+    if is_v4 && i.message.thread_id() != i.message.id() { change.send(synapse.Outbound { message: delivery_request(config, i, config.maximum_batch_size, true)?, connection_id: .Some(connection.id.clone()) }) }
+    change.commit()?
+}
+
+/// A worker opens a message that was picked up.
+fn run_picked(tenant: plasma.Tenant, config: Config, body: str) needs { synapse.Wire } fails { synapse.Fault } { synapse.receive_sealed(tenant, config.wire, std.bytes.of_str(body))? }
+
+// A socket that somebody opened to us
+
+/// Something to send on a socket. Give it to [[Socket.sent]] afterwards, or to [[Socket.put_back]] if the socket broke.
+pub struct Frame {
+    pub body: str,
+    priv ids: Vec<str>,
+    /// Nobody will confirm these messages.
+    priv is_final: bool,
+}
+
+/// `synapse.Session` with the live mode of Message Pickup. The application keeps one for each open WebSocket.
+pub struct Socket {
+    priv config: Config,
+    priv session: synapse.Session,
+    /// The last message that could have changed the mode.
+    priv seen: str,
+    /// The other side wants deliveries by version 2.0 or 4.0.
+    priv live: Option<PickupVersion>,
+}
+
+pub fn Socket.new(config: Config, owner: Option<plasma.Tenant> = .None) -> Socket { Socket { config: config.clone(), session: synapse.Session.new(config.wire, owner), seen: "", live: .None } }
+
+pub fn Socket.is_live(s: Socket) -> bool { s.live.is_some() }
+
+/// Handles one whole message of the socket. Send the result back on it, if there is one.
+pub fn Socket.receive(mut s: Socket, frame: [u8]) -> Option<str> needs { synapse.Wire } fails { synapse.Fault } {
+    let answer = s.session.receive(frame)?
+    if s.session.last_message() is .Some(last) {
+        if last.id() != s.seen {
+            s.seen = last.id()
+            let version: Option<PickupVersion> = if last.is(LIVE_DELIVERY_CHANGE) { .Some(.V2) } else if last.is(LIVE_DELIVERY_CHANGE_V4) { .Some(.V4) } else { .None }
+            if version.is_some() && !(s.config.wire.message_forwarding_strategy is .QueueOnly) {
+                s.live = if genome.member_text(last.to_value(), "live_delivery").is_none() && (flag_of(last.to_value(), "live_delivery")? ?? false) { version } else { .None }
+            }
+        }
+    }
+    answer
+}
+
+/// Messages for the other end that came in the meantime. Call it twice a second. Only one replica gets each message.
+///
+/// In live mode they are deliveries, which the other side confirms. Otherwise, with the strategy `DirectDelivery`, they
+/// are the messages themselves.
+pub fn Socket.collect(s: Socket) -> Vec<Frame> needs { synapse.Tools } fails { synapse.Fault } {
+    let .Some((tenant, id)) = s.session.connection() else { return [] }
+    let .Some(version) = s.live else { return [Frame { body: m.body.clone(), ids: [m.id.clone()], is_final: true } for m in s.session.collect()?] }
+    let all = take_queued(tenant, s.config, id, .None, 10)?
+    if all.is_empty() { return [] }
+    let packed = try s.session.pack(delivery_message(all, version is .V4)?)
+    match packed {
+        .Ok(body) => [Frame { body: body.clone(), ids: [m.id.clone() for m in all], is_final: false }]
+        .Err(e) => {
+            put_back(tenant, id, all)?
+            fail e
+        }
+    }
+}
+
+pub fn Socket.sent(s: Socket, frame: Frame) needs { sql.Db } fails { synapse.Fault } { if frame.is_final { s.session.sent(frame.ids)? } }
+
+pub fn Socket.put_back(s: Socket, frame: Frame) needs { sql.Db } fails { synapse.Fault } { s.session.put_back(frame.ids)? }
+
+// The layer
+
+pub layer MessagePickup(config: Config): synapse.Handlers needs { synapse.Wire } {
+    fn handles(kind: synapse.MessageType) -> bool { is_pickup(config, kind) || synapse.Handlers.handles(kind) }
+    fn handle(inbound: synapse.Inbound) -> Option<synapse.Outbound> fails { synapse.Fault } {
+        let kind = synapse.MessageType.parse(inbound.message.kind()) ?? fail bad("the message has no type")
+        if !is_pickup(config, kind) { return synapse.Handlers.handle(inbound)? }
+        let is_v4 = kind.protocol.major == 4
+        inbound.demand_version([if is_v4 { synapse.Version.V2 } else { .V1 }])?
+        match kind.name {
+            "batch-pickup" => take_batch_pickup(config, inbound)?
+            "batch" => take_batch(config, inbound)?
+            "status-request" => take_status_request(inbound, is_v4)?
+            "status" => take_status(config, inbound, is_v4)?
+            "delivery-request" => take_delivery_request(config, inbound, is_v4)?
+            "delivery" => take_delivery(config, inbound, is_v4)?
+            "messages-received" => take_messages_received(inbound, is_v4)?
+            "live-delivery-change" => take_live_change(config, inbound, is_v4)?
+            _ => take_pickup_problem(inbound)?
+        }
+    }
+    fn welcome(inbound: synapse.Inbound) -> Option<str> fails { synapse.Fault } { synapse.Handlers.welcome(inbound)? }
+}
+
+priv fn take_pickup_problem(i: synapse.Inbound) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let connection = i.ready_connection()?
+    let v = i.message.to_value()
+    let body = note_of(i, connection.id)
+    push_text(mut body, "parentThreadId", i.message.parent_thread_id())
+    push_text(mut body, "code", text_of(v, "code")?)
+    push_text(mut body, "comment", text_of(v, "comment")?)
+    let change = Change.after(i)
+    change.event(PROBLEM_REPORT_RECEIVED, connection.id, body.finish())
+    change.commit()?
+}
+
+priv fn is_pickup(config: Config, kind: synapse.MessageType) -> bool {
+    config.spoken.message_pickup && [
+        BATCH_PICKUP, BATCH, STATUS_REQUEST, STATUS, DELIVERY_REQUEST, DELIVERY, MESSAGES_RECEIVED, LIVE_DELIVERY_CHANGE,
+        STATUS_REQUEST_V4, STATUS_V4, DELIVERY_REQUEST_V4, DELIVERY_V4, MESSAGES_RECEIVED_V4, LIVE_DELIVERY_CHANGE_V4, PICKUP_PROBLEM_V4,
+    ].any({ k => is_kind(kind, k) })
+}

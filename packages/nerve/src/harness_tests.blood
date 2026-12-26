@@ -1,0 +1,284 @@
+/// What the tests share: people who are tenants of one database, each with settings and an address of their own. Their
+/// messages take the whole way: outbox, envelope, HTTP, and the handlers of the other one, who has another connection to
+/// the database, like another replica.
+///
+/// A test is a scene in `scenes_tests.blood`. Each runs on SQLite, and on PostgreSQL if there is one.
+namespace nerve
+
+/// Everything of `synapse.Wire` but the handlers, which depend on who gets a message.
+bundle Ground = { spleen.Keys, genome.Resolvers, cannula.Cannula, sql.Db, std.sys.Clock, std.sys.Random, std.Log }
+bundle Stage = { synapse.Wire, Notes, std.test.Asserts }
+
+struct Person { tenant: plasma.Tenant, config: Config }
+
+fn tenant_of(digit: str) -> plasma.Tenant { plasma.Tenant.parse("0000000000000000000000000000000$digit") ?? plasma.Tenant.root() }
+
+/// `host` is empty for somebody who has no address and picks messages up.
+fn person(digit: str, host: str, config: Config = Config { auto_accept_connections: true }) -> Person {
+    let own = config.clone()
+    if !host.is_empty() { own.wire.endpoints = ["https://$host/didcomm"] }
+    Person { tenant: tenant_of(digit), config: own }
+}
+
+/// A file that a web server has.
+struct Page { url: str, status: u16 = 200, media: str = "application/json", location: str = "", body: str = "" }
+
+struct World { people: Vec<Person>, pages: Vec<Page> = [] }
+
+fn World.config_of(w: World, tenant: plasma.Tenant) -> Config {
+    for one in w.people { if one.tenant == tenant { return one.config.clone() } }
+    Config {}
+}
+
+const EVERYTHING: Spoken = Spoken { action_menu: true, question_answer: true, drpc: true }
+
+/// The handlers of whoever gets a message.
+layer Folk(world: World): synapse.Handlers needs { Ground } {
+    fn handles(kind: synapse.MessageType) -> bool {
+        if kind.protocol.name == "test" { return true }
+        provide { synapse.Handlers.Nothing(), Protocols(Config { wire: synapse.Config { is_mediator: true }, spoken: EVERYTHING }) } { synapse.Handlers.handles(kind) }
+    }
+    fn handle(inbound: synapse.Inbound) -> Option<synapse.Outbound> fails { synapse.Fault } {
+        if inbound.message.is(NOTE) { return note(inbound)? }
+        provide { synapse.Handlers.Nothing(), Protocols(world.config_of(inbound.tenant)) } { synapse.Handlers.handle(inbound)? }
+    }
+    fn welcome(inbound: synapse.Inbound) -> Option<str> fails { synapse.Fault } {
+        provide { synapse.Handlers.Nothing(), Protocols(world.config_of(inbound.tenant)) } { synapse.Handlers.welcome(inbound)? }
+    }
+}
+
+/// A protocol that only writes down who sent what, for messages in invitations.
+const NOTE: str = "https://didcomm.org/test/1.0/note"
+
+priv fn note(i: synapse.Inbound) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let change = Change.after(i)
+    let who = if i.connection is .Some(own) { own.id.clone() } else { "nobody" }
+    change.event("noted", who, note_of(i, who).finish())
+    change.commit()?
+}
+
+priv fn serve(world: World, request: cannula.Request) -> cannula.Response needs { synapse.Wire } {
+    let headers = http.ClientHeaders.new()
+    for page in world.pages {
+        if page.url != request.url { continue }
+        headers.set("Content-Type", page.media) ?? ()
+        if !page.location.is_empty() { headers.set("Location", page.location) ?? () }
+        return cannula.Response { status: page.status, headers, body: std.bytes.of_str(page.body) }
+    }
+    for one in world.people {
+        if !one.config.wire.endpoints.contains(request.url) { continue }
+        let result = try synapse.receive_http(one.config.wire, request.headers.get("Content-Type") ?? "", request.body, .Some(one.tenant.clone()))
+        return match result {
+            .Ok(.Some(answer)) => cannula.Response { status: 200, headers, body: std.bytes.of_str(answer.body) }
+            .Ok(.None) => cannula.Response { status: 200, headers, body: [] }
+            .Err(e) => {
+                let why = "$e"
+                std.Log.warn("test: a message was refused", [.Str("why", why)])
+                cannula.Response { status: e.status(), headers, body: [] }
+            }
+        }
+    }
+    cannula.Response { status: 404, headers, body: [] }
+}
+
+priv fn is_inside(url: str) -> bool { url.contains("127.0.0.1") || url.contains("inside.example") }
+
+layer OverSqlite(world: World, path: str): cannula.Cannula needs { cannula.Cannula, spleen.Keys, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn send(request: cannula.Request) -> cannula.Response fails { cannula.Fault } {
+        if is_inside(request.url) { fail cannula.Fault.Private { host: "inside" } }
+        try {
+            provide { sql.sqlite.Open(path, trusted: true), OverSqlite(world, path), genome.Resolvers.Builtin(genome.Config {}), Folk(world) } { serve(world, request) }
+        } catch { _ => fail cannula.Fault.Dropped }
+    }
+    fn open(request: cannula.Request) -> cannula.Socket fails { cannula.Fault } { cannula.Cannula.open(request)? }
+    fn transmit(mut socket: cannula.Socket, message: cannula.Message) fails { cannula.Fault } { cannula.Cannula.transmit(mut socket, message)? }
+    fn receive(mut socket: cannula.Socket, limit_ms: u64) -> Option<cannula.Incoming> fails { cannula.Fault } { cannula.Cannula.receive(mut socket, limit_ms)? }
+    fn close(move socket: cannula.Socket) { cannula.Cannula.close(move socket) }
+}
+
+priv fn open_pool(url: str, schema: str) -> sql.pg.Pool needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sql.Error, pg.Error } {
+    let config = pg.Config.from_url(url)?
+    config.options = "-c search_path=$schema"
+    sql.pg.Pool.open(sql.pg.PoolConfig { pg: config, max_size: 2 })?
+}
+
+layer OverPostgres(world: World, url: str, schema: str): cannula.Cannula
+    needs { cannula.Cannula, spleen.Keys, std.Log, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    fn send(request: cannula.Request) -> cannula.Response fails { cannula.Fault } {
+        if is_inside(request.url) { fail cannula.Fault.Private { host: "inside" } }
+        let pool = open_pool(url, schema) catch { _ => fail cannula.Fault.Dropped }
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), OverPostgres(world, url, schema), genome.Resolvers.Builtin(genome.Config {}), Folk(world) } { serve(world, request) }
+    }
+    fn open(request: cannula.Request) -> cannula.Socket fails { cannula.Fault } { cannula.Cannula.open(request)? }
+    fn transmit(mut socket: cannula.Socket, message: cannula.Message) fails { cannula.Fault } { cannula.Cannula.transmit(mut socket, message)? }
+    fn receive(mut socket: cannula.Socket, limit_ms: u64) -> Option<cannula.Incoming> fails { cannula.Fault } { cannula.Cannula.receive(mut socket, limit_ms)? }
+    fn close(move socket: cannula.Socket) { cannula.Cannula.close(move socket) }
+}
+
+const ALL_ERRANDS: [str; 5] = [synapse.MESSAGE_ERRAND, synapse.PACKAGE_ERRAND, ATTACHED_ERRAND, REUSE_ERRAND, PICKED_ERRAND]
+
+/// Does all errands that wait, as `oath.work` will. The result is how each of them ended.
+fn work(world: World) -> str needs { synapse.Wire } fails { sql.Error } {
+    let out: Vec<str> = []
+    for _ in 0..80 {
+        let .Some(errand) = marrow.outbox.take(ALL_ERRANDS, 60_000)? else { break }
+        let config = world.config_of(plasma.Tenant.parse(errand.tenant_id) ?? plasma.Tenant.root())
+        let done = if errand.kind.starts_with("nerve.") { try run_errand(config, errand) } else { try synapse.run_errand(config.wire, errand) }
+        out.push(match done { .Ok(_) => "ok", .Err(e) => "$e" })
+    }
+    std.text.join(out, " ")
+}
+
+/// Like [[work]], for a step in which everything has to go well.
+fn settle(world: World) needs { Stage } fails { sql.Error } {
+    let done = work(world)?
+    std.test.assert_eq("errands: $done\n${diary()}", done.split(" ").all({ d => d == "ok" || d == "" }), true)
+}
+
+/// How many messages a mediator keeps for a connection.
+fn keeps(who: Person, connection_id: str, count: i64) needs { Stage } fails { sql.Error } {
+    let got = marrow.pickup.count(who.tenant, connection_id, .None)?
+    let all = sql"SELECT COUNT(*) FROM oath_pickup WHERE connection_id = $connection_id".scalar<i64>()?
+    let others = sql"SELECT COUNT(*) FROM oath_pickup".scalar<i64>()? - all
+    std.test.assert_eq("$got messages wait of $all, $others for others, and not $count\n${diary()}", got, count)
+}
+
+/// Like `assert_eq`, which shows only its label.
+fn same(got: str, want: str) needs { std.test.Asserts } { std.test.assert_eq("got [$got], want [$want]", got, want) }
+
+/// A step was refused, for this reason.
+fn refused<T>(result: Result<T, synapse.Fault>, why: str) needs { std.test.Asserts } {
+    let got = match result { .Ok(_) => "no fault", .Err(e) => "$e" }
+    std.test.assert_eq("got [$got], want [$why]", got.contains(why), true)
+}
+
+/// Errands that wait for a time come at once.
+fn hurry() needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE oath_outbox SET run_at = 0 WHERE run_at < ${std.i64.MAX}".exec()? }
+
+/// Forgets what was to be sent.
+fn lose_errands() needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM oath_outbox".exec()? }
+
+fn state_of(tenant: plasma.Tenant, id: str) -> str needs { sql.Db } fails { synapse.Fault } { need_connection(tenant, id)?.body.state.clone() }
+
+/// The only connection of a tenant, or the newest one.
+fn newest(tenant: plasma.Tenant) -> marrow.record.Record<synapse.ConnectionRecord> needs { sql.Db } fails { synapse.Fault } {
+    let all = find_connections(tenant)?
+    if all.is_empty() { fail synapse.Fault.NotFound { what: "a connection" } }
+    all[0].clone()
+}
+
+/// The bodies of the events with a topic.
+fn events(tenant: plasma.Tenant, topic: str) -> Vec<str> needs { sql.Db } fails { sql.Error } { [e.body.clone() for e in marrow.event.since(tenant, 0, 10_000)? if e.topic == topic] }
+
+/// The states of the only thing with this topic, or of the one with this id. Events of one millisecond have no order of
+/// their own, so each is looked up by the state before it.
+fn states(tenant: plasma.Tenant, topic: str, id: str = "") -> str needs { sql.Db } fails { sql.Error, std.json.Bad } {
+    let left: Vec<(str, str)> = []
+    for one in marrow.event.since(tenant, 0, 10_000)? {
+        if !one.topic.starts_with(topic) || (!id.is_empty() && one.record_id != id) { continue }
+        let body = std.json.Value.parse(one.body)?
+        left.push((genome.member_text(body, "previousState") ?? "", genome.member_text(body, "state") ?? "?"))
+    }
+    let out: Vec<str> = []
+    let last = ""
+    while !left.is_empty() {
+        let at = left.len()
+        for i in 0..left.len() { if left[i].0 == last { at = i } }
+        if at == left.len() { return "${std.text.join(out, " ")} and ${left.len()} more" }
+        let next = left.remove(at) catch { std.NotFound { .. } => break }
+        last = next.1.clone()
+        out.push(last.clone())
+    }
+    std.text.join(out, " ")
+}
+
+/// Everything that the database has, but for the marks of messages. A refused message must not change it.
+fn traces() -> str needs { sql.Db } fails { sql.Error } {
+    let records = sql"SELECT count(*) FROM oath_record".scalar<i64>()?
+    let versions = sql"SELECT CAST(COALESCE(SUM(version), 0) AS BIGINT) FROM oath_record".scalar<i64>()?
+    let events = sql"SELECT count(*) FROM oath_event".scalar<i64>()?
+    let errands = sql"SELECT count(*) FROM oath_outbox".scalar<i64>()?
+    let queued = sql"SELECT count(*) FROM oath_pickup".scalar<i64>()?
+    "$records records, $versions versions, $events events, $errands errands, $queued queued"
+}
+
+/// Two people who are connected already, with version 1 or 2: the ids of both connections.
+fn connected(world: World, version: synapse.Version = .V1) -> (str, str) needs { Stage } fails { synapse.Fault, sql.Error } { join(world, 0, 1, version)? }
+
+/// Connects two of the people. The first one invites.
+fn join(world: World, one: u64, other: u64, version: synapse.Version = .V1) -> (str, str) needs { Stage } fails { synapse.Fault, sql.Error } {
+    let (alice, bob) = (world.people[one].clone(), world.people[other].clone())
+    let made = create_invitation(alice.tenant, alice.config, InvitationOptions { version: .Some(version), auto_accept_connection: .Some(true) })?
+    let got = receive_invitation(bob.tenant, bob.config, made.body.invitation()?, AcceptOptions { label: "Bob" })?
+    let id = (got.connection ?? fail synapse.Fault.NotFound { what: "the connection" }).id
+    if version is .V2 { let _ = send_ping(bob.tenant, id, false)? }
+    settle(world)?
+    (find_connections(alice.tenant, .tag("outOfBandId", made.id))?[0].id.clone(), id)
+}
+
+/// What was logged, so that a failed step can show it.
+shareable service Notes { fn lines() -> Vec<str> }
+
+priv fn blank() -> std.sync.Mutex<Vec<str>> { std.sync.Mutex.new([]) }
+priv fn burn(move pages: std.sync.Mutex<Vec<str>>) { let _ = std.sync.Mutex.into_inner(move pages) }
+
+layer Diary(): std.Log, Notes {
+    let pages: std.sync.Mutex<Vec<str>> = blank()
+    defer burn(move pages)
+
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(_level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let out = msg.clone()
+        for one in fields { if one is .Str(name, value) { out.push(" $name=$value") } }
+        pages.with { mut p => p.push(out.clone()) }
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+    fn lines() -> Vec<str> { pages.with { mut p => p.clone() } }
+}
+
+fn diary() -> str needs { Notes } { std.text.join(Notes.lines(), "\n") }
+
+/// Handlers use the settings that a person has in the world, so a scene can't change them on the way.
+const ON: Config = Config {
+    wire: synapse.Config { didcomm_versions: [.V1, .V2], is_mediator: true },
+    auto_accept_connections: true, auto_create_connection_on_first_message: true, auto_accept_mediation_requests: true, mediator_wait_ms: 3_000, spoken: EVERYTHING,
+}
+
+// Forging
+
+/// A message on a connection as its owner would seal it, whatever the message is.
+fn sealed(from: Person, connection_id: str, m: synapse.Message) -> str needs { synapse.Wire } fails { synapse.Fault } { synapse.seal_on_socket(from.tenant, from.config.wire, connection_id, m, ["https"])?.body.clone() }
+
+/// Seals a message of version 1 with any key, or anonymously. It has a new id, because an id that was used once is not
+/// looked at again.
+fn sealed_with(from: plasma.Tenant, key: Option<OurKey>, to: clot.Platelet, m: synapse.Message) -> str needs { synapse.Wire } fails { synapse.Fault } {
+    let sender: Option<plasma.KeyRef> = if key is .Some(own) { .Some(own.reference()?) } else { .None }
+    let fresh = m.clone()
+    fresh.set_id(new_id()?)?
+    synapse.pack_v1(from, std.bytes.of_str(fresh.to_json()), [to.clone()], sender)?
+}
+
+/// A key of the DID of the other side.
+fn key_of(tenant: plasma.Tenant, did: str) -> clot.Platelet needs { synapse.Wire } fails { synapse.Fault } {
+    let document = genome.resolve_did_document(tenant, did) catch { _ => fail bad("the DID can't be resolved") }
+    let keys = document.all_recipient_keys() catch { _ => fail bad("the DID has no keys") }
+    keys[0].clone()
+}
+
+/// Brings an envelope to somebody, and gives the answer.
+fn give(to: Person, envelope: str, version: synapse.Version = .V1) -> Option<synapse.Answer> needs { synapse.Wire } fails { synapse.Fault } {
+    synapse.receive_http(to.config.wire, if version is .V1 { synapse.V1_MEDIA } else { synapse.V2_ENCRYPTED_MEDIA }, std.bytes.of_str(envelope), .Some(to.tenant.clone()))?
+}
+
+/// A message from its JSON, with an id if it has none.
+fn message(json: str) -> synapse.Message needs { std.sys.Random } fails { synapse.Fault, std.json.Bad } {
+    let v = std.json.Value.parse(json)?
+    if v.get_view("@id").is_none() { genome.put_member(mut v, "@id", genome.text_value(new_id()?)) }
+    synapse.Message.from_value(v)?
+}
+
+/// Puts a text where `@@` stands in some JSON.
+fn fill(json: str, value: str) -> str { json.replace("@@", value) }

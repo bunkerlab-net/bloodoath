@@ -25,6 +25,12 @@ test "an attachment is read, written and gives its content" {
     assert (try cat.bytes()).is_err() && (try one(r#"{"@id":"x","data":{"base64":"this is definitely not base64 $$$"}}"#)?.bytes()).is_err()
     assert (try one(r#"{"@id":"x","data":{}}"#)?.content_json()).is_err()
     assert std.bytes.eq(Attachment.of_bytes("x", "text/plain", "hi").bytes()?, "hi")
+    // DID Exchange has one attachment without an array. A batch of Message Pickup only looks as if it had some.
+    let one_document = Message.from_value(json(r#"{"@id":"m","@type":"https://didcomm.org/didexchange/1.1/request","did_doc~attach":{"@id":"x","data":{"base64":"e30"}}}"#)?)?
+    assert one_document.attachments("did_doc~attach")?.len() == 1
+    let batch = json(r#"{"@id":"m","@type":"https://didcomm.org/messagepickup/1.0/batch","messages~attach":[{"id":"x","message":{}}]}"#)?
+    check_attachments(Message.from_value(batch.clone())?, Config {})?
+    assert (try check_attachments(Message.from_value(json(batch.encode().replace("messagepickup", "other"))?)?, Config {})).is_err()
 }
 
 test "a damaged attachment is refused" {

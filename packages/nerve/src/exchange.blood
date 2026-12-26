@@ -1,0 +1,351 @@
+/// DID Exchange 1.1 (Aries RFC 0023), and what both handshakes check. Credo's `DidExchangeProtocol`.
+///
+/// Whoever answers an invitation proves nothing but their own key. So the request has to be sealed with a key of the DID
+/// in it, and the response has to be signed with a key of the invitation.
+namespace nerve
+
+pub const EXCHANGE_REQUEST: str = "https://didcomm.org/didexchange/1.1/request"
+pub const EXCHANGE_RESPONSE: str = "https://didcomm.org/didexchange/1.1/response"
+pub const EXCHANGE_COMPLETE: str = "https://didcomm.org/didexchange/1.1/complete"
+pub const EXCHANGE_PROBLEM: str = "https://didcomm.org/didexchange/1.1/problem-report"
+
+/// How a connection stores the protocol that made it: Credo's `DidCommHandshakeProtocol`.
+pub const DID_EXCHANGE_X: str = "https://didcomm.org/didexchange/1.x"
+pub const CONNECTIONS_X: str = "https://didcomm.org/connections/1.x"
+
+const REQUEST_NOT_ACCEPTED: str = "request_not_accepted"
+const RESPONSE_NOT_ACCEPTED: str = "response_not_accepted"
+const RESPONSE_PROCESSING_ERROR: str = "response_processing_error"
+const COMPLETE_REJECTED: str = "complete_rejected"
+
+priv const DID_DOC: str = "did_doc~attach"
+priv const DID_ROTATE: str = "did_rotate~attach"
+
+// The invitation that a request answers
+
+/// `record` is absent if the invitation is a public DID of ours, which makes a new record for each use.
+struct Invited { id: str, body: OutOfBandRecord, record: Option<marrow.record.Record<OutOfBandRecord>> }
+
+/// Finds our invitation, and checks that this request may use it.
+fn invited(i: synapse.Inbound, protocol: str) -> Invited needs { genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { synapse.Fault } {
+    let key = i.recipient_key.clone() ?? fail refuse("a request needs an envelope")
+    let sender = i.sender_key.clone() ?? fail refuse("nobody proved who sent the request")
+    let parent = i.message.parent_thread_id()
+    let out = match parent {
+        .Some(text) if genome.parse_did(text).is_some() => {
+            let ours = existing_did(i.tenant, text)?
+            if !has_key(ours.document, key) { fail refuse("the request was sealed for another DID of ours") }
+            let v = Invitation { id: text.clone(), handshake_protocols: [protocol.clone()], services: [.Did(text.clone())] }
+            // Credo's default for these: the application accepts each request itself.
+            let body = OutOfBandRecord { reusable: true, autoAcceptConnection: .Some(false), threadId: .Some(i.message.thread_id()), isImplicit: true, recipientKeyFingerprints: [key.to_multikey()], ..record_of(v, OOB_SENDER, OOB_AWAIT_RESPONSE)? }
+            Invited { id: new_id()?, body, record: .None }
+        }
+        _ => {
+            let found: Option<marrow.record.Record<OutOfBandRecord>> = if parent is .Some(id) { find_by_created_invitation_id(i.tenant, id)? } else { .None }
+            // Connections 1.0 did not always name the invitation, but its key does.
+            if found.is_none() && protocol == CONNECTIONS { found = find_created_by_recipient_key(i.tenant, key)? }
+            let own = found ?? fail refuse("the invitation of the request was not found")
+            Invited { id: own.id.clone(), body: own.body.clone(), record: .Some(own.clone()) }
+        }
+    }
+    let own = out.body
+    if own.state != OOB_AWAIT_RESPONSE { fail refuse("Out-of-band record has been already processed and it does not accept any new requests") }
+    if !own.recipientKeyFingerprints.contains(key.to_multikey()) { fail refuse("the request was not sealed for a key of the invitation") }
+    if !own.invitation()?.handshake_protocols.any({ p => is_same_protocol(p, protocol) }) { fail refuse("the invitation does not offer this handshake") }
+    if i.connection.is_some() && !own.reusable { fail refuse("Connection record for non-reusable out-of-band already exists.") }
+    for one in genome.find_all_dids_by_recipient_key(i.tenant, sender) catch { e => fail synapse.Fault.Database(e) } {
+        if one.body.role is .Received { fail refuse("A received did record for sender key already exists.") }
+    }
+    out
+}
+
+/// Our keys that the invitation names, which sign the answer to a request.
+fn invitation_keys(tenant: plasma.Tenant, body: OutOfBandRecord) -> Vec<OurKey> needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { synapse.Fault } {
+    let out = body.invitationInlineServiceKeys.clone()
+    for one in body.invitation()?.services { if one is .Did(did) { for key in existing_did(tenant, did)?.signing_keys()? { out.push(key.clone()) } } }
+    if out.is_empty() { fail synapse.Fault.NotFound { what: "a key of the invitation" } }
+    out
+}
+
+/// Whether a connection uses the keys of the invitation itself. Several connections must not share them, and those of a
+/// public DID belong to that DID.
+fn keeps_invitation_keys(body: OutOfBandRecord) -> bool { !body.reusable && !body.invitationInlineServiceKeys.is_empty() }
+
+/// The services of an invitation of ours, with the names of our keys.
+fn own_services(body: OutOfBandRecord) -> Vec<genome.ResolvedDidCommService> fails { synapse.Fault } {
+    let out: Vec<genome.ResolvedDidCommService> = []
+    for one in body.invitation()?.services {
+        let .Inline(own) = one else { continue }
+        let keys: Vec<genome.OwnKey> = []
+        for did in own.recipient_keys {
+            let found = [k.clone() for k in body.invitationInlineServiceKeys if "did:key:${k.key}" == did]
+            if found.is_empty() { fail synapse.Fault.NotFound { what: "a key of the invitation" } }
+            keys.push(genome.OwnKey { key: found[0].public()?, key_id: found[0].kms_key_id.clone() })
+        }
+        out.push(genome.ResolvedDidCommService { id: own.id.clone(), service_endpoint: own.endpoint.clone(), recipient_keys: keys, routing_keys: [synapse.Address.of_verkey(k)?.platelet()? for k in own.routing_keys] })
+    }
+    out
+}
+
+// DIDs of the other side
+
+/// What to store about a DID that somebody sent. Nothing if it is known already.
+///
+/// The document of a `did:peer:1` can't be checked against the DID, so a second one with other keys is refused.
+fn received_did(tenant: plasma.Tenant, document: genome.DidDocument) -> Option<genome.DidRecord> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let did = document.id()
+    let is_stored_whole = genome.peer_num_algo(did) == .Some(1) || !(did.starts_with("did:peer:") || did.starts_with("did:key:") || did.starts_with("did:jwk:"))
+    let known = genome.find_received_did(tenant, did) catch { e => fail synapse.Fault.Database(e) }
+    if known is .Some(own) {
+        if genome.peer_num_algo(did) == .Some(1) { if own.body.document is .Some(first) { if first.to_value() != document.to_value() { fail refuse("another DID document is known for this DID") } } }
+        return .None
+    }
+    let record = genome.DidRecord.new(did, .Received) catch { _ => fail synapse.Fault.Key(.Unavailable { why: "the system gave no random bytes" }) }
+    let keys = document.all_recipient_keys() catch { _ => fail bad("the DID document names a key that it does not have") }
+    if keys.is_empty() {
+        // A DID such as `did:key` has no service. It can only be answered on the way that its message came.
+        for method in document.methods_by_purpose([.Authentication]) catch { _ => fail bad("the DID document can't be read") } { if (try genome.public_key_of(method)) is .Ok(key) { keys.push(key.clone()) } }
+        if is_stored_whole { fail refuse("the DID has no service that DIDComm can use") }
+    }
+    record.recipient_key_fingerprints = [k.to_multikey() for k in keys]
+    if is_stored_whole { record.document = .Some(genome.DidDocument.from_value(document.to_value()) catch { _ => fail bad("the DID document can't be read") }) }
+    record.alternative_dids = genome.alternative_dids_for_peer_did(did)
+    .Some(record)
+}
+
+priv fn signers_of(m: synapse.Message, name: str, code: str) -> (synapse.Attachment, Vec<clot.Platelet>) fails { synapse.Fault } {
+    let all = m.attachments(name)?
+    if all.len() != 1 { fail problem(code, "$name is missing") }
+    let own = all[0].clone()
+    if own.jws.is_none() { fail problem(code, "the signature of $name is missing") }
+    let keys = own.signers() catch { _ => fail problem(code, "the signature of $name is invalid") }
+    (own, keys)
+}
+
+fn is_among(key: clot.Platelet, all: [clot.Platelet]) -> bool { all.any({ k => k.equals(key) }) }
+
+/// The document of the DID in a request or a response. `inviters` are the keys of the invitation, for a response.
+///
+/// Credo 0.7.5 takes a response whose DID document is signed only with its own keys. Then anybody who can send to us
+/// could answer in the place of whoever sent the invitation.
+priv fn their_document(tenant: plasma.Tenant, m: synapse.Message, inviters: [clot.Platelet]) -> genome.DidDocument needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { synapse.Fault } {
+    let is_response = inviters.len > 0
+    let code = if is_response { RESPONSE_NOT_ACCEPTED } else { REQUEST_NOT_ACCEPTED }
+    let did = need_text(m.to_value(), "did")?
+    let parsed = genome.parse_did(did) ?? fail bad("did is no DID")
+    if parsed.did != did { fail bad("did is a DID URL") }
+    if genome.peer_num_algo(did) == .Some(1) {
+        let (own, signers) = signers_of(m, DID_DOC, code)?
+        let document = genome.DidDocument.from_value(own.content_json()?) catch { _ => fail problem(code, "the DID document can't be read") }
+        if document.id() != did { fail problem(code, "the DID document is of another DID") }
+        if document.services().len() > MAX_SERVICES { fail synapse.Fault.TooLarge { what: "the number of services" } }
+        let known: Vec<clot.Platelet> = [k.clone() for k in inviters]
+        for method in document.methods_by_purpose([.Authentication]) catch { _ => fail problem(code, "the DID document can't be read") } { if (try genome.public_key_of(method)) is .Ok(key) { known.push(key.clone()) } }
+        if !signers.all({ s => is_among(s, known) }) || (is_response && !signers.any({ s => is_among(s, inviters) })) { fail problem(code, "the signature of the DID document is invalid") }
+        return document
+    }
+    if is_response {
+        let (own, signers) = signers_of(m, DID_ROTATE, code)?
+        if !std.bytes.eq(own.bytes()?, did) { fail problem(code, "the signed DID is another one") }
+        if !signers.all({ s => is_among(s, inviters) }) { fail problem(code, "the DID is not signed with a key of the invitation") }
+    }
+    let document = genome.resolve_did_document(tenant, did) catch {
+        genome.Fault.Invalid { .. } | genome.Fault.NotFound { .. } | genome.Fault.Unsupported { .. } => fail problem(code, "the DID can't be resolved")
+        e => fail synapse.Fault.Database(e)
+    }
+    if document.services().len() > MAX_SERVICES { fail synapse.Fault.TooLarge { what: "the number of services" } }
+    document
+}
+
+// Messages
+
+priv fn signed(tenant: plasma.Tenant, move own: synapse.Attachment, keys: [OurKey]) -> std.json.Value needs { spleen.Keys } fails { synapse.Fault } {
+    for key in keys { own.sign(tenant, key.reference()?)? }
+    own.to_value()
+}
+
+/// A request, with the DID that we use for the connection.
+fn exchange_request(tenant: plasma.Tenant, config: Config, v: Invitation, options: AcceptOptions, routing: Option<Routing>) -> (synapse.Message, OurDid) needs { synapse.Tools } fails { synapse.Fault } {
+    let ours = if options.our_did is .Some(did) { existing_did(tenant, did)? } else {
+        let own = routing ?? fail bad("'routing' must be defined if 'ourDid' is not specified")
+        did_from_services(tenant, services_of(own)?, config.peer_num_algo_for_did_exchange_requests, own.mediator_id)?
+    }
+    let out = synapse.Message.new(EXCHANGE_REQUEST)?
+    out.set_text("label", options.label)
+    out.set_text("did", ours.did())
+    out.set_parent_thread_id(v.id)
+    if genome.peer_num_algo(ours.did()) == .Some(1) {
+        out.set(DID_DOC, signed(tenant, synapse.Attachment.of_bytes(new_id()?, "application/json", ours.document.to_json()), ours.signing_keys()?)?)
+    }
+    (out, ours)
+}
+
+/// A response, with the DID that we use for the connection. The keys of the invitation sign it.
+fn exchange_response(tenant: plasma.Tenant, config: Config, body: OutOfBandRecord, connection: synapse.ConnectionRecord) -> (synapse.Message, OurDid) needs { synapse.Tools } fails { synapse.Fault } {
+    let theirs = connection.theirDid.clone() ?? fail refuse("Missing theirDid on connection record.")
+    let num_algo = known_num_algo(genome.peer_num_algo(theirs), config.peer_num_algo_for_did_exchange_requests)
+    let ours = own_did_for(tenant, config, body, num_algo)?
+    let keys = invitation_keys(tenant, body)?
+    let out = synapse.Message.new(EXCHANGE_RESPONSE)?
+    out.set_text("did", ours.did())
+    out.set_thread_id(connection.threadId.clone() ?? fail refuse("Missing threadId on connection record."))
+    if num_algo == 1 { out.set(DID_DOC, signed(tenant, synapse.Attachment.of_bytes(new_id()?, "application/json", ours.document.to_json()), keys)?) } else {
+        out.set(DID_ROTATE, signed(tenant, synapse.Attachment { id: new_id()?, base64: .Some(std.enc.base64_str(ours.did(), .Standard)) }, keys)?)
+    }
+    (out, ours)
+}
+
+/// The DID with which we answer a request: that of the invitation's keys, or a new one.
+priv fn own_did_for(tenant: plasma.Tenant, config: Config, body: OutOfBandRecord, num_algo: u8) -> OurDid needs { synapse.Tools } fails { synapse.Fault } {
+    if keeps_invitation_keys(body) { return did_from_services(tenant, own_services(body)?, num_algo, body.mediatorId)? }
+    let routing = create_routing(tenant, config)?
+    did_from_services(tenant, services_of(routing)?, num_algo, routing.mediator_id)?
+}
+
+fn complete_message(connection: synapse.ConnectionRecord, invitation_id: str) -> synapse.Message needs { std.sys.Random } fails { synapse.Fault } {
+    let out = synapse.Message.new(EXCHANGE_COMPLETE)?
+    out.set_thread(synapse.Thread { thread_id: connection.threadId.clone(), parent_thread_id: .Some(invitation_id.clone()) })
+    // Nobody answers this, and a request that waits for an answer would only end after a long time.
+    out.set_return_route(.Off)
+    out
+}
+
+// Handling
+
+/// Stores the connection that a request asks for, and answers if nobody has to accept it first.
+fn admit(config: Config, i: synapse.Inbound, invited: Invited, document: genome.DidDocument, record: Option<genome.DidRecord>, protocol: str, image_url: Option<str>) -> Option<synapse.Outbound> needs { synapse.Tools } fails { synapse.Fault } {
+    let key = i.sender_key.clone() ?? fail refuse("nobody proved who sent the request")
+    // Otherwise somebody could connect us with a third party who knows nothing of it.
+    if !has_key(document, key) { fail problem(REQUEST_NOT_ACCEPTED, "the request was not sealed with a key of its DID") }
+    let label = text_of(i.message.to_value(), "label")?
+    if (label ?? "").len() > MAX_LABEL { fail synapse.Fault.TooLarge { what: "the label" } }
+    let change = Change.after(i)
+    if invited.record is .Some(own) {
+        if !own.body.reusable {
+            let next = own.clone()
+            next.body.state = OOB_DONE
+            change.invitation(next, own.body.state)
+        }
+    } else { change.new_invitation(invited.id, invited.body) }
+    change.their_did(record)
+    let id = new_id()?
+    let body = synapse.ConnectionRecord {
+        state: synapse.REQUEST_RECEIVED, role: synapse.RESPONDER, theirDid: .Some(document.id()), theirLabel: label, alias: invited.body.alias.clone(), imageUrl: image_url.clone(),
+        autoAcceptConnection: invited.body.autoAcceptConnection, threadId: .Some(i.message.thread_id()), mediatorId: invited.body.mediatorId.clone(), protocol: .Some(protocol.clone()),
+        outOfBandId: .Some(invited.id.clone()), didcommVersion: .Some(.V1),
+    }
+    change.state(synapse.CONNECTION_STATE_CHANGED, "connectionId", id, body.state, .None)
+    if invited.body.autoAcceptConnection ?? config.auto_accept_connections {
+        let message = respond(i.tenant, config, invited.body, mut body, mut change)?
+        change.state(synapse.CONNECTION_STATE_CHANGED, "connectionId", id, body.state, .Some(synapse.REQUEST_RECEIVED))
+        change.writes.push(.NewConnection { id: id.clone(), body })
+        change.reply(synapse.Outbound { message, connection_id: .Some(id) })
+    } else { change.writes.push(.NewConnection { id, body }) }
+    change.commit()?
+}
+
+/// Makes our DID for a connection, and the response that tells it.
+fn respond(tenant: plasma.Tenant, config: Config, invitation: OutOfBandRecord, mut body: synapse.ConnectionRecord, mut change: Change) -> synapse.Message needs { synapse.Tools } fails { synapse.Fault } {
+    let (message, ours) = if body.protocol == .Some(DID_EXCHANGE_X) { exchange_response(tenant, config, invitation, body)? } else { old_response(tenant, config, invitation, body)? }
+    body.did = .Some(ours.did())
+    if ours.mediator_id.is_some() { body.mediatorId = ours.mediator_id.clone() }
+    body.state = synapse.RESPONSE_SENT
+    change.our_did(ours)
+    message
+}
+
+fn take_exchange_request(config: Config, i: synapse.Inbound) -> Option<synapse.Outbound> needs { synapse.Tools } fails { synapse.Fault } {
+    if i.message.parent_thread_id().is_none() { fail bad("Message does not contain 'pthid' attribute") }
+    let own = invited(i, DID_EXCHANGE)?
+    let document = their_document(i.tenant, i.message, [])?
+    admit(config, i, own, document, received_did(i.tenant, document)?, DID_EXCHANGE_X, .None)?
+}
+
+/// Our request that a response is for, and its invitation.
+struct Requested { connection: marrow.record.Record<synapse.ConnectionRecord>, invitation: marrow.record.Record<OutOfBandRecord>, inviters: Vec<clot.Platelet> }
+
+/// A response comes from a key that we may not know yet. So it is found by its thread, and has to be for a key of the DID
+/// that asked.
+fn requested(i: synapse.Inbound, protocol: str) -> Requested needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { synapse.Fault } {
+    let key = i.recipient_key.clone() ?? fail refuse("a response needs an envelope")
+    if i.sender_key.is_none() { fail refuse("nobody proved who sent the response") }
+    let query = marrow.record.Query.All([.tag("role", synapse.REQUESTER), .tag("threadId", i.message.thread_id())])
+    let found = find_connections(i.tenant, query, marrow.record.Page { limit: .Some(2) })?
+    if found.len() != 1 { fail refuse("the request of this response was not found") }
+    let connection = found[0].clone()
+    if connection.body.protocol != .Some(protocol.clone()) { fail refuse("the connection uses another handshake") }
+    if connection.body.state != synapse.REQUEST_SENT { fail refuse("the connection is not in the state for this") }
+    let ours = existing_did(i.tenant, connection.body.did.clone() ?? fail refuse("the connection has no DID of ours"))?
+    if !has_key(ours.document, key) { fail refuse("the response was sealed for another DID of ours") }
+    let invitation = find_out_of_band(i.tenant, connection.body.outOfBandId.clone() ?? "")? ?? fail refuse("the invitation of the connection is gone")
+    let inviters = [synapse.Address { key: k.clone() }.platelet()? for k in invitation.body.recipientKeyFingerprints]
+    if inviters.is_empty() { fail refuse("the invitation has no keys") }
+    Requested { connection, invitation, inviters }
+}
+
+/// Stores that the handshake went on, and finishes it if nobody has to accept the response first.
+fn conclude(config: Config, i: synapse.Inbound, own: Requested, document: genome.DidDocument, record: Option<genome.DidRecord>) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let key = i.sender_key.clone() ?? fail refuse("nobody proved who sent the response")
+    if !has_key(document, key) && !is_among(key, own.inviters) { fail problem(RESPONSE_NOT_ACCEPTED, "the response was sealed with a key that is neither in its DID nor in the invitation") }
+    let change = Change.after(i)
+    change.their_did(record)
+    let next = own.connection.clone()
+    next.body.theirDid = .Some(document.id())
+    next.body.state = synapse.RESPONSE_RECEIVED
+    let invitation = own.invitation.clone()
+    invitation.body.state = OOB_DONE
+    change.invitation(invitation, own.invitation.body.state)
+    if next.body.autoAcceptConnection ?? config.auto_accept_connections {
+        change.state(synapse.CONNECTION_STATE_CHANGED, "connectionId", next.id, next.body.state, .Some(own.connection.body.state.clone()))
+        let message = finish(mut next, own.invitation, mut change)?
+        change.connection(next, synapse.RESPONSE_RECEIVED)
+        change.reply(synapse.Outbound { message, connection_id: .Some(next.id.clone()) })
+    } else { change.connection(next, own.connection.body.state) }
+    change.commit()?
+}
+
+/// The last message of the handshake. The connection is ready, and so is the message in the invitation.
+fn finish(mut next: marrow.record.Record<synapse.ConnectionRecord>, invitation: marrow.record.Record<OutOfBandRecord>, mut change: Change) -> synapse.Message needs { std.sys.Random } fails { synapse.Fault } {
+    next.body.state = synapse.COMPLETED
+    change.attached(invitation, .Some(next.id.clone()))
+    if next.body.protocol == .Some(DID_EXCHANGE_X) { return complete_message(next.body, invitation.body.invitationId)? }
+    let out = ping_message(.V1, false, .None)?
+    out.set_return_route(.Off)
+    out
+}
+
+fn take_exchange_response(config: Config, i: synapse.Inbound) -> Option<synapse.Outbound> needs { genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { synapse.Fault } {
+    let own = requested(i, DID_EXCHANGE_X)?
+    let document = their_document(i.tenant, i.message, own.inviters)?
+    conclude(config, i, own, document, received_did(i.tenant, document)?)?
+}
+
+fn take_exchange_complete(i: synapse.Inbound) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let connection = i.ready_connection()?
+    if connection.body.protocol != .Some(DID_EXCHANGE_X) { fail refuse("the connection uses another handshake") }
+    if connection.body.role != synapse.RESPONDER || connection.body.state != synapse.RESPONSE_SENT { fail refuse("the connection is not in the state for this") }
+    if connection.body.threadId != .Some(i.message.thread_id()) { fail problem(COMPLETE_REJECTED, "Invalid or missing thread ID.") }
+    let own = find_out_of_band(i.tenant, connection.body.outOfBandId.clone() ?? "")? ?? fail refuse("the invitation of the connection is gone")
+    if i.message.parent_thread_id() != .Some(own.body.invitationId.clone()) { fail problem(COMPLETE_REJECTED, "Invalid or missing parent thread ID referencing to the invitation.") }
+    let change = Change.after(i)
+    connection.body.state = synapse.COMPLETED
+    change.connection(connection, synapse.RESPONSE_SENT)
+    change.commit()?
+}
+
+/// The other side gave up. Before we know their DID, only a key of the invitation can say so.
+fn take_handshake_problem(i: synapse.Inbound) -> Option<synapse.Outbound> needs { genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { synapse.Fault } {
+    let connection = if i.connection.is_some() { proven(i)? } else {
+        let protocol = if i.message.is(EXCHANGE_PROBLEM) { DID_EXCHANGE_X } else { CONNECTIONS_X }
+        let own = requested(i, protocol)?
+        if !is_among(i.sender_key.clone() ?? fail refuse("nobody proved who sent the report"), own.inviters) { fail refuse("the report is not from whoever sent the invitation") }
+        own.connection
+    }
+    let report = synapse.ProblemReport.from_message(i.message)?
+    let previous = connection.body.state.clone()
+    connection.body.errorMessage = .Some("${report.code} : ${report.comment}")
+    connection.body.state = synapse.ABANDONED
+    let change = Change.after(i)
+    change.connection(connection, previous)
+    change.commit()?
+}

@@ -1,0 +1,56 @@
+/// All protocols of this package together, and the work that they leave to a worker.
+namespace nerve
+
+/// The rows of the outbox that [[run_errand]] does. `synapse.ERRANDS` are others.
+pub const ERRANDS: [str; 3] = [ATTACHED_ERRAND, REUSE_ERRAND, PICKED_ERRAND]
+/// How long to take an errand for: `marrow.outbox.take(nerve.ERRANDS, nerve.ERRAND_TTL_MS)`.
+pub const ERRAND_TTL_MS: i64 = 120_000
+
+/// Does one errand, and tells the outbox how it went. The caller logs a fault. A temporary one is tried again later.
+pub fn run_errand(config: Config, errand: marrow.outbox.Errand) needs { synapse.Wire } fails { synapse.Fault } {
+    let tenant = plasma.Tenant.parse(errand.tenant_id) ?? fail synapse.Fault.NotFound { what: "the tenant of an errand" }
+    let done = try {
+        if errand.kind == ATTACHED_ERRAND { run_attached(tenant, config, errand.body)? } else if errand.kind == REUSE_ERRAND { give_up_reuse(tenant, config, errand.body)? } else { run_picked(tenant, config, errand.body)? }
+    }
+    match done {
+        .Ok(_) | .Err(.Repeated) => { let _ = marrow.outbox.finish(errand) catch { e => fail synapse.Fault.Database(e) } }
+        .Err(e) => {
+            if e.is_temporary() { marrow.outbox.fail_errand(errand) catch { f => fail synapse.Fault.Database(f) } } else { marrow.outbox.abandon(errand) catch { f => fail synapse.Fault.Database(f) } }
+            fail e
+        }
+    }
+}
+
+/// Every protocol of this package that the settings turn on. Put layers with more protocols above it, or below it if
+/// they are needed to make a connection:
+///
+///     provide { synapse.Handlers.Nothing(), nerve.Protocols(config), Credentials(..) } { .. }
+pub layer Protocols(config: Config): synapse.Handlers needs { synapse.Wire } {
+    fn handles(kind: synapse.MessageType) -> bool { provide { Messages(config), Links(config) } { synapse.Handlers.handles(kind) } }
+    fn handle(inbound: synapse.Inbound) -> Option<synapse.Outbound> fails { synapse.Fault } { provide { Messages(config), Links(config) } { synapse.Handlers.handle(inbound)? } }
+    fn welcome(inbound: synapse.Inbound) -> Option<str> fails { synapse.Fault } { provide { Messages(config), Links(config) } { synapse.Handlers.welcome(inbound)? } }
+}
+
+/// The protocols that make, change and end connections, and the ways to them.
+pub layer Links(config: Config): synapse.Handlers needs { synapse.Wire } {
+    fn handles(kind: synapse.MessageType) -> bool {
+        provide { Mediation(config), MessagePickup(config), OutOfBand(config), Connections(config), DidRotate(config), TrustPing(config) } { synapse.Handlers.handles(kind) }
+    }
+    fn handle(inbound: synapse.Inbound) -> Option<synapse.Outbound> fails { synapse.Fault } {
+        provide { Mediation(config), MessagePickup(config), OutOfBand(config), Connections(config), DidRotate(config), TrustPing(config) } { synapse.Handlers.handle(inbound)? }
+    }
+    fn welcome(inbound: synapse.Inbound) -> Option<str> fails { synapse.Fault } {
+        provide { Mediation(config), MessagePickup(config), OutOfBand(config), Connections(config), DidRotate(config), TrustPing(config) } { synapse.Handlers.welcome(inbound)? }
+    }
+}
+
+/// The protocols that use a connection.
+pub layer Messages(config: Config): synapse.Handlers needs { synapse.Handlers, sql.Db, std.sys.Clock, std.sys.Random } {
+    fn handles(kind: synapse.MessageType) -> bool {
+        provide { ProblemReports(config), BasicMessages(config), DiscoverFeatures(config), Menus(config), Questions(config), Drpc(config) } { synapse.Handlers.handles(kind) }
+    }
+    fn handle(inbound: synapse.Inbound) -> Option<synapse.Outbound> fails { synapse.Fault } {
+        provide { ProblemReports(config), BasicMessages(config), DiscoverFeatures(config), Menus(config), Questions(config), Drpc(config) } { synapse.Handlers.handle(inbound)? }
+    }
+    fn welcome(inbound: synapse.Inbound) -> Option<str> fails { synapse.Fault } { synapse.Handlers.welcome(inbound)? }
+}

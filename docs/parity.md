@@ -6,7 +6,7 @@ The README of each package lists what it refuses although Credo 0.7.5 accepts it
 Every function takes the tenant where Credo has an agent context. Constructors and `config` are left out, because Oath has
 layers and values in their place.
 
-Still missing here: the DIDComm protocols, and the ledger packages, which Oath leaves out.
+Still missing here: credentials and proofs over DIDComm, and the ledger packages, which Oath leaves out.
 
 ## Records and tenants
 
@@ -178,3 +178,89 @@ chooses with `?` or `try`.
 | `OpenId4VcHolderApi.requestCredentials` | `vein.vci.request_credentials` |
 | `OpenId4VcHolderApi.requestDeferredCredentials` | `vein.vci.request_deferred` |
 | `OpenId4VcHolderApi.sendNotification` | `vein.vci.notify` |
+
+## DIDComm
+
+Nothing waits in memory for an answer of the other side, because any replica can get it. Read the event or the record. A
+query is a `marrow.record.Query` on the tag with this name.
+
+| Credo | Oath |
+| --- | --- |
+| `DidCommOutOfBandApi.createInvitation` | `nerve.create_invitation` |
+| `DidCommOutOfBandApi.createLegacyInvitation` | `nerve.create_legacy_invitation` |
+| `DidCommOutOfBandApi.createLegacyConnectionlessInvitation` | `nerve.create_legacy_connectionless_invitation` |
+| `DidCommOutOfBandApi.receiveInvitation` | `nerve.receive_invitation` |
+| `DidCommOutOfBandApi.receiveInvitationFromUrl` | `nerve.receive_invitation_from_url` |
+| `DidCommOutOfBandApi.receiveImplicitInvitation` | `nerve.receive_implicit_invitation` |
+| `DidCommOutOfBandApi.acceptInvitation` | `nerve.accept_invitation` |
+| `DidCommOutOfBandApi.parseInvitation` | `nerve.Invitation.from_url`, or `in_url` without a request |
+| `DidCommOutOfBandApi.findByReceivedInvitationId` | `nerve.find_by_received_invitation_id` |
+| `DidCommOutOfBandApi.findByCreatedInvitationId` | `nerve.find_by_created_invitation_id` |
+| `DidCommOutOfBandApi.getAll`, `findAllByQuery` | `nerve.find_out_of_bands` |
+| `DidCommOutOfBandApi.getById`, `findById` | `nerve.find_out_of_band` |
+| `DidCommOutOfBandApi.deleteById` | `nerve.delete_out_of_band` |
+| `DidCommConnectionsApi.acceptOutOfBandInvitation` | `nerve.accept_invitation` |
+| `DidCommConnectionsApi.acceptRequest` | `nerve.accept_request` |
+| `DidCommConnectionsApi.acceptResponse` | `nerve.accept_response` |
+| `DidCommConnectionsApi.returnWhenIsConnected` | The event `ConnectionStateChanged` |
+| `DidCommConnectionsApi.sendPing` | `nerve.send_ping` |
+| `DidCommConnectionsApi.rotate` | `nerve.rotate` |
+| `DidCommConnectionsApi.hangup` | `nerve.hangup` |
+| `DidCommConnectionsApi.removePreviousDids` | `nerve.remove_previous_dids` |
+| `DidCommConnectionsApi.addConnectionType`, `removeConnectionType` | `nerve.add_connection_type`, `remove_connection_type` |
+| `DidCommConnectionsApi.getConnectionTypes` | The member `connectionTypes` of the record |
+| `DidCommConnectionsApi.getAll`, `findAllByQuery` | `nerve.find_connections` |
+| `DidCommConnectionsApi.findAllByConnectionTypes` | `nerve.find_connections`, query `connectionTypes` |
+| `DidCommConnectionsApi.findAllByOutOfBandId` | `nerve.find_connections`, query `outOfBandId` |
+| `DidCommConnectionsApi.getByThreadId` | `nerve.find_connections`, query `threadId` |
+| `DidCommConnectionsApi.findByDid` | `nerve.find_connections`, query `did` |
+| `DidCommConnectionsApi.findByInvitationDid` | `nerve.find_connections`, query `invitationDid` |
+| `DidCommConnectionsApi.getById`, `findById` | `synapse.find_connection` |
+| `DidCommConnectionsApi.deleteById` | `nerve.delete_connection` |
+| `DidCommBasicMessagesApi.sendMessage` | `nerve.send_basic_message` |
+| `DidCommBasicMessagesApi.findAllByQuery` | `nerve.find_basic_messages` |
+| `DidCommBasicMessagesApi.getById` | `nerve.find_basic_message` |
+| `DidCommBasicMessagesApi.getByThreadId` | `nerve.find_basic_messages`, query `threadId` |
+| `DidCommBasicMessagesApi.deleteById` | `nerve.delete_basic_message` |
+| `DidCommDiscoverFeaturesApi.queryFeatures` | `nerve.query_features`, then the event `DidCommFeatureDisclosureReceived` |
+| `DidCommDiscoverFeaturesApi.discloseFeatures` | `nerve.disclose_features` |
+| `DidCommDiscoverFeaturesApi.getService` | The parameter `protocol_version` of both |
+
+## Mediation and pickup
+
+| Credo | Oath |
+| --- | --- |
+| `DidCommMediationRecipientApi.requestMediation` | `nerve.request_mediation` |
+| `DidCommMediationRecipientApi.requestAndAwaitGrant` | `nerve.request_mediation`, then the event `DidCommMediationStateChanged` |
+| `DidCommMediationRecipientApi.provision` | The same, and then `nerve.set_default_mediator` |
+| `DidCommMediationRecipientApi.setDefaultMediator` | `nerve.set_default_mediator` |
+| `DidCommMediationRecipientApi.findDefaultMediator`, `discoverMediation` | `nerve.find_default_mediator` |
+| `DidCommMediationRecipientApi.findDefaultMediatorConnection` | `nerve.find_default_mediator`, then `synapse.find_connection` |
+| `DidCommMediationRecipientApi.findByConnectionId` | `nerve.find_mediation_by_connection` |
+| `DidCommMediationRecipientApi.getMediators` | `nerve.find_mediations` |
+| `DidCommMediationRecipientApi.getRouting` | `nerve.create_routing` |
+| `DidCommMediationRecipientApi.notifyKeylistUpdate` | `nerve.notify_keylist_update` |
+| `DidCommMediationRecipientApi.initiateMessagePickup` | `nerve.pick_up_live` in a task, or `pick_up` from time to time |
+| `DidCommMediationRecipientApi.stopMessagePickup` | `pick_up_live` ends by itself after `for_ms` |
+| `DidCommMediatorApi.grantRequestedMediation` | `nerve.grant_mediation`. Credo has nothing like `deny_mediation` |
+| `DidCommMessagePickupApi.pickupMessages` | `nerve.pick_up` |
+| `DidCommMessagePickupApi.queueMessage` | `marrow.pickup.add` |
+| `DidCommMessagePickupApi.deliverMessages`, `deliverMessagesFromQueue` | `nerve.Socket.collect` |
+| `DidCommMessagePickupApi.getLiveModeSession` | `nerve.Socket.is_live`, for the socket that the caller holds |
+| `DidCommMessagePickupApi.setLiveDeliveryMode` | `nerve.pick_up_live` |
+
+## Menus, questions and calls
+
+| Credo | Oath |
+| --- | --- |
+| `ActionMenuApi.requestMenu` | `nerve.request_menu` |
+| `ActionMenuApi.sendMenu` | `nerve.send_menu` |
+| `ActionMenuApi.performAction` | `nerve.perform_action` |
+| `ActionMenuApi.findActiveMenu` | `nerve.find_active_menu` |
+| `ActionMenuApi.clearActiveMenu` | `nerve.clear_active_menu` |
+| `QuestionAnswerApi.sendQuestion` | `nerve.send_question` |
+| `QuestionAnswerApi.sendAnswer` | `nerve.send_answer` |
+| `QuestionAnswerApi.getAll`, `findAllByQuery` | `nerve.find_questions` |
+| `QuestionAnswerApi.findById` | `nerve.find_question` |
+| `DrpcApi.sendRequest` | `nerve.send_drpc_request`, then the event `DrpcResponseStateChanged` |
+| `DrpcApi.recvRequest` | The event `DrpcRequestStateChanged`, then `nerve.send_drpc_response` |

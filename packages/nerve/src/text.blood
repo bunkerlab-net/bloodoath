@@ -1,0 +1,116 @@
+/// Basic Message 1.0 (Aries RFC 0095) and 2.0: text between people. Credo's `DidCommBasicMessagesApi`.
+namespace nerve
+
+pub const TEXT: str = "https://didcomm.org/basicmessage/1.0/message"
+pub const TEXT_V2: str = "https://didcomm.org/basicmessage/2.0/message"
+
+/// Credo's `DidCommBasicMessageEventTypes`. The event names the record, its connection and its role.
+pub const TEXT_STATE_CHANGED: str = "DidCommBasicMessageStateChanged"
+
+pub const TEXT_SENDER: str = "sender"
+pub const TEXT_RECEIVER: str = "receiver"
+
+/// Credo's `DidCommBasicMessageRecord`.
+@derive(std.Json)
+pub struct BasicMessageRecord {
+    pub content: str,
+    /// ISO 8601, as the sender says.
+    pub sentTime: str,
+    pub connectionId: str,
+    pub role: str,
+    pub threadId: str,
+    pub parentThreadId: Option<str> = .None,
+    /// `v1` or `v2`.
+    pub protocolVersion: str = "v1",
+    pub lang: Option<str> = .None,
+}
+
+impl marrow.record.Kept for BasicMessageRecord {
+    fn kind() -> str { "BasicMessageRecord" }
+    fn tags(m: Self) -> Vec<(str, str)> {
+        let out = [("connectionId", m.connectionId.clone()), ("role", m.role.clone()), ("threadId", m.threadId.clone())]
+        if m.parentThreadId is .Some(id) { out.push(("parentThreadId", id.clone())) }
+        out
+    }
+    fn uniques(_m: Self) -> Vec<(str, str)> { [] }
+}
+
+pub fn find_basic_messages(tenant: plasma.Tenant, query: marrow.record.Query = .Every, page: marrow.record.Page = marrow.record.Page {}) -> Vec<marrow.record.Record<BasicMessageRecord>> needs { sql.Db } fails { synapse.Fault } {
+    marrow.record.search<BasicMessageRecord>(tenant, query, page) catch { e => fail synapse.Fault.Database(e) }
+}
+
+pub fn find_basic_message(tenant: plasma.Tenant, id: str) -> Option<marrow.record.Record<BasicMessageRecord>> needs { sql.Db } fails { synapse.Fault } {
+    marrow.record.find<BasicMessageRecord>(tenant, id) catch { e => fail synapse.Fault.Database(e) }
+}
+
+pub fn delete_basic_message(tenant: plasma.Tenant, id: str) -> bool needs { sql.Db } fails { synapse.Fault } {
+    marrow.record.delete<BasicMessageRecord>(tenant, id) catch { e => fail synapse.Fault.Database(e) }
+}
+
+priv fn Change.text(mut c: Change, id: str, body: BasicMessageRecord) {
+    let note = std.json.object()
+    note.push("basicMessageId", genome.text_value(id))
+    note.push("connectionId", genome.text_value(body.connectionId))
+    note.push("role", genome.text_value(body.role))
+    c.event(TEXT_STATE_CHANGED, id, note.finish())
+    c.writes.push(.NewText { id: id.clone(), body: body.clone() })
+}
+
+/// Sends a text, and gives its record. Without `protocol_version`, it is that of the connection. Only `v2` can say the
+/// language, and only `v2` runs over DIDComm v2.
+pub fn send_basic_message(tenant: plasma.Tenant, connection_id: str, content: str, parent_thread_id: Option<str> = .None, protocol_version: Option<str> = .None, lang: Option<str> = .None) -> marrow.record.Record<BasicMessageRecord>
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { synapse.Fault }
+{
+    let connection = ready(tenant, connection_id)?
+    let version = protocol_version ?? connection.body.version().text()
+    if version != "v1" && version != "v2" { fail bad("Basic Message has the versions v1 and v2") }
+    if version == "v1" && connection.body.version() is .V2 { fail refuse("Basic Message 1.0 does not run over DIDComm v2") }
+    // Whole seconds, which is all that version 2 can tell.
+    let now = plasma.now_s() * 1_000
+    let message = synapse.Message.new(if version == "v1" { TEXT } else { TEXT_V2 })?
+    message.set_text("content", content)
+    if version == "v1" {
+        message.set_text("sent_time", plasma.iso_time(now))
+        message.set_locale("en")
+    } else {
+        message.set_timing(synapse.Timing { out_time: .Some(now) })
+        if lang is .Some(own) { message.set_text("lang", own) }
+    }
+    if parent_thread_id is .Some(id) { message.set_parent_thread_id(id) }
+    let id = new_id()?
+    let change = Change.new(tenant)
+    change.text(id, BasicMessageRecord {
+        content: content.clone(), sentTime: plasma.iso_time(now), connectionId: connection_id.clone(), role: TEXT_SENDER, threadId: message.thread_id(),
+        parentThreadId: parent_thread_id.clone(), protocolVersion: version.clone(), lang: if version == "v1" { .None } else { lang.clone() },
+    })
+    change.send(synapse.Outbound { message, connection_id: .Some(connection_id.clone()) })
+    let _ = change.commit()?
+    find_basic_message(tenant, id)? ?? fail synapse.Fault.NotFound { what: "the message" }
+}
+
+priv fn take_text(i: synapse.Inbound, is_v1: bool) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { synapse.Fault } {
+    let connection = i.ready_connection()?
+    let v = i.message.to_value()
+    let sent = if is_v1 { synapse.read_time(need_text(v, "sent_time")?) ?? fail bad("sent_time is no time") } else { i.message.timing().out_time ?? i.received_at }
+    let change = Change.after(i)
+    change.text(new_id()?, BasicMessageRecord {
+        content: need_text(v, "content")?, sentTime: plasma.iso_time(sent), connectionId: connection.id.clone(), role: TEXT_RECEIVER, threadId: i.message.thread_id(),
+        parentThreadId: i.message.parent_thread_id(), protocolVersion: if is_v1 { "v1" } else { "v2" }, lang: if is_v1 { .None } else { text_of(v, "lang")? },
+    })
+    change.commit()?
+}
+
+pub layer BasicMessages(config: Config): synapse.Handlers needs { synapse.Handlers, sql.Db, std.sys.Clock, std.sys.Random } {
+    fn handles(kind: synapse.MessageType) -> bool { is_text(config, kind) || synapse.Handlers.handles(kind) }
+    fn handle(inbound: synapse.Inbound) -> Option<synapse.Outbound> fails { synapse.Fault } {
+        let kind = synapse.MessageType.parse(inbound.message.kind()) ?? fail bad("the message has no type")
+        if !is_text(config, kind) { return synapse.Handlers.handle(inbound)? }
+        let is_v1 = kind.protocol.major == 1
+        // Version 2 of the protocol has a form for both versions of DIDComm.
+        if is_v1 { inbound.demand_version([.V1])? }
+        take_text(inbound, is_v1)?
+    }
+    fn welcome(inbound: synapse.Inbound) -> Option<str> fails { synapse.Fault } { synapse.Handlers.welcome(inbound)? }
+}
+
+priv fn is_text(config: Config, kind: synapse.MessageType) -> bool { config.spoken.basic_messages && (is_kind(kind, TEXT) || is_kind(kind, TEXT_V2)) }

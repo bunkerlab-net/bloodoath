@@ -1,0 +1,77 @@
+/// DID documents from before DID Core. The fixture and what becomes of it are from Credo's `connections/__tests__/helpers.test.ts`,
+/// the broken one is the content of its `models/did/__tests__/diddoc.json`.
+namespace nerve
+
+const OLD_DOCUMENT: str = r##"{
+  "@context": "https://w3id.org/did/v1",
+  "id": "did:sov:LjgpST2rjsoxYegQDRm7EL",
+  "publicKey": [
+    {"id": "did:sov:SKJVx2kn373FNgvff1SbJo#4", "type": "Ed25519VerificationKey2018", "controller": "did:sov:SKJVx2kn373FNgvff1SbJo", "publicKeyBase58": "EoGusetSxDJktp493VCyh981nUnzMamTRjvBaHZAy68d"},
+    {"id": "#3", "type": "RsaVerificationKey2018", "controller": "did:sov:LjgpST2rjsoxYegQDRm7EL", "publicKeyPem": "-----BEGIN PUBLIC X..."},
+    {"id": "#6", "type": "Secp256k1VerificationKey2018", "controller": "did:sov:LjgpST2rjsoxYegQDRm7EL", "publicKeyHex": "-----BEGIN PUBLIC A..."}
+  ],
+  "authentication": [
+    {"type": "Ed25519SignatureAuthentication2018", "publicKey": "did:sov:SKJVx2kn373FNgvff1SbJo#4"},
+    {"id": "#8", "type": "Ed25519VerificationKey2018", "controller": "did:sov:SKJVx2kn373FNgvff1SbJo", "publicKeyBase58": "5UQ3drtEMMQXaLLmEywbciW92jZaQgRYgfuzXfonV8iz"}
+  ],
+  "service": [
+    {"id": "@@", "type": "IndyAgent", "serviceEndpoint": "did:sov:SKJVx2kn373FNgvff1SbJo", "recipientKeys": ["EoGusetSxDJktp493VCyh981nUnzMamTRjvBaHZAy68d"], "routingKeys": ["EoGusetSxDJktp493VCyh981nUnzMamTRjvBaHZAy68d"], "priority": 5},
+    {"id": "#service-2", "type": "did-communication", "serviceEndpoint": "https://agent.com", "recipientKeys": ["did:sov:SKJVx2kn373FNgvff1SbJo#4", "#8"], "routingKeys": ["did:key:z6MktFXxTu8tHkoE1Jtqj4ApYEg1c44qmU1p7kq7QZXBtJv1#z6MktFXxTu8tHkoE1Jtqj4ApYEg1c44qmU1p7kq7QZXBtJv1"], "priority": 2}
+  ]
+}"##
+
+const BROKEN_DOCUMENT: str = r##"{
+  "id": "did:sov:LjgpST2rjsoxYegQDRm7EL",
+  "publicKey": [{"id": "did:sov:LjgpST2rjsoxYegQDRm7EL#4", "type": "Ed25519VerificationKey2018", "controller": "did:sov:LjgpST2rjsoxYegQDRm7EL", "publicKeyBase58": "-----BEGIN PUBLIC 9..."}],
+  "service": [{"id": "#7", "type": "did-communication", "serviceEndpoint": "https://agent.com/did-comm", "recipientKeys": ["DADEajsDSaksLng9h"], "routingKeys": ["DADEajsDSaksLng9h"], "priority": 10}],
+  "authentication": [{"id": "#4", "type": "Ed25519VerificationKey2018", "controller": "did:sov:LjgpST2rjsoxYegQDRm7EL", "publicKeyBase58": "-----BEGIN PUBLIC 9..."}]
+}"##
+
+/// The texts of one member in a list of objects.
+priv fn column(v: std.json.Value, list: str, name: str) -> Vec<str> fails { synapse.Fault } {
+    [genome.member_text(own, name) ?? "none" for own in list_of(v, list)? ?? []]
+}
+
+priv fn convert(service_id: str) -> std.json.Value fails { synapse.Fault, std.json.Bad } {
+    let old: std.json.Value = std.json.decode(OLD_DOCUMENT.replace("@@", service_id))?
+    let (document, _) = convert_did_doc(old)?
+    document.to_value()
+}
+
+test "an old DID document becomes the one that Credo makes" {
+    let v = convert("did:sov:SKJVx2kn373FNgvff1SbJo#service-1")?
+    std.test.assert_eq("ids", column(v, "verificationMethod", "id")?, ["#5UQ3drtE", "#EoGusetS"])
+    std.test.assert_eq("keys", column(v, "verificationMethod", "publicKeyBase58")?, ["5UQ3drtEMMQXaLLmEywbciW92jZaQgRYgfuzXfonV8iz", "EoGusetSxDJktp493VCyh981nUnzMamTRjvBaHZAy68d"])
+    std.test.assert_eq("controllers", column(v, "verificationMethod", "controller")?, ["#id", "#id"])
+    std.test.assert_eq("authentication", texts_of(v, "authentication")? ?? [], ["#EoGusetS", "#5UQ3drtE"])
+    let services = list_of(v, "service")? ?? []
+    std.test.assert_eq("services", column(v, "service", "id")?, ["#service-1", "#service-2"])
+    std.test.assert_eq("a verkey stays", texts_of(services[0], "recipientKeys")? ?? [], ["EoGusetSxDJktp493VCyh981nUnzMamTRjvBaHZAy68d"])
+    std.test.assert_eq("a reference follows its key", texts_of(services[1], "recipientKeys")? ?? [], ["#EoGusetS", "#5UQ3drtE"])
+}
+
+test "the id of an old service is what follows the first mark" {
+    for (old, new) in [
+        ("did:sov:SKJVx2kn373FNgvff1SbJo;service-1", "#service-1"),
+        ("did:sov:SKJVx2kn373FNgvff1SbJo;service-1;something-extra", "#service-1;something-extra"),
+        ("did:sov:SKJVx2kn373FNgvff1SbJo#service-1#something-extra", "#service-1#something-extra"),
+    ] {
+        std.test.assert_eq(old, column(convert(old)?, "service", "id")?[0], new)
+    }
+}
+
+test "an old DID document with a broken key is refused" {
+    let old: std.json.Value = std.json.decode(BROKEN_DOCUMENT)?
+    assert (try convert_did_doc(old)).is_err()
+}
+
+test "a mediator confirms only the keys that it names" {
+    let (key, other) = ("EoGusetSxDJktp493VCyh981nUnzMamTRjvBaHZAy68d", "5UQ3drtEMMQXaLLmEywbciW92jZaQgRYgfuzXfonV8iz")
+    let (one, both) = ([key.clone()], [key.clone(), other.clone()])
+    assert confirms("add:$key", one, false, false)?
+    assert confirms("add:$other add:$key", both, false, false)?
+    assert !confirms("", one, false, false)?
+    assert !confirms("add:$other", one, false, false)?
+    assert !confirms("add:$key", both, false, false)?
+    assert !confirms("remove:$key", one, false, false)?
+}

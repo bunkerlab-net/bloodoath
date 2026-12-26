@@ -24,7 +24,7 @@ pub fn Session.connection(s: Session) -> Option<(plasma.Tenant, str)> {
 /// Handles one whole message of the socket, text or binary. Send the result back on it, if there is one. After a fault
 /// the socket can stay open.
 pub fn Session.receive(mut s: Session, frame: [u8]) -> Option<str> needs { Wire } fails { Fault } {
-    let result = try take_in(s.owner, s.config, sort_letter(s.config, read_value(frame, s.config.max_message_bytes)?)?, .None, true)
+    let result = try take_in(s.owner, s.config, sort_letter(s.config, read_value(frame, s.config.max_message_bytes)?)?, .None, .Lasting)
     match result {
         .Ok(handled) => {
             if handled.inbound.can_answer { s.last = .Some(handled.inbound.clone()) }
@@ -35,9 +35,12 @@ pub fn Session.receive(mut s: Session, frame: [u8]) -> Option<str> needs { Wire 
     }
 }
 
+/// The last message that asked for answers on this socket, and proved who sent it.
+pub fn Session.last_message(s: Session) -> Option<Message> { if s.last is .Some(own) { .Some(own.message.clone()) } else { .None } }
+
 /// Seals a message for the other end of the socket, with the version that it uses. For protocols that send without
 /// being asked, such as the live mode of Message Pickup.
-pub fn Session.pack(s: Session, message: Message) -> str needs { Wire } fails { Fault } {
+pub fn Session.pack(s: Session, message: Message) -> str needs { Tools } fails { Fault } {
     let own = s.last.clone() ?? fail Fault.Refused { why: "nobody asked for messages on this socket" }
     pack_answer(s.config, own, Outbound { message: message.clone() })?
 }

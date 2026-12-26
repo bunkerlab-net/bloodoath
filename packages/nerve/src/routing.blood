@@ -1,0 +1,243 @@
+/// Where messages for us go: new keys, the DIDs that we make from them, and the mediator in front of us. This is Credo's
+/// `DidCommRoutingService` with the functions of `connections/services/helpers.ts`.
+namespace nerve
+
+/// A key of ours, in a form that a record can hold.
+@derive(std.Json, Eq, Show)
+pub struct OurKey {
+    /// The public half as a multikey, `z6Mk...`.
+    pub key: str,
+    /// The text of a `plasma.KeyRef`.
+    pub kms_key_id: str,
+}
+
+fn OurKey.reference(k: OurKey) -> plasma.KeyRef fails { synapse.Fault } { plasma.KeyRef.parse(k.kms_key_id) ?? fail synapse.Fault.NotFound { what: "the key" } }
+
+fn OurKey.public(k: OurKey) -> clot.Platelet fails { synapse.Fault } { clot.Platelet.from_multikey(k.key) catch { _ => fail bad("this is no key") } }
+
+/// Credo's `DidCommRouting`: a new key of ours, and the way to it.
+@derive(std.Json, Show)
+pub struct Routing {
+    /// URLs, or `synapse.QUEUE` if others have to keep messages for us.
+    pub endpoints: Vec<str>,
+    pub recipient_key: OurKey,
+    /// Version 2 has a key of its own for encryption.
+    pub agreement_key: Option<OurKey> = .None,
+    /// Multikeys of the mediators, the one next to us first.
+    pub routing_keys: Vec<str> = [],
+    /// The DID of a mediator of version 2, which takes the place of an endpoint.
+    pub routing_did: Option<str> = .None,
+    pub mediator_id: Option<str> = .None,
+}
+
+priv fn own_endpoints(config: Config) -> Vec<str> { if config.wire.endpoints.is_empty() { [synapse.QUEUE] } else { config.wire.endpoints.clone() } }
+
+priv fn new_key(tenant: plasma.Tenant, shape: spleen.KeyShape, purpose: spleen.Purpose) -> OurKey needs { spleen.Keys } fails { synapse.Fault } {
+    let (key, made) = spleen.Keys.create(tenant, .None, shape, purpose) catch { e => fail synapse.Fault.Key(e) }
+    OurKey { key: (made ?? fail synapse.Fault.Key(.WrongPurpose)).to_multikey(), kms_key_id: key.text() }
+}
+
+/// Makes a new key and the way to it, through the given mediator or the default one. The mediator knows the key when
+/// this returns, so call it outside of a transaction. Use each result for one invitation or connection only.
+pub fn create_routing(tenant: plasma.Tenant, config: Config, version: synapse.Version = .V1, mediator_id: Option<str> = .None, uses_default_mediator: bool = true) -> Routing
+    needs { synapse.Tools } fails { synapse.Fault }
+{
+    let found: Option<marrow.record.Record<synapse.MediationRecord>> = .None
+    if mediator_id is .Some(id) { found = .Some(find_mediation(tenant, id)? ?? fail synapse.Fault.NotFound { what: "the mediation" }) } else if uses_default_mediator { found = find_default_mediator(tenant)? }
+    if found is .Some(own) {
+        if own.body.role != synapse.RECIPIENT || own.body.state != synapse.MEDIATION_GRANTED { fail refuse("the mediator has not agreed yet") }
+        if version is .V2 && !is_mediation_v2(own.body) { fail refuse("a mediator of Coordinate Mediation 1.0 can't forward messages of DIDComm v2") }
+    }
+    // The key of version 1 also decrypts, and transit can't do that. The one of version 2 only signs.
+    let key = new_key(tenant, .Ed25519, if version is .V1 { .SignAndAgree } else { .Sign })?
+    let agreement: Option<OurKey> = if version is .V2 { .Some(new_key(tenant, config.wire.v2_key_agreement_curve, .Agree)?) } else { .None }
+    let made = Routing { endpoints: own_endpoints(config), recipient_key: key, agreement_key: agreement }
+    let .Some(mediation) = found else { return made }
+    let done = try behind_mediator(tenant, config, version, mediation, made)
+    match done {
+        .Ok(own) => own.clone()
+        .Err(e) => {
+            forget_keys(tenant, made)
+            fail e
+        }
+    }
+}
+
+priv fn behind_mediator(tenant: plasma.Tenant, config: Config, version: synapse.Version, mediation: marrow.record.Record<synapse.MediationRecord>, made: Routing) -> Routing
+    needs { synapse.Tools } fails { synapse.Fault }
+{
+    let names: Vec<str> = ["did:key:${made.recipient_key.key}"]
+    if made.agreement_key is .Some(own) { names.push("did:key:${own.key}") }
+    tell_mediator(tenant, config, mediation, names, false)?
+    let own = Routing { mediator_id: .Some(mediation.id.clone()), ..made.clone() }
+    if is_mediation_v2(mediation.body) {
+        let did = mediation.body.routingDid.clone() ?? fail refuse("the mediator has no routing DID")
+        if version is .V2 { return Routing { endpoints: [], routing_did: .Some(did), ..own } }
+        // Somebody who only speaks version 1 needs the endpoint and the key behind that DID.
+        let behind = synapse.routes_of(tenant, InlineService { endpoint: did, recipient_keys: ["did:key:${made.recipient_key.key}"] }.did()?, .V1)?
+        if behind.is_empty() { fail refuse("the mediator can't be reached with DIDComm v1") }
+        return Routing { endpoints: [behind[0].endpoint.clone()], routing_keys: [hop.key.clone() for hop in behind[0].routing], ..own }
+    }
+    Routing {
+        endpoints: if mediation.body.endpoint is .Some(endpoint) { [endpoint.clone()] } else { own.endpoints.clone() },
+        routing_keys: [synapse.Address.of_verkey(k)?.key.clone() for k in mediation.body.routingKeys], ..own
+    }
+}
+
+/// Deletes keys that nothing uses, because a step failed. A key that stays is only a waste.
+fn forget_keys(tenant: plasma.Tenant, made: Routing) needs { spleen.Keys, std.Log } {
+    let all: Vec<OurKey> = [made.recipient_key.clone()]
+    if made.agreement_key is .Some(own) { all.push(own.clone()) }
+    for one in all {
+        let .Some(key) = plasma.KeyRef.parse(one.kms_key_id) else { continue }
+        let gone = try spleen.Keys.delete(tenant, key)
+        if gone is .Err(_) { std.Log.warn("nerve: a key that nothing uses can't be deleted", []) }
+    }
+}
+
+// DIDs of ours
+
+/// A DID of ours with its document. A new one is not stored yet.
+struct OurDid {
+    document: genome.DidDocument,
+    keys: Vec<genome.DidDocumentKey>,
+    /// Absent for a DID that we had before.
+    record: Option<genome.DidRecord>,
+    mediator_id: Option<str>,
+}
+
+fn OurDid.did(o: OurDid) -> str { o.document.id() }
+
+/// DIDComm v1 finds a connection by its keys, so a key belongs to one DID only.
+priv fn demand_unused(tenant: plasma.Tenant, document: genome.DidDocument) needs { sql.Db } fails { synapse.Fault } {
+    let keys = document.recipient_keys() catch { _ => fail bad("the DID document names a key that it does not have") }
+    for key in keys {
+        for one in genome.find_all_dids_by_recipient_key(tenant, key) catch { e => fail synapse.Fault.Database(e) } {
+            if one.body.role is .Created { fail refuse("another DID of ours has this key. Use a DID in the invitation instead of the same routing twice") }
+        }
+    }
+}
+
+/// A `did:peer` of a document without an id. It is calculated here and stored in the transaction of the step.
+priv fn peer_did(input: genome.DidDocument, move keys: Vec<genome.DidDocumentKey>, num_algo: u8, mediator_id: Option<str>) -> OurDid needs { std.sys.Random } fails { synapse.Fault } {
+    let made = try {
+        let document = genome.DidDocument.from_value(input.to_value())?
+        let did = ""
+        let short: Vec<str> = []
+        if num_algo == 1 { did = genome.peer1_did(input.to_value()) } else if num_algo == 2 { did = genome.peer2_did(input)? } else {
+            let (one, long) = genome.peer4_dids(input)?
+            did = long.clone()
+            short.push(one.clone())
+            document.set_also_known_as(short)
+        }
+        document.set_id(did)
+        let record = genome.DidRecord.new(did, .Created)?
+        record.keys = keys.clone()
+        record.recipient_key_fingerprints = [k.to_multikey() for k in document.all_recipient_keys()?]
+        record.alternative_dids = short.clone()
+        // Only this kind can't be read from the DID itself.
+        if num_algo == 1 { record.document = .Some(genome.DidDocument.from_value(document.to_value())?) }
+        OurDid { document, keys: keys.clone(), record: .Some(record), mediator_id: mediator_id.clone() }
+    }
+    match move made { .Ok(own) => own, .Err(_) => fail bad("the DID can't be made") }
+}
+
+priv fn known_num_algo(wanted: Option<u8>, default: u8) -> u8 { if wanted is .Some(own) { if own == 1 || own == 2 || own == 4 { return own } }; default }
+
+/// Credo's `createPeerDidFromServices`, for version 1.
+fn did_from_services(tenant: plasma.Tenant, services: Vec<genome.ResolvedDidCommService>, num_algo: u8, mediator_id: Option<str>) -> OurDid
+    needs { sql.Db, std.sys.Random } fails { synapse.Fault }
+{
+    let (document, keys) = genome.create_peer_did_document_from_services(services) catch { _ => fail bad("the DID can't be made") }
+    demand_unused(tenant, document)?
+    peer_did(document, move keys, num_algo, mediator_id)?
+}
+
+fn services_of(routing: Routing) -> Vec<genome.ResolvedDidCommService> fails { synapse.Fault } {
+    let out: Vec<genome.ResolvedDidCommService> = []
+    let hops = [synapse.Address { key: k.clone() }.platelet()? for k in routing.routing_keys]
+    let index: u64 = 0
+    for endpoint in routing.endpoints {
+        out.push(genome.ResolvedDidCommService {
+            id: "#inline-$index", service_endpoint: endpoint.clone(), routing_keys: hops.clone(),
+            recipient_keys: [genome.OwnKey { key: routing.recipient_key.public()?, key_id: routing.recipient_key.kms_key_id.clone() }],
+        })
+        index += 1
+    }
+    out
+}
+
+/// Credo's `createPeerDidForV2OOB`: a DID with a key to sign and another one to encrypt.
+fn did_v2(tenant: plasma.Tenant, config: Config, routing: Routing, num_algo: u8) -> OurDid needs { synapse.Tools } fails { synapse.Fault } {
+    let agreement = routing.agreement_key.clone() ?? fail bad("DIDComm v2 needs a key for encryption")
+    let made = try {
+        let document = genome.DidDocument.new("")
+        document.add_embedded(.Authentication, genome.VerificationMethod.ed25519_2018("#key-1", "#id", routing.recipient_key.public()?)?)
+        let key = agreement.public()?
+        document.add_embedded(.KeyAgreement, if key.kind() is .X25519 { genome.VerificationMethod.x25519_2019("#key-2", "#id", key)? } else { genome.VerificationMethod.json_web_key_2020("#key-2", "#id", key)? })
+        let index: u64 = 0
+        let uris: Vec<str> = if routing.routing_did is .Some(did) { [did.clone()] } else { routing.endpoints.clone() }
+        for uri in uris {
+            document.add_service(genome.Service.didcomm_v2("#didcommmessaging-$index", [genome.DidCommV2Endpoint { uri: uri.clone(), routing_keys: .None, accept: .Some(["didcomm/v2"]) }]))
+            index += 1
+        }
+        document
+    } catch {
+        genome.Fault.Invalid { .. } | genome.Fault.NotFound { .. } | genome.Fault.Unsupported { .. } => fail bad("the DID can't be made")
+        e => fail e
+    }
+    let keys: Vec<genome.DidDocumentKey> = [
+        genome.DidDocumentKey { kms_key_id: routing.recipient_key.kms_key_id.clone(), relative_id: "#key-1" },
+        genome.DidDocumentKey { kms_key_id: agreement.kms_key_id.clone(), relative_id: "#key-2" },
+    ]
+    let own = peer_did(made, move keys, if num_algo == 2 { 2 } else { 4 }, routing.mediator_id)?
+    if routing.mediator_id is .Some(id) {
+        let mediation = find_mediation(tenant, id)? ?? fail synapse.Fault.NotFound { what: "the mediation" }
+        tell_mediator(tenant, config, mediation, [genome.short_form_did(own.did())], false)?
+    }
+    own
+}
+
+/// A DID that is ours already, with its keys. A DID URL that names one service is fine.
+fn existing_did(tenant: plasma.Tenant, did_url: str) -> OurDid needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { synapse.Fault } {
+    let parsed = genome.parse_did(did_url) ?? fail bad("this is no DID")
+    let created = genome.resolve_created_did_document_with_keys(tenant, parsed.did) catch {
+        genome.Fault.Invalid { .. } | genome.Fault.NotFound { .. } | genome.Fault.Unsupported { .. } => fail synapse.Fault.NotFound { what: "our DID" }
+        e => fail synapse.Fault.Database(e)
+    }
+    let mediator = mediator_of(tenant, created.document)?
+    OurDid { document: created.document.clone(), keys: created.keys.clone(), record: .None, mediator_id: mediator }
+}
+
+/// The Ed25519 keys with which others reach a DID of ours over version 1. Credo signs with them in a handshake.
+fn OurDid.signing_keys(o: OurDid) -> Vec<OurKey> fails { synapse.Fault } {
+    let all = o.document.recipient_keys_with_methods(true) catch { _ => fail bad("our DID document names a key that it does not have") }
+    let out: Vec<OurKey> = []
+    for one in all { if genome.kms_key_id_for(o.did(), one.method, o.keys) is .Some(name) { out.push(OurKey { key: one.key.to_multikey(), kms_key_id: name.clone() }) } }
+    out
+}
+
+/// Whether the key can speak for the DID: a key that signs for it, or one that it gets messages with, in either form.
+fn has_key(document: genome.DidDocument, key: clot.Platelet) -> bool {
+    let all: Vec<clot.Platelet> = []
+    if (try document.all_recipient_keys()) is .Ok(found) { for one in found { all.push(one.clone()) } }
+    if (try document.methods_by_purpose([.Authentication])) is .Ok(found) { for one in found { if (try genome.public_key_of(one)) is .Ok(own) { all.push(own.clone()) } } }
+    let turned = try key.to_x25519()
+    for one in all {
+        if one.equals(key) { return true }
+        if turned is .Ok(other) { if key.kind() is .Ed25519 && one.equals(other) { return true } }
+    }
+    false
+}
+
+/// The mediator that forwards messages for a DID of ours.
+fn mediator_of(tenant: plasma.Tenant, document: genome.DidDocument) -> Option<str> needs { sql.Db } fails { synapse.Fault } {
+    let names: Vec<marrow.record.Query> = [.tag("recipientDids", genome.short_form_did(document.id()))]
+    let keys = document.all_recipient_keys() catch { _ => fail bad("our DID document names a key that it does not have") }
+    for key in keys {
+        names.push(.tag("recipientDids", genome.did_key_of(key)))
+        if (try synapse.Address.new(key, .None).verkey()) is .Ok(verkey) { names.push(.tag("recipientKeys", verkey)) }
+    }
+    let all = marrow.record.search<synapse.MediationRecord>(tenant, .All([.tag("role", synapse.RECIPIENT), .Any(names)]), marrow.record.Page { limit: .Some(1) }) catch { e => fail synapse.Fault.Database(e) }
+    if all.is_empty() { .None } else { .Some(all[0].id.clone()) }
+}

@@ -18,7 +18,8 @@ fn Ground.call(g: Ground, request: Request) -> Response
     for followed in 0..=MAX_REDIRECTS {
         let answer = g.exchange(request, headers, url, trusted, deadline)?
         // A body could hold a secret, so a `GET` with one stays where it was sent.
-        if !(request.method is .Get && request.body.is_empty()) || !http.is_redirect(answer.status) { return answer }
+        let can_follow = request.follows_redirects && request.method is .Get && request.body.is_empty()
+        if !can_follow || !http.is_redirect(answer.status) { return answer }
         let target = answer.headers.get("Location") ?? return answer
         if followed == MAX_REDIRECTS { break }
         let next = http.resolve_location(url, target) catch { _ => fail Fault.BadRedirect { why: "the target is not a URL for http or https" } }

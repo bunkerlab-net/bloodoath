@@ -1,0 +1,465 @@
+/// Version 2, changing and ending connections, and mediators. The cases of `did-rotate.test.ts`, `mediation.test.ts`,
+/// `pickup.test.ts` and `V2MessagePickupProtocol.test.ts` of Credo 0.7.5, and of `did-rotate.test.ts`,
+/// `implicit.test.ts` and `OutOfBandInvitationV2.test.ts` of the 0.8.0 alpha.
+namespace nerve
+
+// Version 2
+
+fn new_invitations(world: World) needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (alice, bob, eve) = (world.people[0].clone(), world.people[1].clone(), world.people[2].clone())
+    let made = create_invitation(alice.tenant, alice.config, InvitationOptions { goal: .Some("To talk"), goal_code: .Some("talk") })?
+    let v = made.body.invitation()?
+    let wire = v.to_wire(alice.config)?
+    assert genome.member_text(wire, "type") == .Some(INVITATION_V2) && genome.member_text(wire, "typ") == .Some("application/didcomm-plain+json") && genome.member_text(wire, "id") == .Some(v.id.clone()) && wire.get_view("@type").is_none()
+    let body = member(wire, "body") ?? fail bad("no body")
+    assert genome.member_text(body, "goal_code") == .Some("talk") && texts_of(body, "accept")? == .Some(["didcomm/v2"])
+    let url = v.to_url("https://alice.example/i", alice.config)?
+    assert url.contains("?_oob=")
+    // A changed one is refused before anything is stored.
+    for pair in [("https://didcomm.org/out-of-band/2.0/invitation", "https://didcomm.org/out-of-band/3.0/invitation"), ("\"from\":\"did:", "\"from\":\"dad:"), ("\"from\":", "\"to\":")] {
+        refused(try Invitation.from_value(std.json.Value.parse(wire.encode().replace(pair.0, pair.1))?, alice.config), "")
+    }
+    let id = id_of_connection(receive_invitation_from_url(bob.tenant, bob.config, url, AcceptOptions { alias: .Some("Alice") })?)?
+    same(state_of(bob.tenant, id)?, synapse.COMPLETED)
+    assert find_connections(alice.tenant)?.is_empty() && work(world)? == ""
+    // The first message of any protocol makes the connection on the other side.
+    let _ = send_basic_message(bob.tenant, id, "Here I am")?
+    settle(world)?
+    let theirs = newest(alice.tenant)?.body
+    assert theirs.state == synapse.COMPLETED && theirs.didcommVersion == .Some(.V2) && theirs.outOfBandId == .Some(made.id.clone()) && theirs.role == synapse.RESPONDER
+    assert find_basic_messages(alice.tenant)?.len() == 1
+    same(states(alice.tenant, OUT_OF_BAND_STATE_CHANGED)?, "await-response done")
+    same(states(bob.tenant, OUT_OF_BAND_STATE_CHANGED)?, "initial done")
+    let _ = send_basic_message(alice.tenant, newest(alice.tenant)?.id, "Welcome")?
+    settle(world)?
+    assert find_basic_messages(bob.tenant, .tag("role", TEXT_RECEIVER))?.len() == 1
+    // It was for one use. Eve's message goes nowhere.
+    let hers = id_of_connection(receive_invitation(eve.tenant, eve.config, v)?)?
+    let _ = send_basic_message(eve.tenant, hers, "Me too")?
+    let before = find_connections(alice.tenant)?.len()
+    assert !work(world)?.contains("ok") && find_connections(alice.tenant)?.len() == before && find_basic_messages(alice.tenant, .tag("role", TEXT_RECEIVER))?.len() == 1
+    lose_errands()?
+}
+
+fn id_of_connection(got: Received) -> str fails { synapse.Fault } { (got.connection ?? fail bad("no connection")).id.clone() }
+
+/// Many people use one invitation of version 2. Each gets a DID of Alice that nobody else knows.
+fn new_many_uses(world: World) needs { Stage } fails { synapse.Fault, sql.Error } {
+    let (alice, bob, eve) = (world.people[0].clone(), world.people[1].clone(), world.people[2].clone())
+    let made = create_invitation(alice.tenant, alice.config, InvitationOptions { multi_use: true, version: .Some(.V2) })?
+    let v = made.body.invitation()?
+    let shared = v.from() ?? ""
+    let ids: Vec<str> = []
+    for who in [bob.clone(), eve.clone()] {
+        let id = id_of_connection(receive_invitation(who.tenant, who.config, v)?)?
+        let _ = send_ping(who.tenant, id)?
+        settle(world)?
+        let c = need_connection(who.tenant, id)?.body
+        assert c.theirDid.is_some() && !genome.is_same_did(c.theirDid ?? "", shared) && events(who.tenant, PING_RESPONSE_RECEIVED)?.len() == 1
+        let _ = send_basic_message(who.tenant, id, "again")?
+        settle(world)?
+        ids.push(c.theirDid ?? "")
+    }
+    assert ids[0] != ids[1] && find_connections(alice.tenant)?.len() == 2 && find_basic_messages(alice.tenant)?.len() == 2
+    let next = create_invitation(alice.tenant, alice.config, InvitationOptions { version: .Some(.V2) })?
+    // A first message that nobody signed or sealed with a key of theirs makes none either.
+    let to = synapse.routes_of(bob.tenant, next.body.invitation()?.from() ?? "", .V2)?[0].recipients.clone()
+    let plain = synapse.Message.new(PING_V2)?.to_v2(synapse.Headers {})
+    let _ = try give(alice, synapse.pack_anoncrypt(std.bytes.of_str(plain.encode()), to, .A256CbcHs512)?, .V2)
+    assert find_connections(alice.tenant)?.len() == 2
+}
+
+/// Without the setting nobody gets a connection by a message.
+fn new_strict(world: World) needs { Stage } fails { synapse.Fault } {
+    let (alice, bob) = (world.people[0].clone(), world.people[1].clone())
+    let made = create_invitation(alice.tenant, alice.config, InvitationOptions { version: .Some(.V2) })?
+    let id = id_of_connection(receive_invitation(bob.tenant, bob.config, made.body.invitation()?)?)?
+    refused(try give(alice, sealed(bob, id, synapse.Message.new(PING_V2)?)?, .V2), "")
+    assert find_connections(alice.tenant)?.is_empty()
+}
+
+/// An invitation by a public DID, a message in an invitation, and a connection that is used again.
+fn new_shortcuts(world: World) needs { Stage } fails { synapse.Fault, sql.Error } {
+    let (alice, bob) = (world.people[0].clone(), world.people[1].clone())
+    let own = did_v2(alice.tenant, alice.config, create_routing(alice.tenant, alice.config, .V2)?, 2)?
+    let change = Change.new(alice.tenant)
+    change.our_did(own)
+    let _ = change.commit()?
+    let id = id_of_connection(receive_implicit_invitation(bob.tenant, bob.config, own.did())?)?
+    assert need_connection(bob.tenant, id)?.body.nextParentThreadId.is_none() && need_connection(bob.tenant, id)?.body.version() is .V2
+    let _ = send_basic_message(bob.tenant, id, "Hello")?
+    settle(world)?
+    assert find_connections(alice.tenant)?.len() == 1 && find_basic_messages(alice.tenant)?.len() == 1
+    refused(try receive_implicit_invitation(bob.tenant, bob.config, own.did(), AcceptOptions {}, [DID_EXCHANGE], .Some(.V2)), "has no handshake")
+    // The same DID in an invitation: Bob writes on the connection that he has, and names the invitation once.
+    let made = create_invitation(alice.tenant, alice.config, InvitationOptions { version: .Some(.V2), invitation_did: .Some(own.did()), messages: [synapse.Message.new(NOTE)?] })?
+    let got = receive_invitation(bob.tenant, bob.config, made.body.invitation()?, AcceptOptions { reuse_connection: true })?
+    settle(world)?
+    assert events(bob.tenant, "noted")?.len() == 1 && find_out_of_band(bob.tenant, got.out_of_band.id)?.is_some()
+}
+
+/// Eve copies the public DID of Alice into an invitation of her own, with a message in it that Bob would take from
+/// Alice. This is `didcomm-authenticated-connection-changes`: Credo 0.7.5 lets her move or end the connection.
+fn poisoned_invitations(world: World) needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (alice, bob, eve) = (world.people[0].clone(), world.people[1].clone(), world.people[2].clone())
+    let did = public_did(alice)?
+    let hers = public_did(eve)?
+    let made = create_invitation(alice.tenant, alice.config, InvitationOptions { invitation_did: .Some(did.clone()), handshake_protocols: [DID_EXCHANGE] })?
+    let id = id_of_connection(receive_invitation(bob.tenant, bob.config, made.body.invitation()?)?)?
+    settle(world)?
+    let asked = request_mediation(bob.tenant, bob.config, id)?
+    lose_errands()?
+    let version = need_connection(bob.tenant, id)?.version
+    let thread = "\"~thread\":{\"thid\":\"${asked.body.threadId}\"}"
+    let all = [
+        r#"{"@type":"https://didcomm.org/did-rotate/1.0/hangup"}"#, fill(r#"{"@type":"https://didcomm.org/did-rotate/1.0/rotate","to_did":"@@"}"#, hers),
+        fill(r#"{"@type":"https://didcomm.org/coordinate-mediation/1.0/mediate-grant","endpoint":"https://eve.example/didcomm","routing_keys":[],@@}"#, thread), fill(r#"{"@type":"https://didcomm.org/coordinate-mediation/1.0/mediate-deny",@@}"#, thread),
+        r#"{"@type":"https://didcomm.org/questionanswer/1.0/question","question_text":"Pay?","valid_responses":[{"text":"Yes"}]}"#, r#"{"@type":"https://didcomm.org/basicmessage/2.0/message","content":"From Alice"}"#,
+        r#"{"@type":"https://didcomm.org/messagepickup/2.0/delivery-request","limit":10}"#, r#"{"@type":"https://didcomm.org/action-menu/1.0/menu-request"}"#, r#"{"@type":"https://didcomm.org/notification/1.0/ack","status":"OK"}"#,
+    ]
+    for json in all {
+        let v = Invitation { id: new_id()?, services: [.Did(did.clone())], requests: [synapse.Attachment.of_json("r", message(json)?.to_value())] }
+        let got = receive_invitation(bob.tenant, bob.config, v, AcceptOptions { reuse_connection: true })?
+        same(id_of_connection(got)?, id)
+        let done = work(world)?
+        std.test.assert_eq("$json: $done", done.contains("nobody proved"), true)
+        lose_errands()?
+    }
+    assert need_connection(bob.tenant, id)?.version == version && (find_mediation(bob.tenant, asked.id)? ?? fail bad("no mediation")).body.state == synapse.MEDIATION_REQUESTED
+    assert find_questions(bob.tenant)?.is_empty() && find_basic_messages(bob.tenant)?.is_empty() && find_active_menu(bob.tenant, id, MENU_RESPONDER)?.is_none()
+}
+
+// Changing and ending
+
+fn rotations(world: World) needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (alice, bob, eve) = (world.people[0].clone(), world.people[1].clone(), world.people[2].clone())
+    for version in [synapse.Version.V1, .V2] {
+        let (hers, his) = connected(world, version)?
+        let old = need_connection(alice.tenant, hers)?.body.did.clone() ?? ""
+        // A message that is on its way while Alice changes her DID.
+        let late = if version is .V1 { sealed(bob, his, message(r#"{"@type":"https://didcomm.org/basicmessage/2.0/message","content":"late"}"#)?)? } else { "" }
+        let next = rotate(alice.tenant, alice.config, hers)?
+        if version is .V1 { refused(try rotate(alice.tenant, alice.config, hers), "already an existing opened did rotation") }
+        settle(world)?
+        let (ours, theirs) = (need_connection(alice.tenant, hers)?.body, need_connection(bob.tenant, his)?.body)
+        assert ours.did == .Some(next.clone()) && genome.is_same_did(theirs.theirDid ?? "", next) && ours.previousDids.any({ d => genome.is_same_did(d, old) }) && theirs.previousTheirDids.any({ d => genome.is_same_did(d, old) })
+        assert events(alice.tenant, synapse.CONNECTION_DID_ROTATED)?.any({ e => e.contains(hers) && e.contains("ourDid") }) && events(bob.tenant, synapse.CONNECTION_DID_ROTATED)?.any({ e => e.contains(his) && e.contains("theirDid") })
+        if version is .V1 { let _ = give(alice, late)? }
+        let _ = send_basic_message(bob.tenant, his, "to the new one")?
+        settle(world)?
+        let _ = send_basic_message(alice.tenant, hers, "from the new one")?
+        settle(world)?
+        assert find_basic_messages(alice.tenant, .All([.tag("connectionId", hers), .tag("role", TEXT_RECEIVER)]))?.len() == (if version is .V1 { 2 } else { 1 })
+        assert find_basic_messages(bob.tenant, .All([.tag("connectionId", his), .tag("role", TEXT_RECEIVER)]))?.len() == 1
+        // Then the old DID is forgotten.
+        remove_previous_dids(alice.tenant, alice.config, hers)?
+        assert need_connection(alice.tenant, hers)?.body.previousDids.is_empty()
+        if version is .V2 { continue }
+
+        // A DID that Bob can't use.
+        for wrong in [("did:peer:2.nonsense", "e.did.unresolvable"), ("did:key:z6MkijBsFPbW4fQyvnpM9Yt2AhHYTh7N1zH6xp1mPrJJfZe1", "e.did.doc_unsupported"), ("${next}#key-1", "e.did.method_unsupported")] {
+            let before = need_connection(bob.tenant, his)?.version
+            let _ = give(bob, sealed(alice, hers, message(fill(r#"{"@type":"https://didcomm.org/did-rotate/1.0/rotate","to_did":"@@"}"#, wrong.0))?)?)?
+            assert need_connection(bob.tenant, his)?.version == before
+            let said = marrow.outbox.take([synapse.MESSAGE_ERRAND], 1_000)? ?? fail bad("nothing was answered")
+            std.test.assert_eq("${wrong.0}: ${said.body}", said.body.contains(wrong.1) && said.body.contains(ROTATE_PROBLEM), true)
+            lose_errands()?
+        }
+        // Eve is connected too. What she says is about her connection only, and an agreement needs a question.
+        let (_, other) = join(world, 0, 2)?
+        let untouched = need_connection(alice.tenant, hers)?.version
+        let asked = rotate(alice.tenant, alice.config, hers)?
+        let waiting = rotating(need_connection(alice.tenant, hers)?.body) ?? fail bad("no rotation")
+        assert asked == waiting.did
+        let ack = r#"{"@type":"https://didcomm.org/did-rotate/1.0/ack","status":"OK","~thread":{"thid":"@@"}}"#
+        refused(try give(alice, sealed(eve, other, message(fill(ack, waiting.threadId))?)?), "No did rotation data")
+        refused(try give(alice, sealed(bob, his, message(fill(ack, "another"))?)?), "does not match incoming message")
+        let _ = give(alice, sealed(eve, other, synapse.Message.new(HANGUP)?)?)?
+        same(state_of(alice.tenant, hers)?, synapse.COMPLETED)
+        assert need_connection(alice.tenant, hers)?.version == untouched + 1
+        settle(world)?
+        same(need_connection(alice.tenant, hers)?.body.did ?? "", asked)
+    }
+}
+
+fn goodbyes(world: World) needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (alice, bob) = (world.people[0].clone(), world.people[1].clone())
+    for version in [synapse.Version.V1, .V2] {
+        for deletes in [false, true] {
+            let (hers, his) = connected(world, version)?
+            let late = sealed(alice, hers, message(r#"{"@type":"https://didcomm.org/basicmessage/2.0/message","content":"late"}"#)?)?
+            hangup(alice.tenant, alice.config, hers, deletes)?
+            settle(world)?
+            let theirs = need_connection(bob.tenant, his)?.body
+            assert theirs.state == synapse.ABANDONED && theirs.theirDid.is_none() && theirs.errorMessage == .Some(synapse.HANGUP_BY_THEM)
+            assert events(bob.tenant, synapse.CONNECTION_DID_ROTATED)?.any({ e => e.contains(his) })
+            if deletes { refused(try need_connection(alice.tenant, hers), "NotFound") } else {
+                let ours = need_connection(alice.tenant, hers)?.body
+                assert ours.state == synapse.ABANDONED && ours.did.is_none() && ours.errorMessage == .Some(synapse.HANGUP_BY_US)
+                refused(try hangup(alice.tenant, alice.config, hers), "not ready")
+            }
+            let before = traces()?
+            refused(try send_basic_message(bob.tenant, his, "x"), "not ready")
+            refused(try give(bob, late, version), "")
+            assert find_basic_messages(bob.tenant)?.is_empty()
+            same(traces()?, before)
+        }
+    }
+}
+
+// Mediators. Alice has an address, Bob has none, and Mia keeps his messages. Eve is another client of hers.
+
+/// Bob and Mia are connected, and Mia is his mediator. The ids of both connections.
+priv fn with_mediator(world: World, version: synapse.Version) -> (str, str) needs { Stage } fails { synapse.Fault, sql.Error } {
+    let (bob, mia) = (world.people[1].clone(), world.people[2].clone())
+    let (hers, his) = join(world, 2, 1, version)?
+    let asked = request_mediation(bob.tenant, bob.config, his)?
+    same(asked.body.state, synapse.MEDIATION_REQUESTED)
+    refused(try request_mediation(bob.tenant, bob.config, his), "was asked for mediation before")
+    refused(try create_routing(bob.tenant, bob.config, version, .Some(asked.id.clone())), "has not agreed yet")
+    settle(world)?
+    same((find_mediation(bob.tenant, asked.id)? ?? fail bad("no mediation")).body.state, synapse.MEDIATION_GRANTED)
+    same((find_mediation_by_connection(mia.tenant, hers, synapse.MEDIATOR)? ?? fail bad("no mediation")).body.state, synapse.MEDIATION_GRANTED)
+    set_default_mediator(bob.tenant, .Some(asked.id.clone()))?
+    (hers, his)
+}
+
+/// Bob asks until nothing is left.
+priv fn fetch(world: World, his: str, how: PickupVersion) needs { Stage } fails { synapse.Fault, sql.Error } {
+    let bob = world.people[1].clone()
+    let thread = pick_up(bob.tenant, bob.config, his, .Some(how), .None, .Some(2))?
+    settle(world)?
+    std.test.assert_eq("the pickup $how did not end", events(bob.tenant, PICKUP_COMPLETED)?.count({ e => e.contains(thread) }), 1)
+    settle(world)?
+}
+
+fn mediated(world: World, version: synapse.Version, how: PickupVersion) needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (alice, bob, mia) = (world.people[0].clone(), world.people[1].clone(), world.people[2].clone())
+    let (hers, his) = with_mediator(world, version)?
+    same(states(bob.tenant, MEDIATION_STATE_CHANGED)?, "requested granted")
+    same(states(mia.tenant, MEDIATION_STATE_CHANGED)?, "requested granted")
+    let made = create_invitation(bob.tenant, bob.config, InvitationOptions { version: .Some(version) })?
+    let own = find_default_mediator(bob.tenant)? ?? fail bad("no mediator")
+    assert made.body.mediatorId == .Some(own.id.clone()) && events(bob.tenant, KEYLIST_UPDATED)?.len() >= 1
+    let theirs = id_of_connection(receive_invitation(alice.tenant, alice.config, made.body.invitation()?)?)?
+    if version is .V2 { let _ = send_ping(alice.tenant, theirs)? }
+    // Alice's message lies at Mia's until Bob asks for it.
+    settle(world)?
+    assert find_connections(bob.tenant, .tag("outOfBandId", made.id))?.is_empty()
+    keeps(mia, hers, 1)?
+    fetch(world, his, how)?
+    fetch(world, his, how)?
+    let c = find_connections(bob.tenant, .tag("outOfBandId", made.id))?[0].clone()
+    same(c.body.state, synapse.COMPLETED)
+    same(state_of(alice.tenant, theirs)?, synapse.COMPLETED)
+    for i in 0..5 { let _ = send_basic_message(alice.tenant, theirs, "message $i")? }
+    settle(world)?
+    keeps(mia, hers, 5)?
+    fetch(world, his, how)?
+    assert marrow.pickup.count(mia.tenant, hers, .None)? == 0 && sql"SELECT count(*) FROM oath_pickup".scalar<i64>()? == 0
+    let got = [m.body.content.clone() for m in find_basic_messages(bob.tenant, .tag("connectionId", c.id))?]
+    for i in 0..5 { std.test.assert_eq("message $i did not come once", got.count({ t => t == "message $i" }), 1) }
+    let _ = send_basic_message(bob.tenant, c.id, "Thank you")?
+    settle(world)?
+    assert find_basic_messages(alice.tenant, .tag("role", TEXT_RECEIVER))?.len() == 1
+
+    // Bob asks for a new invitation without a mediator, and changes his mind about the default one.
+    let direct = create_routing(bob.tenant, bob.config, version, .None, false)?
+    assert direct.mediator_id.is_none() && direct.endpoints == [synapse.QUEUE]
+    set_default_mediator(bob.tenant, .None)?
+    assert find_default_mediator(bob.tenant)?.is_none()
+    // A connection that is gone needs no key at the mediator.
+    let keys = [r.body.recipientKeys.len() + r.body.recipientDids.len() for r in find_mediations(mia.tenant)?][0]
+    delete_connection(bob.tenant, bob.config, c.id)?
+    settle(world)?
+    assert [r.body.recipientKeys.len() + r.body.recipientDids.len() for r in find_mediations(mia.tenant)?][0] < keys
+}
+
+/// Eve is a client of the same mediator, and tries to get at the messages and keys of Bob.
+fn neighbours(world: World) needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (bob, mia, eve) = (world.people[1].clone(), world.people[2].clone(), world.people[3].clone())
+    let (at_bob, his) = with_mediator(world, .V1)?
+    let made = create_invitation(bob.tenant, bob.config, InvitationOptions { version: .Some(.V1) })?
+    let key = made.body.invitationInlineServiceKeys[0].clone()
+    let kept = synapse.queue_message(mia.tenant, mia.config.wire, at_bob, ["did:key:${key.key}"], r#"{"protected":"x"}"#)?
+    let (_, hers) = join(world, 2, 3)?
+    let before = traces()?
+    // Before Mia is her mediator, she can't register anything.
+    let update = message(fill(r#"{"@type":"https://didcomm.org/coordinate-mediation/1.0/keylist-update","updates":[{"recipient_key":"did:key:@@","action":"add"}]}"#, key.key))?
+    refused(try give(mia, sealed(eve, hers, update)?), "")
+    same(traces()?, before)
+    let asked = request_mediation(eve.tenant, eve.config, hers)?
+    settle(world)?
+    let granted = find_mediation(eve.tenant, asked.id)? ?? fail bad("no mediation")
+    refused(try notify_keylist_update(eve.tenant, eve.config, granted.id, "did:key:${key.key}"), "does not take the key")
+    refused(try notify_keylist_update(bob.tenant, bob.config, granted.id, "did:key:${key.key}"), "NotFound")
+    for request in [
+        message(fill(r#"{"@type":"https://didcomm.org/messagepickup/2.0/status-request","recipient_key":"did:key:@@"}"#, key.key))?, message(fill(r#"{"@type":"https://didcomm.org/messagepickup/2.0/delivery-request","limit":10,"recipient_key":"did:key:@@"}"#, key.key))?,
+        message(fill(r#"{"@type":"https://didcomm.org/messagepickup/2.0/messages-received","message_id_list":["@@"]}"#, kept))?, message(r#"{"@type":"https://didcomm.org/messagepickup/1.0/batch-pickup","batch_size":100}"#)?,
+    ] {
+        let own = request.clone()
+        own.set_return_route(.All)
+        let _ = give(mia, sealed(eve, hers, own)?)? ?? fail bad("no answer")
+    }
+    assert marrow.pickup.count(mia.tenant, at_bob, .None)? == 1 && marrow.pickup.count(mia.tenant, at_bob, .Some("did:key:${key.key}"))? == 1
+    let long = std.text.join([r#"{"recipient_key":"did:key:z6MkijBsFPbW4fQyvnpM9Yt2AhHYTh7N1zH6xp1mPrJJfZe1","action":"add"}"# for _ in 0..1_001], ",")
+    refused(try give(mia, sealed(eve, hers, message(fill(r#"{"@type":"https://didcomm.org/coordinate-mediation/1.0/keylist-update","updates":[@@]}"#, long))?)?), "TooLarge")
+    // A grant that nobody asked for, or that came already.
+    let theirs = find_mediations(mia.tenant)?[0].clone()
+    refused(try give(eve, sealed_back(mia, theirs.body.connectionId, message(r#"{"@type":"https://didcomm.org/coordinate-mediation/1.0/mediate-grant","endpoint":"https://evil.example","routing_keys":[]}"#)?)?), "")
+    same((find_mediation(eve.tenant, asked.id)? ?? fail bad("no mediation")).body.endpoint ?? "", "https://mia.example/didcomm")
+    let _ = his
+}
+
+/// The mediator looks at each request, and says yes to one and no to another.
+fn decisions(world: World) needs { Stage } fails { synapse.Fault, sql.Error } {
+    let mia = world.people[2].clone()
+    let own = world.clone()
+    for version in [synapse.Version.V1, .V2] {
+        for wants in [true, false] {
+            let who: u64 = if wants { 1 } else { 3 }
+            let client = own.people[who].clone()
+            let (hers, his) = join(own, 2, who, version)?
+            let asked = request_mediation(client.tenant, client.config, his)?
+            settle(own)?
+            let waits = find_mediation_by_connection(mia.tenant, hers, synapse.MEDIATOR)? ?? fail bad("no request")
+            same(waits.body.state, synapse.MEDIATION_REQUESTED)
+            let decided = if wants { grant_mediation(mia.tenant, mia.config, waits.id)? } else { deny_mediation(mia.tenant, mia.config, waits.id)? }
+            refused(try grant_mediation(mia.tenant, mia.config, waits.id), "nobody waits for a decision")
+            // Somebody without an endpoint gets the answer from the queue, and asks for it as for any other message.
+            let _ = work(own)?
+            let _ = pick_up(client.tenant, client.config, his)?
+            settle(own)?
+            same((find_mediation(client.tenant, asked.id)? ?? fail bad("no mediation")).body.state, decided.body.state)
+            if !wants { refused(try set_default_mediator(client.tenant, .Some(waits.id.clone())), "NotFound") }
+        }
+    }
+}
+
+/// A socket on which Mia pushes what comes for Bob.
+fn live(world: World) needs { Stage, cannula.Recorded } fails { synapse.Fault, sql.Error } {
+    let (alice, bob, mia) = (world.people[0].clone(), world.people[1].clone(), world.people[2].clone())
+    // Otherwise the DID would lead to the socket, and in this harness only Bob can open one.
+    let plain = mia.config.clone()
+    plain.wire.endpoints = [mia.config.wire.endpoints[0].clone()]
+    let _ = mediator_routing_did(mia.tenant, plain)?
+    for version in [synapse.Version.V1, .V2] {
+        let (hers, his) = with_mediator(world, version)?
+        let made = create_invitation(bob.tenant, bob.config, InvitationOptions { version: .Some(version) })?
+        let theirs = id_of_connection(receive_invitation(alice.tenant, alice.config, made.body.invitation()?)?)?
+        if version is .V2 { let _ = send_ping(alice.tenant, theirs, false)? }
+        settle(world)?
+        fetch(world, his, if version is .V1 { .V2 } else { .V4 })?
+        fetch(world, his, if version is .V1 { .V2 } else { .V4 })?
+        let change = synapse.Message.new(if version is .V1 { LIVE_DELIVERY_CHANGE } else { LIVE_DELIVERY_CHANGE_V4 })?
+        change.set("live_delivery", genome.bool_value(true))
+        change.set_return_route(.All)
+        // One HTTP request can't stay open.
+        let answer = give(mia, sealed(bob, his, change)?, version)? ?? fail bad("no answer")
+        let reports = events(bob.tenant, PROBLEM_REPORT_RECEIVED)?.len()
+        synapse.receive_sealed(bob.tenant, bob.config.wire, std.bytes.of_str(answer.body))?
+        assert events(bob.tenant, PROBLEM_REPORT_RECEIVED)?.len() == (if version is .V1 { reports } else { reports + 1 })
+
+        let socket = Socket.new(mia.config, .Some(mia.tenant.clone()))
+        assert !socket.is_live() && socket.collect()?.is_empty()
+        change.set_id(new_id()?)?
+        let status = socket.receive(std.bytes.of_str(sealed(bob, his, change)?))? ?? fail bad("no status")
+        assert socket.is_live()
+        synapse.receive_sealed(bob.tenant, bob.config.wire, std.bytes.of_str(status))?
+        let _ = send_basic_message(alice.tenant, theirs, "live")?
+        settle(world)?
+        keeps(mia, hers, 1)?
+        let frames = socket.collect()?
+        assert frames.len() == 1
+        // It is on its way, so nobody else gets it. After the socket broke, it comes again.
+        assert socket.collect()?.is_empty()
+        socket.put_back(frames[0])?
+        let again = socket.collect()?
+        assert again.len() == 1
+        synapse.receive_sealed(bob.tenant, bob.config.wire, std.bytes.of_str(again[0].body))?
+        socket.sent(again[0])?
+        assert sql"SELECT count(*) FROM oath_pickup".scalar<i64>()? == 1
+        settle(world)?
+        // Bob confirmed it, and a worker of his has opened it.
+        assert sql"SELECT count(*) FROM oath_pickup".scalar<i64>()? == 0 && find_basic_messages(bob.tenant, .All([.tag("role", TEXT_RECEIVER)]))?.any({ m => m.body.content == "live" })
+        change.set("live_delivery", genome.bool_value(false))
+        change.set_id(new_id()?)?
+        let _ = socket.receive(std.bytes.of_str(sealed(bob, his, change)?))?
+        assert !socket.is_live()
+
+        // The other end: Bob opens a socket to Mia. The harness lets one frame arrive on it, which nobody sealed.
+        assert pick_up_live(bob.tenant, bob.config, his, 2_000)? == 1
+        assert cannula.Recorded.calls().any({ c => c.url == "wss://mia.example/didcomm" })
+        set_default_mediator(bob.tenant, .None)?
+    }
+}
+
+/// Mia seals for somebody without an endpoint, as she does on a socket.
+priv fn sealed_back(mia: Person, connection_id: str, m: synapse.Message) -> str needs { synapse.Wire } fails { synapse.Fault } { synapse.seal_on_socket(mia.tenant, mia.config.wire, connection_id, m, ["didcomm"])?.body.clone() }
+
+/// Sends a request of Bob to Mia and lets Bob read her answer. The result is what Bob does next: the bodies of his
+/// errands, which are not done.
+priv fn follow(world: World, his: str, json: str) -> str needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (bob, mia) = (world.people[1].clone(), world.people[2].clone())
+    let request = message(json)?
+    request.set_return_route(.All)
+    let answer = give(mia, sealed(bob, his, request)?)? ?? fail bad("no answer")
+    // What went back at once is not sent again.
+    lose_errands()?
+    synapse.receive_sealed(bob.tenant, bob.config.wire, std.bytes.of_str(answer.body))?
+    let out: Vec<str> = []
+    while marrow.outbox.take(ALL_ERRANDS, 60_000)? is .Some(errand) { out.push("${errand.kind} ${errand.body}") }
+    lose_errands()?
+    std.text.join(out, "\n")
+}
+
+priv fn waits_for(mia: Person, connection_id: str) -> i64 needs { sql.Db } fails { sql.Error } { marrow.pickup.count(mia.tenant, connection_id, .None)? }
+
+priv fn queue(mia: Person, connection_id: str, name: str, body: str) needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let _ = synapse.queue_message(mia.tenant, mia.config.wire, connection_id, [name.clone()], fill(r#"{"protected":"@@"}"#, body))?
+}
+
+/// What the mediator answers, message by message.
+fn pickup_answers(world: World) needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (bob, mia) = (world.people[1].clone(), world.people[2].clone())
+    let (hers, his) = join(world, 2, 1)?
+    for i in 0..4 { queue(mia, hers, if i == 0 { INDICIO_KEY } else { "did:key:z6Mkother" }, "$i")? }
+    let all = follow(world, his, r#"{"@type":"https://didcomm.org/messagepickup/2.0/status-request"}"#)?
+    assert all.contains(DELIVERY_REQUEST) && all.contains("\"limit\":4") && !all.contains("recipient_key")
+    // The key in base58, as Aries RFC 0685 has it, and what Bob asks for next is for the same key.
+    let one = follow(world, his, r#"{"@type":"https://didcomm.org/messagepickup/2.0/status-request","recipient_key":"5Gvpf9M4j7vWpHyeTyvBKbjYe7qWc72kGo6qZaLHkLrd"}"#)?
+    assert one.contains("\"limit\":1") && one.contains("5Gvpf9M4j7vWpHyeTyvBKbjYe7qWc72kGo6qZaLHkLrd")
+    let none = events(bob.tenant, PICKUP_COMPLETED)?.len()
+    same(follow(world, his, r#"{"@type":"https://didcomm.org/messagepickup/2.0/status-request","recipient_key":"GHFs1PtTZn7faNKDeg1AsSpzAP2BjUrEcfTvn77JpQMD"}"#)?, "")
+    assert events(bob.tenant, PICKUP_COMPLETED)?.len() == none + 1
+    // Two messages come, and stay until Bob confirms them. In the meantime nobody else gets them.
+    let two = follow(world, his, r#"{"@type":"https://didcomm.org/messagepickup/2.0/delivery-request","limit":2}"#)?
+    assert two.split(PICKED_ERRAND).len() == 3 && two.contains(MESSAGES_RECEIVED) && waits_for(mia, hers)? == 2
+    let ids = [m.id.clone() for m in marrow.pickup.take(mia.tenant, hers, .None, 10)?]
+    marrow.pickup.put_back(mia.tenant, hers, ids)?
+    let some = follow(world, his, fill(r#"{"@type":"https://didcomm.org/messagepickup/2.0/messages-received","message_id_list":["@@"]}"#, ids[0]))?
+    assert some.contains("\"limit\":1") && waits_for(mia, hers)? == 1
+    // Version 1.0 confirms nothing, so what goes out is gone.
+    let batch = follow(world, his, r#"{"@type":"https://didcomm.org/messagepickup/1.0/batch-pickup","batch_size":10}"#)?
+    assert batch.split(PICKED_ERRAND).len() == 2 && batch.contains(BATCH_PICKUP) && waits_for(mia, hers)? == 0
+    let _ = sql"DELETE FROM oath_pickup".exec()?
+    same(follow(world, his, r#"{"@type":"https://didcomm.org/messagepickup/1.0/batch-pickup","batch_size":10}"#)?, "")
+    same(follow(world, his, r#"{"@type":"https://didcomm.org/messagepickup/2.0/delivery-request","limit":10}"#)?, "")
+
+    // An answer must not be larger than what Bob can read. In this scene that is 100,000 bytes.
+    for _ in 0..3 { queue(mia, hers, "did:key:x", "x".repeat(20_000))? }
+    let fits = follow(world, his, r#"{"@type":"https://didcomm.org/messagepickup/2.0/delivery-request","limit":10}"#)?
+    assert fits.split(PICKED_ERRAND).len() == 3 && waits_for(mia, hers)? == 1
+
+    // Without a way back nothing leaves the queue, and an answer never goes into it.
+    let before = traces()?
+    refused(try give(mia, sealed(bob, his, message(r#"{"@type":"https://didcomm.org/messagepickup/1.0/batch-pickup","batch_size":10}"#)?)?), "")
+    same(traces()?, before)
+    for bad_one in [r#"{"@type":"https://didcomm.org/messagepickup/1.0/batch-pickup","batch_size":-1}"#, r#"{"@type":"https://didcomm.org/messagepickup/2.0/delivery-request"}"#, r#"{"@type":"https://didcomm.org/messagepickup/2.0/messages-received"}"#] { refused(try give(mia, sealed(bob, his, message(bad_one)?)?), "") }
+    refused(try give(mia, sealed(bob, his, message(fill(r#"{"@type":"https://didcomm.org/messagepickup/2.0/messages-received","message_id_list":[@@]}"#, std.text.join(["\"x\"" for _ in 0..1_001], ",")))?)?), "TooLarge")
+    refused(try synapse.receive_sealed(bob.tenant, bob.config.wire, std.bytes.of_str(sealed_back(mia, hers, message(r#"{"@type":"https://didcomm.org/messagepickup/2.0/delivery"}"#)?)?)), "no attachments")
+    let plain = message(r#"{"@type":"https://didcomm.org/messagepickup/2.0/delivery","~attach":[{"@id":"1","data":{"json":{"@type":"https://didcomm.org/basicmessage/2.0/message","@id":"m","content":"nobody sealed this"}}}]}"#)?
+    synapse.receive_sealed(bob.tenant, bob.config.wire, std.bytes.of_str(sealed_back(mia, hers, plain)?))?
+    let _ = work(world)?
+    assert find_basic_messages(bob.tenant)?.is_empty()
+}

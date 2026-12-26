@@ -71,7 +71,7 @@ fn is_thread_id(text: str) -> bool { is_short_id(text) || genome.parse_did(text)
 
 /// A time as JSON has it, also in the forms that some agents write: with a space, without seconds or a zone, or a day
 /// alone.
-fn read_time(text: str) -> Option<i64> {
+pub fn read_time(text: str) -> Option<i64> {
     let bytes: [u8] = text
     if bytes.len < 10 || bytes.len > 40 || !bytes.all({ b => b < 0x80 }) { return .None }
     let day = text[0..10]
@@ -371,8 +371,15 @@ pub fn Message.add_attachment(mut m: Message, attachment: Attachment, name: str 
     genome.append_member(mut m.json, name, attachment.to_value(), genome.unranked)
 }
 
+/// Whether the message belongs to Message Pickup of any version.
+fn Message.is_pickup(m: Message) -> bool { if MessageType.parse(m.kind()) is .Some(kind) { kind.protocol.name == "messagepickup" || kind.protocol.name == "message-pickup" } else { false } }
+
 /// Checks the number and the sizes of all attachments, wherever the protocol keeps them.
+///
+/// Those of a pickup are whole messages, which the limit for the message around them covers. A batch of Message Pickup
+/// 1.0 calls them `messages~attach`, but they have no `data`.
 fn check_attachments(m: Message, config: Config) fails { Fault } {
+    if m.is_pickup() { return }
     let count: u64 = 0
     for name in genome.member_names(m.json) {
         if !name.ends_with("~attach") { continue }

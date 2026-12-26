@@ -1,8 +1,12 @@
 /// Receiving: from the bytes that arrived to the handler of the message, and to the answer.
 namespace synapse
 
-/// What receiving and sending need.
-pub bundle Wire = { spleen.Keys, genome.Resolvers, cannula.Cannula, sql.Db, std.sys.Clock, std.sys.Random, std.Log, Handlers }
+/// What sealing a message and everything around it needs. A step of a protocol asks for this and not for [[Wire]]:
+/// Blood compiles a function once for each stack of layers behind its `needs`, and every protocol makes the stack of
+/// `Handlers` longer.
+pub bundle Tools = { spleen.Keys, genome.Resolvers, cannula.Cannula, sql.Db, std.sys.Clock, std.sys.Random, std.Log }
+/// What receiving and sending need. A message that is sent can bring an answer, which goes to the handlers.
+pub bundle Wire = { Tools, Handlers }
 
 /// A message that arrived: Credo's `DidCommInboundMessageContext`.
 pub struct Inbound {
@@ -27,6 +31,8 @@ pub struct Inbound {
     pub received_at: i64,
     /// An answer can go back the way that the message came.
     pub can_answer: bool = false,
+    /// More messages can go back the same way later, because it is a socket and not one HTTP request.
+    pub is_lasting: bool = false,
     priv sender: Option<Address> = .None,
     priv recipient: Option<OwnKey> = .None,
     /// Whether the envelope proves that the other side of the connection sent this.
@@ -267,13 +273,18 @@ struct Handled {
     answer: Option<str>,
 }
 
+/// How an answer can go back to whoever brought a message.
+@derive(Copy, Eq)
+enum WayBack { Nothing, OneAnswer, Lasting }
+
 /// Opens a letter, hands it to the handlers, and stores what follows from it.
-fn take_in(owner: Option<plasma.Tenant>, config: Config, letter: Letter, connection_id: Option<str>, has_way_back: bool) -> Handled needs { Wire } fails { Fault } {
+fn take_in(owner: Option<plasma.Tenant>, config: Config, letter: Letter, connection_id: Option<str>, way: WayBack) -> Handled needs { Wire } fails { Fault } {
     let tenant = owner ?? tenant_of(letter)?
     let unpacked = unpack(tenant, config, letter, connection_id)?
     let inbound = unpacked.inbound
     check_attachments(inbound.message, config)?
-    inbound.can_answer = has_way_back && inbound.is_sealed && inbound.sender_key.is_some() && inbound.message.has_any_return_route()
+    inbound.can_answer = way != .Nothing && inbound.is_sealed && inbound.sender_key.is_some() && inbound.message.has_any_return_route()
+    inbound.is_lasting = inbound.can_answer && way == .Lasting
     // A message without an envelope comes from a protocol, which knows what it does, or changes nothing.
     if inbound.is_sealed || inbound.sender_did.is_some() { claim(mut inbound, unpacked.plain)? }
     let result = try dispatch(config, inbound)
@@ -341,7 +352,7 @@ priv fn settle_steps(config: Config, i: Inbound, reply: Option<Outbound>) needs 
 }
 
 /// Sends the reply back on the way of the message, or leaves it to the outbox.
-priv fn finish_answer(config: Config, i: Inbound, reply: Option<Outbound>) -> Option<str> needs { Wire } fails { Fault } {
+priv fn finish_answer(config: Config, i: Inbound, reply: Option<Outbound>) -> Option<str> needs { Tools } fails { Fault } {
     let .Some(own) = reply else {
         i.settle()?
         return .None
@@ -375,7 +386,7 @@ priv fn finish_answer(config: Config, i: Inbound, reply: Option<Outbound>) -> Op
 }
 
 /// Seals an answer for whoever sent the message, with the version of the message.
-fn pack_answer(config: Config, i: Inbound, reply: Outbound) -> str needs { Wire } fails { Fault } {
+fn pack_answer(config: Config, i: Inbound, reply: Outbound) -> str needs { Tools } fails { Fault } {
     let mine = i.recipient.clone() ?? fail Fault.NoRecipient
     match i.version {
         .V1 => pack_v1(i.tenant, reply.message.wire_v1(config), [i.sender_key.clone() ?? fail Fault.NoRecipient], .Some(mine.reference))?
@@ -412,7 +423,7 @@ pub fn receive_http(config: Config, media: str, body: [u8], owner: Option<plasma
     let is_v1 = config.has(.V1) && (kind == V0_MEDIA || kind == V1_MEDIA || kind == media_type(config.didcomm_mime_type))
     let is_v2 = config.has(.V2) && (kind == V2_ENCRYPTED_MEDIA || kind == V2_SIGNED_MEDIA)
     if !is_v1 && !is_v2 { fail Fault.UnsupportedMedia }
-    let result = try take_in(owner, config, sort_letter(config, read_value(body, config.max_message_bytes)?)?, .None, true)
+    let result = try take_in(owner, config, sort_letter(config, read_value(body, config.max_message_bytes)?)?, .None, .OneAnswer)
     match result {
         .Ok(handled) => if handled.answer is .Some(text) { .Some(Answer { body: text.clone(), media: media_for(config, handled.inbound.version) }) } else { .None }
         .Err(.Repeated) => .None
@@ -423,7 +434,15 @@ pub fn receive_http(config: Config, media: str, body: [u8], owner: Option<plasma
 /// Handles a message that came inside of another one, such as a request in an invitation. `connection_id` is where the
 /// protocol says that it belongs, which nobody proved.
 pub fn receive_plain(tenant: plasma.Tenant, config: Config, message: std.json.Value, connection_id: Option<str>) needs { Wire } fails { Fault } {
-    let _ = take_in(.Some(tenant.clone()), config, .Plain(message.clone()), connection_id, false)?
+    let _ = take_in(.Some(tenant.clone()), config, .Plain(message.clone()), connection_id, .Nothing)?
+}
+
+/// Handles a sealed message that came inside of another one, such as one that a mediator kept for us. One without an
+/// envelope is refused.
+pub fn receive_sealed(tenant: plasma.Tenant, config: Config, body: [u8]) needs { Wire } fails { Fault } {
+    let letter = sort_letter(config, read_value(body, config.max_message_bytes)?)?
+    if letter is .Plain(_) { fail malformed("the message has no envelope") }
+    let _ = take_in(.Some(tenant.clone()), config, letter, .None, .Nothing)?
 }
 
 fn media_for(config: Config, version: Version) -> str { match version { .V1 => config.didcomm_mime_type.clone(), .V2 => V2_ENCRYPTED_MEDIA } }

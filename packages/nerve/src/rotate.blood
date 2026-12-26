@@ -1,0 +1,196 @@
+/// Changing our DID in a connection, and ending one: DID Rotate 1.0 (Aries RFC 0794) for version 1, and `from_prior` for
+/// version 2, which `synapse` reads and writes.
+namespace nerve
+
+pub const ROTATE: str = "https://didcomm.org/did-rotate/1.0/rotate"
+pub const ROTATE_ACK: str = "https://didcomm.org/did-rotate/1.0/ack"
+pub const ROTATE_PROBLEM: str = "https://didcomm.org/did-rotate/1.0/problem-report"
+pub const HANGUP: str = "https://didcomm.org/did-rotate/1.0/hangup"
+
+/// Our new DID, until the other side agrees.
+priv const DID_ROTATE_NOTE: str = "_internal/didRotate"
+
+@derive(std.Json)
+priv struct Rotating { threadId: str, did: str, mediatorId: Option<str> }
+
+priv fn rotating(c: synapse.ConnectionRecord) -> Option<Rotating> {
+    for one in c.metadata { if one.name == DID_ROTATE_NOTE { if (try std.json.decode<Rotating>(one.value)) is .Ok(own) { return .Some(own.clone()) } } }
+    .None
+}
+
+priv fn stop_rotating(mut c: synapse.ConnectionRecord) { c.metadata.retain({ m => m.name != DID_ROTATE_NOTE }) }
+
+priv fn rotated(mut change: Change, connection_id: str, whose: str, from: Option<str>, to: Option<str>) {
+    let step = std.json.object()
+    push_text(mut step, "from", from)
+    push_text(mut step, "to", to)
+    let body = std.json.object()
+    body.push("connectionId", genome.text_value(connection_id))
+    body.push(whose, step.finish())
+    change.event(synapse.CONNECTION_DID_ROTATED, connection_id, body.finish())
+}
+
+/// Uses another DID for a connection: `to_did`, which is ours, or a new one. The result is that DID.
+///
+/// With version 1, the old DID stays in use until the other side agrees. With version 2, the new one is used at once,
+/// and each message proves that it follows the old one until the other side writes to it.
+pub fn rotate(tenant: plasma.Tenant, config: Config, connection_id: str, to_did: Option<str> = .None, routing: Option<Routing> = .None) -> str needs { synapse.Tools } fails { synapse.Fault } {
+    let own = ready(tenant, connection_id)?
+    if to_did.is_some() && routing.is_some() { fail bad("'routing' is disallowed when defining 'toDid'") }
+    if rotating(own.body).is_some() || own.body.fromPrior.is_some() { fail refuse("There is already an existing opened did rotation flow for this connection") }
+    let version = own.body.version()
+    let old = own.body.did.clone() ?? fail refuse("the connection has no DID of ours")
+    let ours = if to_did is .Some(did) { existing_did(tenant, did)? } else {
+        let way = if routing is .Some(given) { given.clone() } else { create_routing(tenant, config, version)? }
+        if version is .V2 { did_v2(tenant, config, way, config.peer_num_algo_for_did_rotation)? } else { did_from_services(tenant, services_of(way)?, if config.peer_num_algo_for_did_rotation == 2 { 2 } else { 4 }, way.mediator_id)? }
+    }
+    if genome.is_same_did(ours.did(), old) { fail refuse("the connection uses this DID already") }
+    let change = Change.new(tenant)
+    change.our_did(ours)
+    if to_did.is_some() { note_shared(mut own.body, ours.did()) }
+    let state = own.body.state.clone()
+    if version is .V2 {
+        own.body.fromPrior = .Some(synapse.make_from_prior(tenant, old, .Some(ours.did()))?)
+        own.body.previousDids.push(old.clone())
+        own.body.did = .Some(ours.did())
+        if ours.mediator_id.is_some() { own.body.mediatorId = ours.mediator_id.clone() }
+        rotated(mut change, own.id, "ourDid", .Some(old), .Some(ours.did()))
+        change.send(synapse.Outbound { message: synapse.Message.new(EMPTY)?, connection_id: .Some(own.id.clone()) })
+    } else {
+        // Its document is not in the DID, and the message has no room for it.
+        if genome.peer_num_algo(ours.did()) == .Some(1) { fail refuse("a did:peer:1 can't be sent in a rotation") }
+        let message = synapse.Message.new(ROTATE)?
+        message.set_text("to_did", ours.did())
+        own.body.metadata.push(synapse.Label { name: DID_ROTATE_NOTE, value: std.json.encode(Rotating { threadId: message.thread_id(), did: ours.did(), mediatorId: ours.mediator_id.clone() }) })
+        change.send(synapse.Outbound { message, connection_id: .Some(own.id.clone()) })
+    }
+    change.connection(own, state)
+    let _ = change.commit()?
+    ours.did()
+}
+
+/// Ends a connection and tells the other side. With `deletes`, the record goes too, but only if the message was sent.
+pub fn hangup(tenant: plasma.Tenant, config: Config, connection_id: str, deletes: bool = false) needs { synapse.Tools } fails { synapse.Fault } {
+    let own = ready(tenant, connection_id)?
+    let version = own.body.version()
+    let ours = own.body.did.clone() ?? fail refuse("the connection has no DID of ours")
+    let theirs = own.body.theirDid.clone() ?? fail refuse("the connection has no other side")
+    let previous = own.body.state.clone()
+    // The connection has no DID when the message is sent, so the message brings its own way.
+    let ways = synapse.routes_of(tenant, theirs, version)?
+    if ways.is_empty() { fail refuse("the other side has no way to it") }
+    let out = synapse.Outbound {
+        message: synapse.Message.new(if version is .V2 { EMPTY } else { HANGUP })?, connection_id: .Some(own.id.clone()),
+        route: .Some(ways[0].clone()), sender: .Some(synapse.sender_for(tenant, ours, version, ways[0])?),
+    }
+    if version is .V2 { own.body.fromPrior = .Some(synapse.make_from_prior(tenant, ours, .None)?) }
+    own.body.previousDids.push(ours.clone())
+    own.body.did = .None
+    stop_rotating(mut own.body)
+    own.body.state = synapse.ABANDONED
+    own.body.errorMessage = .Some(synapse.HANGUP_BY_US)
+    let change = Change.new(tenant)
+    change.connection(own, previous)
+    if !deletes { change.send(out) }
+    let _ = change.commit()?
+    if deletes {
+        send_at_once(tenant, config, out)?
+        delete_connection(tenant, config, connection_id)?
+    }
+}
+
+priv fn rotate_problem(i: synapse.Inbound, code: str, why: str) -> synapse.Outbound needs { std.sys.Random } fails { synapse.Fault } {
+    let out = synapse.ProblemReport { code: code.clone(), comment: why.clone() }.to_message(ROTATE_PROBLEM)?
+    out.set_thread_id(i.message.thread_id())
+    synapse.Outbound { message: out }
+}
+
+/// The other side has a new DID. Only the envelope says who they are: DID Rotate has no proof that they have the new
+/// one, so whoever they name gets our messages.
+priv fn take_rotate(i: synapse.Inbound) -> Option<synapse.Outbound> needs { genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { synapse.Fault } {
+    let own = i.ready_connection()?
+    let next = need_text(i.message.to_value(), "to_did")?
+    let old = own.body.theirDid.clone() ?? fail refuse("the connection has no other side")
+    let change = Change.after(i)
+    let parsed = genome.parse_did(next) ?? fail bad("to_did is no DID")
+    if genome.peer_num_algo(next) == .Some(1) || parsed.did != next {
+        change.reply(rotate_problem(i, "e.did.method_unsupported", "DID Method Unsupported")?)
+        return change.commit()?
+    }
+    let read: Option<genome.DidDocument> = try genome.resolve_did_document(i.tenant, next)
+    let .Some(document) = read else {
+        change.reply(rotate_problem(i, "e.did.unresolvable", "DID Unresolvable")?)
+        return change.commit()?
+    }
+    if document.didcomm_services().is_empty() || document.services().len() > MAX_SERVICES || (try synapse.routes_of(i.tenant, next, .V1)).is_err() {
+        change.reply(rotate_problem(i, "e.did.doc_unsupported", "DID Document Unsupported")?)
+        return change.commit()?
+    }
+    if (genome.find_created_did(i.tenant, next) catch { e => fail synapse.Fault.Database(e) }).is_some() && own.body.did == .Some(next.clone()) { fail refuse("the new DID is ours") }
+    change.their_did(received_did(i.tenant, document)?)
+    own.body.previousTheirDids.push(old.clone())
+    own.body.theirDid = .Some(document.id())
+    rotated(mut change, own.id, "theirDid", .Some(old.clone()), .Some(document.id()))
+    change.connection(own, own.body.state)
+    // The answer goes to the DID that asked, which may not listen to the new one yet.
+    let ways = synapse.routes_of(i.tenant, old, .V1)?
+    let ack = synapse.Message.new(ROTATE_ACK)?
+    ack.set_text("status", "OK")
+    ack.set_thread_id(i.message.thread_id())
+    change.reply(synapse.Outbound { message: ack, connection_id: .Some(own.id.clone()), route: if ways.is_empty() { .None } else { .Some(ways[0].clone()) } })
+    change.commit()?
+}
+
+priv fn take_rotate_ack(i: synapse.Inbound) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let own = i.ready_connection()?
+    let step = rotating(own.body) ?? fail refuse("No did rotation data found for this connection")
+    if step.threadId != i.message.thread_id() { fail refuse("Existing did rotation flow thread id does not match incoming message") }
+    let old = own.body.did.clone()
+    // Messages that were sent before the other side knew the new DID still come to the old one.
+    if old is .Some(did) { own.body.previousDids.push(did.clone()) }
+    own.body.did = .Some(step.did.clone())
+    own.body.mediatorId = step.mediatorId.clone()
+    stop_rotating(mut own.body)
+    let change = Change.after(i)
+    rotated(mut change, own.id, "ourDid", old, .Some(step.did))
+    change.connection(own, own.body.state)
+    change.commit()?
+}
+
+priv fn take_rotate_problem(i: synapse.Inbound) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let own = i.ready_connection()?
+    let step = rotating(own.body) ?? fail refuse("No did rotation data found for this connection")
+    // Credo 0.7.5 writes no thread here.
+    if i.message.thread().thread_id is .Some(id) { if id != step.threadId { fail refuse("Existing did rotation flow thread id does not match incoming message") } }
+    stop_rotating(mut own.body)
+    let change = Change.after(i)
+    change.connection(own, own.body.state)
+    change.commit()?
+}
+
+priv fn take_hangup(i: synapse.Inbound) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let own = i.ready_connection()?
+    let previous = own.body.state.clone()
+    let old = own.body.theirDid.clone()
+    if old is .Some(did) { own.body.previousTheirDids.push(did.clone()) }
+    own.body.theirDid = .None
+    own.body.state = synapse.ABANDONED
+    own.body.errorMessage = .Some(synapse.HANGUP_BY_THEM)
+    let change = Change.after(i)
+    rotated(mut change, own.id, "theirDid", old, .None)
+    change.connection(own, previous)
+    change.commit()?
+}
+
+pub layer DidRotate(config: Config): synapse.Handlers needs { synapse.Handlers, genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } {
+    fn handles(kind: synapse.MessageType) -> bool { is_rotation(config, kind) || synapse.Handlers.handles(kind) }
+    fn handle(inbound: synapse.Inbound) -> Option<synapse.Outbound> fails { synapse.Fault } {
+        let kind = synapse.MessageType.parse(inbound.message.kind()) ?? fail bad("the message has no type")
+        if !is_rotation(config, kind) { return synapse.Handlers.handle(inbound)? }
+        inbound.demand_version([.V1])?
+        match kind.name { "rotate" => take_rotate(inbound)?, "ack" => take_rotate_ack(inbound)?, "hangup" => take_hangup(inbound)?, _ => take_rotate_problem(inbound)? }
+    }
+    fn welcome(inbound: synapse.Inbound) -> Option<str> fails { synapse.Fault } { synapse.Handlers.welcome(inbound)? }
+}
+
+priv fn is_rotation(config: Config, kind: synapse.MessageType) -> bool { config.spoken.did_rotate && [ROTATE, ROTATE_ACK, ROTATE_PROBLEM, HANGUP].any({ k => is_kind(kind, k) }) }

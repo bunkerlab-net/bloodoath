@@ -13,7 +13,7 @@ provide { cannula.Cannula.Live(cannula.Config {}) } {
 - `Cannula.Live(config)`: the layer that uses the network. It fails with `BadConfig`.
 - `Cannula.send(request)`: one request and its whole answer.
 - `Cannula.open(request)`, `transmit`, `receive`, `close`: a WebSocket. One task owns a `Socket`, and must close it.
-- `Request.get`, `post`, `with_header`, `from_administrator`, `within`, `at_most`.
+- `Request.get`, `post`, `with_header`, `from_administrator`, `within`, `at_most`, `without_redirects`.
 - `Response.is_ok`, `header`, `text`.
 - `Fault.name`: a short name for logs and metrics.
 
@@ -23,7 +23,7 @@ A `Fault` can name the host, but never a path, a query, a header or a body.
 
 - A call cannot reach a private, loopback, link-local, multicast or other special address. The connection goes to the address that was checked, so a second answer of the name server changes nothing.
 - Two things allow such an address: `from_administrator()` on the request, and a host in `Config.private_hosts`.
-- Only a `GET` without a body follows redirects, at most 3, only to `http` and `https`, and never from `https` to `http`. At another origin, only harmless headers stay, and the mark of the administrator is gone. A WebSocket follows none.
+- Only a `GET` without a body follows redirects, at most 3, only to `http` and `https`, and never from `https` to `http`. At another origin, only harmless headers stay, and the mark of the administrator is gone. A WebSocket follows none. With `without_redirects()` the redirect itself is the answer, and a caller that goes on by itself has to keep these rules.
 - A URL with the origin of `Config.public_url` is dialed at `Config.self_url`. The `Host` header and the name on the TLS certificate stay those of the public URL.
 - A call that failed is not repeated.
 
@@ -45,7 +45,7 @@ The head of an answer may be 64 KiB.
 
 - Connection reuse: each call opens a new connection, so each `https` call pays a handshake.
 - HTTP/2, proxies, client certificates and compressed answers. A server that compresses although nobody asked is refused.
-- Redirects of other methods, and reading the redirect of a `GET` instead of following it.
+- Redirects of other methods.
 - WebSocket subprotocols, extensions and pings of our own.
 - Sending and receiving on one `Socket` at the same time.
 

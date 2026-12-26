@@ -1,0 +1,384 @@
+/// Invitations in all their forms: Out-of-Band 1.1 (Aries RFC 0434) and 2.0, `connections/1.0/invitation` (Aries RFC
+/// 0160), and a message with `~service` that needs no connection. Reading one stores nothing.
+namespace nerve
+
+pub const INVITATION: str = "https://didcomm.org/out-of-band/1.1/invitation"
+pub const INVITATION_V2: str = "https://didcomm.org/out-of-band/2.0/invitation"
+pub const OLD_INVITATION: str = "https://didcomm.org/connections/1.0/invitation"
+
+pub const DID_EXCHANGE: str = "https://didcomm.org/didexchange/1.1"
+pub const CONNECTIONS: str = "https://didcomm.org/connections/1.0"
+
+/// What an invitation was before it became one of Out-of-Band.
+@derive(Copy, Eq, Show)
+pub enum InvitationKind { OutOfBand, Connection, Connectionless, OutOfBandV2 }
+
+/// Credo's `DidCommInvitationType`.
+pub fn InvitationKind.text(k: InvitationKind) -> str {
+    match k { .OutOfBand => "out-of-band/1.x", .Connection => "connections/1.x", .Connectionless => "connectionless", .OutOfBandV2 => "out-of-band/2.x" }
+}
+
+/// Where the sender of an invitation is reached: by a DID, or by keys and an endpoint in the invitation itself.
+pub enum InvitationService {
+    /// A DID, or a DID URL that names one service of its document.
+    Did(str),
+    Inline(InlineService),
+}
+
+pub struct InlineService {
+    pub id: str = "#inline-0",
+    pub endpoint: str,
+    /// As `did:key`.
+    pub recipient_keys: Vec<str>,
+    pub routing_keys: Vec<str> = [],
+    pub accept: Option<Vec<str>> = .None,
+}
+
+pub struct Invitation {
+    pub kind: InvitationKind = .OutOfBand,
+    pub id: str,
+    pub label: Option<str> = .None,
+    pub goal_code: Option<str> = .None,
+    pub goal: Option<str> = .None,
+    pub accept: Option<Vec<str>> = .None,
+    /// The protocols that can make a connection, in the order of the sender.
+    pub handshake_protocols: Vec<str> = [],
+    /// Messages of protocols, of which the receiver handles the first one that it knows.
+    pub requests: Vec<synapse.Attachment> = [],
+    pub services: Vec<InvitationService> = [],
+    pub image_url: Option<str> = .None,
+    pub appended: Vec<synapse.Attachment> = [],
+}
+
+pub fn Invitation.version(v: Invitation) -> synapse.Version { if v.kind is .OutOfBandV2 { .V2 } else { .V1 } }
+
+/// The DID that sent an invitation of version 2.
+pub fn Invitation.from(v: Invitation) -> Option<str> {
+    if !(v.kind is .OutOfBandV2) { return .None }
+    for one in v.services { if one is .Did(did) { return .Some(did.clone()) } }
+    .None
+}
+
+// Reading
+
+/// A key as a `did:key`, without a fragment. Only Ed25519 keys work with version 1.
+priv fn key_did(text: str) -> str fails { synapse.Fault } { "did:key:${synapse.Address.of_verkey(if text.starts_with("did:key:") { cut(text, "#") } else { text.clone() })?.key}" }
+
+priv fn cut(text: str, at: str) -> str { let end = text.find(at) catch { std.NotFound { .. } => return text.clone() }; text[0..end].clone() }
+
+priv fn key_dids(v: std.json.Value, name: str) -> Option<Vec<str>> fails { synapse.Fault } {
+    let .Some(all) = texts_of(v, name, MAX_KEYS)? else { return .None }
+    .Some([key_did(one)? for one in all])
+}
+
+priv fn read_service(v: std.json.Value) -> InvitationService fails { synapse.Fault } {
+    if v.as_str() is .Some(did) {
+        if genome.parse_did(did).is_none() { fail bad("a service of the invitation is no DID") }
+        return .Did(did.clone())
+    }
+    if !v.is_object() { fail bad("a service of the invitation is neither a DID nor an object") }
+    let keys = key_dids(v, "recipientKeys")? ?? fail bad("a service of the invitation has no recipientKeys")
+    if keys.is_empty() { fail bad("a service of the invitation has no recipientKeys") }
+    if need_text(v, "type")? != genome.DID_COMMUNICATION { fail bad("a service of the invitation has another type") }
+    .Inline(InlineService {
+        id: need_text(v, "id")?, endpoint: need_text(v, "serviceEndpoint")?, recipient_keys: keys,
+        routing_keys: key_dids(v, "routingKeys")? ?? [], accept: texts_of(v, "accept", MAX_KEYS)?,
+    })
+}
+
+priv fn read_v1(v: std.json.Value) -> Invitation fails { synapse.Fault } {
+    let m = synapse.Message.from_value(v.clone())?
+    if !m.is(INVITATION) { fail bad("this is no invitation of Out-of-Band 1.x") }
+    let services = list_of(v, "services", MAX_SERVICES)? ?? fail bad("the invitation has no services")
+    if services.is_empty() { fail bad("the invitation has no services") }
+    Invitation {
+        id: m.id(), label: text_of(v, "label")?, goal_code: text_of(v, "goal_code")?, goal: text_of(v, "goal")?, accept: texts_of(v, "accept")?,
+        handshake_protocols: [synapse.without_legacy_prefix(p) for p in texts_of(v, "handshake_protocols")? ?? []],
+        requests: m.attachments("requests~attach")?, services: [read_service(s)? for s in services], image_url: text_of(v, "imageUrl")?, appended: m.attachments()?,
+    }
+}
+
+priv fn read_old(v: std.json.Value) -> Invitation fails { synapse.Fault } {
+    let m = synapse.Message.from_value(v.clone())?
+    let did = text_of(v, "did")?
+    let keys = key_dids(v, "recipientKeys")?
+    let service = if did is .Some(own) {
+        if keys.is_some() { fail bad("an invitation has a DID or keys, and not both") }
+        if genome.parse_did(own).is_none() { fail bad("the DID of the invitation can't be read") }
+        InvitationService.Did(own.clone())
+    } else {
+        let own = keys ?? []
+        if own.is_empty() { fail bad("the invitation has neither a DID nor keys") }
+        InvitationService.Inline(InlineService { id: "#inline", endpoint: need_text(v, "serviceEndpoint")?, recipient_keys: own, routing_keys: key_dids(v, "routingKeys")? ?? [] })
+    }
+    Invitation {
+        kind: .Connection, id: m.id(), label: .Some(need_text(v, "label")?), accept: .Some(["didcomm/aip1", "didcomm/aip2;env=rfc19"]),
+        handshake_protocols: [CONNECTIONS], services: [service], image_url: text_of(v, "imageUrl")?, appended: m.attachments()?,
+    }
+}
+
+/// A message that says where to answer. The invitation around it exists only on our side.
+priv fn read_connectionless(v: std.json.Value) -> Invitation needs { std.sys.Random } fails { synapse.Fault } {
+    let m = synapse.Message.from_value(v.clone())?
+    let own = member(v, "~service") ?? fail bad("the message has no ~service")
+    let keys = key_dids(own, "recipientKeys")? ?? []
+    if keys.is_empty() { fail bad("~service has no recipientKeys") }
+    let bare = m.to_value()
+    genome.remove_member(mut bare, "~service")
+    Invitation {
+        kind: .Connectionless, id: new_id()?, requests: [synapse.Attachment.of_bytes(new_id()?, "application/json", bare.encode())],
+        services: [.Inline(InlineService { id: "#inline", endpoint: need_text(own, "serviceEndpoint")?, recipient_keys: keys, routing_keys: key_dids(own, "routingKeys")? ?? [] })],
+    }
+}
+
+priv fn read_v2(v: std.json.Value) -> Invitation fails { synapse.Fault } {
+    let m = synapse.Message.from_v2(v)?
+    if !m.is(INVITATION_V2) { fail bad("this is no invitation of Out-of-Band 2.0") }
+    let from = m.text("from") ?? fail bad("the invitation has no from")
+    if genome.parse_did(from).is_none() { fail bad("the from of the invitation is no DID") }
+    let body = m.to_value()
+    let requests: Vec<synapse.Attachment> = []
+    let appended: Vec<synapse.Attachment> = []
+    for one in m.attachments()? {
+        let read = try one.content_json()
+        let is_message = if read is .Ok(content) { genome.member_text(content, "type").is_some() && genome.member_text(content, "id").is_some() } else { false }
+        if is_message { requests.push(one.clone()) } else { appended.push(one.clone()) }
+    }
+    Invitation {
+        kind: .OutOfBandV2, id: m.id(), goal_code: text_of(body, "goal_code")?, goal: text_of(body, "goal")?, accept: texts_of(body, "accept")?,
+        requests, services: [.Did(from)], appended,
+    }
+}
+
+/// Reads an invitation of any form.
+pub fn Invitation.from_value(v: std.json.Value, config: Config) -> Invitation needs { std.sys.Random } fails { synapse.Fault } {
+    let is_v2 = genome.member_text(v, "@type").is_none()
+    let kind = (if is_v2 { text_of(v, "type")? } else { text_of(v, "@type")? }) ?? fail bad("an invitation needs a type")
+    let own = synapse.MessageType.parse(kind) ?? fail bad("the type of the invitation can't be read")
+    let read = if is_v2 { read_v2(v)? } else if is_kind(own, INVITATION) { read_v1(v)? } else if is_kind(own, OLD_INVITATION) { read_old(v)? } else if member(v, "~service").is_some() { read_connectionless(v)? } else { fail bad("this message is no invitation") }
+    check_size(read, config)?
+    read
+}
+
+priv fn is_kind(own: synapse.MessageType, expected: str) -> bool { if synapse.MessageType.parse(expected) is .Some(other) { synapse.supports_message(own, other) } else { false } }
+
+priv fn check_size(v: Invitation, config: Config) fails { synapse.Fault } {
+    if v.requests.len() + v.appended.len() > config.wire.max_attachments { fail synapse.Fault.TooLarge { what: "the number of attachments" } }
+    if (v.label ?? "").len() > MAX_LABEL { fail synapse.Fault.TooLarge { what: "the label" } }
+}
+
+/// The messages in an invitation, in the shape of version 1.
+pub fn Invitation.request_messages(v: Invitation) -> Vec<synapse.Message> fails { synapse.Fault } {
+    [if v.version() is .V2 { synapse.Message.from_v2(r.content_json()?)? } else { synapse.Message.from_value(r.content_json()?)? } for r in v.requests]
+}
+
+// URLs
+
+/// A parameter of a URL.
+priv fn parameter(url: str, name: str) -> Option<str> {
+    let start = url.find("?") catch { std.NotFound { .. } => return .None }
+    for part in cut(url[start + 1..].clone(), "#").split("&") {
+        if part.starts_with("$name=") {
+            let own = genome.percent_decode(part[name.len() + 1..].clone())
+            if own is .Some(text) { if !text.is_empty() { return .Some(text.clone()) } }
+        }
+    }
+    .None
+}
+
+/// The invitation in the parameter `oob`, `_oob`, `c_i` or `d_m` of a URL. `None` if it has none of them, which can be
+/// a short URL.
+pub fn Invitation.in_url(url: str, config: Config) -> Option<Invitation> needs { std.sys.Random } fails { synapse.Fault } {
+    // Base64 needs a third more.
+    if url.len() / 2 > config.wire.max_message_bytes { fail synapse.Fault.TooLarge { what: "the invitation" } }
+    for name in ["oob", "_oob", "c_i", "d_m"] {
+        // Some agents write `+`, `/` and `=`, and `+` in a URL can also mean a space.
+        if parameter(url, name) is .Some(text) {
+            let packed = synapse.Attachment { id: "", base64: .Some(text.replace(" ", "+")) }
+            return .Some(Invitation.from_value(packed.content_json()?, config)?)
+        }
+    }
+    .None
+}
+
+/// How many times a short URL may lead to another URL.
+priv const MAX_HOPS: u64 = 4
+
+/// The invitation in a URL, or the one that a short URL leads to. Private addresses are refused.
+pub fn Invitation.from_url(url: str, config: Config) -> Invitation needs { cannula.Cannula, std.sys.Random } fails { synapse.Fault } {
+    let next = url.clone()
+    for _ in 0..MAX_HOPS {
+        if Invitation.in_url(next, config)? is .Some(found) { return found }
+        let here = http.parse_url(next) catch { http.BadUrl { .. } => fail bad("the URL has no invitation in it") }
+        let request = cannula.Request.get(next).with_header("Accept", "application/json") catch { _ => fail bad("the URL can't be asked") }
+        let answer = cannula.Cannula.send(request.without_redirects().at_most(config.wire.max_message_bytes)) catch {
+            e => fail synapse.Fault.Undeliverable { why: e.name(), is_final: e is .BadUrl | .BadRequest | .Private { .. } }
+        }
+        if answer.status >= 300 && answer.status < 400 {
+            let target = answer.header("Location") ?? fail bad("a redirect leads nowhere")
+            // A redirect can lead into an app, with the invitation in a URL that nobody can fetch.
+            if Invitation.in_url(target, config)? is .Some(found) { return found }
+            let there = http.resolve_location(here, target) catch { _ => fail bad("a redirect leads to something that is no URL") }
+            if here.scheme is .Https && !(there.scheme is .Https) { fail bad("a redirect leads from https to http") }
+            next = if target.contains("://") { target } else { "${origin_of(next)}${if target.starts_with("/") { target.clone() } else { "/$target" }}" }
+            continue
+        }
+        let media = std.text.lower(answer.header("Content-Type") ?? "")
+        if !answer.is_ok() || !media.starts_with("application/json") { fail bad("the URL does not lead to an invitation") }
+        let packed = synapse.Attachment { id: "", base64: .Some(std.enc.base64_str(answer.body, .UrlNoPad)) }
+        return Invitation.from_value(packed.content_json()?, config)?
+    }
+    fail bad("the URL leads from one address to the next")
+}
+
+/// The scheme and authority of a URL.
+priv fn origin_of(url: str) -> str {
+    let start = url.find("://") catch { std.NotFound { .. } => return url.clone() }
+    let rest = url[start + 3..].clone()
+    "${url[0..start + 3]}${cut(cut(rest, "/"), "?")}"
+}
+
+// Writing
+
+priv fn InvitationService.to_value(s: InvitationService) -> std.json.Value {
+    match s {
+        .Did(did) => genome.text_value(did)
+        .Inline(own) => {
+            let out = std.json.object()
+            out.push("id", genome.text_value(own.id))
+            out.push("serviceEndpoint", genome.text_value(own.endpoint))
+            out.push("type", genome.text_value(genome.DID_COMMUNICATION))
+            out.push("recipientKeys", genome.texts_value(own.recipient_keys))
+            out.push("routingKeys", genome.texts_value(own.routing_keys))
+            if own.accept is .Some(accept) { out.push("accept", genome.texts_value(accept)) }
+            out.finish()
+        }
+    }
+}
+
+priv fn push_attachments(mut out: std.json.ObjectBuilder, name: str, all: [synapse.Attachment]) {
+    if all.len > 0 { out.push(name, genome.list_value([a.to_value() for a in all])) }
+}
+
+/// The invitation as Out-of-Band 1.1 or 2.0 has it. This is what a record stores, also for the older forms.
+pub fn Invitation.to_value(v: Invitation) -> std.json.Value {
+    let out = std.json.object()
+    if v.kind is .OutOfBandV2 {
+        out.push("typ", genome.text_value(synapse.V2_PLAIN_MEDIA))
+        out.push("type", genome.text_value(INVITATION_V2))
+        out.push("id", genome.text_value(v.id))
+        push_text(mut out, "from", v.from())
+        let body = std.json.object()
+        push_text(mut body, "goal", v.goal)
+        push_text(mut body, "goal_code", v.goal_code)
+        if v.accept is .Some(accept) { body.push("accept", genome.texts_value(accept)) }
+        out.push("body", body.finish())
+        let all = v.requests.clone()
+        for one in v.appended { all.push(one.clone()) }
+        if !all.is_empty() { out.push("attachments", genome.list_value([synapse.attachment_to_v2(a.to_value()) for a in all])) }
+        return out.finish()
+    }
+    out.push("@type", genome.text_value(INVITATION))
+    out.push("@id", genome.text_value(v.id))
+    push_text(mut out, "label", v.label)
+    push_text(mut out, "goal_code", v.goal_code)
+    push_text(mut out, "goal", v.goal)
+    if v.accept is .Some(accept) { out.push("accept", genome.texts_value(accept)) }
+    if !v.handshake_protocols.is_empty() { out.push("handshake_protocols", genome.texts_value(v.handshake_protocols)) }
+    out.push("services", genome.list_value([s.to_value() for s in v.services]))
+    push_text(mut out, "imageUrl", v.image_url)
+    push_attachments(mut out, "requests~attach", v.requests)
+    push_attachments(mut out, "~attach", v.appended)
+    out.finish()
+}
+
+priv fn verkeys(dids: [str]) -> Vec<str> fails { synapse.Fault } { [synapse.Address.of_verkey(d)?.verkey()? for d in dids] }
+
+/// `connections/1.0/invitation`, which has room for one service.
+priv fn Invitation.to_old_value(v: Invitation, config: Config) -> std.json.Value fails { synapse.Fault } {
+    let out = std.json.object()
+    out.push("@type", genome.text_value(if config.wire.use_did_sov_prefix_where_allowed { synapse.with_legacy_prefix(OLD_INVITATION) } else { OLD_INVITATION.clone() }))
+    out.push("@id", genome.text_value(v.id))
+    out.push("label", genome.text_value(v.label ?? ""))
+    if v.services.is_empty() { fail bad("the invitation has no services") }
+    match v.services[0] {
+        .Did(did) => out.push("did", genome.text_value(did))
+        .Inline(own) => {
+            out.push("recipientKeys", genome.texts_value(verkeys(own.recipient_keys)?))
+            out.push("serviceEndpoint", genome.text_value(own.endpoint))
+            out.push("routingKeys", genome.texts_value(verkeys(own.routing_keys)?))
+        }
+    }
+    push_text(mut out, "imageUrl", v.image_url)
+    push_attachments(mut out, "~attach", v.appended)
+    out.finish()
+}
+
+/// The message in a connectionless invitation, with `~service`.
+priv fn Invitation.to_connectionless_value(v: Invitation) -> std.json.Value fails { synapse.Fault } {
+    let all = v.request_messages()?
+    if all.is_empty() || v.services.is_empty() { fail bad("the invitation has no message or no service") }
+    let .Inline(own) = v.services[0].clone() else { fail bad("a message without a connection needs keys and an endpoint") }
+    let m = all[0].clone()
+    m.set_service(synapse.Route {
+        id: own.id.clone(), endpoint: own.endpoint.clone(), recipients: [synapse.Address.of_verkey(k)? for k in own.recipient_keys], routing: [synapse.Address.of_verkey(k)? for k in own.routing_keys],
+    })?
+    m.to_value()
+}
+
+/// The invitation in the form that its kind has for others.
+pub fn Invitation.to_wire(v: Invitation, config: Config) -> std.json.Value fails { synapse.Fault } {
+    match v.kind { .Connection => v.to_old_value(config)?, .Connectionless => v.to_connectionless_value()?, _ => v.to_value() }
+}
+
+/// A URL with the invitation, for a link or a QR code.
+pub fn Invitation.to_url(v: Invitation, domain: str, config: Config) -> str fails { synapse.Fault } {
+    let name = match v.kind { .OutOfBand => "oob", .OutOfBandV2 => "_oob", .Connection => "c_i", .Connectionless => "d_m" }
+    "$domain?$name=${std.enc.base64_str(v.to_wire(config)?.encode(), .UrlNoPad)}"
+}
+
+// Whom the invitation leads to
+
+/// The DID that stands for the keys and the endpoint of a service. Connections remember it, so that the same invitation
+/// finds them again.
+fn InlineService.did(s: InlineService) -> str fails { synapse.Fault } {
+    let keys = [genome.OwnKey { key: synapse.Address.of_verkey(k)?.platelet()?, key_id: "" } for k in s.recipient_keys]
+    let routing = [synapse.Address.of_verkey(k)?.platelet()? for k in s.routing_keys]
+    let (document, _) = genome.create_peer_did_document_from_services([genome.ResolvedDidCommService { id: s.id.clone(), service_endpoint: s.endpoint.clone(), recipient_keys: keys, routing_keys: routing }]) catch { _ => fail bad("a service of the invitation can't be read") }
+    genome.peer2_did(document) catch { _ => fail bad("a service of the invitation can't be read") }
+}
+
+/// The form of that DID in connections of Credo 0.5.1 and before.
+priv fn InlineService.old_did(s: InlineService) -> str fails { synapse.Fault } {
+    let urls = [did_key_url(k) for k in s.recipient_keys]
+    let routing: Option<Vec<str>> = if s.routing_keys.is_empty() { .None } else { .Some([did_key_url(k) for k in s.routing_keys]) }
+    let document = genome.DidDocument.new("")
+    document.add_service(genome.Service.didcomm_v1(s.id, s.endpoint, move urls, move routing, s.accept.clone(), 0.0))
+    genome.peer2_did(document) catch { _ => fail bad("a service of the invitation can't be read") }
+}
+
+priv fn did_key_url(did: str) -> str { "$did#${did["did:key:".len()..]}" }
+
+/// The DIDs of the services, in their order.
+pub fn Invitation.dids(v: Invitation) -> Vec<str> fails { synapse.Fault } {
+    let out: Vec<str> = []
+    for one in v.services { out.push(match one { .Did(did) => did.clone(), .Inline(own) => own.did()? }) }
+    out
+}
+
+/// The DIDs by which a connection from this invitation can be stored, also by older versions.
+fn Invitation.known_dids(v: Invitation) -> Vec<str> fails { synapse.Fault } {
+    let out = v.dids()?
+    for one in v.services { if one is .Inline(own) { out.push(own.old_did()?) } }
+    out
+}
+
+fn Invitation.has_inline_service(v: Invitation) -> bool { v.services.any({ s => s is .Inline(_) }) }
+
+/// The ways to the sender. A DID in the invitation is resolved, and an endpoint that is a mediator's DID too.
+fn Invitation.routes(v: Invitation, tenant: plasma.Tenant) -> Vec<synapse.Route> needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { synapse.Fault } {
+    let out: Vec<synapse.Route> = []
+    for did in v.dids()? { for route in synapse.routes_of(tenant, did, v.version())? { if out.len() < MAX_SERVICES { out.push(route.clone()) } } }
+    if out.is_empty() { fail refuse("nobody can be reached with this invitation") }
+    out
+}

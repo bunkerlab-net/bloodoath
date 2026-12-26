@@ -1,0 +1,207 @@
+/// Discover Features 1.0 (Aries RFC 0031) and 2.0 (Aries RFC 0557, and DIDComm v2.1): asking what the other side can do.
+namespace nerve
+
+pub const FEATURES_QUERY: str = "https://didcomm.org/discover-features/1.0/query"
+pub const FEATURES_DISCLOSE: str = "https://didcomm.org/discover-features/1.0/disclose"
+pub const FEATURES_QUERIES: str = "https://didcomm.org/discover-features/2.0/queries"
+pub const FEATURES_DISCLOSURES: str = "https://didcomm.org/discover-features/2.0/disclosures"
+/// The name of the answer in DIDComm v2.1.
+pub const FEATURES_DISCLOSE_V2: str = "https://didcomm.org/discover-features/2.0/disclose"
+
+/// Credo's `DidCommDiscoverFeaturesEventTypes`.
+pub const FEATURE_QUERY_RECEIVED: str = "DidCommFeatureQueryReceived"
+pub const FEATURE_DISCLOSURE_RECEIVED: str = "DidCommFeatureDisclosureReceived"
+
+pub const PROTOCOL_FEATURE: str = "protocol"
+pub const GOAL_CODE_FEATURE: str = "goal-code"
+pub const GOVERNANCE_FEATURE: str = "gov-fw"
+
+/// Something that we can do: Credo's `DidCommFeature`.
+@derive(Eq, Show)
+pub struct Feature {
+    pub kind: str,
+    pub id: str,
+    pub roles: Vec<str> = [],
+}
+
+@derive(Eq, Show)
+pub struct FeatureQuery {
+    pub kind: str,
+    /// An id, or the beginning of one with `*` behind it.
+    pub pattern: str,
+}
+
+pub fn Feature.protocol(id: str, roles: [str]) -> Feature { Feature { kind: PROTOCOL_FEATURE, id: id.clone(), roles: roles.to_vec() } }
+
+/// Adds a feature, or its roles to the one that is there.
+priv fn register(mut all: Vec<Feature>, own: Feature) {
+    for one in mut all {
+        if one.kind == own.kind && one.id == own.id {
+            for role in own.roles { if !one.roles.contains(role) { one.roles.push(role.clone()) } }
+            return
+        }
+    }
+    all.push(own.clone())
+}
+
+priv fn add(mut all: Vec<Feature>, on: bool, id: str, roles: [str]) { if on { register(mut all, Feature.protocol("${synapse.DIDCOMM_ORG}/$id", roles)) } }
+
+/// What we can do, by the settings. Credo's modules register the same names and roles.
+pub fn features(config: Config) -> Vec<Feature> {
+    let out: Vec<Feature> = []
+    let own = config.spoken
+    let has_v2 = config.wire.has(.V2)
+    add(mut out, own.connections, "connections/1.0", ["invitee", "inviter"])
+    add(mut out, own.did_exchange, "didexchange/1.1", ["requester", "responder"])
+    add(mut out, own.did_rotate, "did-rotate/1.0", ["rotating_party", "observing_party"])
+    add(mut out, own.out_of_band, "out-of-band/1.1", ["sender", "receiver"])
+    add(mut out, own.out_of_band && has_v2, "out-of-band/2.0", ["sender", "receiver"])
+    add(mut out, own.trust_ping && has_v2, "trust-ping/2.0", ["sender", "receiver"])
+    add(mut out, own.basic_messages, "basicmessage/1.0", ["sender", "receiver"])
+    add(mut out, own.basic_messages && has_v2, "basicmessage/2.0", ["sender", "receiver"])
+    add(mut out, own.discover_features, "discover-features/1.0", ["requester", "responder"])
+    add(mut out, own.discover_features, "discover-features/2.0", ["requester", "responder"])
+    add(mut out, own.problem_reports && has_v2, "empty/1.0", [])
+    add(mut out, own.mediation, "coordinate-mediation/1.0", [synapse.RECIPIENT])
+    add(mut out, config.wire.is_mediator, "coordinate-mediation/1.0", [synapse.MEDIATOR])
+    add(mut out, own.mediation && has_v2, "coordinate-mediation/2.0", [synapse.RECIPIENT])
+    add(mut out, config.wire.is_mediator && has_v2, "coordinate-mediation/2.0", [synapse.MEDIATOR])
+    add(mut out, own.message_pickup, "messagepickup/1.0", ["message_holder", "recipient", "batch_sender", "batch_recipient"])
+    add(mut out, own.message_pickup, "messagepickup/2.0", ["mediator", "recipient"])
+    add(mut out, own.message_pickup && has_v2, "message-pickup/4.0", ["mediator", "recipient"])
+    add(mut out, own.action_menu, "action-menu/1.0", ["requester", "responder"])
+    add(mut out, own.drpc, "drpc/1.0", ["client", "server"])
+    add(mut out, own.question_answer, "questionanswer/1.0", ["questioner", "responder"])
+    for one in config.features { register(mut out, one) }
+    out
+}
+
+/// The features that fit one of the queries, each once.
+fn matching(all: [Feature], queries: [FeatureQuery]) -> Vec<Feature> {
+    [f.clone() for f in all if queries.any({ q => q.kind == f.kind && (if q.pattern.ends_with("*") { f.id.starts_with(q.pattern[0..q.pattern.len() - 1]) } else { q.pattern == f.id }) })]
+}
+
+priv fn json_of(all: [Feature]) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for one in all {
+        let own = std.json.object()
+        own.push("feature-type", genome.text_value(one.kind))
+        own.push("id", genome.text_value(one.id))
+        if !one.roles.is_empty() { own.push("roles", genome.texts_value(one.roles)) }
+        out.push(own.finish())
+    }
+    genome.list_value(move out)
+}
+
+priv fn json_of_queries(all: [FeatureQuery]) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for one in all {
+        let own = std.json.object()
+        own.push("feature-type", genome.text_value(one.kind))
+        own.push("match", genome.text_value(one.pattern))
+        out.push(own.finish())
+    }
+    genome.list_value(move out)
+}
+
+/// Asks what the other side can do, and gives the thread. The answer is the event [[FEATURE_DISCLOSURE_RECEIVED]].
+///
+/// Version `v1` of this protocol takes one query for protocols, and does not run over DIDComm v2.
+pub fn query_features(tenant: plasma.Tenant, connection_id: str, queries: [FeatureQuery], protocol_version: str = "v2", comment: Option<str> = .None) -> str needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let connection = ready(tenant, connection_id)?
+    let message = if protocol_version == "v1" {
+        if connection.body.version() is .V2 { fail refuse("Discover Features 1.0 does not run over DIDComm v2") }
+        if queries.len != 1 { fail bad("Discover Features V1 only supports a single query") }
+        if queries[0].kind != PROTOCOL_FEATURE { fail bad("Discover Features V1 only supports querying for protocol support") }
+        let out = synapse.Message.new(FEATURES_QUERY)?
+        out.set_text("query", queries[0].pattern)
+        if comment is .Some(text) { out.set_text("comment", text) }
+        out
+    } else {
+        let out = synapse.Message.new(FEATURES_QUERIES)?
+        out.set("queries", json_of_queries(queries))
+        out
+    }
+    let id = message.thread_id()
+    let _ = synapse.post(tenant, synapse.Outbound { message, connection_id: .Some(connection_id.clone()) }, 0)?
+    id
+}
+
+priv fn disclosure(own: [Feature], is_v1: bool, over: synapse.Version, thread_id: Option<str>) -> synapse.Message needs { std.sys.Random } fails { synapse.Fault } {
+    let out = synapse.Message.new(if is_v1 { FEATURES_DISCLOSE } else if over is .V2 { FEATURES_DISCLOSE_V2 } else { FEATURES_DISCLOSURES })?
+    if thread_id is .Some(id) { out.set_thread_id(id) }
+    if is_v1 {
+        let all: Vec<std.json.Value> = []
+        for one in own {
+            let entry = std.json.object()
+            entry.push("pid", genome.text_value(one.id))
+            entry.push("roles", genome.texts_value(one.roles))
+            all.push(entry.finish())
+        }
+        out.set("protocols", genome.list_value(move all))
+    } else { out.set("disclosures", json_of(own)) }
+    out
+}
+
+/// Tells what we can do. `thread_id` is that of a query, and version `v1` of this protocol needs one.
+pub fn disclose_features(tenant: plasma.Tenant, config: Config, connection_id: str, queries: [FeatureQuery], thread_id: Option<str> = .None, protocol_version: str = "v2") needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let connection = ready(tenant, connection_id)?
+    let is_v1 = protocol_version == "v1"
+    if is_v1 {
+        if connection.body.version() is .V2 { fail refuse("Discover Features 1.0 does not run over DIDComm v2") }
+        if queries.any({ q => q.kind != PROTOCOL_FEATURE }) { fail bad("Discover Features V1 only supports protocols") }
+        if thread_id.is_none() { fail bad("Thread Id is required for Discover Features V1 disclosure") }
+    }
+    let message = disclosure(matching(features(config), queries), is_v1, connection.body.version(), thread_id)?
+    let _ = synapse.post(tenant, synapse.Outbound { message, connection_id: .Some(connection_id.clone()) }, 0)?
+}
+
+priv fn take_query(config: Config, i: synapse.Inbound, is_v1: bool) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let connection = i.ready_connection()?
+    let v = i.message.to_value()
+    let queries: Vec<FeatureQuery> = []
+    if is_v1 { queries.push(FeatureQuery { kind: PROTOCOL_FEATURE, pattern: need_text(v, "query")? }) } else {
+        for one in list_of(v, "queries")? ?? fail bad("the message has no queries") { queries.push(FeatureQuery { kind: need_text(one, "feature-type")?, pattern: need_text(one, "match")? }) }
+    }
+    let body = note_of(i, connection.id)
+    body.push("protocolVersion", genome.text_value(if is_v1 { "v1" } else { "v2" }))
+    body.push("queries", json_of_queries(queries))
+    let change = Change.after(i)
+    change.event(FEATURE_QUERY_RECEIVED, connection.id, body.finish())
+    if config.auto_accept_queries { change.reply(synapse.Outbound { message: disclosure(matching(features(config), queries), is_v1, i.version, .Some(i.message.thread_id()))? }) }
+    change.commit()?
+}
+
+priv fn take_disclosure(i: synapse.Inbound, is_v1: bool) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let connection = i.ready_connection()?
+    let v = i.message.to_value()
+    let known: Vec<Feature> = []
+    for one in list_of(v, if is_v1 { "protocols" } else { "disclosures" }, 1_000)? ?? fail bad("the message discloses nothing") {
+        let roles = texts_of(one, "roles")? ?? []
+        known.push(if is_v1 { Feature { kind: PROTOCOL_FEATURE, id: need_text(one, "pid")?, roles } } else { Feature { kind: need_text(one, "feature-type")?, id: need_text(one, "id")?, roles } })
+    }
+    let body = note_of(i, connection.id)
+    body.push("protocolVersion", genome.text_value(if is_v1 { "v1" } else { "v2" }))
+    // As it came, because a feature can have members of its own.
+    body.push("disclosures", if is_v1 { json_of(known) } else { member(v, "disclosures") ?? genome.list_value([]) })
+    let change = Change.after(i)
+    change.event(FEATURE_DISCLOSURE_RECEIVED, connection.id, body.finish())
+    change.commit()?
+}
+
+pub layer DiscoverFeatures(config: Config): synapse.Handlers needs { synapse.Handlers, sql.Db, std.sys.Random } {
+    fn handles(kind: synapse.MessageType) -> bool { is_discovery(config, kind) || synapse.Handlers.handles(kind) }
+    fn handle(inbound: synapse.Inbound) -> Option<synapse.Outbound> fails { synapse.Fault } {
+        let kind = synapse.MessageType.parse(inbound.message.kind()) ?? fail bad("the message has no type")
+        if !is_discovery(config, kind) { return synapse.Handlers.handle(inbound)? }
+        let is_v1 = kind.protocol.major == 1
+        if is_v1 { inbound.demand_version([.V1])? }
+        if is_kind(kind, FEATURES_DISCLOSE_V2) { inbound.demand_version([.V2])? }
+        if kind.name == "query" || kind.name == "queries" { take_query(config, inbound, is_v1)? } else { take_disclosure(inbound, is_v1)? }
+    }
+    fn welcome(inbound: synapse.Inbound) -> Option<str> fails { synapse.Fault } { synapse.Handlers.welcome(inbound)? }
+}
+
+priv fn is_discovery(config: Config, kind: synapse.MessageType) -> bool {
+    config.spoken.discover_features && [FEATURES_QUERY, FEATURES_DISCLOSE, FEATURES_QUERIES, FEATURES_DISCLOSURES, FEATURES_DISCLOSE_V2].any({ k => is_kind(kind, k) })
+}

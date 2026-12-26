@@ -1,0 +1,308 @@
+/// Action Menu 1.0 (Aries RFC 0509): a menu to choose from, with forms. Credo's `ActionMenuApi`.
+///
+/// A connection has at most one menu for each of our roles.
+namespace nerve
+
+pub const MENU: str = "https://didcomm.org/action-menu/1.0/menu"
+pub const MENU_REQUEST: str = "https://didcomm.org/action-menu/1.0/menu-request"
+pub const MENU_PERFORM: str = "https://didcomm.org/action-menu/1.0/perform"
+pub const MENU_PROBLEM: str = "https://didcomm.org/action-menu/1.0/problem-report"
+
+pub const ACTION_MENU_STATE_CHANGED: str = "ActionMenuStateChanged"
+
+/// Who asks for a menu and chooses from it.
+pub const MENU_REQUESTER: str = "requester"
+/// Who has the menu.
+pub const MENU_RESPONDER: str = "responder"
+
+pub const MENU_NULL: str = "null"
+pub const MENU_AWAITING_ROOT: str = "awaiting-root-menu"
+pub const MENU_PREPARING_ROOT: str = "preparing-root-menu"
+pub const MENU_PREPARING_SELECTION: str = "preparing-selection"
+pub const MENU_AWAITING_SELECTION: str = "awaiting-selection"
+pub const MENU_DONE: str = "done"
+
+/// The menu was cleared before somebody chose.
+priv const MENU_TIMEOUT: str = "timeout"
+
+@derive(std.Json, Eq, Show)
+pub struct ActionMenu { pub title: str, pub description: str, pub options: Vec<ActionMenuOption> }
+
+@derive(std.Json, Eq, Show)
+pub struct ActionMenuOption {
+    pub name: str,
+    pub title: str,
+    pub description: str,
+    pub disabled: Option<bool> = .None,
+    pub form: Option<ActionMenuForm> = .None,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ActionMenuForm { pub description: str, pub submitLabel: str, pub params: Vec<ActionMenuParameter> }
+
+@derive(std.Json, Eq, Show)
+pub struct ActionMenuParameter {
+    pub name: str,
+    pub title: str,
+    pub description: str,
+    pub default_value: Option<str> = .None,
+    pub required: Option<bool> = .None,
+    /// `text` is the only one.
+    pub input_type: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct ActionMenuSelection { pub name: str, pub params: Vec<synapse.Label> = [] }
+
+/// Credo's `ActionMenuRecord`.
+@derive(std.Json)
+pub struct ActionMenuRecord {
+    pub connectionId: str,
+    pub role: str,
+    pub state: str,
+    pub threadId: str,
+    pub menu: Option<ActionMenu> = .None,
+    pub performedAction: Option<ActionMenuSelection> = .None,
+}
+
+impl marrow.record.Kept for ActionMenuRecord {
+    fn kind() -> str { "ActionMenuRecord" }
+    fn tags(m: Self) -> Vec<(str, str)> { [("connectionId", m.connectionId.clone()), ("role", m.role.clone()), ("threadId", m.threadId.clone())] }
+    fn uniques(m: Self) -> Vec<(str, str)> { [("menu", "${m.connectionId} ${m.role}")] }
+}
+
+/// The menu of a connection in which we have this role: Credo's `findActiveMenu`.
+pub fn find_active_menu(tenant: plasma.Tenant, connection_id: str, role: str) -> Option<marrow.record.Record<ActionMenuRecord>> needs { sql.Db } fails { synapse.Fault } {
+    let query = marrow.record.Query.All([.tag("connectionId", connection_id), .tag("role", role)])
+    let all = marrow.record.search<ActionMenuRecord>(tenant, query, marrow.record.Page { limit: .Some(1) }) catch { e => fail synapse.Fault.Database(e) }
+    if all.is_empty() { .None } else { .Some(all[0].clone()) }
+}
+
+/// Stores the next state of the menu that a connection has, or its first one.
+priv fn Change.menu(mut c: Change, known: Option<marrow.record.Record<ActionMenuRecord>>, body: ActionMenuRecord) needs { std.sys.Random } fails { synapse.Fault } {
+    if known is .Some(own) {
+        c.state(ACTION_MENU_STATE_CHANGED, "actionMenuId", own.id, body.state, .Some(own.body.state.clone()))
+        let next = own.clone()
+        next.body = body.clone()
+        c.writes.push(.Menu(next))
+    } else {
+        let id = new_id()?
+        c.state(ACTION_MENU_STATE_CHANGED, "actionMenuId", id, body.state, .None)
+        c.writes.push(.NewMenu { id, body: body.clone() })
+    }
+}
+
+priv fn need_menu(tenant: plasma.Tenant, connection_id: str, role: str) -> marrow.record.Record<ActionMenuRecord> needs { sql.Db } fails { synapse.Fault } {
+    find_active_menu(tenant, connection_id, role)? ?? fail synapse.Fault.NotFound { what: "a menu of this connection" }
+}
+
+priv fn ready_v1(tenant: plasma.Tenant, connection_id: str) needs { sql.Db } fails { synapse.Fault } {
+    if ready(tenant, connection_id)?.body.version() is .V2 { fail refuse("Action Menu 1.0 does not run over DIDComm v2") }
+}
+
+// The form of messages
+
+priv fn menu_json(menu: ActionMenu) -> std.json.Value {
+    let options: Vec<std.json.Value> = []
+    for one in menu.options {
+        let own = std.json.object()
+        own.push("name", genome.text_value(one.name))
+        own.push("title", genome.text_value(one.title))
+        own.push("description", genome.text_value(one.description))
+        if one.disabled is .Some(flag) { own.push("disabled", genome.bool_value(flag)) }
+        if one.form is .Some(form) {
+            let params: Vec<std.json.Value> = []
+            for param in form.params {
+                let field = std.json.object()
+                field.push("name", genome.text_value(param.name))
+                field.push("title", genome.text_value(param.title))
+                push_text(mut field, "default", param.default_value)
+                field.push("description", genome.text_value(param.description))
+                if param.required is .Some(flag) { field.push("required", genome.bool_value(flag)) }
+                push_text(mut field, "type", param.input_type)
+                params.push(field.finish())
+            }
+            let whole = std.json.object()
+            whole.push("description", genome.text_value(form.description))
+            whole.push("params", genome.list_value(move params))
+            whole.push("submit-label", genome.text_value(form.submitLabel))
+            own.push("form", whole.finish())
+        }
+        options.push(own.finish())
+    }
+    genome.list_value(move options)
+}
+
+priv fn read_menu(v: std.json.Value) -> ActionMenu fails { synapse.Fault } {
+    let options: Vec<ActionMenuOption> = []
+    for one in list_of(v, "options")? ?? fail bad("options is missing") {
+        let form: Option<ActionMenuForm> = .None
+        if member(one, "form") is .Some(own) {
+            let params: Vec<ActionMenuParameter> = []
+            for param in list_of(own, "params")? ?? fail bad("params is missing") {
+                let input_type = text_of(param, "type")?
+                if input_type is .Some(name) { if name != "text" { fail bad("a form has a field of an unknown type") } }
+                params.push(ActionMenuParameter {
+                    name: need_text(param, "name")?, title: need_text(param, "title")?, description: need_text(param, "description")?,
+                    default_value: text_of(param, "default")?, required: flag_of(param, "required")?, input_type,
+                })
+            }
+            form = .Some(ActionMenuForm { description: need_text(own, "description")?, submitLabel: need_text(own, "submit-label")?, params })
+        }
+        options.push(ActionMenuOption { name: need_text(one, "name")?, title: need_text(one, "title")?, description: need_text(one, "description")?, disabled: flag_of(one, "disabled")?, form })
+    }
+    let menu = ActionMenu { title: need_text(v, "title")?, description: need_text(v, "description")?, options }
+    demand_names(menu)?
+    menu
+}
+
+/// Two options with one name could not be told apart.
+priv fn demand_names(menu: ActionMenu) fails { synapse.Fault } {
+    let names: Vec<str> = []
+    for one in menu.options {
+        if names.contains(one.name) { fail bad("Action Menu contains duplicated options") }
+        names.push(one.name.clone())
+    }
+}
+
+priv fn offers(own: ActionMenuRecord, name: str) -> bool { if own.menu is .Some(menu) { menu.options.any({ o => o.name == name }) } else { false } }
+
+// What an application calls
+
+/// Asks the other side for its menu.
+pub fn request_menu(tenant: plasma.Tenant, connection_id: str) -> marrow.record.Record<ActionMenuRecord> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    ready_v1(tenant, connection_id)?
+    let message = synapse.Message.new(MENU_REQUEST)?
+    let change = Change.new(tenant)
+    change.menu(find_active_menu(tenant, connection_id, MENU_REQUESTER)?, ActionMenuRecord { connectionId: connection_id.clone(), role: MENU_REQUESTER, state: MENU_AWAITING_ROOT, threadId: message.id() })?
+    change.send(synapse.Outbound { message, connection_id: .Some(connection_id.clone()) })
+    let _ = change.commit()?
+    need_menu(tenant, connection_id, MENU_REQUESTER)?
+}
+
+/// Sends a menu, as the answer to a request or without one.
+pub fn send_menu(tenant: plasma.Tenant, config: Config, connection_id: str, menu: ActionMenu) -> marrow.record.Record<ActionMenuRecord> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    ready_v1(tenant, connection_id)?
+    demand_names(menu)?
+    if menu.options.len() > MAX_ENTRIES || menu.options.any({ o => if o.form is .Some(form) { form.params.len() > MAX_ENTRIES } else { false } }) { fail synapse.Fault.TooLarge { what: "the menu" } }
+    let message = synapse.Message.new(MENU)?
+    message.set_text("title", menu.title)
+    message.set_text("description", menu.description)
+    message.set("options", menu_json(menu))
+    let known = find_active_menu(tenant, connection_id, MENU_RESPONDER)?
+    if known is .Some(own) {
+        if config.strict_state_checking && ![MENU_NULL, MENU_PREPARING_ROOT, MENU_DONE].any({ s => s == own.body.state }) { fail refuse("the menu is not in the state for this") }
+        if own.body.state != MENU_NULL { message.set_thread_id(own.body.threadId) }
+    }
+    let change = Change.new(tenant)
+    change.menu(known, ActionMenuRecord { connectionId: connection_id.clone(), role: MENU_RESPONDER, state: MENU_AWAITING_SELECTION, threadId: message.thread_id(), menu: .Some(menu.clone()) })?
+    change.send(synapse.Outbound { message, connection_id: .Some(connection_id.clone()) })
+    let _ = change.commit()?
+    need_menu(tenant, connection_id, MENU_RESPONDER)?
+}
+
+/// Chooses an option of the menu that we got.
+pub fn perform_action(tenant: plasma.Tenant, config: Config, connection_id: str, selection: ActionMenuSelection) -> marrow.record.Record<ActionMenuRecord> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    ready_v1(tenant, connection_id)?
+    let own = need_menu(tenant, connection_id, MENU_REQUESTER)?
+    if config.strict_state_checking && own.body.state != MENU_PREPARING_SELECTION { fail refuse("the menu is not in the state for this") }
+    if !offers(own.body, selection.name) { fail bad("Selection does not match valid actions") }
+    let message = synapse.Message.new(MENU_PERFORM)?
+    message.set_text("name", selection.name)
+    if !selection.params.is_empty() {
+        let params = std.json.object()
+        for one in selection.params { params.push(one.name, genome.text_value(one.value)) }
+        message.set("params", params.finish())
+    }
+    message.set_thread_id(own.body.threadId)
+    let body = own.body.clone()
+    body.performedAction = .Some(selection.clone())
+    body.state = MENU_DONE
+    let change = Change.new(tenant)
+    change.menu(.Some(own), body)?
+    change.send(synapse.Outbound { message, connection_id: .Some(connection_id.clone()) })
+    let _ = change.commit()?
+    need_menu(tenant, connection_id, MENU_REQUESTER)?
+}
+
+priv fn cleared(own: ActionMenuRecord) -> ActionMenuRecord { ActionMenuRecord { state: MENU_NULL, menu: .None, performedAction: .None, ..own.clone() } }
+
+/// Forgets the menu. Whoever still chooses from it gets a problem report.
+pub fn clear_active_menu(tenant: plasma.Tenant, connection_id: str, role: str) -> Option<marrow.record.Record<ActionMenuRecord>> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let .Some(own) = find_active_menu(tenant, connection_id, role)? else { return .None }
+    let change = Change.new(tenant)
+    change.menu(.Some(own.clone()), cleared(own.body))?
+    let _ = change.commit()?
+    find_active_menu(tenant, connection_id, role)?
+}
+
+// Handling
+
+priv fn take_menu_request(i: synapse.Inbound) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let connection = i.ready_connection()?
+    let change = Change.after(i)
+    change.menu(find_active_menu(i.tenant, connection.id, MENU_RESPONDER)?, ActionMenuRecord { connectionId: connection.id.clone(), role: MENU_RESPONDER, state: MENU_PREPARING_ROOT, threadId: i.message.thread_id() })?
+    change.commit()?
+}
+
+priv fn take_menu(i: synapse.Inbound) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let connection = i.ready_connection()?
+    let menu = read_menu(i.message.to_value())?
+    let change = Change.after(i)
+    change.menu(find_active_menu(i.tenant, connection.id, MENU_REQUESTER)?, ActionMenuRecord { connectionId: connection.id.clone(), role: MENU_REQUESTER, state: MENU_PREPARING_SELECTION, threadId: i.message.thread_id(), menu: .Some(menu) })?
+    change.commit()?
+}
+
+priv fn take_perform(config: Config, i: synapse.Inbound) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let connection = i.ready_connection()?
+    let v = i.message.to_value()
+    let own = find_active_menu(i.tenant, connection.id, MENU_RESPONDER)? ?? fail refuse("there is no menu for this choice")
+    if own.body.threadId != i.message.thread_id() { fail refuse("there is no menu with this thread") }
+    let change = Change.after(i)
+    if own.body.state == MENU_NULL {
+        let report = synapse.ProblemReport { code: MENU_TIMEOUT, comment: "Action Menu has been cleared by the responder" }.to_message(MENU_PROBLEM)?
+        report.set_thread_id(i.message.thread_id())
+        change.reply(synapse.Outbound { message: report })
+        return change.commit()?
+    }
+    if config.strict_state_checking && own.body.state != MENU_AWAITING_SELECTION { fail refuse("the menu is not in the state for this") }
+    let name = need_text(v, "name")?
+    if !offers(own.body, name) { fail refuse("Selection does not match valid actions") }
+    let params: Vec<synapse.Label> = []
+    if member(v, "params") is .Some(all) {
+        if !all.is_object() { fail bad("params must be an object") }
+        if all.len() > MAX_ENTRIES { fail synapse.Fault.TooLarge { what: "params" } }
+        for key in genome.member_names(all) { params.push(synapse.Label { name: key.clone(), value: need_text(all, key)? }) }
+    }
+    let body = own.body.clone()
+    body.performedAction = .Some(ActionMenuSelection { name, params })
+    body.state = MENU_DONE
+    change.menu(.Some(own), body)?
+    change.commit()?
+}
+
+priv fn take_menu_problem(i: synapse.Inbound) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let connection = i.ready_connection()?
+    let own = find_active_menu(i.tenant, connection.id, MENU_REQUESTER)? ?? fail refuse("there is no menu for this problem report")
+    let change = Change.after(i)
+    change.menu(.Some(own.clone()), cleared(own.body))?
+    change.commit()?
+}
+
+pub layer Menus(config: Config): synapse.Handlers needs { synapse.Handlers, sql.Db, std.sys.Random } {
+    fn handles(kind: synapse.MessageType) -> bool { is_menu(config, kind) || synapse.Handlers.handles(kind) }
+    fn handle(inbound: synapse.Inbound) -> Option<synapse.Outbound> fails { synapse.Fault } {
+        let kind = synapse.MessageType.parse(inbound.message.kind()) ?? fail bad("the message has no type")
+        if !is_menu(config, kind) { return synapse.Handlers.handle(inbound)? }
+        inbound.demand_version([.V1])?
+        match kind.name {
+            "menu-request" => take_menu_request(inbound)?
+            "menu" => take_menu(inbound)?
+            "perform" => take_perform(config, inbound)?
+            _ => take_menu_problem(inbound)?
+        }
+    }
+    fn welcome(inbound: synapse.Inbound) -> Option<str> fails { synapse.Fault } { synapse.Handlers.welcome(inbound)? }
+}
+
+priv fn is_menu(config: Config, kind: synapse.MessageType) -> bool { config.spoken.action_menu && [MENU, MENU_REQUEST, MENU_PERFORM, MENU_PROBLEM].any({ k => is_kind(kind, k) }) }

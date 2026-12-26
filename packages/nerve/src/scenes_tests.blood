@@ -1,0 +1,151 @@
+/// The tests. Each is a scene by name, with its people. It runs on SQLite, and on PostgreSQL if a server is there.
+namespace nerve
+
+/// Alice, Bob and Eve have addresses. In the scenes with a mediator, Bob and Eve have none.
+priv fn world_of(name: str) -> World {
+    let plain = Config { auto_accept_connections: true, spoken: EVERYTHING }
+    if name.starts_with("mediator") {
+        let mia = person("c", "mia.example", ON)
+        if name == "mediator, live" { mia.config.wire.endpoints.push("wss://mia.example/didcomm") }
+        mia.config.auto_accept_mediation_requests = name != "mediator, decisions"
+        if name == "mediator, answers" { mia.config.wire.max_message_bytes = 100_000 }
+        mia.config.wire.message_forwarding_strategy = .QueueAndLiveModeDelivery
+        return World { people: [person("a", "alice.example", ON), person("b", "", ON), mia, person("e", "", ON)] }
+    }
+    let both = name.starts_with("v2") || name.starts_with("both")
+    let config = if both || name.starts_with("race") { ON } else { plain }
+    if name == "v2 strict" { config.auto_create_connection_on_first_message = false }
+    World { people: [person("a", "alice.example", config), person("b", "bob.example", config), person("e", "eve.example", config)], pages: if name == "urls" { shorteners() } else { [] } }
+}
+
+priv fn play(name: str, world: World) needs { Stage, cannula.Recorded, std.tasks.Tasks } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    match name {
+        "v2 strict" => new_strict(world)?
+        "did exchange" => shakes(world, DID_EXCHANGE)?
+        "connections 1.0" => shakes(world, CONNECTIONS)?
+        "kinds of peers" => kinds_of_peers(world)?
+        "own dids" => own_dids(world)?
+        "by hand" => by_hand(world)?
+        "many uses" => many_uses(world)?
+        "with self" => with_self(world)?
+        "public did" => from_public_did(world)?
+        "types and deletion" => types_and_deletion(world)?
+        "forged requests" => forged_requests(world)?
+        "forged responses" => forged_responses(world)?
+        "forged old responses" => forged_old_responses(world)?
+        "forged completes" => forged_completes(world)?
+        "used twice" => used_twice(world)?
+        "urls" => urls(world)?
+        "damaged invitations" => damaged_invitations(world)?
+        "attached" => attached(world)?
+        "reused" => reused_connection(world)?
+        "deleting invitations" => deleting_invitations(world)?
+        "both texts" => texts(world)?
+        "both discovery" => discovery(world)?
+        "both pings" => pings_and_problems(world)?
+        "menus" => menus(world)?
+        "questions" => questions(world)?
+        "calls" => calls(world)?
+        "both strangers" => strangers(world)?
+        "both wrong versions" => wrong_versions(world)?
+        "v2 invitations" => new_invitations(world)?
+        "v2 many uses" => new_many_uses(world)?
+        "v2 shortcuts" => new_shortcuts(world)?
+        "both rotations" => rotations(world)?
+        "both goodbyes" => goodbyes(world)?
+        "mediator, pickup 1.0" => mediated(world, .V1, .V1)?
+        "mediator, pickup 2.0" => mediated(world, .V1, .V2)?
+        "mediator, pickup 4.0" => mediated(world, .V2, .V4)?
+        "both poisoned" => poisoned_invitations(world)?
+        "mediator, neighbours" => neighbours(world)?
+        "mediator, decisions" => decisions(world)?
+        "mediator, live" => live(world)?
+        "mediator, answers" => pickup_answers(world)?
+        "race of requests" => same_request(world)?
+        "race of many requests" => many_requests(world)?
+        "race of responses" => same_response(world)?
+        "race of reuse" => same_reuse(world)?
+        "race of first messages" => first_messages(world)?
+        "race of everything else" => once_each(world)?
+        _ => std.test.assert_eq("there is no scene $name", true, false)
+    }
+}
+
+/// Plays a scene, and says which fault ended it.
+priv fn act(name: str, world: World) needs { Stage, cannula.Recorded, std.tasks.Tasks } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    play(name, world) catch {
+        synapse.Fault.NotFound { what } => std.test.assert_eq("the scene did not find $what\n${diary()}", true, false)
+        synapse.Fault.Refused { why } | synapse.Fault.Malformed { why } | synapse.Fault.Undeliverable { why, .. } | synapse.Fault.Problem { why, .. } => std.test.assert_eq("the scene ended with: $why\n${diary()}", true, false)
+        e => fail e
+    }
+}
+
+bundle Backstage = { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.test.Asserts }
+
+priv fn run(name: str) needs { Backstage } fails { synapse.Fault, sql.Error, pg.Error, std.json.Bad, std.sys.IoError, std.os.Errno } {
+    let world = world_of(name)
+    // What a mediator's socket brings, for the scene that opens one with each version.
+    let socket = [cannula.Reply.Accept([.Message(.Text("{}")), .Closed { code: 1000 }]) for _ in 0..4]
+    provide { Diary(), vial.Keys.Memory(), cannula.Cannula.Canned(socket) } {
+        let path = vial.sqlite([m.up.clone() for m in marrow.migrations()])?
+        provide { sql.sqlite.Open(path, trusted: true), OverSqlite(world, path), genome.Resolvers.Builtin(genome.Config {}), Folk(world) } { act(name, world)? }
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            let schema = ""
+            provide { sql.pg.Pooled(pool) } {
+                let _ = marrow.migrate()?
+                schema = sql"SELECT current_schema()".scalar<str>()?
+            }
+            provide { sql.pg.Pooled(pool), OverPostgres(world, url, schema), genome.Resolvers.Builtin(genome.Config {}), Folk(world) } { act(name, world)? }
+        }
+    }
+}
+
+test "two people connect with DID Exchange" { provide { std.sys.Host, std.tasks.PoolTasks } { run("did exchange")? } }
+test "two people connect with Connections 1.0" { provide { std.sys.Host, std.tasks.PoolTasks } { run("connections 1.0")? } }
+test "both sides can have every kind of did:peer" { provide { std.sys.Host, std.tasks.PoolTasks } { run("kinds of peers")? } }
+test "a connection and an invitation can use a DID that we have" { provide { std.sys.Host, std.tasks.PoolTasks } { run("own dids")? } }
+test "each step of a handshake can wait for a person" { provide { std.sys.Host, std.tasks.PoolTasks } { run("by hand")? } }
+test "one invitation makes many connections" { provide { std.sys.Host, std.tasks.PoolTasks } { run("many uses")? } }
+test "somebody can connect with themselves" { provide { std.sys.Host, std.tasks.PoolTasks } { run("with self")? } }
+test "a public DID is an invitation" { provide { std.sys.Host, std.tasks.PoolTasks } { run("public did")? } }
+test "connections have types, and can be deleted by their owner" { provide { std.sys.Host, std.tasks.PoolTasks } { run("types and deletion")? } }
+test "a forged request changes nothing" { provide { std.sys.Host, std.tasks.PoolTasks } { run("forged requests")? } }
+test "a forged response changes nothing" { provide { std.sys.Host, std.tasks.PoolTasks } { run("forged responses")? } }
+test "a response with a wrong ~sig changes nothing" { provide { std.sys.Host, std.tasks.PoolTasks } { run("forged old responses")? } }
+test "a forged complete changes nothing" { provide { std.sys.Host, std.tasks.PoolTasks } { run("forged completes")? } }
+test "an invitation for one use works once" { provide { std.sys.Host, std.tasks.PoolTasks } { run("used twice")? } }
+test "invitations are read from every kind of URL" { provide { std.sys.Host, std.tasks.PoolTasks } { run("urls")? } }
+test "a damaged or oversized invitation is refused" { provide { std.sys.Host, std.tasks.PoolTasks } { run("damaged invitations")? } }
+test "an invitation can have a message in it" { provide { std.sys.Host, std.tasks.PoolTasks } { run("attached")? } }
+test "a connection is used again, or a new one is made" { provide { std.sys.Host, std.tasks.PoolTasks } { run("reused")? } }
+test "nobody can use an invitation that was deleted" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deleting invitations")? } }
+test "people write to each other" { provide { std.sys.Host, std.tasks.PoolTasks } { run("both texts")? } }
+test "people learn what the other side can do" { provide { std.sys.Host, std.tasks.PoolTasks } { run("both discovery")? } }
+test "pings are answered and problems are reported" { provide { std.sys.Host, std.tasks.PoolTasks } { run("both pings")? } }
+test "somebody chooses from a menu" { provide { std.sys.Host, std.tasks.PoolTasks } { run("menus")? } }
+test "a question takes only an answer that it offers" { provide { std.sys.Host, std.tasks.PoolTasks } { run("questions")? } }
+test "a call is answered once" { provide { std.sys.Host, std.tasks.PoolTasks } { run("calls")? } }
+test "a message without a proven sender changes nothing" { provide { std.sys.Host, std.tasks.PoolTasks } { run("both strangers")? } }
+test "a protocol does not run over the wrong version" { provide { std.sys.Host, std.tasks.PoolTasks } { run("both wrong versions")? } }
+test "the first message of version 2 makes the connection" { provide { std.sys.Host, std.tasks.PoolTasks } { run("v2 invitations")? } }
+test "each user of an invitation of version 2 gets a DID of their own" { provide { std.sys.Host, std.tasks.PoolTasks } { run("v2 many uses")? } }
+test "version 2 knows public DIDs, attached messages and reuse" { provide { std.sys.Host, std.tasks.PoolTasks } { run("v2 shortcuts")? } }
+test "each side can change its DID" { provide { std.sys.Host, std.tasks.PoolTasks } { run("both rotations")? } }
+test "each side can end a connection" { provide { std.sys.Host, std.tasks.PoolTasks } { run("both goodbyes")? } }
+test "a mediator keeps messages for Message Pickup 1.0" { provide { std.sys.Host, std.tasks.PoolTasks } { run("mediator, pickup 1.0")? } }
+test "a mediator keeps messages for Message Pickup 2.0" { provide { std.sys.Host, std.tasks.PoolTasks } { run("mediator, pickup 2.0")? } }
+test "a mediator of version 2 keeps messages for Message Pickup 4.0" { provide { std.sys.Host, std.tasks.PoolTasks } { run("mediator, pickup 4.0")? } }
+test "clients of a mediator can't reach each other's messages" { provide { std.sys.Host, std.tasks.PoolTasks } { run("mediator, neighbours")? } }
+test "a mediator can look at each request" { provide { std.sys.Host, std.tasks.PoolTasks } { run("mediator, decisions")? } }
+test "a mediator pushes messages on a socket" { provide { std.sys.Host, std.tasks.PoolTasks } { run("mediator, live")? } }
+test "a mediator answers as Credo's does" { provide { std.sys.Host, std.tasks.PoolTasks } { run("mediator, answers")? } }
+test "replicas that get the same request make one connection" { provide { std.sys.Host, std.tasks.PoolTasks } { run("race of requests")? } }
+test "of many people with one invitation, one gets a connection" { provide { std.sys.Host, std.tasks.PoolTasks } { run("race of many requests")? } }
+test "replicas that get the same response finish once" { provide { std.sys.Host, std.tasks.PoolTasks } { run("race of responses")? } }
+test "replicas accept a reuse once" { provide { std.sys.Host, std.tasks.PoolTasks } { run("race of reuse")? } }
+test "first messages at the same time make one connection" { provide { std.sys.Host, std.tasks.PoolTasks } { run("race of first messages")? } }
+test "a message in an invitation can't pretend to be from somebody else" { provide { std.sys.Host, std.tasks.PoolTasks } { run("both poisoned")? } }
+test "replicas that get the same message handle it once" { provide { std.sys.Host, std.tasks.PoolTasks } { run("race of everything else")? } }
+test "without the setting, a first message makes no connection" { provide { std.sys.Host, std.tasks.PoolTasks } { run("v2 strict")? } }

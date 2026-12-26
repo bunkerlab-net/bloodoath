@@ -1,0 +1,542 @@
+/// Coordinate Mediation 1.0 (Aries RFC 0211) and 2.0, for the mediator and for whoever has one. `synapse` keeps the
+/// records, forwards the messages, and decides who may register a key.
+namespace nerve
+
+pub const MEDIATE_REQUEST: str = "https://didcomm.org/coordinate-mediation/1.0/mediate-request"
+pub const MEDIATE_GRANT: str = "https://didcomm.org/coordinate-mediation/1.0/mediate-grant"
+pub const MEDIATE_DENY: str = "https://didcomm.org/coordinate-mediation/1.0/mediate-deny"
+pub const KEYLIST_UPDATE: str = "https://didcomm.org/coordinate-mediation/1.0/keylist-update"
+pub const KEYLIST_UPDATE_RESPONSE: str = "https://didcomm.org/coordinate-mediation/1.0/keylist-update-response"
+pub const MEDIATE_REQUEST_V2: str = "https://didcomm.org/coordinate-mediation/2.0/mediate-request"
+pub const MEDIATE_GRANT_V2: str = "https://didcomm.org/coordinate-mediation/2.0/mediate-grant"
+pub const MEDIATE_DENY_V2: str = "https://didcomm.org/coordinate-mediation/2.0/mediate-deny"
+pub const KEYLIST_UPDATE_V2: str = "https://didcomm.org/coordinate-mediation/2.0/keylist-update"
+pub const KEYLIST_UPDATE_RESPONSE_V2: str = "https://didcomm.org/coordinate-mediation/2.0/keylist-update-response"
+pub const KEYLIST_QUERY_V2: str = "https://didcomm.org/coordinate-mediation/2.0/keylist-query"
+pub const KEYLIST_V2: str = "https://didcomm.org/coordinate-mediation/2.0/keylist"
+
+/// Credo's `DidCommRoutingEventTypes`.
+pub const MEDIATION_STATE_CHANGED: str = "DidCommMediationStateChanged"
+pub const KEYLIST_UPDATED: str = "DidCommRecipientKeylistUpdated"
+
+/// What a connection remembers about the form of keys, by protocol.
+priv const USES_DID_KEYS: str = "_internal/useDidKeysForProtocol"
+/// Credo's type of a connection with a mediator.
+pub const MEDIATOR_CONNECTION: str = "mediator"
+priv const DEFAULT_TAG: str = "default"
+/// The answer of a mediator to a keylist update, until whoever waits for it has seen it. See [[tell_mediator]].
+const KEYLIST_ANSWER: str = "didcomm.keylist"
+priv const KEYLIST_ANSWER_MS: i64 = 60_000
+priv const LOOK_AGAIN_MS: i64 = 100
+
+fn is_mediation_v2(m: synapse.MediationRecord) -> bool { m.protocolVersion == .Some("v2") }
+
+// Records
+
+pub fn find_mediation(tenant: plasma.Tenant, id: str) -> Option<marrow.record.Record<synapse.MediationRecord>> needs { sql.Db } fails { synapse.Fault } {
+    marrow.record.find<synapse.MediationRecord>(tenant, id) catch { e => fail synapse.Fault.Database(e) }
+}
+
+pub fn find_mediations(tenant: plasma.Tenant, query: marrow.record.Query = .Every, page: marrow.record.Page = marrow.record.Page {}) -> Vec<marrow.record.Record<synapse.MediationRecord>> needs { sql.Db } fails { synapse.Fault } {
+    marrow.record.search<synapse.MediationRecord>(tenant, query, page) catch { e => fail synapse.Fault.Database(e) }
+}
+
+/// The mediation of a connection, if we have this role in it.
+pub fn find_mediation_by_connection(tenant: plasma.Tenant, connection_id: str, role: str) -> Option<marrow.record.Record<synapse.MediationRecord>> needs { sql.Db } fails { synapse.Fault } {
+    let all = find_mediations(tenant, .All([.tag("connectionId", connection_id), .tag("role", role)]), marrow.record.Page { limit: .Some(1) })?
+    if all.is_empty() { .None } else { .Some(all[0].clone()) }
+}
+
+pub fn find_default_mediator(tenant: plasma.Tenant) -> Option<marrow.record.Record<synapse.MediationRecord>> needs { sql.Db } fails { synapse.Fault } {
+    let all = find_mediations(tenant, .All([.tag(DEFAULT_TAG, "true"), .tag("role", synapse.RECIPIENT)]), marrow.record.Page { limit: .Some(1) })?
+    if all.is_empty() { .None } else { .Some(all[0].clone()) }
+}
+
+/// Makes this the mediator of all new keys, or none with `None`.
+pub fn set_default_mediator(tenant: plasma.Tenant, mediation_id: Option<str>) needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let change = Change.new(tenant)
+    if mediation_id is .Some(id) {
+        let own = find_mediation(tenant, id)? ?? fail synapse.Fault.NotFound { what: "the mediation" }
+        if own.body.role != synapse.RECIPIENT { fail refuse("this mediation has us as the mediator") }
+        if !own.body.tags.any({ t => t.name == DEFAULT_TAG }) {
+            own.body.tags.push(synapse.Label { name: DEFAULT_TAG, value: "true" })
+            let state = own.body.state.clone()
+            change.mediation(own, state)
+        }
+    }
+    for one in find_mediations(tenant, .tag(DEFAULT_TAG, "true"))? {
+        if mediation_id == .Some(one.id.clone()) { continue }
+        let next = one.clone()
+        next.body.tags.retain({ t => t.name != DEFAULT_TAG })
+        change.mediation(next, one.body.state)
+    }
+    let _ = change.commit()?
+}
+
+// The form of keys
+
+priv fn uses_did_keys(c: synapse.ConnectionRecord, protocol: str) -> Option<bool> {
+    for one in c.metadata {
+        if one.name != USES_DID_KEYS { continue }
+        let read = try std.json.Value.parse(one.value)
+        if read is .Ok(own) { if own.get_view(protocol) is .Some(found) { return found.as_bool() } }
+    }
+    .None
+}
+
+/// Remembers whether the other side writes `did:key` or base58 in a protocol. Says whether that is new.
+priv fn note_did_keys(mut c: synapse.ConnectionRecord, protocol: str, uses: bool) -> bool {
+    if uses_did_keys(c, protocol) == .Some(uses) { return false }
+    let own = genome.empty_object()
+    for one in c.metadata { if one.name == USES_DID_KEYS { if (try std.json.Value.parse(one.value)) is .Ok(read) { own = read.clone() } } }
+    genome.put_member(mut own, protocol, genome.bool_value(uses))
+    c.metadata.retain({ m => m.name != USES_DID_KEYS })
+    c.metadata.push(synapse.Label { name: USES_DID_KEYS, value: own.encode() })
+    true
+}
+
+priv const MEDIATION_PROTOCOL: str = "https://didcomm.org/coordinate-mediation/1.0"
+
+// What the receiver does
+
+/// Asks the other side of a connection to be our mediator. The answer arrives later, as an event.
+pub fn request_mediation(tenant: plasma.Tenant, config: Config, connection_id: str) -> marrow.record.Record<synapse.MediationRecord> needs { synapse.Tools } fails { synapse.Fault } {
+    let connection = ready(tenant, connection_id)?
+    if find_mediation_by_connection(tenant, connection_id, synapse.RECIPIENT)? is .Some(known) {
+        if known.body.state != synapse.MEDIATION_DENIED { fail refuse("this connection was asked for mediation before") }
+        fail refuse("the other side does not want to be a mediator")
+    }
+    let is_v2 = connection.body.version() is .V2
+    let message = synapse.Message.new(if is_v2 { MEDIATE_REQUEST_V2 } else { MEDIATE_REQUEST })?
+    let own = synapse.MediationRecord {
+        state: synapse.MEDIATION_REQUESTED, role: synapse.RECIPIENT, connectionId: connection_id.clone(), threadId: message.id(), protocolVersion: .Some(if is_v2 { "v2" } else { "v1" }),
+    }
+    let change = Change.new(tenant)
+    let id = new_id()?
+    let state = connection.body.state.clone()
+    if !connection.body.connectionTypes.contains(MEDIATOR_CONNECTION) { connection.body.connectionTypes.push(MEDIATOR_CONNECTION.clone()) }
+    // Stored in any case, so that two replicas can't both ask.
+    change.connection(connection, state)
+    change.new_mediation(id, own)
+    change.send(synapse.Outbound { message, connection_id: .Some(connection_id.clone()) })
+    let _ = change.commit()?
+    find_mediation(tenant, id)? ?? fail synapse.Fault.NotFound { what: "the mediation" }
+}
+
+priv fn keylist_message(config: Config, connection: synapse.ConnectionRecord, is_v2: bool, names: [str], is_removal: bool) -> synapse.Message needs { std.sys.Random } fails { synapse.Fault } {
+    let uses = uses_did_keys(connection, MEDIATION_PROTOCOL) ?? config.wire.use_did_key_in_protocols
+    let updates: Vec<std.json.Value> = []
+    for name in names {
+        let one = std.json.object()
+        if is_v2 { one.push("recipient_did", genome.text_value(name)) } else {
+            one.push("recipient_key", genome.text_value(if uses { name.clone() } else { synapse.Address.of_verkey(name)?.verkey()? }))
+        }
+        one.push("action", genome.text_value(if is_removal { "remove" } else { "add" }))
+        updates.push(one.finish())
+    }
+    let out = synapse.Message.new(if is_v2 { KEYLIST_UPDATE_V2 } else { KEYLIST_UPDATE })?
+    out.set("updates", genome.list_value(move updates))
+    out
+}
+
+/// Tells a mediator of ours for which keys and DIDs it gets messages, and waits until it has agreed. Without that, an
+/// invitation could be used before the mediator knows its key, and the message would be lost.
+///
+/// The answer can come back on the same way, or to any replica. So it is looked for in the database.
+fn tell_mediator(tenant: plasma.Tenant, config: Config, mediation: marrow.record.Record<synapse.MediationRecord>, names: [str], is_removal: bool) needs { synapse.Tools } fails { synapse.Fault } {
+    let connection = ready(tenant, mediation.body.connectionId)?
+    let message = keylist_message(config, connection.body, is_mediation_v2(mediation.body), names, is_removal)?
+    send_at_once(tenant, config, synapse.Outbound { message: message.clone(), connection_id: .Some(connection.id.clone()) })?
+    let end = plasma.now_ms() + config.mediator_wait_ms.to_i64()
+    while true {
+        let answer = marrow.once.take(tenant, KEYLIST_ANSWER, answer_key(mediation.id, message.id())) catch { e => fail synapse.Fault.Database(e) }
+        if answer is .Some(text) {
+            if confirms(text, names, is_removal, is_mediation_v2(mediation.body))? { return }
+            fail refuse("the mediator does not take the key")
+        }
+        if plasma.now_ms() >= end { fail synapse.Fault.Undeliverable { why: "the mediator did not answer", is_final: false } }
+        std.sys.Clock.sleep(std.time.millis(LOOK_AGAIN_MS))
+    }
+}
+
+/// Another mediator of the same tenant can't answer, because the id of the mediation is in the key.
+priv fn answer_key(mediation_id: str, thread_id: str) -> str { "$mediation_id/$thread_id" }
+
+/// One form for each way to write a key or a DID.
+priv fn listed_name(name: str, is_v2: bool) -> str fails { synapse.Fault } {
+    if is_v2 { return genome.short_form_did(name) }
+    synapse.Address.of_verkey(name)?.verkey()?
+}
+
+/// Whether the mediator said of every name that it did what we asked. An answer that leaves one out is no consent.
+fn confirms(answer: str, names: [str], is_removal: bool, is_v2: bool) -> bool fails { synapse.Fault } {
+    let done = answer.split(" ")
+    for name in names {
+        if !done.contains("${if is_removal { "remove" } else { "add" }}:${listed_name(name, is_v2)?}") { return false }
+    }
+    true
+}
+
+/// Sends a message without the outbox. The answer on the same way can only be about mediation, so it needs no other
+/// protocol, and whoever calls this needs no `Handlers`.
+fn send_at_once(tenant: plasma.Tenant, config: Config, own: synapse.Outbound) needs { synapse.Tools } fails { synapse.Fault } {
+    provide { synapse.Handlers.Nothing(), Mediation(config) } { let _ = synapse.send_now(tenant, config.wire, own)? }
+}
+
+/// Adds or removes a key or DID at a mediator. `name` is a `did:key`, or another DID with version 2.
+pub fn notify_keylist_update(tenant: plasma.Tenant, config: Config, mediation_id: str, name: str, is_removal: bool = false) needs { synapse.Tools } fails { synapse.Fault } {
+    let own = find_mediation(tenant, mediation_id)? ?? fail synapse.Fault.NotFound { what: "the mediation" }
+    if own.body.role != synapse.RECIPIENT || own.body.state != synapse.MEDIATION_GRANTED { fail refuse("the mediator has not agreed yet") }
+    tell_mediator(tenant, config, own, [name.clone()], is_removal)?
+}
+
+/// Removes the keys of a DID of ours from its mediator. The message waits in the outbox, because nobody depends on it.
+fn leave_mediator(mut change: Change, config: Config, mediation: marrow.record.Record<synapse.MediationRecord>, connection: synapse.ConnectionRecord, document: genome.DidDocument) needs { std.sys.Random } fails { synapse.Fault } {
+    let is_v2 = is_mediation_v2(mediation.body)
+    let names: Vec<str> = []
+    let keys = document.all_recipient_keys() catch { _ => fail bad("the keys of our own DID can't be read") }
+    for key in keys { if is_v2 || key.kind() is .Ed25519 { names.push(genome.did_key_of(key)) } }
+    if is_v2 { names.push(genome.short_form_did(document.id())) }
+    if names.is_empty() { return }
+    change.send(synapse.Outbound { message: keylist_message(config, connection, is_v2, names, true)?, connection_id: .Some(mediation.body.connectionId.clone()) })
+}
+
+/// The mediation of ours that an answer of the mediator is about.
+priv fn asked(i: synapse.Inbound, is_v2: bool) -> marrow.record.Record<synapse.MediationRecord> needs { sql.Db } fails { synapse.Fault } {
+    let connection = i.ready_connection()?
+    let own = find_mediation_by_connection(i.tenant, connection.id, synapse.RECIPIENT)? ?? fail refuse("this connection was not asked for mediation")
+    if is_mediation_v2(own.body) != is_v2 { fail refuse("the mediation uses the other version of the protocol") }
+    own
+}
+
+priv fn take_grant(i: synapse.Inbound, is_v2: bool) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let own = asked(i, is_v2)?
+    if own.body.state != synapse.MEDIATION_REQUESTED { fail refuse("the mediation is not in the state for this") }
+    if i.message.thread_id() != own.body.threadId { fail refuse("the answer belongs to another request") }
+    let previous = own.body.state.clone()
+    let change = Change.after(i)
+    let v = i.message.to_value()
+    if is_v2 {
+        // Some mediators send a list with one DID.
+        let did = if member(v, "routing_did") is .Some(found) { if found.is_array() { (texts_of(v, "routing_did", MAX_KEYS)? ?? []).get(0) ?? "" } else { need_text(v, "routing_did")? } } else { "" }
+        if genome.parse_did(did).is_none() { fail bad("the grant has no routing_did") }
+        own.body.routingDid = .Some(did)
+    } else {
+        own.body.endpoint = .Some(need_text(v, "endpoint")?)
+        let keys = texts_of(v, "routing_keys", MAX_KEYS)? ?? fail bad("the grant has no routing_keys")
+        own.body.routingKeys = [synapse.Address.of_verkey(k)?.verkey()? for k in keys]
+        let connection = i.ready_connection()?
+        let state = connection.body.state.clone()
+        if note_did_keys(mut connection.body, MEDIATION_PROTOCOL, keys.any({ k => k.starts_with("did:key:") })) { change.connection(connection, state) }
+    }
+    own.body.state = synapse.MEDIATION_GRANTED
+    change.mediation(own, previous)
+    change.commit()?
+}
+
+priv fn take_deny(i: synapse.Inbound, is_v2: bool) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let own = asked(i, is_v2)?
+    if own.body.state != synapse.MEDIATION_REQUESTED { fail refuse("the mediation is not in the state for this") }
+    if i.message.thread_id() != own.body.threadId { fail refuse("the answer belongs to another request") }
+    let previous = own.body.state.clone()
+    own.body.state = synapse.MEDIATION_DENIED
+    let change = Change.after(i)
+    change.mediation(own, previous)
+    change.commit()?
+}
+
+/// Reads what became of each key. Credo 0.7.5 takes a key as registered also if the mediator refused it.
+priv fn take_keylist_response(i: synapse.Inbound, is_v2: bool) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let own = asked(i, is_v2)?
+    if own.body.state != synapse.MEDIATION_GRANTED { fail refuse("the mediation is not in the state for this") }
+    let v = i.message.to_value()
+    let updated = list_of(v, "updated")? ?? fail bad("the answer has no updated")
+    let confirmed: Vec<str> = []
+    let state = own.body.state.clone()
+    for one in updated {
+        let name = need_text(one, if is_v2 { "recipient_did" } else { "recipient_key" })?
+        let action = need_text(one, "action")?
+        let result = need_text(one, "result")?
+        if action != "add" && action != "remove" { fail bad("an entry has another action") }
+        if result != "success" && result != "no_change" { continue }
+        let listed = listed_name(name, is_v2)?
+        confirmed.push("$action:$listed")
+        if is_v2 {
+            own.body.recipientDids.retain({ d => d != listed })
+            if action == "add" { own.body.recipientDids.push(listed) }
+        } else {
+            own.body.recipientKeys.retain({ k => k != listed })
+            if action == "add" { own.body.recipientKeys.push(listed) }
+        }
+    }
+    let change = Change.after(i)
+    let body = std.json.object()
+    body.push("mediationId", genome.text_value(own.id))
+    body.push("threadId", genome.text_value(i.message.thread_id()))
+    body.push("updated", genome.list_value(move updated))
+    change.event(KEYLIST_UPDATED, own.id, body.finish())
+    let key = answer_key(own.id, i.message.thread_id())
+    change.mediation(own, state)
+    change.once(KEYLIST_ANSWER, key, std.text.join(confirmed, " "), KEYLIST_ANSWER_MS)
+    change.commit()?
+}
+
+/// Takes over what the mediator says that it has. A part of the list says nothing about the rest.
+priv fn take_keylist(i: synapse.Inbound) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let own = asked(i, true)?
+    if own.body.state != synapse.MEDIATION_GRANTED { fail refuse("the mediation is not in the state for this") }
+    let v = i.message.to_value()
+    let keys = list_of(v, "keys", 1_000)? ?? fail bad("the keylist has no keys")
+    let dids = [genome.short_form_did(need_text(k, "recipient_did")?) for k in keys]
+    let is_whole = if member(v, "pagination") is .Some(page) { (count_of(page, "offset")? ?? 0) == 0 && (count_of(page, "remaining")? ?? 0) == 0 } else { true }
+    if !is_whole { return .None }
+    let state = own.body.state.clone()
+    own.body.recipientDids = dids
+    let change = Change.after(i)
+    change.mediation(own, state)
+    change.commit()?
+}
+
+/// Asks a mediator of version 2 for the DIDs that it has for us.
+pub fn query_keylist(tenant: plasma.Tenant, mediation_id: str) needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let own = find_mediation(tenant, mediation_id)? ?? fail synapse.Fault.NotFound { what: "the mediation" }
+    if !is_mediation_v2(own.body) || own.body.role != synapse.RECIPIENT { fail refuse("only a mediator of Coordinate Mediation 2.0 can be asked") }
+    let _ = synapse.post(tenant, synapse.Outbound { message: synapse.Message.new(KEYLIST_QUERY_V2)?, connection_id: .Some(own.body.connectionId.clone()) }, 0)?
+}
+
+// What the mediator does
+
+/// The DID that receivers of version 2 put into their own DIDs. It has the routing key of version 1 too, so that
+/// somebody who speaks only version 1 can also reach them.
+pub fn mediator_routing_did(tenant: plasma.Tenant, config: Config) -> str needs { synapse.Tools } fails { synapse.Fault } {
+    if config.mediator_routing_did is .Some(did) { return did.clone() }
+    if find_routing_did(tenant)? is .Some(did) { return did }
+    let old = synapse.mediator_routing_keys(tenant)?
+    if old.is_empty() || config.wire.endpoints.is_empty() { fail refuse("a mediator needs an endpoint") }
+    let signer = OurKey { key: old[0].routingKeyFingerprint.clone(), kms_key_id: old[0].kmsKeyId.clone() }
+    let made = Routing { endpoints: [], recipient_key: signer, agreement_key: .Some(new_key(tenant, .X25519, .Agree)?) }
+    let endpoint = config.wire.endpoints[0].clone()
+    // A socket can also bring messages back.
+    for one in config.wire.endpoints { if one.starts_with("ws") { endpoint = one.clone(); break } }
+    let own = routing_did_of(made, endpoint)?
+    let change = Change.new(tenant)
+    change.our_did(own)
+    change.writes.push(.RoutingDid(own.did()))
+    match try change.commit() {
+        .Ok(_) => own.did()
+        .Err(.Conflict) => {
+            // Another replica was faster.
+            if made.agreement_key is .Some(key) {
+                let reference = key.reference()?
+                let _ = spleen.Keys.delete(tenant, reference) catch { e => fail synapse.Fault.Key(e) }
+            }
+            find_routing_did(tenant)? ?? fail synapse.Fault.Conflict
+        }
+        .Err(e) => fail e
+    }
+}
+
+priv fn routing_did_of(made: Routing, endpoint: str) -> OurDid needs { std.sys.Random } fails { synapse.Fault } {
+    let agreement = made.agreement_key.clone() ?? fail bad("the mediator has no key for encryption")
+    let document = try {
+        let out = genome.DidDocument.new("")
+        out.add_embedded(.Authentication, genome.VerificationMethod.ed25519_2018("#key-1", "#id", made.recipient_key.public()?)?)
+        out.add_embedded(.KeyAgreement, genome.VerificationMethod.x25519_2019("#key-2", "#id", agreement.public()?)?)
+        out.add_service(genome.Service.didcomm_v2("#dm-0", [genome.DidCommV2Endpoint { uri: endpoint.clone(), routing_keys: .None, accept: .Some(["didcomm/v2"]) }]))
+        out.add_service(genome.Service.didcomm_v1("#dm-1", endpoint, ["#key-1"], .None, .None, 0.0))
+        out
+    } catch {
+        genome.Fault.Invalid { .. } | genome.Fault.NotFound { .. } | genome.Fault.Unsupported { .. } => fail bad("the DID can't be made")
+        e => fail e
+    }
+    let keys: Vec<genome.DidDocumentKey> = [
+        genome.DidDocumentKey { kms_key_id: made.recipient_key.kms_key_id.clone(), relative_id: "#key-1" },
+        genome.DidDocumentKey { kms_key_id: agreement.kms_key_id.clone(), relative_id: "#key-2" },
+    ]
+    peer_did(document, move keys, 2, .None)?
+}
+
+/// The routing DID that a mediator made for itself. There is one for each tenant.
+@derive(std.Json)
+pub struct MediatorRoutingDidRecord { pub did: str }
+
+impl marrow.record.Kept for MediatorRoutingDidRecord {
+    fn kind() -> str { "MediatorRoutingDidRecord" }
+    fn tags(_x: Self) -> Vec<(str, str)> { [] }
+    fn uniques(_x: Self) -> Vec<(str, str)> { [] }
+}
+
+const MEDIATOR_ROUTING_DID_ID: str = "MEDIATOR_ROUTING_DID"
+
+priv fn find_routing_did(tenant: plasma.Tenant) -> Option<str> needs { sql.Db } fails { synapse.Fault } {
+    let found = marrow.record.find<MediatorRoutingDidRecord>(tenant, MEDIATOR_ROUTING_DID_ID) catch { e => fail synapse.Fault.Database(e) }
+    if found is .Some(own) { .Some(own.body.did.clone()) } else { .None }
+}
+
+/// Fills in the grant and gives the message for it.
+priv fn grant(tenant: plasma.Tenant, config: Config, mut own: synapse.MediationRecord, thread_id: str) -> synapse.Message needs { synapse.Tools } fails { synapse.Fault } {
+    let is_v2 = is_mediation_v2(own)
+    let out = synapse.Message.new(if is_v2 { MEDIATE_GRANT_V2 } else { MEDIATE_GRANT })?
+    out.set_thread_id(thread_id)
+    if is_v2 {
+        let did = mediator_routing_did(tenant, config)?
+        out.set_text("routing_did", did)
+        own.routingDid = .Some(did)
+    } else {
+        if config.wire.endpoints.is_empty() { fail refuse("a mediator needs an endpoint") }
+        out.set_text("endpoint", config.wire.endpoints[0])
+        let keys: Vec<str> = []
+        for one in synapse.mediator_routing_keys(tenant)? {
+            let did = "did:key:${one.routingKeyFingerprint}"
+            keys.push(if config.wire.use_did_key_in_protocols { did } else { synapse.Address.of_verkey(did)?.verkey()? })
+        }
+        out.set("routing_keys", genome.texts_value(keys))
+    }
+    own.state = synapse.MEDIATION_GRANTED
+    out
+}
+
+priv fn take_request(config: Config, i: synapse.Inbound, is_v2: bool) -> Option<synapse.Outbound> needs { synapse.Tools } fails { synapse.Fault } {
+    let connection = i.ready_connection()?
+    let change = Change.after(i)
+    let known = find_mediation_by_connection(i.tenant, connection.id, synapse.MEDIATOR)?
+    if known is .Some(own) {
+        if is_mediation_v2(own.body) != is_v2 { fail refuse("the connection has a mediation with the other version") }
+        if own.body.state != synapse.MEDIATION_GRANTED { return .None }
+        // Somebody who lost our answer gets it again. The keys that they registered stay.
+        let same = own.body.clone()
+        change.reply(synapse.Outbound { message: grant(i.tenant, config, mut same, i.message.thread_id())? })
+        return change.commit()?
+    }
+    let id = new_id()?
+    let own = synapse.MediationRecord {
+        state: synapse.MEDIATION_REQUESTED, role: synapse.MEDIATOR, connectionId: connection.id.clone(), threadId: i.message.thread_id(), protocolVersion: .Some(if is_v2 { "v2" } else { "v1" }),
+    }
+    // Stored again, so that two requests at two replicas can't make two mediations.
+    change.connection(connection, connection.body.state)
+    if config.auto_accept_mediation_requests {
+        change.state(MEDIATION_STATE_CHANGED, "mediationId", id, own.state, .None)
+        let message = grant(i.tenant, config, mut own, i.message.thread_id())?
+        change.state(MEDIATION_STATE_CHANGED, "mediationId", id, own.state, .Some(synapse.MEDIATION_REQUESTED))
+        change.writes.push(.NewMediation { id, body: own })
+        change.reply(synapse.Outbound { message })
+    } else { change.new_mediation(id, own) }
+    change.commit()?
+}
+
+priv fn decide(tenant: plasma.Tenant, config: Config, mediation_id: str, is_granted: bool) -> marrow.record.Record<synapse.MediationRecord> needs { synapse.Tools } fails { synapse.Fault } {
+    let own = find_mediation(tenant, mediation_id)? ?? fail synapse.Fault.NotFound { what: "the mediation" }
+    if own.body.role != synapse.MEDIATOR || own.body.state != synapse.MEDIATION_REQUESTED { fail refuse("nobody waits for a decision about this mediation") }
+    let previous = own.body.state.clone()
+    let message = if is_granted { grant(tenant, config, mut own.body, own.body.threadId.clone())? } else {
+        own.body.state = synapse.MEDIATION_DENIED
+        let out = synapse.Message.new(if is_mediation_v2(own.body) { MEDIATE_DENY_V2 } else { MEDIATE_DENY })?
+        out.set_thread_id(own.body.threadId)
+        out
+    }
+    let change = Change.new(tenant)
+    change.mediation(own, previous)
+    change.send(synapse.Outbound { message, connection_id: .Some(own.body.connectionId.clone()) })
+    let _ = change.commit()?
+    find_mediation(tenant, mediation_id)? ?? fail synapse.Fault.NotFound { what: "the mediation" }
+}
+
+/// Agrees to be the mediator, if `auto_accept_mediation_requests` is off.
+pub fn grant_mediation(tenant: plasma.Tenant, config: Config, mediation_id: str) -> marrow.record.Record<synapse.MediationRecord> needs { synapse.Tools } fails { synapse.Fault } { decide(tenant, config, mediation_id, true)? }
+
+pub fn deny_mediation(tenant: plasma.Tenant, config: Config, mediation_id: str) -> marrow.record.Record<synapse.MediationRecord> needs { synapse.Tools } fails { synapse.Fault } { decide(tenant, config, mediation_id, false)? }
+
+/// The mediation that we grant to whoever sent the message.
+priv fn served(i: synapse.Inbound, is_v2: bool) -> marrow.record.Record<synapse.MediationRecord> needs { sql.Db } fails { synapse.Fault } {
+    let own = synapse.granted_to(i.tenant, i.ready_connection()?.id)?
+    if is_mediation_v2(own.body) != is_v2 { fail refuse("the mediation uses the other version of the protocol") }
+    own
+}
+
+priv fn take_keylist_update(config: Config, i: synapse.Inbound, is_v2: bool) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let own = served(i, is_v2)?
+    let name = if is_v2 { "recipient_did" } else { "recipient_key" }
+    let updates = list_of(i.message.to_value(), "updates", config.wire.max_recipient_keys)? ?? fail bad("the message has no updates")
+    let changes: Vec<synapse.KeylistChange> = []
+    for one in updates {
+        let action = need_text(one, "action")?
+        if action != "add" && action != "remove" { fail bad("an update has another action") }
+        changes.push(synapse.KeylistChange { recipient: need_text(one, name)?, is_removal: action == "remove" })
+    }
+    // Doing this twice has the same result as once, so it does not need the transaction of the answer.
+    let results = synapse.update_keylist(i.tenant, config.wire, own.body.connectionId, changes)?
+    let updated: Vec<std.json.Value> = []
+    for at in 0..results.len() {
+        let one = std.json.object()
+        one.push(name, genome.text_value(changes[at].recipient))
+        one.push("action", genome.text_value(if changes[at].is_removal { "remove" } else { "add" }))
+        one.push("result", genome.text_value(results[at].text()))
+        updated.push(one.finish())
+    }
+    let out = synapse.Message.new(if is_v2 { KEYLIST_UPDATE_RESPONSE_V2 } else { KEYLIST_UPDATE_RESPONSE })?
+    out.set_thread_id(i.message.thread_id())
+    out.set(if is_v2 { "updated" } else { "updated" }, genome.list_value(move updated))
+    let change = Change.after(i)
+    if !is_v2 {
+        let connection = i.ready_connection()?
+        if note_did_keys(mut connection.body, MEDIATION_PROTOCOL, changes.any({ c => c.recipient.starts_with("did:key:") })) { change.connection(connection, connection.body.state) }
+    }
+    change.reply(synapse.Outbound { message: out })
+    change.commit()?
+}
+
+priv fn take_keylist_query(i: synapse.Inbound) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let own = served(i, true)?
+    let all = own.body.recipientDids.clone()
+    for key in own.body.recipientKeys { all.push("did:key:${synapse.Address.of_verkey(key)?.key}") }
+    let out = synapse.Message.new(KEYLIST_V2)?
+    out.set_thread_id(i.message.thread_id())
+    let shown = all.clone()
+    if member(i.message.to_value(), "paginate") is .Some(page) {
+        let offset = std.num.min(count_of(page, "offset")? ?? 0, all.len())
+        let limit = std.num.min(count_of(page, "limit")? ?? all.len(), all.len() - offset)
+        shown = all[offset..offset + limit].to_vec()
+        let own_page = std.json.object()
+        own_page.push("count", std.json.Value.from_u64(limit))
+        own_page.push("offset", std.json.Value.from_u64(offset))
+        own_page.push("remaining", std.json.Value.from_u64(all.len() - offset - limit))
+        out.set("pagination", own_page.finish())
+    }
+    let keys: Vec<std.json.Value> = []
+    for did in shown {
+        let one = std.json.object()
+        one.push("recipient_did", genome.text_value(did))
+        keys.push(one.finish())
+    }
+    out.set("keys", genome.list_value(move keys))
+    .Some(synapse.Outbound { message: out })
+}
+
+/// Coordinate Mediation. It comes before the layers that make connections, because they ask a mediator for a new way
+/// and wait for its answer.
+pub layer Mediation(config: Config): synapse.Handlers needs { synapse.Wire } {
+    fn handles(kind: synapse.MessageType) -> bool { is_for_mediation(config, kind) || synapse.Handlers.handles(kind) }
+    fn handle(inbound: synapse.Inbound) -> Option<synapse.Outbound> fails { synapse.Fault } {
+        let kind = synapse.MessageType.parse(inbound.message.kind()) ?? fail bad("the message has no type")
+        if !is_for_mediation(config, kind) { return synapse.Handlers.handle(inbound)? }
+        let is_v2 = kind.protocol.major == 2
+        inbound.demand_version([if is_v2 { synapse.Version.V2 } else { .V1 }])?
+        match kind.name {
+            "mediate-request" => take_request(config, inbound, is_v2)?
+            "mediate-grant" => take_grant(inbound, is_v2)?
+            "mediate-deny" => take_deny(inbound, is_v2)?
+            "keylist-update" => take_keylist_update(config, inbound, is_v2)?
+            "keylist-update-response" => take_keylist_response(inbound, is_v2)?
+            "keylist-query" => take_keylist_query(inbound)?
+            _ => take_keylist(inbound)?
+        }
+    }
+    fn welcome(inbound: synapse.Inbound) -> Option<str> fails { synapse.Fault } { synapse.Handlers.welcome(inbound)? }
+}
+
+priv fn is_for_mediation(config: Config, kind: synapse.MessageType) -> bool {
+    if kind.protocol.document_uri != synapse.DIDCOMM_ORG || kind.protocol.name != "coordinate-mediation" { return false }
+    let for_mediator = kind.name == "mediate-request" || kind.name == "keylist-update" || (kind.protocol.major == 2 && kind.name == "keylist-query")
+    let for_receiver = kind.name == "mediate-grant" || kind.name == "mediate-deny" || kind.name == "keylist-update-response" || (kind.protocol.major == 2 && kind.name == "keylist")
+    (kind.protocol.major == 1 || kind.protocol.major == 2) && ((config.wire.is_mediator && for_mediator) || (config.spoken.mediation && for_receiver))
+}

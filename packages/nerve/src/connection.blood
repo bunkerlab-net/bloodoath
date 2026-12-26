@@ -1,0 +1,242 @@
+/// Connections: finding, accepting, naming and deleting them, and the one that a first message of version 2 makes.
+/// Credo's `DidCommConnectionsApi`.
+namespace nerve
+
+pub const ACK: str = "https://didcomm.org/notification/1.0/ack"
+
+/// DIDs that the application gave to a connection, and that it may use elsewhere too.
+priv const SHARED_DID: str = "_internal/sharedDid"
+
+pub fn find_connections(tenant: plasma.Tenant, query: marrow.record.Query = .Every, page: marrow.record.Page = marrow.record.Page {}) -> Vec<marrow.record.Record<synapse.ConnectionRecord>> needs { sql.Db } fails { synapse.Fault } {
+    marrow.record.search<synapse.ConnectionRecord>(tenant, query, page) catch { e => fail synapse.Fault.Database(e) }
+}
+
+fn need_connection(tenant: plasma.Tenant, id: str) -> marrow.record.Record<synapse.ConnectionRecord> needs { sql.Db } fails { synapse.Fault } {
+    synapse.find_connection(tenant, id)? ?? fail synapse.Fault.NotFound { what: "the connection" }
+}
+
+/// A connection that messages can go to.
+fn ready(tenant: plasma.Tenant, id: str) -> marrow.record.Record<synapse.ConnectionRecord> needs { sql.Db } fails { synapse.Fault } {
+    let own = need_connection(tenant, id)?
+    if !own.body.is_ready() || own.body.theirDid.is_none() || own.body.did.is_none() { fail refuse("the connection is not ready") }
+    own
+}
+
+/// The type of a connection, such as [[MEDIATOR_CONNECTION]].
+pub fn add_connection_type(tenant: plasma.Tenant, id: str, kind: str) -> marrow.record.Record<synapse.ConnectionRecord> needs { sql.Db } fails { synapse.Fault } {
+    marrow.record.change<synapse.ConnectionRecord>(tenant, id, |mut c: synapse.ConnectionRecord| -> () { if !c.connectionTypes.contains(kind) { c.connectionTypes.push(kind.clone()) } }) catch {
+        sql.Error.NotFound => fail synapse.Fault.NotFound { what: "the connection" }
+        e => fail synapse.Fault.Database(e)
+    }
+}
+
+pub fn remove_connection_type(tenant: plasma.Tenant, id: str, kind: str) -> marrow.record.Record<synapse.ConnectionRecord> needs { sql.Db } fails { synapse.Fault } {
+    marrow.record.change<synapse.ConnectionRecord>(tenant, id, |mut c: synapse.ConnectionRecord| -> () { c.connectionTypes.retain({ t => t != kind }) }) catch {
+        sql.Error.NotFound => fail synapse.Fault.NotFound { what: "the connection" }
+        e => fail synapse.Fault.Database(e)
+    }
+}
+
+// Accepting by hand
+
+/// Accepts a request, if `auto_accept_connection` is off.
+pub fn accept_request(tenant: plasma.Tenant, config: Config, connection_id: str) -> marrow.record.Record<synapse.ConnectionRecord> needs { synapse.Tools } fails { synapse.Fault } {
+    let own = need_connection(tenant, connection_id)?
+    if own.body.role != synapse.RESPONDER || own.body.state != synapse.REQUEST_RECEIVED { fail refuse("the connection has no request that waits") }
+    let invitation = find_out_of_band(tenant, own.body.outOfBandId.clone() ?? "")? ?? fail synapse.Fault.NotFound { what: "the invitation of the connection" }
+    let change = Change.new(tenant)
+    let message = respond(tenant, config, invitation.body, mut own.body, mut change)?
+    change.connection(own, synapse.REQUEST_RECEIVED)
+    change.send(synapse.Outbound { message, connection_id: .Some(connection_id.clone()) })
+    let _ = change.commit()?
+    need_connection(tenant, connection_id)?
+}
+
+/// Accepts a response, if `auto_accept_connection` is off.
+pub fn accept_response(tenant: plasma.Tenant, connection_id: str) -> marrow.record.Record<synapse.ConnectionRecord> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let own = need_connection(tenant, connection_id)?
+    if own.body.role != synapse.REQUESTER || own.body.state != synapse.RESPONSE_RECEIVED { fail refuse("the connection has no response that waits") }
+    let invitation = find_out_of_band(tenant, own.body.outOfBandId.clone() ?? "")? ?? fail synapse.Fault.NotFound { what: "the invitation of the connection" }
+    let change = Change.new(tenant)
+    let message = finish(mut own, invitation, mut change)?
+    change.connection(own, synapse.RESPONSE_RECEIVED)
+    change.send(synapse.Outbound { message, connection_id: .Some(connection_id.clone()) })
+    let _ = change.commit()?
+    need_connection(tenant, connection_id)?
+}
+
+// Forgetting
+
+/// Tells the mediator that some of our DIDs are not used any more.
+priv fn leave(tenant: plasma.Tenant, config: Config, mut change: Change, dids: [str]) needs { genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { synapse.Fault } {
+    for did in dids {
+        let found = try existing_did(tenant, did)
+        let .Ok(ours) = found else { continue }
+        let .Some(id) = ours.mediator_id else { continue }
+        let .Some(mediation) = find_mediation(tenant, id)? else { continue }
+        let .Some(connection) = synapse.find_connection(tenant, mediation.body.connectionId)? else { continue }
+        leave_mediator(mut change, config, mediation, connection.body, ours.document)?
+    }
+}
+
+/// The DIDs that belong to this connection alone.
+priv fn private_dids(c: synapse.ConnectionRecord, all: [str]) -> Vec<str> {
+    [d.clone() for d in all if !c.metadata.any({ m => m.name == SHARED_DID && genome.is_same_did(m.value, d) }) && !(if c.invitationDid is .Some(own) { genome.is_same_did(own, d) } else { false })]
+}
+
+/// Deletes a connection. The other side does not learn about it: use [[hangup]] for that.
+pub fn delete_connection(tenant: plasma.Tenant, config: Config, connection_id: str) needs { genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { synapse.Fault } {
+    let own = need_connection(tenant, connection_id)?
+    let change = Change.new(tenant)
+    // After a hangup, our last DID is among the old ones.
+    let dids = own.body.previousDids.clone()
+    if own.body.did is .Some(did) { dids.push(did.clone()) }
+    leave(tenant, config, mut change, private_dids(own.body, dids))?
+    change.writes.push(.NoConnection(connection_id.clone()))
+    let _ = change.commit()?
+}
+
+/// Takes no more messages for or from the DIDs that a connection had before a rotation.
+pub fn remove_previous_dids(tenant: plasma.Tenant, config: Config, connection_id: str) needs { genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { synapse.Fault } {
+    let own = need_connection(tenant, connection_id)?
+    let change = Change.new(tenant)
+    leave(tenant, config, mut change, private_dids(own.body, own.body.previousDids))?
+    own.body.previousDids = []
+    own.body.previousTheirDids = []
+    change.connection(own, own.body.state)
+    let _ = change.commit()?
+}
+
+// The first message of version 2
+
+/// Whether anybody may write to a DID of ours without an invitation: an application made it, and no single connection
+/// or invitation has it for itself.
+priv fn is_public(tenant: plasma.Tenant, ours: str) -> bool needs { sql.Db } fails { synapse.Fault } {
+    let short = genome.short_form_did(ours)
+    let invitations = find_out_of_bands(tenant, .All([.tag("recipientDid", short), .tag("role", OOB_SENDER)]), marrow.record.Page { limit: .Some(100) })?
+    if invitations.any({ o => o.body.sharedRecipientDid }) { return true }
+    if !invitations.is_empty() { return false }
+    let used = find_connections(tenant, .Any([.tag("did", short), .tag("previousDids", short)]), marrow.record.Page { limit: .Some(100) })?
+    used.all({ c => c.body.metadata.any({ m => m.name == SHARED_DID && genome.is_same_did(m.value, ours) }) || (if c.body.invitationDid is .Some(did) { genome.is_same_did(did, ours) } else { false }) })
+}
+
+fn note_shared(mut c: synapse.ConnectionRecord, did: str) { c.metadata.push(synapse.Label { name: SHARED_DID, value: did.clone() }) }
+
+/// Our invitation that a first message answers. An invitation for one use is over after it.
+priv fn answered(tenant: plasma.Tenant, ours: str, parent: Option<str>) -> Option<marrow.record.Record<OutOfBandRecord>> needs { sql.Db } fails { synapse.Fault } {
+    let all: Vec<marrow.record.Query> = [.tag("role", OOB_SENDER), .tag("recipientDid", genome.short_form_did(ours)), .tag("state", OOB_AWAIT_RESPONSE)]
+    if parent is .Some(id) { all.push(.tag("invitationId", id)) }
+    let found = find_out_of_bands(tenant, .All(all), marrow.record.Page { limit: .Some(2) })?
+    // Without a parent thread, a DID that several invitations have does not say which one is meant.
+    if found.len() == 1 { .Some(found[0].clone()) } else { .None }
+}
+
+/// Whether a first message has made the connection already. Somebody who hung up can come back with the same DIDs, which
+/// makes a new connection, and then `id` is the id for that.
+priv fn known_welcome(tenant: plasma.Tenant, mut id: str, theirs: str) -> bool needs { sql.Db } fails { synapse.Fault } {
+    while synapse.find_connection(tenant, id)? is .Some(old) {
+        if old.body.theirDid is .Some(did) { if genome.is_same_did(did, theirs) { return true } }
+        id = id_from([old.id.clone()])
+    }
+    false
+}
+
+/// Makes a connection for the first message of version 2 that answers an invitation, or that comes to a public DID.
+///
+/// Two replicas can get two first messages at once. Both derive the same id for the connection, so only one is stored,
+/// and the other replica takes that one.
+fn welcome_first(config: Config, i: synapse.Inbound) -> Option<str> needs { synapse.Tools } fails { synapse.Fault } {
+    if !config.auto_create_connection_on_first_message || !(i.version is .V2) { return .None }
+    let theirs = i.sender_did.clone() ?? return .None
+    let found = try existing_did(i.tenant, i.recipient_did.clone() ?? return .None)
+    let .Ok(ours) = found else { return .None }
+    let id = id_from([genome.short_form_did(ours.did()), genome.short_form_did(theirs)])
+    if known_welcome(i.tenant, mut id, theirs)? { return .Some(id) }
+    let parent = i.message.parent_thread_id()
+    let own = answered(i.tenant, ours.did(), parent)?
+    let is_open = own.is_none() && is_public(i.tenant, ours.did())?
+    if own.is_none() && !is_open {
+        // Another replica can have closed the invitation just now, with another first message of the same person.
+        return if known_welcome(i.tenant, mut id, theirs)? { .Some(id) } else { .None }
+    }
+    let document = synapse.remember_did(i.tenant, theirs)?
+    let change = Change.new(i.tenant)
+    let body = synapse.ConnectionRecord { state: synapse.COMPLETED, role: synapse.RESPONDER, did: .Some(ours.did()), theirDid: .Some(document.id()), mediatorId: ours.mediator_id.clone(), didcommVersion: .Some(.V2) }
+    let is_shared = is_open
+    if own is .Some(invitation) {
+        body.outOfBandId = .Some(invitation.id.clone())
+        body.alias = invitation.body.alias.clone()
+        body.autoAcceptConnection = invitation.body.autoAcceptConnection
+        is_shared = invitation.body.sharedRecipientDid
+        if !invitation.body.reusable {
+            let next = invitation.clone()
+            next.body.state = OOB_DONE
+            change.invitation(next, invitation.body.state)
+        }
+    }
+    if is_shared { body.invitationDid = .Some(ours.did()) }
+    let fresh: Option<Routing> = .None
+    if is_open || (if own is .Some(invitation) { invitation.body.reusable } else { false }) {
+        // Everybody else with this invitation knows the DID in it, so this connection gets one of its own.
+        let routing = create_routing(i.tenant, config, .V2)?
+        fresh = .Some(routing.clone())
+        let next = did_v2(i.tenant, config, routing, config.peer_num_algo_for_v2_oob)?
+        body.fromPrior = .Some(synapse.make_from_prior(i.tenant, ours.did(), .Some(next.did()))?)
+        body.previousDids = [ours.did()]
+        body.did = .Some(next.did())
+        body.mediatorId = next.mediator_id.clone()
+        change.our_did(next)
+    }
+    change.new_connection(id, body)
+    match try change.commit() {
+        .Ok(_) => .Some(id)
+        .Err(e) => {
+            if fresh is .Some(routing) { forget_keys(i.tenant, routing) }
+            if e is .Conflict { if synapse.find_connection(i.tenant, id)? is .Some(other) { if other.body.theirDid == .Some(document.id()) { return .Some(id) } } }
+            fail e
+        }
+    }
+}
+
+/// An acknowledgement finishes the handshake of Connections 1.0, as a trust ping does.
+priv fn take_ack(i: synapse.Inbound) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let connection = i.ready_connection()?
+    let change = Change.after(i)
+    complete(mut change, mut connection)
+    change.commit()?
+}
+
+/// Whoever got our response has now shown it.
+fn complete(mut change: Change, mut own: marrow.record.Record<synapse.ConnectionRecord>) {
+    if own.body.state != synapse.RESPONSE_SENT || own.body.role != synapse.RESPONDER { return }
+    own.body.state = synapse.COMPLETED
+    change.connection(own, synapse.RESPONSE_SENT)
+}
+
+/// DID Exchange and Connections 1.0, and the connections of version 2. It asks the layers around it for a mediator, so
+/// [[Mediation]] has to be one of them.
+pub layer Connections(config: Config): synapse.Handlers needs { synapse.Wire } {
+    fn handles(kind: synapse.MessageType) -> bool { is_for_connections(config, kind) || synapse.Handlers.handles(kind) }
+    fn handle(inbound: synapse.Inbound) -> Option<synapse.Outbound> fails { synapse.Fault } {
+        let kind = synapse.MessageType.parse(inbound.message.kind()) ?? fail bad("the message has no type")
+        if !is_for_connections(config, kind) { return synapse.Handlers.handle(inbound)? }
+        inbound.demand_version([.V1])?
+        let m = inbound.message
+        if m.is(EXCHANGE_REQUEST) { take_exchange_request(config, inbound)? }
+            else if m.is(EXCHANGE_RESPONSE) { take_exchange_response(config, inbound)? }
+            else if m.is(EXCHANGE_COMPLETE) { take_exchange_complete(inbound)? }
+            else if m.is(OLD_REQUEST) { take_old_request(config, inbound)? }
+            else if m.is(OLD_RESPONSE) { take_old_response(config, inbound)? }
+            else if m.is(ACK) { take_ack(inbound)? }
+            else { take_handshake_problem(inbound)? }
+    }
+    fn welcome(inbound: synapse.Inbound) -> Option<str> fails { synapse.Fault } {
+        if welcome_first(config, inbound)? is .Some(id) { return .Some(id) }
+        synapse.Handlers.welcome(inbound)?
+    }
+}
+
+priv fn is_for_connections(config: Config, kind: synapse.MessageType) -> bool {
+    if config.spoken.did_exchange && [EXCHANGE_REQUEST, EXCHANGE_RESPONSE, EXCHANGE_COMPLETE, EXCHANGE_PROBLEM].any({ k => is_kind(kind, k) }) { return true }
+    config.spoken.connections && [OLD_REQUEST, OLD_RESPONSE, OLD_PROBLEM, ACK].any({ k => is_kind(kind, k) })
+}

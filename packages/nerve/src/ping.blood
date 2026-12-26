@@ -1,0 +1,127 @@
+/// The smallest messages: Trust Ping 1.0 (Aries RFC 0048) and 2.0, problem reports of both versions, and the empty
+/// message of version 2, which only carries headers.
+namespace nerve
+
+pub const PING: str = "https://didcomm.org/trust_ping/1.0/ping"
+pub const PING_RESPONSE: str = "https://didcomm.org/trust_ping/1.0/ping_response"
+pub const PING_V2: str = "https://didcomm.org/trust-ping/2.0/ping"
+pub const PING_RESPONSE_V2: str = "https://didcomm.org/trust-ping/2.0/ping-response"
+pub const EMPTY: str = "https://didcomm.org/empty/1.0/empty"
+
+/// Credo's `DidCommTrustPingEventTypes`.
+pub const PING_RECEIVED: str = "DidCommTrustPingReceivedEvent"
+pub const PING_RESPONSE_RECEIVED: str = "DidCommTrustPingResponseReceivedEvent"
+/// Somebody reports a problem that belongs to no protocol which we know. Credo only logs it.
+pub const PROBLEM_REPORT_RECEIVED: str = "DidCommProblemReportReceived"
+
+fn ping_message(version: synapse.Version, wants_response: bool, comment: Option<str>) -> synapse.Message needs { std.sys.Random } fails { synapse.Fault } {
+    let out = synapse.Message.new(if version is .V1 { PING } else { PING_V2 })?
+    if comment is .Some(text) && version is .V1 { out.set_text("comment", text) }
+    out.set("response_requested", genome.bool_value(wants_response))
+    out
+}
+
+/// Sends a ping, and gives its thread. The answer is the event [[PING_RESPONSE_RECEIVED]].
+///
+/// `has_way_back` says whether the answer may come on the same way. Without it, the settings decide.
+pub fn send_ping(tenant: plasma.Tenant, connection_id: str, wants_response: bool = true, has_way_back: Option<bool> = .None, comment: Option<str> = .None) -> str needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let own = need_connection(tenant, connection_id)?
+    if own.body.state != synapse.COMPLETED && own.body.state != synapse.RESPONSE_RECEIVED { fail refuse("the connection is not ready") }
+    let message = ping_message(own.body.version(), wants_response, comment)?
+    if has_way_back is .Some(wanted) { message.set_return_route(if wanted { .All } else { .Off }) }
+    let change = Change.new(tenant)
+    if own.body.state != synapse.COMPLETED {
+        own.body.state = synapse.COMPLETED
+        change.connection(own, synapse.RESPONSE_RECEIVED)
+    }
+    let id = message.thread_id()
+    change.send(synapse.Outbound { message, connection_id: .Some(connection_id.clone()) })
+    let _ = change.commit()?
+    id
+}
+
+/// The body of an event that says which message came on which connection.
+fn note_of(i: synapse.Inbound, connection_id: str) -> std.json.ObjectBuilder {
+    let body = std.json.object()
+    body.push("connectionId", genome.text_value(connection_id))
+    body.push("messageId", genome.text_value(i.message.id()))
+    body.push("threadId", genome.text_value(i.message.thread_id()))
+    body
+}
+
+priv fn take_ping(i: synapse.Inbound) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let connection = i.ready_connection()?
+    let change = Change.after(i)
+    change.event(PING_RECEIVED, connection.id, note_of(i, connection.id).finish())
+    // The first ping is the last message of Connections 1.0.
+    complete(mut change, mut connection)
+    if flag_of(i.message.to_value(), "response_requested")? ?? true {
+        let out = synapse.Message.new(if i.version is .V1 { PING_RESPONSE } else { PING_RESPONSE_V2 })?
+        out.set_thread_id(i.message.thread_id())
+        change.reply(synapse.Outbound { message: out })
+    }
+    change.commit()?
+}
+
+/// An event about a message that changes nothing else.
+priv fn take_note(i: synapse.Inbound, topic: str) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let connection = i.ready_connection()?
+    let change = Change.after(i)
+    change.event(topic, connection.id, note_of(i, connection.id).finish())
+    change.commit()?
+}
+
+pub layer TrustPing(config: Config): synapse.Handlers needs { synapse.Handlers, sql.Db, std.sys.Random } {
+    fn handles(kind: synapse.MessageType) -> bool { is_ping(config, kind) || synapse.Handlers.handles(kind) }
+    fn handle(inbound: synapse.Inbound) -> Option<synapse.Outbound> fails { synapse.Fault } {
+        let kind = synapse.MessageType.parse(inbound.message.kind()) ?? fail bad("the message has no type")
+        if !is_ping(config, kind) { return synapse.Handlers.handle(inbound)? }
+        let is_old = kind.protocol.name == "trust_ping"
+        inbound.demand_version([if is_old { synapse.Version.V1 } else { .V2 }])?
+        if kind.name == "ping" { take_ping(inbound)? } else { take_note(inbound, PING_RESPONSE_RECEIVED)? }
+    }
+    fn welcome(inbound: synapse.Inbound) -> Option<str> fails { synapse.Fault } { synapse.Handlers.welcome(inbound)? }
+}
+
+priv fn is_ping(config: Config, kind: synapse.MessageType) -> bool { config.spoken.trust_ping && [PING, PING_RESPONSE, PING_V2, PING_RESPONSE_V2].any({ k => is_kind(kind, k) }) }
+
+// Problem reports and the empty message
+
+/// Tells the other side of a connection about a problem. `about` is their message.
+pub fn report_problem(tenant: plasma.Tenant, connection_id: str, report: synapse.ProblemReport, about: Option<synapse.Message> = .None) needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let own = ready(tenant, connection_id)?
+    let message = if own.body.version() is .V2 { report.to_message_v2(about ?? fail bad("a problem report of version 2 needs the message that it is about"))? } else {
+        let out = report.to_message()?
+        if about is .Some(m) { out.set_parent_thread_id(m.id()) }
+        out
+    }
+    let _ = synapse.post(tenant, synapse.Outbound { message, connection_id: .Some(connection_id.clone()) }, 0)?
+}
+
+priv fn take_report(i: synapse.Inbound) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    let connection = i.ready_connection()?
+    let report = synapse.ProblemReport.from_message(i.message)?
+    let body = note_of(i, connection.id)
+    push_text(mut body, "parentThreadId", i.message.parent_thread_id())
+    body.push("code", genome.text_value(report.code))
+    body.push("comment", genome.text_value(report.comment))
+    body.push("args", genome.texts_value(report.args))
+    let change = Change.after(i)
+    change.event(PROBLEM_REPORT_RECEIVED, connection.id, body.finish())
+    change.commit()?
+}
+
+/// Problem reports that belong to no other protocol, and the empty message. `synapse` has done what the headers of an
+/// empty message ask for, such as following a DID, before it comes here.
+pub layer ProblemReports(config: Config): synapse.Handlers needs { synapse.Handlers, sql.Db, std.sys.Random } {
+    fn handles(kind: synapse.MessageType) -> bool { is_report(config, kind) || synapse.Handlers.handles(kind) }
+    fn handle(inbound: synapse.Inbound) -> Option<synapse.Outbound> fails { synapse.Fault } {
+        let kind = synapse.MessageType.parse(inbound.message.kind()) ?? fail bad("the message has no type")
+        if !is_report(config, kind) { return synapse.Handlers.handle(inbound)? }
+        inbound.demand_version([if is_kind(kind, synapse.PROBLEM_REPORT) { synapse.Version.V1 } else { .V2 }])?
+        if is_kind(kind, EMPTY) { .None } else { take_report(inbound)? }
+    }
+    fn welcome(inbound: synapse.Inbound) -> Option<str> fails { synapse.Fault } { synapse.Handlers.welcome(inbound)? }
+}
+
+priv fn is_report(config: Config, kind: synapse.MessageType) -> bool { config.spoken.problem_reports && [synapse.PROBLEM_REPORT, synapse.PROBLEM_REPORT_V2, EMPTY].any({ k => is_kind(kind, k) }) }

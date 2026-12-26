@@ -95,6 +95,13 @@ fn own_sender_v2(tenant: plasma.Tenant, did: str, recipients: [Address]) -> Opti
     .None
 }
 
+/// The key with which a DID of ours sends on a route. A message that ends a connection is stored together with it,
+/// because the connection has no DID of ours any more when the message is sent.
+pub fn sender_for(tenant: plasma.Tenant, did: str, version: Version, route: Route) -> Sender needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { Fault } {
+    let found = match version { .V1 => own_sender_v1(tenant, did)?, .V2 => own_sender_v2(tenant, did, route.recipients)? }
+    found ?? fail Fault.NotFound { what: "a key of our DID that fits the other side" }
+}
+
 // Ways
 
 /// More would only be there to make us work.
@@ -343,7 +350,8 @@ priv fn deliver(tenant: plasma.Tenant, config: Config, own: Outbound) -> SendSta
             }
         }
     }
-    if connection is .Some(c) {
+    // Somebody who asks for the queue must not find the answer in it (Credo's `allowQueueTransport`).
+    if connection is .Some(c) && !m.is_pickup() {
         for route in routes {
             if route.endpoint != QUEUE { continue }
             let packed = seal_on(tenant, config, own, m, version, route, connection)?
@@ -354,7 +362,7 @@ priv fn deliver(tenant: plasma.Tenant, config: Config, own: Outbound) -> SendSta
     fail last
 }
 
-priv fn seal_on(tenant: plasma.Tenant, config: Config, own: Outbound, m: Message, version: Version, route: Route, connection: Option<marrow.record.Record<ConnectionRecord>>) -> str needs { Wire } fails { Fault } {
+priv fn seal_on(tenant: plasma.Tenant, config: Config, own: Outbound, m: Message, version: Version, route: Route, connection: Option<marrow.record.Record<ConnectionRecord>>) -> str needs { Tools } fails { Fault } {
     let sender = own.sender.clone()
     if sender.is_none() {
         if connection is .Some(c) {
@@ -365,7 +373,7 @@ priv fn seal_on(tenant: plasma.Tenant, config: Config, own: Outbound, m: Message
     pack_for(tenant, config, m, version, route, sender ?? fail Fault.Undeliverable { why: "no key of ours fits", is_final: true }, connection)?
 }
 
-priv fn send_on(tenant: plasma.Tenant, config: Config, own: Outbound, m: Message, version: Version, route: Route, connection: Option<marrow.record.Record<ConnectionRecord>>) -> Option<Vec<u8>> needs { Wire } fails { Fault } {
+priv fn send_on(tenant: plasma.Tenant, config: Config, own: Outbound, m: Message, version: Version, route: Route, connection: Option<marrow.record.Record<ConnectionRecord>>) -> Option<Vec<u8>> needs { Tools } fails { Fault } {
     let packed = seal_on(tenant, config, own, m, version, route, connection)?
     transmit(config, route.endpoint, version, packed, m.has_any_return_route())?
 }
@@ -388,7 +396,7 @@ priv fn take_answer(tenant: plasma.Tenant, config: Config, bytes: [u8]) needs { 
 }
 
 priv fn take_bytes(tenant: plasma.Tenant, config: Config, bytes: [u8]) needs { Wire } fails { Fault } {
-    let _ = take_in(.Some(tenant.clone()), config, sort_letter(config, read_value(bytes, config.max_message_bytes)?)?, .None, false)?
+    let _ = take_in(.Some(tenant.clone()), config, sort_letter(config, read_value(bytes, config.max_message_bytes)?)?, .None, .Nothing)?
 }
 
 /// Passes on a sealed message as a mediator: to the receiver's endpoint, or into the queue.
@@ -424,6 +432,32 @@ priv fn announce(tenant: plasma.Tenant, connection_id: str, m: Option<Message>, 
         std.os.Errno { .. } => fail Fault.Key(.Unavailable { why: "the system gave no random bytes" })
         e => fail Fault.Database(e)
     }
+}
+
+/// Sends a message before this returns, and handles the answer if one comes back on the same way. It is for a caller
+/// that can't go on without the other side, such as one that needs a mediator to know a key. Nothing repeats it, so use
+/// [[post]] for everything else.
+pub fn send_now(tenant: plasma.Tenant, config: Config, own: Outbound) -> SendStatus needs { Wire } fails { Fault } {
+    let status = deliver(tenant, config, own)?
+    announce(tenant, own.connection_id ?? "", .Some(own.message.clone()), status.text())?
+    status
+}
+
+/// A message for the other side of a connection, ready for a socket that the application opens.
+pub struct Sealed { pub endpoint: str, pub body: str }
+
+/// Seals a message for the first endpoint of a connection with one of these schemes, and does not send it.
+pub fn seal_on_socket(tenant: plasma.Tenant, config: Config, connection_id: str, message: Message, schemes: [str]) -> Sealed needs { Tools } fails { Fault } {
+    let connection = find_connection(tenant, connection_id)? ?? fail Fault.NotFound { what: "the connection" }
+    let version = connection.body.version()
+    config.demand(version)?
+    let theirs = connection.body.theirDid.clone() ?? fail Fault.Refused { why: "the connection has no other side" }
+    for route in routes_of(tenant, theirs, version)? {
+        if !schemes.any({ s => s == scheme(route.endpoint) }) { continue }
+        let own = Outbound { message: message.clone(), connection_id: .Some(connection_id.clone()) }
+        return Sealed { endpoint: route.endpoint.clone(), body: seal_on(tenant, config, own, message, version, route, .Some(connection.clone()))? }
+    }
+    fail Fault.NotFound { what: "an endpoint for a socket" }
 }
 
 /// Does one errand of [[ERRANDS]] that `marrow.outbox.take` gave, and tells the outbox how it went. The caller logs a

@@ -1,0 +1,322 @@
+/// Everything that people do on a connection. The cases of Credo's `basic-messages`, `discover-features`,
+/// `trust-ping`, `action-menu`, `question-answer` and `drpc` tests.
+namespace nerve
+
+fn texts(world: World) needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (alice, bob) = (world.people[0].clone(), world.people[1].clone())
+    for version in [synapse.Version.V1, .V2] {
+        let (hers, his) = connected(world, version)?
+        let first = send_basic_message(alice.tenant, hers, "Hello, Bob")?
+        assert first.body.role == TEXT_SENDER && first.body.protocolVersion == version.text()
+        settle(world)?
+        let got = find_basic_messages(bob.tenant, .tag("connectionId", his))?
+        assert got.len() == 1 && got[0].body.content == "Hello, Bob" && got[0].body.role == TEXT_RECEIVER && got[0].body.threadId == first.body.threadId && got[0].body.sentTime == first.body.sentTime
+        // An answer names the thread that it follows.
+        let reply = send_basic_message(bob.tenant, his, "How are you?", .Some(got[0].body.threadId.clone()), .None, if version is .V2 { .Some("en") } else { .None })?
+        settle(world)?
+        let answers = find_basic_messages(alice.tenant, .tag("parentThreadId", first.body.threadId))?
+        assert answers.len() == 1 && answers[0].body.content == "How are you?" && answers[0].body.threadId == reply.body.threadId
+        if version is .V2 { assert answers[0].body.lang == .Some("en") }
+        assert find_basic_message(bob.tenant, first.id)?.is_none() && !delete_basic_message(bob.tenant, first.id)?
+        assert delete_basic_message(alice.tenant, first.id)?
+    }
+    assert events(bob.tenant, TEXT_STATE_CHANGED)?.len() == 4
+    let (hers, his) = connected(world)?
+    refused(try send_basic_message(alice.tenant, hers, "x", .None, .Some("v3")), "versions v1 and v2")
+    // Version 2 of the protocol has a form for the old envelope.
+    let _ = send_basic_message(alice.tenant, hers, "new", .None, .Some("v2"))?
+    settle(world)?
+    same(find_basic_messages(bob.tenant, .tag("connectionId", his))?[0].body.protocolVersion, "v2")
+    // The example of Aries RFC 0095, and messages without what it needs.
+    let _ = give(bob, sealed(alice, hers, message(r#"{"@id":"123456780","@type":"https://didcomm.org/basicmessage/1.0/message","~l10n":{"locale":"en"},"sent_time":"2019-01-15 18:42:01Z","content":"Your hovercraft is full of eels."}"#)?)?)?
+    let eels = find_basic_messages(bob.tenant, .tag("threadId", "123456780"))?
+    assert eels.len() == 1 && eels[0].body.content == "Your hovercraft is full of eels." && eels[0].body.sentTime == "2019-01-15T18:42:01.000Z"
+    let before = traces()?
+    refused(try give(bob, sealed(alice, hers, message(r#"{"@type":"https://didcomm.org/basicmessage/1.0/message","sent_time":"2019-01-15 18:42:01Z"}"#)?)?), "content is missing")
+    refused(try give(bob, sealed(alice, hers, message(r#"{"@type":"https://didcomm.org/basicmessage/1.0/message","sent_time":"soon","content":"x"}"#)?)?), "sent_time is no time")
+    refused(try give(bob, sealed(alice, hers, message(r#"{"@type":"https://didcomm.org/basicmessage/1.0/message","sent_time":"2019-01-15 18:42:01Z","content":["x"]}"#)?)?), "content must be a text")
+    same(traces()?, before)
+}
+
+priv fn found(all: [Feature], kind: str, pattern: str) -> u64 { matching(all, [FeatureQuery { kind: kind.clone(), pattern: pattern.clone() }]).len() }
+
+/// The queries of `V1DiscoverFeaturesService.test.ts` and `V2DiscoverFeaturesService.test.ts`.
+fn registered() needs { std.test.Asserts } {
+    let all: Vec<Feature> = [Feature.protocol("https://didcomm.org/connections/1.0", ["invitee", "inviter"]), Feature.protocol("https://didcomm.org/notification/1.0", []), Feature.protocol("https://didcomm.org/issue-credential/1.0", []), Feature { kind: GOAL_CODE_FEATURE, id: "aries.vc.1" }, Feature { kind: GOAL_CODE_FEATURE, id: "aries.vc.2" }]
+    assert found(all, PROTOCOL_FEATURE, "*") == 3 && found(all, PROTOCOL_FEATURE, "https://didcomm.org/connections/1.0") == 1 && found(all, PROTOCOL_FEATURE, "https://didcomm.org/i*") == 1 && found(all, PROTOCOL_FEATURE, "not-supported") == 0
+    assert found(all, GOAL_CODE_FEATURE, "*") == 2 && found(all, "other", "*") == 0 && matching(all, []).is_empty()
+    assert matching(all, [FeatureQuery { kind: GOAL_CODE_FEATURE, pattern: "*" }, FeatureQuery { kind: PROTOCOL_FEATURE, pattern: "*" }, FeatureQuery { kind: PROTOCOL_FEATURE, pattern: "*" }]).len() == 5
+    // The settings decide, and a feature of the application joins its roles with ours.
+    let config = Config { spoken: Spoken { trust_ping: false, connections: false }, features: [Feature.protocol("https://didcomm.org/basicmessage/1.0", ["reader", "sender"]), Feature { kind: GOAL_CODE_FEATURE, id: "aries.vc.1" }] }
+    let ours = features(config)
+    assert !ours.any({ f => f.id.contains("connections/1.0") || f.id.contains("trust-ping") || f.id.contains("message-pickup") || f.id.contains("drpc") })
+    assert ours.any({ f => f.id == "https://didcomm.org/basicmessage/1.0" && f.roles == ["sender", "receiver", "reader"] }) && ours.any({ f => f.kind == GOAL_CODE_FEATURE })
+}
+
+fn discovery(world: World) needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    registered()
+    let (alice, bob) = (world.people[0].clone(), world.people[1].clone())
+    for version in [synapse.Version.V1, .V2] {
+        let (hers, his) = connected(world, version)?
+        let thread = query_features(alice.tenant, hers, [FeatureQuery { kind: PROTOCOL_FEATURE, pattern: "https://didcomm.org/basicmessage/*" }, FeatureQuery { kind: GOAL_CODE_FEATURE, pattern: "*" }])?
+        settle(world)?
+        let told = events(alice.tenant, FEATURE_DISCLOSURE_RECEIVED)?
+        let last = told[told.len() - 1].clone()
+        assert last.contains("basicmessage/1.0") && last.contains(thread) && !last.contains("connections/1.0") && last.contains(hers)
+        assert events(bob.tenant, FEATURE_QUERY_RECEIVED)?.any({ e => e.contains(thread) && e.contains(his) })
+        // Without a question.
+        disclose_features(bob.tenant, bob.config, his, [FeatureQuery { kind: PROTOCOL_FEATURE, pattern: "https://didcomm.org/connections/1.0" }])?
+        settle(world)?
+        assert events(alice.tenant, FEATURE_DISCLOSURE_RECEIVED)?.any({ e => e.contains("connections/1.0") && e.contains("inviter") })
+        if version is .V2 {
+            refused(try query_features(alice.tenant, hers, [FeatureQuery { kind: PROTOCOL_FEATURE, pattern: "*" }], "v1"), "does not run over DIDComm v2")
+            continue
+        }
+        let old = query_features(alice.tenant, hers, [FeatureQuery { kind: PROTOCOL_FEATURE, pattern: "https://didcomm.org/connections/1.0" }], "v1", .Some("please"))?
+        settle(world)?
+        assert events(alice.tenant, FEATURE_DISCLOSURE_RECEIVED)?.any({ e => e.contains(old) && e.contains("\"v1\"") && e.contains("inviter") })
+        refused(try query_features(alice.tenant, hers, [], "v1"), "single query")
+        refused(try query_features(alice.tenant, hers, [FeatureQuery { kind: GOAL_CODE_FEATURE, pattern: "*" }], "v1"), "protocol support")
+        refused(try disclose_features(alice.tenant, alice.config, hers, [FeatureQuery { kind: GOAL_CODE_FEATURE, pattern: "*" }], .Some("t"), "v1"), "only supports protocols")
+        refused(try disclose_features(alice.tenant, alice.config, hers, [FeatureQuery { kind: PROTOCOL_FEATURE, pattern: "*" }], .None, "v1"), "Thread Id is required")
+        // Oversized lists, and a query that no one answers.
+        let query = r#"{"feature-type":"protocol","match":"*"}"#
+        let before = traces()?
+        refused(try give(bob, sealed(alice, hers, message(fill(r#"{"@type":"https://didcomm.org/discover-features/2.0/queries","queries":[@@]}"#, std.text.join([query.clone() for _ in 0..101], ",")))?)?), "TooLarge")
+        refused(try give(bob, sealed(alice, hers, message(fill(r#"{"@type":"https://didcomm.org/discover-features/2.0/disclosures","disclosures":[@@]}"#, std.text.join([r#"{"feature-type":"x","id":"y"}"# for _ in 0..1_001], ",")))?)?), "TooLarge")
+        refused(try give(bob, sealed(alice, hers, message(r#"{"@type":"https://didcomm.org/discover-features/2.0/queries","queries":[{"match":"*"}]}"#)?)?), "feature-type is missing")
+        same(traces()?, before)
+        let quiet = bob.clone()
+        quiet.config.auto_accept_queries = false
+        let _ = give(quiet, sealed(alice, hers, message(r#"{"@type":"https://didcomm.org/discover-features/2.0/queries","queries":[]}"#)?)?)?
+    }
+}
+
+fn pings_and_problems(world: World) needs { Stage } fails { synapse.Fault, sql.Error } {
+    let (alice, bob) = (world.people[0].clone(), world.people[1].clone())
+    for version in [synapse.Version.V1, .V2] {
+        let (hers, his) = connected(world, version)?
+        let thread = send_ping(alice.tenant, hers, true, .None, .Some("still there?"))?
+        settle(world)?
+        assert events(alice.tenant, PING_RESPONSE_RECEIVED)?.any({ e => e.contains(thread) })
+        let count = events(alice.tenant, PING_RESPONSE_RECEIVED)?.len()
+        let _ = send_ping(alice.tenant, hers, false)?
+        settle(world)?
+        assert events(alice.tenant, PING_RESPONSE_RECEIVED)?.len() == count
+        let about = synapse.Message.new(NOTE)?
+        report_problem(alice.tenant, hers, synapse.ProblemReport { code: "no-tea", comment: "There is no tea" }, .Some(about.clone()))?
+        settle(world)?
+        assert events(bob.tenant, PROBLEM_REPORT_RECEIVED)?.any({ e => e.contains("no-tea") && e.contains(his) && e.contains(about.id()) })
+        refused(try send_ping(bob.tenant, hers), "NotFound")
+    }
+}
+
+priv fn college() -> ActionMenu {
+    ActionMenu { title: "Welcome", description: "This is the root menu", options: [
+        ActionMenuOption { name: "option-1", title: "Option 1", description: "Opt 1" },
+        ActionMenuOption { name: "option-2", title: "Option 2", description: "Opt 2", disabled: .Some(false), form: .Some(ActionMenuForm { description: "Fill it in", submitLabel: "Send", params: [
+            ActionMenuParameter { name: "to", title: "Recipient", description: "Whom", default_value: .Some("you"), required: .Some(true), input_type: .Some("text") },
+        ] }) },
+    ] }
+}
+
+fn menus(world: World) needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (alice, faber) = (world.people[0].clone(), world.people[1].clone())
+    let (hers, his) = connected(world)?
+    let asked = request_menu(alice.tenant, hers)?
+    same(asked.body.state, MENU_AWAITING_ROOT)
+    settle(world)?
+    let waits = find_active_menu(faber.tenant, his, MENU_RESPONDER)? ?? fail bad("no menu")
+    assert waits.body.state == MENU_PREPARING_ROOT && waits.body.threadId == asked.body.threadId
+    let twice = college()
+    twice.options.push(twice.options[0].clone())
+    refused(try send_menu(faber.tenant, faber.config, his, twice), "duplicated options")
+    let big = college()
+    for i in 0..100 { big.options.push(ActionMenuOption { name: "n$i", title: "t", description: "d" }) }
+    refused(try send_menu(faber.tenant, faber.config, his, big), "TooLarge")
+    let sent = send_menu(faber.tenant, faber.config, his, college())?
+    assert sent.body.state == MENU_AWAITING_SELECTION && sent.body.threadId == asked.body.threadId
+    refused(try send_menu(faber.tenant, faber.config, his, college()), "not in the state for this")
+    settle(world)?
+    let shown = find_active_menu(alice.tenant, hers, MENU_REQUESTER)? ?? fail bad("no menu")
+    same(shown.body.state, MENU_PREPARING_SELECTION)
+    assert shown.body.menu == .Some(college())
+    refused(try perform_action(alice.tenant, alice.config, hers, ActionMenuSelection { name: "option-9" }), "does not match valid actions")
+    // Somebody chooses what nobody offered, or for another thread.
+    let before = traces()?
+    let perform = r#"{"@type":"https://didcomm.org/action-menu/1.0/perform","name":"@@","~thread":{"thid":"@T"}}"#
+    refused(try give(faber, sealed(alice, hers, message(fill(perform, "option-9").replace("@T", asked.body.threadId))?)?), "does not match valid actions")
+    refused(try give(faber, sealed(alice, hers, message(fill(perform, "option-1").replace("@T", "another"))?)?), "no menu with this thread")
+    let long = std.text.join([r#"{"name":"n","title":"t","description":"d"}"# for _ in 0..101], ",")
+    refused(try give(alice, sealed(faber, his, message(fill(r#"{"@type":"https://didcomm.org/action-menu/1.0/menu","title":"t","description":"d","options":[@@]}"#, long))?)?), "TooLarge")
+    same(traces()?, before)
+    let chosen = perform_action(alice.tenant, alice.config, hers, ActionMenuSelection { name: "option-2", params: [synapse.Label { name: "to", value: "Bob" }] })?
+    same(chosen.body.state, MENU_DONE)
+    settle(world)?
+    let done = find_active_menu(faber.tenant, his, MENU_RESPONDER)? ?? fail bad("no menu")
+    same(done.body.state, MENU_DONE)
+    let picked = done.body.performedAction.clone() ?? fail bad("nothing was chosen")
+    assert picked.name == "option-2" && picked.params.len() == 1 && picked.params[0].value == "Bob"
+    same(states(faber.tenant, ACTION_MENU_STATE_CHANGED)?, "preparing-root-menu awaiting-selection done")
+    same(states(alice.tenant, ACTION_MENU_STATE_CHANGED)?, "awaiting-root-menu preparing-selection done")
+    refused(try perform_action(alice.tenant, alice.config, hers, ActionMenuSelection { name: "option-1" }), "not in the state for this")
+    // A menu that was cleared: whoever chooses from it is told, and forgets it too.
+    let _ = send_menu(faber.tenant, faber.config, his, college())?
+    settle(world)?
+    let _ = clear_active_menu(faber.tenant, his, MENU_RESPONDER)?
+    let _ = perform_action(alice.tenant, alice.config, hers, ActionMenuSelection { name: "option-1" })?
+    settle(world)?
+    same((find_active_menu(alice.tenant, hers, MENU_REQUESTER)? ?? fail bad("no menu")).body.state, MENU_NULL)
+    // After that a menu has a new thread.
+    let next = send_menu(faber.tenant, faber.config, his, college())?
+    assert next.body.threadId != sent.body.threadId
+    assert clear_active_menu(faber.tenant, his, MENU_REQUESTER)?.is_none()
+}
+
+fn questions(world: World) needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (alice, bob, eve) = (world.people[0].clone(), world.people[1].clone(), world.people[2].clone())
+    let (hers, his) = connected(world)?
+    let asked = send_question(alice.tenant, hers, "Do you want to play?", ["Yes", "No"], .Some("With a ball"))?
+    same(asked.body.state, QUESTION_SENT)
+    settle(world)?
+    let got = find_questions(bob.tenant, .tag("state", QUESTION_RECEIVED))?
+    assert got.len() == 1 && got[0].body.questionText == "Do you want to play?" && got[0].body.questionDetail == .Some("With a ball") && got[0].body.threadId == asked.body.threadId && got[0].body.role == ANSWERER
+    refused(try send_answer(bob.tenant, got[0].id, "Maybe"), "does not match valid responses")
+    refused(try send_answer(alice.tenant, asked.id, "Yes"), "does not wait for an answer")
+    refused(try send_answer(alice.tenant, got[0].id, "Yes"), "NotFound")
+    refused(try send_question(alice.tenant, hers, "?", ["x" for _ in 0..101]), "TooLarge")
+    // An answer that was not offered, of another thread, or from another connection.
+    let (_, other) = join(world, 0, 2)?
+    let before = traces()?
+    let answer = r#"{"@type":"https://didcomm.org/questionanswer/1.0/answer","response":"@@","~thread":{"thid":"@T"}}"#
+    refused(try give(alice, sealed(bob, his, message(fill(answer, "Maybe").replace("@T", asked.body.threadId))?)?), "did not offer this answer")
+    refused(try give(alice, sealed(bob, his, message(fill(answer, "Yes").replace("@T", "another"))?)?), "no question with this thread")
+    refused(try give(alice, sealed(eve, other, message(fill(answer, "Yes").replace("@T", asked.body.threadId))?)?), "no question with this thread")
+    let choices = std.text.join([r#"{"text":"x"}"# for _ in 0..101], ",")
+    refused(try give(bob, sealed(alice, hers, message(fill(r#"{"@type":"https://didcomm.org/questionanswer/1.0/question","question_text":"?","valid_responses":[@@]}"#, choices))?)?), "TooLarge")
+    // The same question again, in another message.
+    refused(try give(bob, sealed(alice, hers, message(fill(r#"{"@type":"https://didcomm.org/questionanswer/1.0/question","question_text":"?","valid_responses":[],"~thread":{"thid":"@@"}}"#, asked.body.threadId))?)?), "exists already")
+    same(traces()?, before)
+    let _ = send_answer(bob.tenant, got[0].id, "Yes")?
+    refused(try send_answer(bob.tenant, got[0].id, "No"), "does not wait for an answer")
+    settle(world)?
+    let done = find_question(alice.tenant, asked.id)? ?? fail bad("no question")
+    assert done.body.state == ANSWER_RECEIVED && done.body.response == .Some("Yes")
+    refused(try give(alice, sealed(bob, his, message(fill(answer, "No").replace("@T", asked.body.threadId))?)?), "does not wait for an answer")
+    same(states(alice.tenant, QUESTION_ANSWER_STATE_CHANGED)?, "question-sent answer-received")
+    same(states(bob.tenant, QUESTION_ANSWER_STATE_CHANGED)?, "question-received answer-sent")
+}
+
+fn calls(world: World) needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (alice, bob) = (world.people[0].clone(), world.people[1].clone())
+    let (hers, his) = connected(world)?
+    let hello = r#"{"jsonrpc":"2.0","method":"hello","id":1}"#
+    for pair in [
+        (hello.clone(), r#"{"jsonrpc":"2.0","result":"Hello","id":1}"#), (r#"{"jsonrpc":"2.0","method":"unknown","params":[1,"two"],"id":"x"}"#, r#"{"jsonrpc":"2.0","error":{"code":-32601,"message":"Method not found"},"id":"x"}"#),
+        (r#"[{"jsonrpc":"2.0","method":"hello","id":1},{"jsonrpc":"2.0","method":"note","id":null}]"#, r#"[{"jsonrpc":"2.0","result":7,"id":1},{}]"#), (r#"{"jsonrpc":"2.0","method":"note","id":null}"#, "{}"),
+    ] {
+        let sent = send_drpc_request(alice.tenant, hers, std.json.Value.parse(pair.0)?)?
+        same(sent.body.state, DRPC_REQUEST_SENT)
+        settle(world)?
+        let got = find_calls(bob.tenant, .tag("threadId", sent.body.threadId))?[0].clone()
+        assert got.body.state == DRPC_REQUEST_RECEIVED && got.body.role == DRPC_SERVER && got.body.connectionId == his
+        same((got.body.request.clone() ?? std.json.Value.Null).encode(), pair.0)
+        let _ = send_drpc_response(bob.tenant, got.id, std.json.Value.parse(pair.1)?)?
+        refused(try send_drpc_response(bob.tenant, got.id, std.json.Value.parse(pair.1)?), "does not wait for a response")
+        settle(world)?
+        let done = find_call(alice.tenant, sent.id)? ?? fail bad("no call")
+        assert done.body.state == DRPC_COMPLETED && done.body.request.is_none()
+        same((done.body.response.clone() ?? std.json.Value.Null).encode(), pair.1)
+        same(states(alice.tenant, "Drpc", sent.id)?, "request-sent completed")
+        assert delete_call(bob.tenant, got.id)? && !delete_call(bob.tenant, sent.id)?
+    }
+    let open = send_drpc_request(alice.tenant, hers, std.json.Value.parse(hello)?)?
+    settle(world)?
+    let before = traces()?
+    for wrong in ["7", "[]", r#"{"jsonrpc":"2.0","id":1}"#, "[7]", "null"] {
+        refused(try send_drpc_request(alice.tenant, hers, std.json.Value.parse(wrong)?), "Malformed")
+        refused(try give(bob, sealed(alice, hers, message(fill(r#"{"@type":"https://didcomm.org/drpc/1.0/request","request":@@}"#, wrong))?)?), "")
+    }
+    refused(try give(bob, sealed(alice, hers, message(fill(r#"{"@type":"https://didcomm.org/drpc/1.0/request","request":[@@]}"#, std.text.join([hello.clone() for _ in 0..101], ",")))?)?), "TooLarge")
+    refused(try give(bob, sealed(alice, hers, message(fill(r#"{"@type":"https://didcomm.org/drpc/1.0/request","request":@@,"~thread":{"thid":"@T"}}"#, hello).replace("@T", open.body.threadId))?)?), "exists already")
+    let response = fill(r#"{"@type":"https://didcomm.org/drpc/1.0/response","response":@@,"~thread":{"thid":"@T"}}"#, "{}")
+    refused(try give(alice, sealed(bob, his, message(response.replace("@T", "another"))?)?), "no call with this thread")
+    refused(try give(alice, sealed(bob, his, message(response.replace("@T", open.body.threadId).replace("{},", "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":7},"))?)?), "not a valid DrpcResponse")
+    // Alice answers her own request.
+    refused(try give(bob, sealed(alice, hers, message(response.replace("@T", open.body.threadId))?)?), "does not wait for a response")
+    same(traces()?, before)
+}
+
+/// One message of each kind that changes something, with what it needs.
+priv const KINDS: [(str, str); 26] = [
+    ("connections/1.0/response", r#""connection~sig":{}"#), ("didexchange/1.1/complete", r#""x":1"#), ("didexchange/1.1/problem-report", r#""description":{"code":"x","en":"x"}"#),
+    ("trust_ping/1.0/ping", r#""response_requested":true"#), ("trust_ping/1.0/ping_response", r#""x":1"#), ("notification/1.0/ack", r#""status":"OK""#), ("notification/1.0/problem-report", r#""description":{"code":"x","en":"x"}"#),
+    ("did-rotate/1.0/rotate", r#""to_did":"did:peer:2.Ez6LSbysY2xFMRpGMhb7tFTLMpeuPRaqaWM1yECx2AtzE3KCc.Vz6MkqRYqQiSgvZQdnBytw86Qbs2ZWUkGv22od935YF4s8M7V.SeyJ0IjoiZG0iLCJzIjoiaHR0cHM6Ly9leGFtcGxlLmNvbS9lbmRwb2ludCJ9""#), ("did-rotate/1.0/ack", r#""status":"OK""#), ("did-rotate/1.0/hangup", r#""x":1"#),
+    ("out-of-band/1.1/handshake-reuse", r#""x":1"#), ("out-of-band/1.1/handshake-reuse-accepted", r#""x":1"#), ("basicmessage/1.0/message", r#""content":"x","sent_time":"2019-01-15 18:42:01Z""#), ("basicmessage/2.0/message", r#""content":"x""#),
+    ("discover-features/1.0/query", r#""query":"*""#), ("discover-features/2.0/queries", r#""queries":[]"#), ("coordinate-mediation/1.0/mediate-request", r#""x":1"#), ("coordinate-mediation/1.0/mediate-grant", r#""endpoint":"https://eve.example","routing_keys":[]"#), ("coordinate-mediation/1.0/keylist-update", r#""updates":[]"#),
+    ("messagepickup/1.0/batch-pickup", r#""batch_size":10"#), ("messagepickup/2.0/status-request", r#""x":1"#), ("messagepickup/2.0/delivery-request", r#""limit":10"#), ("messagepickup/2.0/messages-received", r#""message_id_list":[]"#),
+    ("action-menu/1.0/menu-request", r#""x":1"#), ("questionanswer/1.0/question", r#""question_text":"?","valid_responses":[]"#), ("drpc/1.0/request", r#""request":{"jsonrpc":"2.0","method":"x","id":1}"#),
+]
+
+/// Nobody but the other side of a connection changes anything, whatever the message is: not without a sender, not with
+/// another key, and not on a connection that has ended.
+fn strangers(world: World) needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (alice, eve) = (world.people[0].clone(), world.people[2].clone())
+    let (hers, _) = connected(world)?
+    let c = need_connection(alice.tenant, hers)?.body
+    let to = key_of(alice.tenant, c.did ?? "")?
+    let own = create_routing(eve.tenant, eve.config)?.recipient_key
+    let before = traces()?
+    for kind in KINDS {
+        for key in [Option<OurKey>.None, .Some(own.clone())] {
+            let m = message(fill(r#"{"@type":"https://didcomm.org/@@,"~thread":{"thid":"@T","pthid":"@T"}}"#, "${kind.0}\",${kind.1}").replace("@T", c.threadId ?? ""))?
+            let result = try give(alice, sealed_with(eve.tenant, key, to, m)?)
+            std.test.assert_eq("${kind.0} was not refused", result.is_err(), true)
+        }
+    }
+    same(traces()?, before)
+}
+
+/// A protocol of one version of DIDComm on a connection of the other.
+fn wrong_versions(world: World) needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (alice, bob) = (world.people[0].clone(), world.people[1].clone())
+    let (_, old) = connected(world)?
+    let (_, new) = connected(world, .V2)?
+    for kind in KINDS {
+        if kind.0.starts_with("discover-features/2") || kind.0 == "basicmessage/2.0/message" { continue }
+        let m = message(fill(r#"{"@type":"https://didcomm.org/@@}"#, "${kind.0}\",${kind.1}"))?
+        let _ = try give(alice, sealed(bob, new, m)?, .V2)
+        // Alice told Bob that she does not take it, and nothing else happened.
+        let after = work(world)?
+        // Nobody answers a report with a report.
+        std.test.assert_eq("${kind.0}: $after", after, if kind.0.ends_with("problem-report") { "" } else { "ok" })
+    }
+    let told = events(bob.tenant, PROBLEM_REPORT_RECEIVED)?
+    assert told.len() == KINDS.len - 4 && told.all({ e => e.contains("message-parse-failure") })
+    let count = told.len()
+    let new_kinds = [
+        ("trust-ping/2.0/ping", r#""x":1"#), ("discover-features/2.0/disclose", r#""disclosures":[]"#), ("coordinate-mediation/2.0/mediate-request", r#""x":1"#), ("coordinate-mediation/2.0/keylist-update", r#""updates":[]"#),
+        ("message-pickup/4.0/status-request", r#""x":1"#), ("message-pickup/4.0/live-delivery-change", r#""live_delivery":true"#), ("empty/1.0/empty", r#""x":1"#),
+    ]
+    for kind in new_kinds {
+        let m = message(fill(r#"{"@type":"https://didcomm.org/@@}"#, "${kind.0}\",${kind.1}"))?
+        let _ = try give(alice, sealed(bob, old, m)?)
+        let after = work(world)?
+        std.test.assert_eq("${kind.0}: $after", after, "ok")
+    }
+    assert events(bob.tenant, PROBLEM_REPORT_RECEIVED)?.len() == count + new_kinds.len
+    // An envelope of the wrong version does not match the connection either.
+    refused(try give(alice, sealed(bob, new, synapse.Message.new(PING)?)?, .V1), "")
+    refused(try give(alice, sealed(bob, old, synapse.Message.new(PING)?)?, .V2), "")
+    // Somebody who has version 2 turned off.
+    let quiet = alice.clone()
+    quiet.config.wire.didcomm_versions = [.V1]
+    refused(try give(quiet, sealed(bob, new, synapse.Message.new(PING_V2)?)?, .V2), "UnsupportedMedia")
+    // The functions refuse it before anything is sent.
+    refused(try request_menu(bob.tenant, new), "does not run over DIDComm v2")
+    refused(try send_question(bob.tenant, new, "?", ["x"]), "does not run over DIDComm v2")
+    refused(try send_drpc_request(bob.tenant, new, std.json.Value.parse(r#"{"jsonrpc":"2.0","method":"x","id":1}"#)?), "does not run over DIDComm v2")
+    refused(try send_basic_message(bob.tenant, new, "x", .None, .Some("v1")), "does not run over DIDComm v2")
+    refused(try pick_up(bob.tenant, bob.config, new, .Some(.V2)), "does not run over")
+    refused(try pick_up(bob.tenant, bob.config, old, .Some(.V4)), "does not run over")
+}

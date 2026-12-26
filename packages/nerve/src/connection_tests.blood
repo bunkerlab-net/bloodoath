@@ -1,0 +1,185 @@
+/// Connections from the first message to the last state. The cases of Credo's `didexchange-numalgo.test.ts`,
+/// `connection-manual.test.ts`, `connect-to-self.test.ts`, `implicit.test.ts` and `ConnectionService.test.ts`.
+namespace nerve
+
+priv fn id_of(got: Received) -> str fails { synapse.Fault } { (got.connection ?? fail synapse.Fault.NotFound { what: "the connection" }).id.clone() }
+
+fn shakes(world: World, protocol: str) needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (alice, bob) = (world.people[0].clone(), world.people[1].clone())
+    let made = create_invitation(alice.tenant, alice.config, InvitationOptions { label: .Some("Alice"), image_url: .Some("https://alice.example/a.png"), handshake_protocols: [protocol.clone()] })?
+    let url = made.body.invitation()?.to_url("https://alice.example/i", alice.config)?
+    let id = id_of(receive_invitation_from_url(bob.tenant, bob.config, url, AcceptOptions { label: "Bob", alias: .Some("my friend"), image_url: .Some("https://bob.example/b.png") })?)?
+    same(state_of(bob.tenant, id)?, synapse.REQUEST_SENT)
+    same(work(world)?, "ok ok ok")
+    let ours = need_connection(bob.tenant, id)?.body
+    let theirs = newest(alice.tenant)?.body
+    same(ours.state, synapse.COMPLETED)
+    same(theirs.state, synapse.COMPLETED)
+    assert ours.did == theirs.theirDid && theirs.did == ours.theirDid && ours.theirLabel == .Some("Alice") && theirs.theirLabel == .Some("Bob")
+    assert ours.role == synapse.REQUESTER && theirs.role == synapse.RESPONDER && ours.alias == .Some("my friend") && ours.threadId == theirs.threadId
+    assert ours.imageUrl == .Some("https://alice.example/a.png")
+    if protocol == CONNECTIONS { assert theirs.imageUrl == .Some("https://bob.example/b.png") }
+    same(states(alice.tenant, synapse.CONNECTION_STATE_CHANGED)?, "request-received response-sent completed")
+    same(states(bob.tenant, synapse.CONNECTION_STATE_CHANGED)?, "request-sent response-received completed")
+    same(states(alice.tenant, OUT_OF_BAND_STATE_CHANGED)?, "await-response done")
+    same(states(bob.tenant, OUT_OF_BAND_STATE_CHANGED)?, "initial prepare-response done")
+    // Both can write now.
+    let _ = send_ping(alice.tenant, newest(alice.tenant)?.id)?
+    same(work(world)?, "ok ok")
+    assert events(bob.tenant, PING_RECEIVED)?.len() >= 1 && events(alice.tenant, PING_RESPONSE_RECEIVED)?.len() == 1
+}
+
+/// Every kind of `did:peer` that a request can have. The response has the same kind.
+fn kinds_of_peers(world: World) needs { Stage } fails { synapse.Fault, sql.Error } {
+    let (alice, bob) = (world.people[0].clone(), world.people[1].clone())
+    for num_algo in [1u8, 2u8, 4u8] {
+        for theirs in [1u8, 2u8, 4u8] {
+            alice.config.peer_num_algo_for_did_exchange_requests = theirs
+            bob.config.peer_num_algo_for_did_exchange_requests = num_algo
+            let own = World { people: [alice.clone(), bob.clone()] }
+            let (_, id) = connected(own)?
+            let c = need_connection(bob.tenant, id)?.body
+            same(c.state, synapse.COMPLETED)
+            assert genome.peer_num_algo(c.did ?? "") == .Some(num_algo) && genome.peer_num_algo(c.theirDid ?? "") == .Some(num_algo)
+            let _ = send_basic_message(bob.tenant, id, "from $num_algo to $theirs")?
+            settle(own)?
+        }
+    }
+    assert find_basic_messages(alice.tenant)?.len() == 9
+}
+
+/// A DID that the application had before, stored with its keys and routes.
+fn public_did(who: Person, num_algo: u8 = 4) -> str needs { synapse.Wire } fails { synapse.Fault } {
+    let own = did_from_services(who.tenant, services_of(create_routing(who.tenant, who.config)?)?, num_algo, .None)?
+    let change = Change.new(who.tenant)
+    change.our_did(own)
+    let _ = change.commit()?
+    own.did()
+}
+
+fn own_dids(world: World) needs { Stage } fails { synapse.Fault, sql.Error } {
+    let (alice, bob) = (world.people[0].clone(), world.people[1].clone())
+    let did = public_did(bob)?
+    let made = create_invitation(alice.tenant, alice.config)?
+    let v = made.body.invitation()?
+    refused(try receive_invitation(bob.tenant, bob.config, v, AcceptOptions { our_did: .Some("did:peer:2.not-ours") }), "")
+    let other = create_invitation(alice.tenant, alice.config)?
+    refused(try receive_invitation(bob.tenant, bob.config, other.body.invitation()?, AcceptOptions { our_did: .Some(did.clone()), routing: .Some(create_routing(bob.tenant, bob.config)?) }), "'routing' is disallowed")
+    // The refused attempts have left the invitation behind, which is not accepted yet.
+    let waits = find_by_received_invitation_id(bob.tenant, v.id)? ?? fail synapse.Fault.NotFound { what: "the invitation" }
+    let id = id_of(accept_invitation(bob.tenant, bob.config, waits.id, AcceptOptions { our_did: .Some(did.clone()) })?)?
+    settle(world)?
+    same(state_of(bob.tenant, id)?, synapse.COMPLETED)
+    same(newest(alice.tenant)?.body.theirDid ?? "", did)
+    // An invitation can have a DID in the place of keys.
+    let ours = public_did(alice)?
+    let named = create_invitation(alice.tenant, alice.config, InvitationOptions { invitation_did: .Some(ours.clone()), handshake_protocols: [DID_EXCHANGE] })?
+    let next = id_of(receive_invitation(bob.tenant, bob.config, named.body.invitation()?)?)?
+    settle(world)?
+    same(state_of(bob.tenant, next)?, synapse.COMPLETED)
+    same(need_connection(bob.tenant, next)?.body.invitationDid ?? "", ours)
+}
+
+fn by_hand(world: World) needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (alice, bob) = (world.people[0].clone(), world.people[1].clone())
+    for protocol in [DID_EXCHANGE, CONNECTIONS] {
+        let made = create_invitation(alice.tenant, alice.config, InvitationOptions { handshake_protocols: [protocol.clone()], auto_accept_connection: .Some(false), alias: .Some("Bob, maybe") })?
+        let got = receive_invitation(bob.tenant, bob.config, made.body.invitation()?, AcceptOptions {}, false)?
+        assert got.connection.is_none()
+        same(got.out_of_band.body.state, OOB_INITIAL)
+        let id = id_of(accept_invitation(bob.tenant, bob.config, got.out_of_band.id, AcceptOptions { auto_accept_connection: .Some(false) })?)?
+        refused(try accept_invitation(bob.tenant, bob.config, got.out_of_band.id), "accepted before")
+        settle(world)?
+        let theirs = find_connections(alice.tenant, .tag("outOfBandId", made.id))?[0].clone()
+        same(theirs.body.state, synapse.REQUEST_RECEIVED)
+        same(theirs.body.alias ?? "", "Bob, maybe")
+        refused(try send_basic_message(alice.tenant, theirs.id, "too early"), "the connection is not ready")
+        refused(try accept_response(bob.tenant, id), "no response that waits")
+        let answered = accept_request(alice.tenant, alice.config, theirs.id)?
+        same(answered.body.state, synapse.RESPONSE_SENT)
+        refused(try accept_request(alice.tenant, alice.config, theirs.id), "no request that waits")
+        settle(world)?
+        same(state_of(bob.tenant, id)?, synapse.RESPONSE_RECEIVED)
+        same(accept_response(bob.tenant, id)?.body.state, synapse.COMPLETED)
+        settle(world)?
+        same(state_of(alice.tenant, theirs.id)?, synapse.COMPLETED)
+        same(states(alice.tenant, synapse.CONNECTION_STATE_CHANGED, theirs.id)?, "request-received response-sent completed")
+    }
+}
+
+/// One invitation for many. Each connection has a DID of its own on both sides.
+fn many_uses(world: World) needs { Stage } fails { synapse.Fault, sql.Error } {
+    let alice = world.people[0].clone()
+    let made = create_invitation(alice.tenant, alice.config, InvitationOptions { multi_use: true })?
+    for at in 1..3u64 {
+        let who = world.people[at].clone()
+        let id = id_of(receive_invitation(who.tenant, who.config, made.body.invitation()?)?)?
+        settle(world)?
+        same(state_of(who.tenant, id)?, synapse.COMPLETED)
+    }
+    let all = find_connections(alice.tenant, .tag("outOfBandId", made.id))?
+    assert all.len() == 2 && all[0].body.did != all[1].body.did
+    same((find_out_of_band(alice.tenant, made.id)? ?? fail synapse.Fault.NotFound { what: "the invitation" }).body.state, OOB_AWAIT_RESPONSE)
+}
+
+fn with_self(world: World) needs { Stage } fails { synapse.Fault, sql.Error } {
+    let alice = world.people[0].clone()
+    for protocol in [DID_EXCHANGE, CONNECTIONS] {
+        let made = create_invitation(alice.tenant, alice.config, InvitationOptions { handshake_protocols: [protocol.clone()] })?
+        let id = id_of(receive_invitation(alice.tenant, alice.config, made.body.invitation()?)?)?
+        settle(world)?
+        let ours = need_connection(alice.tenant, id)?.body
+        same(ours.state, synapse.COMPLETED)
+        let other = find_connections(alice.tenant, .All([.tag("outOfBandId", made.id), .tag("role", synapse.RESPONDER)]))?[0].clone()
+        same(other.body.state, synapse.COMPLETED)
+        assert ours.did == other.body.theirDid && ours.theirDid == other.body.did
+        let before = events(alice.tenant, PING_RESPONSE_RECEIVED)?.len()
+        let _ = send_ping(alice.tenant, id)?
+        settle(world)?
+        assert events(alice.tenant, PING_RESPONSE_RECEIVED)?.len() == before + 1
+    }
+}
+
+/// Nobody sent an invitation. Bob knows a public DID of Alice.
+fn from_public_did(world: World) needs { Stage } fails { synapse.Fault, sql.Error } {
+    let (alice, bob) = (world.people[0].clone(), world.people[1].clone())
+    let did = public_did(alice, 2)?
+    let ids: Vec<str> = []
+    for protocol in [DID_EXCHANGE, CONNECTIONS, DID_EXCHANGE] {
+        let id = id_of(receive_implicit_invitation(bob.tenant, bob.config, did, AcceptOptions { label: "Bob", alias: .Some("Alice") }, [protocol.clone()])?)?
+        settle(world)?
+        // Whoever has a public DID looks at each request.
+        let waits = find_connections(alice.tenant, .tag("state", synapse.REQUEST_RECEIVED))?
+        assert waits.len() == 1
+        let _ = accept_request(alice.tenant, alice.config, waits[0].id)?
+        settle(world)?
+        same(state_of(bob.tenant, id)?, synapse.COMPLETED)
+        same(state_of(alice.tenant, waits[0].id)?, synapse.COMPLETED)
+        same(need_connection(bob.tenant, id)?.body.invitationDid ?? "", did)
+        assert !ids.contains(id)
+        ids.push(id)
+    }
+    let before = traces()?
+    refused(try receive_implicit_invitation(bob.tenant, bob.config, "did:peer:2.not-a-did"), "")
+    refused(try receive_implicit_invitation(bob.tenant, bob.config, did, AcceptOptions {}, ["https://didcomm.org/unknown/1.0"]), "handshake protocol is not supported")
+    refused(try receive_implicit_invitation(bob.tenant, bob.config, did, AcceptOptions {}, [], .Some(.V2)), "VersionOff")
+    same(traces()?, before)
+}
+
+/// The types of a connection, and what deleting one leaves.
+fn types_and_deletion(world: World) needs { Stage } fails { synapse.Fault, sql.Error } {
+    let alice = world.people[0].clone()
+    let (id, _) = connected(world)?
+    let _ = add_connection_type(alice.tenant, id, "mediator")?
+    let _ = add_connection_type(alice.tenant, id, "mediator")?
+    let _ = remove_connection_type(alice.tenant, id, "friend")?
+    same(std.text.join(need_connection(alice.tenant, id)?.body.connectionTypes, " "), "mediator")
+    assert find_connections(alice.tenant, .tag("connectionTypes", "mediator"))?.len() == 1
+    let _ = remove_connection_type(alice.tenant, id, "mediator")?
+    assert find_connections(alice.tenant, .tag("connectionTypes", "mediator"))?.is_empty()
+    // Another tenant can't touch it.
+    refused(try delete_connection(world.people[1].tenant, world.people[1].config, id), "NotFound")
+    refused(try add_connection_type(world.people[1].tenant, id, "x"), "NotFound")
+    delete_connection(alice.tenant, alice.config, id)?
+    assert find_connections(alice.tenant)?.is_empty()
+}

@@ -1,0 +1,199 @@
+/// The one transaction of this package. A step of a protocol reads its records, calculates, and asks other servers.
+/// Then it collects what follows in a [[Change]], and [[Change.commit]] stores all of it or nothing: the records, the
+/// events, the messages to send, and the mark that the message was handled.
+///
+/// Records are stored with the version that the step has read. If another replica was faster, the whole step fails with
+/// `Conflict`, and starts again from the new state when the message comes again.
+namespace nerve
+
+enum Write {
+    NewConnection { id: str, body: synapse.ConnectionRecord },
+    Connection(marrow.record.Record<synapse.ConnectionRecord>),
+    NewInvitation { id: str, body: OutOfBandRecord },
+    Invitation(marrow.record.Record<OutOfBandRecord>),
+    NewMediation { id: str, body: synapse.MediationRecord },
+    Mediation(marrow.record.Record<synapse.MediationRecord>),
+    NoConnection(str),
+    NewDid(genome.DidRecord),
+    /// The DID of a mediator, of which there is one.
+    RoutingDid(str),
+    /// A value that somebody waits for: `marrow.once`.
+    Once { scope: str, key: str, body: str, ttl: i64 },
+    /// Messages for this DID of ours go to the tenant.
+    Route(genome.DidDocument),
+    /// Messages can come for a key that no DID has.
+    Expect(OurKey),
+    Event { topic: str, id: str, body: str },
+    Send(synapse.Outbound),
+    /// The answer to the message that the step handles.
+    Reply(synapse.Outbound),
+    Errand { kind: str, body: str, delay: i64 },
+    NewText { id: str, body: BasicMessageRecord },
+    NewMenu { id: str, body: ActionMenuRecord },
+    Menu(marrow.record.Record<ActionMenuRecord>),
+    NewQuestion { id: str, body: QuestionAnswerRecord },
+    Question(marrow.record.Record<QuestionAnswerRecord>),
+    NewCall { id: str, body: DrpcRecord },
+    Call(marrow.record.Record<DrpcRecord>),
+    /// Messages that left the queue of a connection for good.
+    Unqueue { connection_id: str, ids: Vec<str> },
+}
+
+pub struct Change {
+    tenant: plasma.Tenant,
+    /// The message that the step handles.
+    inbound: Option<synapse.Inbound>,
+    writes: Vec<Write>,
+}
+
+/// A step that the application starts.
+fn Change.new(tenant: plasma.Tenant) -> Change { Change { tenant: tenant.clone(), inbound: .None, writes: [] } }
+
+/// A step that follows from a message.
+fn Change.after(i: synapse.Inbound) -> Change { Change { tenant: i.tenant.clone(), inbound: .Some(i.clone()), writes: [] } }
+
+fn Change.event(mut c: Change, topic: str, id: str, body: std.json.Value) { c.writes.push(.Event { topic: topic.clone(), id: id.clone(), body: body.encode() }) }
+
+/// An event that something has a new state. `name` is the member with its id, such as `connectionId`.
+fn Change.state(mut c: Change, topic: str, name: str, id: str, state: str, previous: Option<str>) {
+    let body = std.json.object()
+    body.push(name, genome.text_value(id))
+    body.push("state", genome.text_value(state))
+    body.push("previousState", if previous is .Some(text) { genome.text_value(text) } else { std.json.Value.Null })
+    c.event(topic, id, body.finish())
+}
+
+fn Change.send(mut c: Change, own: synapse.Outbound) { c.writes.push(.Send(own.clone())) }
+
+fn Change.reply(mut c: Change, own: synapse.Outbound) { c.writes.push(.Reply(own.clone())) }
+
+fn Change.errand(mut c: Change, kind: str, body: str, delay: i64 = 0) { c.writes.push(.Errand { kind: kind.clone(), body: body.clone(), delay }) }
+
+fn Change.new_connection(mut c: Change, id: str, body: synapse.ConnectionRecord) {
+    c.state(synapse.CONNECTION_STATE_CHANGED, "connectionId", id, body.state, .None)
+    c.writes.push(.NewConnection { id: id.clone(), body: body.clone() })
+}
+
+/// Stores a changed connection. It tells about the state if that is new.
+fn Change.connection(mut c: Change, own: marrow.record.Record<synapse.ConnectionRecord>, previous: str) {
+    if own.body.state != previous { c.state(synapse.CONNECTION_STATE_CHANGED, "connectionId", own.id, own.body.state, .Some(previous.clone())) }
+    c.writes.push(.Connection(own.clone()))
+}
+
+fn Change.new_invitation(mut c: Change, id: str, body: OutOfBandRecord) {
+    c.state(OUT_OF_BAND_STATE_CHANGED, "outOfBandId", id, body.state, .None)
+    c.writes.push(.NewInvitation { id: id.clone(), body: body.clone() })
+}
+
+fn Change.invitation(mut c: Change, own: marrow.record.Record<OutOfBandRecord>, previous: str) {
+    if own.body.state != previous { c.state(OUT_OF_BAND_STATE_CHANGED, "outOfBandId", own.id, own.body.state, .Some(previous.clone())) }
+    c.writes.push(.Invitation(own.clone()))
+}
+
+fn Change.new_mediation(mut c: Change, id: str, body: synapse.MediationRecord) {
+    c.state(MEDIATION_STATE_CHANGED, "mediationId", id, body.state, .None)
+    c.writes.push(.NewMediation { id: id.clone(), body: body.clone() })
+}
+
+fn Change.mediation(mut c: Change, own: marrow.record.Record<synapse.MediationRecord>, previous: str) {
+    if own.body.state != previous { c.state(MEDIATION_STATE_CHANGED, "mediationId", own.id, own.body.state, .Some(previous.clone())) }
+    c.writes.push(.Mediation(own.clone()))
+}
+
+/// Stores a DID of ours, together with its routes.
+fn Change.our_did(mut c: Change, own: OurDid) {
+    if own.record is .Some(record) { c.writes.push(.NewDid(record.clone())) }
+    c.writes.push(.Route(own.document.clone()))
+}
+
+fn Change.their_did(mut c: Change, record: Option<genome.DidRecord>) { if record is .Some(own) { c.writes.push(.NewDid(own.clone())) } }
+
+fn Change.once(mut c: Change, scope: str, key: str, body: str, ttl: i64) { c.writes.push(.Once { scope: scope.clone(), key: key.clone(), body: body.clone(), ttl }) }
+
+priv fn create<T: marrow.record.Kept + std.Json>(tenant: plasma.Tenant, id: str, move body: T) needs { sql.Db } fails { synapse.Fault } {
+    let _ = marrow.record.create<T>(tenant, id, move body) catch { e => fail taken(e) }
+}
+
+priv fn save<T: marrow.record.Kept + std.Json>(tenant: plasma.Tenant, move own: marrow.record.Record<T>) needs { sql.Db } fails { synapse.Fault } {
+    let next = own
+    marrow.record.save<T>(tenant, mut next) catch {
+        marrow.Conflict { .. } => fail synapse.Fault.Conflict
+        e => fail taken(e)
+    }
+}
+
+/// Writes one part, and gives the reply back with the id of its row in the outbox.
+priv fn Change.write(c: Change, one: Write) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    match one {
+        .NewConnection { id, body } => create(c.tenant, id, body.clone())?
+        .Connection(own) => save(c.tenant, own.clone())?
+        .NewInvitation { id, body } => create(c.tenant, id, body.clone())?
+        .Invitation(own) => save(c.tenant, own.clone())?
+        .NewMediation { id, body } => create(c.tenant, id, body.clone())?
+        .Mediation(own) => save(c.tenant, own.clone())?
+        .NewText { id, body } => create(c.tenant, id, body.clone())?
+        .NewMenu { id, body } => create(c.tenant, id, body.clone())?
+        .Menu(own) => save(c.tenant, own.clone())?
+        .NewQuestion { id, body } => create(c.tenant, id, body.clone())?
+        .Question(own) => save(c.tenant, own.clone())?
+        .NewCall { id, body } => create(c.tenant, id, body.clone())?
+        .Call(own) => save(c.tenant, own.clone())?
+        .Unqueue { connection_id, ids } => marrow.pickup.remove(c.tenant, connection_id, ids) catch { e => fail synapse.Fault.Database(e) }
+        .NewDid(own) => {
+            let _ = genome.save_did_record(c.tenant, own.clone()) catch {
+                genome.Fault.Invalid { .. } | genome.Fault.NotFound { .. } | genome.Fault.Unsupported { .. } => fail bad("the DID document names a key that it does not have")
+                e => fail taken(e)
+            }
+        }
+        .Route(document) => synapse.route_did(c.tenant, document)?
+        .Expect(key) => synapse.expect_key(c.tenant, key.reference()?, key.public()?)?
+        .Event { topic, id, body } => {
+            marrow.event.emit(c.tenant, topic, id, body) catch {
+                std.os.Errno { .. } => fail synapse.Fault.Key(.Unavailable { why: "the system gave no random bytes" })
+                e => fail synapse.Fault.Database(e)
+            }
+        }
+        .Send(own) => { let _ = synapse.post(c.tenant, own, 0)? }
+        .Reply(own) => {
+            let posted = if c.inbound is .Some(i) { i.post(own)? } else { synapse.post(c.tenant, own, 0)? }
+            return .Some(posted)
+        }
+        .NoConnection(id) => { let _ = marrow.record.delete<synapse.ConnectionRecord>(c.tenant, id) catch { e => fail synapse.Fault.Database(e) } }
+        .RoutingDid(did) => create(c.tenant, MEDIATOR_ROUTING_DID_ID, MediatorRoutingDidRecord { did: did.clone() })?
+        .Once { scope, key, body, ttl } => { let _ = marrow.once.put(c.tenant, scope, key, body, ttl) catch { e => fail synapse.Fault.Database(e) } }
+        .Errand { kind, body, delay } => {
+            let _ = marrow.outbox.put(c.tenant, kind, body, delay) catch {
+                std.os.Errno { .. } => fail synapse.Fault.Key(.Unavailable { why: "the system gave no random bytes" })
+                e => fail synapse.Fault.Database(e)
+            }
+        }
+    }
+    .None
+}
+
+priv fn Change.write_all(c: Change) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    if c.inbound is .Some(i) { i.settle()? }
+    let reply: Option<synapse.Outbound> = .None
+    for one in c.writes { if c.write(one)? is .Some(own) { reply = .Some(own.clone()) } }
+    reply
+}
+
+/// Stores everything, or nothing. A handler returns the result, which is its reply.
+fn Change.commit(c: Change) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
+    // A transaction can't be undone with a `Fault` alone, so its reason is kept here.
+    let why: Option<synapse.Fault> = .None
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> Option<synapse.Outbound> {
+            provide { sql.InTx(tx.id()) } {
+                let done = try c.write_all()
+                match done {
+                    .Ok(reply) => reply.clone()
+                    .Err(e) => {
+                        why = .Some(e.clone())
+                        fail sql.Error.Transaction
+                    }
+                }
+            }
+        })?
+    } catch { e => fail why ?? taken(e) }
+}

@@ -1,0 +1,129 @@
+/// Several replicas that get something at the same moment. Each worker brings its envelope over `Cannula`, and the layer
+/// of the harness handles it with a connection of its own to the database.
+namespace nerve
+
+priv const REPLICAS: u64 = 8
+
+/// Brings one envelope to every replica, or each its own. The result is the HTTP status of each.
+priv fn rush(to: Person, envelopes: [str], version: synapse.Version = .V1) -> Vec<u16> needs { cannula.Cannula, std.tasks.Tasks } {
+    let url = to.config.wire.endpoints[0].clone()
+    let media = if version is .V1 { synapse.V1_MEDIA } else { synapse.V2_ENCRYPTED_MEDIA }
+    std.tasks.run_workers(REPLICAS, |w: u64| -> u16 {
+        let request = try cannula.Request.post(url, media, std.bytes.of_str(envelopes[w % envelopes.len]))
+        match request {
+            .Ok(own) => {
+                let answer = try cannula.Cannula.send(own)
+                match answer { .Ok(got) => got.status, .Err(_) => 0 }
+            }
+            .Err(_) => 0
+        }
+    })
+}
+
+/// A replica that lost says that the message was taken, or that the sender should try again.
+priv fn demand_calm(all: Vec<u16>) needs { std.test.Asserts } { std.test.assert_eq("statuses $all", all.all({ s => s == 200 || s == 409 || s == 503 }) && all.any({ s => s == 200 }), true) }
+
+fn same_request(world: World) needs { Stage, std.tasks.Tasks } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (alice, bob) = (world.people[0].clone(), world.people[1].clone())
+    for protocol in [DID_EXCHANGE, CONNECTIONS] {
+        let made = create_invitation(alice.tenant, alice.config, InvitationOptions { handshake_protocols: [protocol.clone()] })?
+        let v = made.body.invitation()?
+        let to = made.body.invitationInlineServiceKeys[0].public()?
+        let routing = create_routing(bob.tenant, bob.config)?
+        let (m, ours) = if protocol == DID_EXCHANGE { exchange_request(bob.tenant, bob.config, v, AcceptOptions {}, .Some(routing))? } else { old_request(bob.tenant, v, AcceptOptions {}, routing)? }
+        demand_calm(rush(alice, [sealed_with(bob.tenant, .Some(ours.signing_keys()?[0].clone()), to, m)?]))
+        let all = find_connections(alice.tenant, .tag("outOfBandId", made.id))?
+        assert all.len() == 1 && sql"SELECT count(*) FROM oath_outbox".scalar<i64>()? == 1
+        same(states(alice.tenant, synapse.CONNECTION_STATE_CHANGED, all[0].id)?, "request-received response-sent")
+        lose_errands()?
+    }
+}
+
+/// Many people with one invitation for one use. One of them gets a connection.
+fn many_requests(world: World) needs { Stage, std.tasks.Tasks } fails { synapse.Fault, sql.Error } {
+    let (alice, bob) = (world.people[0].clone(), world.people[1].clone())
+    let made = create_invitation(alice.tenant, alice.config, InvitationOptions { handshake_protocols: [DID_EXCHANGE] })?
+    let to = made.body.invitationInlineServiceKeys[0].public()?
+    let all: Vec<str> = []
+    for _ in 0..REPLICAS {
+        let (m, ours) = exchange_request(bob.tenant, bob.config, made.body.invitation()?, AcceptOptions {}, .Some(create_routing(bob.tenant, bob.config)?))?
+        all.push(sealed_with(bob.tenant, .Some(ours.signing_keys()?[0].clone()), to, m)?)
+    }
+    let statuses = rush(alice, all)
+    std.test.assert_eq("statuses $statuses", statuses.count({ s => s == 200 }), 1)
+    assert find_connections(alice.tenant)?.len() == 1 && sql"SELECT count(*) FROM oath_outbox".scalar<i64>()? == 1
+    // And those who come again come too late.
+    let _ = rush(alice, all)
+    assert find_connections(alice.tenant)?.len() == 1
+}
+
+fn same_response(world: World) needs { Stage, std.tasks.Tasks } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (alice, bob) = (world.people[0].clone(), world.people[1].clone())
+    let made = create_invitation(alice.tenant, alice.config, InvitationOptions { handshake_protocols: [DID_EXCHANGE], auto_accept_connection: .Some(false) })?
+    let got = receive_invitation(bob.tenant, bob.config, made.body.invitation()?)?
+    let id = (got.connection ?? fail bad("no connection")).id
+    settle(world)?
+    let theirs = newest(alice.tenant)?.body
+    let to = key_of(bob.tenant, need_connection(bob.tenant, id)?.body.did ?? "")?
+    let (m, ours) = exchange_response(alice.tenant, alice.config, (find_out_of_band(alice.tenant, made.id)? ?? fail bad("no invitation")).body, theirs)?
+    demand_calm(rush(bob, [sealed_with(alice.tenant, .Some(ours.signing_keys()?[0].clone()), to, m)?]))
+    same(states(bob.tenant, synapse.CONNECTION_STATE_CHANGED, id)?, "request-sent response-received completed")
+    assert sql"SELECT count(*) FROM oath_outbox".scalar<i64>()? == 1
+}
+
+/// The same handshake-reuse, and then different ones for an invitation of one use.
+fn same_reuse(world: World) needs { Stage, std.tasks.Tasks } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (alice, bob) = (world.people[0].clone(), world.people[1].clone())
+    let (_, his) = connected(world)?
+    let reuse_of = r#"{"@type":"https://didcomm.org/out-of-band/1.1/handshake-reuse","@id":"@T","~thread":{"thid":"@T","pthid":"@@"}}"#
+    let first = create_invitation(alice.tenant, alice.config)?
+    demand_calm(rush(alice, [sealed(bob, his, message(fill(reuse_of, first.body.invitationId).replace("@T", "r0"))?)?]))
+    assert events(alice.tenant, HANDSHAKE_REUSED)?.len() == 1
+    let next = create_invitation(alice.tenant, alice.config)?
+    let all: Vec<str> = []
+    for i in 0..REPLICAS { all.push(sealed(bob, his, message(fill(reuse_of, next.body.invitationId).replace("@T", "n$i"))?)?) }
+    let statuses = rush(alice, all)
+    std.test.assert_eq("statuses $statuses", statuses.count({ s => s == 200 }), 1)
+    assert events(alice.tenant, HANDSHAKE_REUSED)?.len() == 2
+}
+
+/// Different first messages of version 2 make one connection, and all of them arrive.
+fn first_messages(world: World) needs { Stage, std.tasks.Tasks } fails { synapse.Fault, std.json.Bad } {
+    let (alice, bob) = (world.people[0].clone(), world.people[1].clone())
+    for many in [false, true] {
+        let made = create_invitation(alice.tenant, alice.config, InvitationOptions { version: .Some(.V2), multi_use: many })?
+        let id = (receive_invitation(bob.tenant, bob.config, made.body.invitation()?)?.connection ?? fail bad("no connection")).id
+        let all: Vec<str> = []
+        for i in 0..REPLICAS { all.push(sealed(bob, id, message(fill(r#"{"@type":"https://didcomm.org/basicmessage/2.0/message","content":"@@"}"#, "$many $i"))?)?) }
+        // Who was refused for the moment tries again, as an outbox does.
+        let left = all.clone()
+        for _ in 0..6 {
+            if left.is_empty() { break }
+            let statuses = rush(alice, left, .V2)
+            let again: Vec<str> = []
+            for at in 0..left.len() { if statuses[at] != 200 { again.push(left[at].clone()) } }
+            left = again
+        }
+        let mine = find_connections(alice.tenant, .tag("outOfBandId", made.id))?
+        std.test.assert_eq("connections ${mine.len()}, left ${left.len()}", mine.len() == 1 && left.is_empty(), true)
+        assert find_basic_messages(alice.tenant, .tag("connectionId", mine[0].id))?.len() == REPLICAS
+    }
+}
+
+/// Everything else that must happen once: a menu, a question, a call, a request for mediation, a rotation.
+fn once_each(world: World) needs { Stage, std.tasks.Tasks } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (alice, bob) = (world.people[0].clone(), world.people[1].clone())
+    let (_, his) = connected(world)?
+    let kinds = [
+        r#"{"@type":"https://didcomm.org/action-menu/1.0/menu-request"}"#, r#"{"@type":"https://didcomm.org/questionanswer/1.0/question","question_text":"?","valid_responses":[]}"#,
+        r#"{"@type":"https://didcomm.org/drpc/1.0/request","request":{"jsonrpc":"2.0","method":"x","id":1}}"#, r#"{"@type":"https://didcomm.org/coordinate-mediation/1.0/mediate-request"}"#,
+        r#"{"@type":"https://didcomm.org/basicmessage/2.0/message","content":"x"}"#, r#"{"@type":"https://didcomm.org/trust_ping/1.0/ping"}"#,
+    ]
+    for json in kinds { demand_calm(rush(alice, [sealed(bob, his, message(json)?)?])) }
+    assert marrow.record.count<ActionMenuRecord>(alice.tenant, .Every)? == 1 && find_questions(alice.tenant)?.len() == 1 && find_calls(alice.tenant)?.len() == 1 && find_mediations(alice.tenant)?.len() == 1 && find_basic_messages(alice.tenant)?.len() == 1
+    // Different menu requests at once still leave one menu.
+    let asks: Vec<str> = []
+    for _ in 0..REPLICAS { asks.push(sealed(bob, his, message(r#"{"@type":"https://didcomm.org/action-menu/1.0/menu-request"}"#)?)?) }
+    let _ = rush(alice, asks)
+    assert marrow.record.count<ActionMenuRecord>(alice.tenant, .Every)? == 1
+}

@@ -1,0 +1,220 @@
+/// Handshakes that somebody forged, changed, repeated or sent at the wrong time. Each refusal is followed by the same
+/// message as it should be, which has to work, so that no case passes because the message was wrong in another way.
+namespace nerve
+
+priv fn without(m: synapse.Message, name: str) -> synapse.Message fails { synapse.Fault } {
+    let v = m.to_value()
+    genome.remove_member(mut v, name)
+    synapse.Message.from_value(v)?
+}
+
+priv fn with(m: synapse.Message, name: str, value: std.json.Value) -> synapse.Message {
+    let out = m.clone()
+    out.set(name, value)
+    out
+}
+
+/// An attachment as DID Exchange signs it, with the signature of somebody.
+priv fn signed_by(who: Person, key: OurKey, content: str) -> std.json.Value needs { spleen.Keys } fails { synapse.Fault } {
+    let own = synapse.Attachment.of_bytes("a1", "application/json", std.bytes.of_str(content))
+    own.sign(who.tenant, key.reference()?)?
+    own.to_value()
+}
+
+/// The attachment with another content and the old signature.
+priv fn swapped(own: std.json.Value, content: str) -> std.json.Value {
+    let out = own.clone()
+    let data = member(out, "data") ?? genome.empty_object()
+    genome.put_member(mut data, "base64", genome.text_value(std.enc.base64_str(content, .UrlNoPad)))
+    genome.put_member(mut out, "data", data)
+    out
+}
+
+priv fn unsigned(own: std.json.Value) -> std.json.Value {
+    let out = own.clone()
+    let data = member(out, "data") ?? genome.empty_object()
+    genome.remove_member(mut data, "jws")
+    genome.put_member(mut out, "data", data)
+    out
+}
+
+fn forged_requests(world: World) needs { Stage } fails { synapse.Fault, sql.Error } {
+    let (alice, bob, eve) = (world.people[0].clone(), world.people[1].clone(), world.people[2].clone())
+    let made = create_invitation(alice.tenant, alice.config, InvitationOptions { multi_use: true, handshake_protocols: [DID_EXCHANGE] })?
+    let v = made.body.invitation()?
+    let to = made.body.invitationInlineServiceKeys[0].public()?
+    let other = create_routing(eve.tenant, eve.config)?
+    for num_algo in [1u8, 4u8] {
+        let config = Config { peer_num_algo_for_did_exchange_requests: num_algo, ..bob.config.clone() }
+        let (good, ours) = exchange_request(bob.tenant, config, v, AcceptOptions { label: "Bob" }, .Some(create_routing(bob.tenant, bob.config)?))?
+        let (theirs, _) = exchange_request(eve.tenant, Config { peer_num_algo_for_did_exchange_requests: num_algo, ..eve.config.clone() }, v, AcceptOptions {}, .Some(create_routing(eve.tenant, eve.config)?))?
+        let key = ours.signing_keys()?[0].clone()
+        let before = traces()?
+        refused(try give(alice, sealed_with(eve.tenant, .Some(other.recipient_key.clone()), to, good)?), "not sealed with a key of its DID")
+        refused(try give(alice, sealed_with(bob.tenant, .None, to, good)?), "nobody proved who sent the request")
+        refused(try give(alice, sealed_with(bob.tenant, .Some(key.clone()), to, without(good, "~thread")?)?), "does not contain 'pthid'")
+        let lost = good.clone()
+        lost.set_parent_thread_id("another-invitation")
+        refused(try give(alice, sealed_with(bob.tenant, .Some(key.clone()), to, lost)?), "the invitation of the request was not found")
+        refused(try give(alice, sealed_with(bob.tenant, .Some(key.clone()), to, with(good, "did", genome.text_value("${ours.did()}#key-1")))?), "did is a DID URL")
+        refused(try give(alice, sealed_with(bob.tenant, .Some(key.clone()), to, with(good, "label", genome.text_value("x".repeat(20_000))))?), "TooLarge")
+        if num_algo == 1 {
+            let own = good.get(DID_DOC_NAME) ?? std.json.Value.Null
+            refused(try give(alice, sealed_with(bob.tenant, .Some(key.clone()), to, without(good, DID_DOC_NAME)?)?), "did_doc~attach is missing")
+            refused(try give(alice, sealed_with(bob.tenant, .Some(key.clone()), to, with(good, DID_DOC_NAME, unsigned(own)))?), "the signature of did_doc~attach is missing")
+            refused(try give(alice, sealed_with(bob.tenant, .Some(key.clone()), to, with(good, DID_DOC_NAME, swapped(own, ours.document.to_json().replace("bob.example", "eve.example"))))?), "the signature of did_doc~attach is invalid")
+            refused(try give(alice, sealed_with(bob.tenant, .Some(key.clone()), to, with(good, DID_DOC_NAME, signed_by(eve, other.recipient_key, ours.document.to_json())?))?), "the signature of the DID document is invalid")
+            refused(try give(alice, sealed_with(bob.tenant, .Some(key.clone()), to, with(good, DID_DOC_NAME, theirs.get(DID_DOC_NAME) ?? std.json.Value.Null))?), "the DID document is of another DID")
+        } else {
+            refused(try give(alice, sealed_with(bob.tenant, .Some(key.clone()), to, with(good, "did", genome.text_value("did:peer:4zQmBad")))?), "the DID can't be resolved")
+        }
+        same(traces()?, before)
+        let envelope = sealed_with(bob.tenant, .Some(key.clone()), to, good)?
+        let _ = give(alice, envelope)?
+        let after = traces()?
+        assert after != before
+        // The same envelope once more changes nothing. The same person with a new message is known already.
+        assert give(alice, envelope)?.is_none()
+        same(traces()?, after)
+        let again = good.clone()
+        again.set_id(new_id()?)?
+        refused(try give(alice, sealed_with(bob.tenant, .Some(key), to, again)?), "A received did record for sender key already exists")
+        lose_errands()?
+    }
+    // A request of the other handshake.
+    let (old, ours) = old_request(bob.tenant, v, AcceptOptions { label: "Bob" }, create_routing(bob.tenant, bob.config)?)?
+    refused(try give(alice, sealed_with(bob.tenant, .Some(ours.signing_keys()?[0].clone()), to, old)?), "does not offer this handshake")
+}
+
+const DID_DOC_NAME: str = "did_doc~attach"
+const DID_ROTATE_NAME: str = "did_rotate~attach"
+
+/// Alice waits with a request of Bob: her record of the invitation, and both connections.
+priv fn requested_by(world: World, protocol: str) -> (OutOfBandRecord, synapse.ConnectionRecord, str) needs { Stage } fails { synapse.Fault, sql.Error } {
+    let (alice, bob) = (world.people[0].clone(), world.people[1].clone())
+    let made = create_invitation(alice.tenant, alice.config, InvitationOptions { handshake_protocols: [protocol.clone()], auto_accept_connection: .Some(false) })?
+    let got = receive_invitation(bob.tenant, bob.config, made.body.invitation()?, AcceptOptions { label: "Bob" })?
+    settle(world)?
+    let theirs = find_connections(alice.tenant, .tag("outOfBandId", made.id))?[0].body.clone()
+    same(theirs.state, synapse.REQUEST_RECEIVED)
+    ((find_out_of_band(alice.tenant, made.id)? ?? fail synapse.Fault.NotFound { what: "the invitation" }).body.clone(), theirs, (got.connection ?? fail synapse.Fault.NotFound { what: "the connection" }).id)
+}
+
+fn forged_responses(world: World) needs { Stage } fails { synapse.Fault, sql.Error } {
+    let (alice, eve) = (world.people[0].clone(), world.people[2].clone())
+    let own = create_routing(eve.tenant, eve.config)?.recipient_key
+    for num_algo in [1u8, 4u8] {
+        let bob = world.people[1].clone()
+        bob.config.peer_num_algo_for_did_exchange_requests = num_algo
+        let (invitation, theirs, id) = requested_by(World { people: [alice.clone(), bob.clone(), eve.clone()] }, DID_EXCHANGE)?
+        let to = key_of(bob.tenant, need_connection(bob.tenant, id)?.body.did ?? "")?
+        let (good, ours) = exchange_response(alice.tenant, alice.config, invitation, theirs)?
+        let (key, name) = (ours.signing_keys()?[0].clone(), if num_algo == 1 { DID_DOC_NAME } else { DID_ROTATE_NAME })
+        let signed = good.get(name) ?? std.json.Value.Null
+        let strange = did_from_services(eve.tenant, services_of(create_routing(eve.tenant, eve.config)?)?, num_algo, .None)?
+        let content = if num_algo == 1 { strange.document.to_json() } else { strange.did() }
+        let before = traces()?
+        refused(try give(bob, sealed_with(alice.tenant, .None, to, good)?), "nobody proved who sent the response")
+        refused(try give(bob, sealed_with(alice.tenant, .Some(key.clone()), to, without(good, name)?)?), "$name is missing")
+        refused(try give(bob, sealed_with(alice.tenant, .Some(key.clone()), to, with(good, name, unsigned(signed)))?), "the signature of $name is missing")
+        refused(try give(bob, sealed_with(alice.tenant, .Some(key.clone()), to, with(good, name, swapped(signed, content)))?), "the signature of $name is invalid")
+        // Eve saw the thread of the request, and answers with her own DID that she signs herself. Credo 0.7.5 takes this
+        // with a did:peer:1.
+        let hers = with(with(good, "did", genome.text_value(strange.did())), name, signed_by(eve, strange.signing_keys()?[0], content)?)
+        refused(try give(bob, sealed_with(eve.tenant, .Some(strange.signing_keys()?[0].clone()), to, hers)?), if num_algo == 1 { "the signature of the DID document is invalid" } else { "not signed with a key of the invitation" })
+        // The signature is right, but for another DID.
+        refused(try give(bob, sealed_with(alice.tenant, .Some(key.clone()), to, with(good, "did", genome.text_value(strange.did())))?), if num_algo == 1 { "the DID document is of another DID" } else { "the signed DID is another one" })
+        refused(try give(bob, sealed_with(eve.tenant, .Some(own.clone()), to, good)?), "neither in its DID nor in the invitation")
+        let lost = good.clone()
+        lost.set_thread_id("another-thread")
+        refused(try give(bob, sealed_with(alice.tenant, .Some(key.clone()), to, lost)?), "the request of this response was not found")
+        same(traces()?, before)
+        same(state_of(bob.tenant, id)?, synapse.REQUEST_SENT)
+        let _ = give(bob, sealed_with(alice.tenant, .Some(key.clone()), to, good)?)?
+        same(state_of(bob.tenant, id)?, synapse.COMPLETED)
+        let again = good.clone()
+        again.set_id(new_id()?)?
+        refused(try give(bob, sealed_with(alice.tenant, .Some(key), to, again)?), "the connection is not in the state for this")
+        lose_errands()?
+    }
+}
+
+fn forged_old_responses(world: World) needs { Stage } fails { synapse.Fault, sql.Error } {
+    let (alice, bob, eve) = (world.people[0].clone(), world.people[1].clone(), world.people[2].clone())
+    let (invitation, theirs, id) = requested_by(world, CONNECTIONS)?
+    let to = key_of(bob.tenant, need_connection(bob.tenant, id)?.body.did ?? "")?
+    let (good, ours) = old_response(alice.tenant, alice.config, invitation, theirs)?
+    let key = ours.signing_keys()?[0].clone()
+    let own = create_routing(eve.tenant, eve.config)?.recipient_key
+    let field = good.get("connection~sig") ?? std.json.Value.Null
+    let (inner, _) = synapse.open_signed_field(field)?
+    let changes = [("sig_data", std.enc.base64_str("12345678{\"DID\":\"x\"}", .UrlNoPad)), ("signature", std.enc.base64_str("s".repeat(64), .UrlNoPad)), ("signer", synapse.Address.new(own.public()?, .None).verkey()?)]
+    let before = traces()?
+    refused(try give(bob, sealed_with(alice.tenant, .Some(key.clone()), to, without(good, "connection~sig")?)?), "connection~sig is missing")
+    for change in changes {
+        let next = field.clone()
+        genome.put_member(mut next, change.0, genome.text_value(change.1))
+        refused(try give(bob, sealed_with(alice.tenant, .Some(key.clone()), to, with(good, "connection~sig", next))?), "Signature is not valid")
+    }
+    // A valid signature of somebody else.
+    refused(try give(bob, sealed_with(alice.tenant, .Some(key.clone()), to, with(good, "connection~sig", synapse.sign_field(eve.tenant, own.reference()?, inner)?))?), "not signed with same key as recipient key in invitation")
+    // The right key signs a document of somebody else.
+    let foreign = inner.clone()
+    genome.put_member(mut foreign, "DID", genome.text_value("LjgpST2rjsoxYegQDRm7EL"))
+    refused(try give(bob, sealed_with(alice.tenant, .Some(key.clone()), to, with(good, "connection~sig", synapse.sign_field(alice.tenant, invitation.invitationInlineServiceKeys[0].reference()?, foreign)?))?), "the DID document is of another DID")
+    same(traces()?, before)
+    let _ = give(bob, sealed_with(alice.tenant, .Some(key), to, good)?)?
+    same(state_of(bob.tenant, id)?, synapse.COMPLETED)
+}
+
+fn forged_completes(world: World) needs { Stage } fails { synapse.Fault, sql.Error } {
+    let (alice, bob, eve) = (world.people[0].clone(), world.people[1].clone(), world.people[2].clone())
+    let made = create_invitation(alice.tenant, alice.config, InvitationOptions { handshake_protocols: [DID_EXCHANGE] })?
+    let got = receive_invitation(bob.tenant, bob.config, made.body.invitation()?, AcceptOptions { label: "Bob", auto_accept_connection: .Some(false) })?
+    settle(world)?
+    let theirs = newest(alice.tenant)?
+    same(theirs.body.state, synapse.RESPONSE_SENT)
+    let id = (got.connection ?? fail synapse.Fault.NotFound { what: "the connection" }).id
+    let good = complete_message(need_connection(bob.tenant, id)?.body, made.body.invitationId)?
+    let to = key_of(alice.tenant, theirs.body.did ?? "")?
+    let own = create_routing(eve.tenant, eve.config)?.recipient_key
+    let before = traces()?
+    refused(try give(alice, sealed_with(eve.tenant, .Some(own), to, good)?), "")
+    refused(try give(alice, sealed_with(bob.tenant, .None, to, good)?), "")
+    same(traces()?, before)
+    // Bob himself with something else. Alice tells him that this is not what she waits for.
+    for wrong in [("another-thread", made.body.invitationId.clone()), (theirs.body.threadId.clone() ?? "", "another-invitation")] {
+        let other = good.clone()
+        other.set_id(new_id()?)?
+        other.set_thread(synapse.Thread { thread_id: .Some(wrong.0.clone()), parent_thread_id: .Some(wrong.1.clone()) })
+        let _ = give(alice, sealed(bob, id, other)?)?
+        let said = marrow.outbox.take([synapse.MESSAGE_ERRAND], 1_000)? ?? fail bad("nothing was answered")
+        assert said.body.contains(COMPLETE_REJECTED)
+        lose_errands()?
+    }
+    same(state_of(alice.tenant, theirs.id)?, synapse.RESPONSE_SENT)
+    let _ = accept_response(bob.tenant, id)?
+    settle(world)?
+    same(state_of(alice.tenant, theirs.id)?, synapse.COMPLETED)
+    refused(try accept_response(bob.tenant, id), "no response that waits")
+    refused(try accept_request(alice.tenant, alice.config, theirs.id), "no request that waits")
+}
+
+/// An invitation for one use is used by one person, whoever comes first.
+fn used_twice(world: World) needs { Stage } fails { synapse.Fault, sql.Error } {
+    let (alice, bob, eve) = (world.people[0].clone(), world.people[1].clone(), world.people[2].clone())
+    for protocol in [DID_EXCHANGE, CONNECTIONS] {
+        let made = create_invitation(alice.tenant, alice.config, InvitationOptions { handshake_protocols: [protocol.clone()] })?
+        let v = made.body.invitation()?
+        let _ = receive_invitation(bob.tenant, bob.config, v)?
+        settle(world)?
+        let got = receive_invitation(eve.tenant, eve.config, v)?
+        let done = work(world)?
+        assert done.contains("Undeliverable")
+        lose_errands()?
+        same(state_of(eve.tenant, (got.connection ?? fail synapse.Fault.NotFound { what: "the connection" }).id)?, synapse.REQUEST_SENT)
+        assert find_connections(alice.tenant, .tag("outOfBandId", made.id))?.len() == 1
+        // And nobody receives it a second time.
+        refused(try receive_invitation(bob.tenant, bob.config, v), "this invitation was received before")
+    }
+}

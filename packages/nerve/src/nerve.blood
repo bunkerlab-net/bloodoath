@@ -1,0 +1,128 @@
+/// The protocols of DIDComm: invitations, connections, messages between people, mediation, and the smaller ones.
+/// `synapse` opens and seals the messages, and calls the handlers here through its service `Handlers`.
+///
+/// Each protocol is a layer of its own, and [[Protocols]] has all of them. A handler reads and calculates first, and
+/// then stores everything that follows in one transaction, which is a [[Change]].
+namespace nerve
+
+/// Which protocols an application speaks. The three at the end are separate packages in Credo, so they are off.
+pub struct Spoken {
+    pub out_of_band: bool = true,
+    pub connections: bool = true,
+    pub did_exchange: bool = true,
+    pub did_rotate: bool = true,
+    pub trust_ping: bool = true,
+    pub basic_messages: bool = true,
+    pub discover_features: bool = true,
+    pub problem_reports: bool = true,
+    /// As the receiver. Whether we are a mediator is `synapse.Config.is_mediator`.
+    pub mediation: bool = true,
+    pub message_pickup: bool = true,
+    pub action_menu: bool = false,
+    pub question_answer: bool = false,
+    pub drpc: bool = false,
+}
+
+/// The settings of Credo's modules, with their names and defaults.
+pub struct Config {
+    pub wire: synapse.Config = synapse.Config {},
+    pub spoken: Spoken = Spoken {},
+    pub auto_accept_connections: bool = false,
+    /// The kind of `did:peer` for requests of DID Exchange: 1, 2 or 4. A response uses the kind of the request.
+    pub peer_num_algo_for_did_exchange_requests: u8 = 4,
+    /// 2 or 4.
+    pub peer_num_algo_for_did_rotation: u8 = 4,
+    /// 2 or 4, for DIDComm v2.
+    pub peer_num_algo_for_v2_oob: u8 = 4,
+    /// Whether the first message of version 2 that answers an invitation makes a connection.
+    pub auto_create_connection_on_first_message: bool = false,
+    pub auto_accept_queries: bool = true,
+    /// What Discover Features tells besides our protocols, such as goal codes.
+    pub features: Vec<Feature> = [],
+    pub auto_accept_mediation_requests: bool = false,
+    /// The DID that a mediator gives to its receivers of version 2. Without it, one is made.
+    pub mediator_routing_did: Option<str> = .None,
+    /// How many messages to ask a mediator for at once.
+    pub maximum_batch_size: u64 = 10,
+    /// How long to wait for a mediator to say that it knows a new key.
+    pub mediator_wait_ms: u64 = 15_000,
+    /// How long to wait for the other side to accept that a connection is used again.
+    pub reuse_wait_ms: u64 = 15_000,
+    /// Whether Action Menu refuses messages that don't fit its state.
+    pub strict_state_checking: bool = true,
+}
+
+/// The most entries that a list in a message may have, if the protocol sets no other limit.
+priv const MAX_ENTRIES: u64 = 100
+/// The most services of an invitation or an old DID document, and the most keys of one of them.
+const MAX_SERVICES: u64 = 10
+const MAX_KEYS: u64 = 10
+/// The longest text of a label, a name or a comment.
+const MAX_LABEL: u64 = 10_000
+
+fn bad(why: str) -> synapse.Fault { synapse.Fault.Malformed { why: why.clone() } }
+
+fn refuse(why: str) -> synapse.Fault { synapse.Fault.Refused { why: why.clone() } }
+
+/// A handler says no, and the other side gets a problem report.
+fn problem(code: str, why: str) -> synapse.Fault { synapse.Fault.Problem { code: code.clone(), why: why.clone() } }
+
+fn new_id() -> str needs { std.sys.Random } fails { synapse.Fault } {
+    plasma.new_id() catch { std.os.Errno { .. } => fail synapse.Fault.Key(.Unavailable { why: "the system gave no random bytes" }) }
+}
+
+/// Somebody else was faster to store the same thing.
+fn taken(e: sql.Error) -> synapse.Fault { if e is .UniqueViolation { .Conflict } else { .Database(e) } }
+
+/// An id that everybody derives from the same names, so that the database keeps only one record of them.
+fn id_from(names: [str]) -> str {
+    let print = std.crypto.sha256(std.text.join(names.to_vec(), "\n"))
+    let hex = std.enc.hex_str(print)
+    "${hex[0..8]}-${hex[8..12]}-8${hex[13..16]}-a${hex[17..20]}-${hex[20..32]}"
+}
+
+// Members of messages
+
+fn member(v: std.json.Value, name: str) -> Option<std.json.Value> {
+    let .Some(found) = v.get_view(name) else { return .None }
+    if found.is_null() { .None } else { .Some(found.to_owned()) }
+}
+
+fn text_of(v: std.json.Value, name: str) -> Option<str> fails { synapse.Fault } {
+    let .Some(found) = member(v, name) else { return .None }
+    .Some(found.as_str() ?? fail bad("$name must be a text"))
+}
+
+fn need_text(v: std.json.Value, name: str) -> str fails { synapse.Fault } { text_of(v, name)? ?? fail bad("$name is missing") }
+
+fn flag_of(v: std.json.Value, name: str) -> Option<bool> fails { synapse.Fault } {
+    let .Some(found) = member(v, name) else { return .None }
+    .Some(found.as_bool() ?? fail bad("$name must be true or false"))
+}
+
+/// A whole number that is not negative.
+fn count_of(v: std.json.Value, name: str) -> Option<u64> fails { synapse.Fault } {
+    let .Some(found) = member(v, name) else { return .None }
+    .Some(found.as_u64() ?? fail bad("$name must be a whole number"))
+}
+
+fn list_of(v: std.json.Value, name: str, most: u64 = MAX_ENTRIES) -> Option<Vec<std.json.Value>> fails { synapse.Fault } {
+    let .Some(found) = member(v, name) else { return .None }
+    if !found.is_array() { fail bad("$name must be an array") }
+    if found.len() > most { fail synapse.Fault.TooLarge { what: name.clone() } }
+    .Some(genome.elements(found))
+}
+
+fn texts_of(v: std.json.Value, name: str, most: u64 = MAX_ENTRIES) -> Option<Vec<str>> fails { synapse.Fault } {
+    let .Some(all) = list_of(v, name, most)? else { return .None }
+    .Some([one.as_str() ?? fail bad("$name must be an array of texts") for one in all])
+}
+
+fn push_text(mut out: std.json.ObjectBuilder, name: str, value: Option<str>) { if value is .Some(text) { out.push(name, genome.text_value(text)) } }
+
+/// The connection of a message, if the envelope proves that its other side sent it. Unlike
+/// `Inbound.ready_connection`, it also gives one that is not ready, which only a step of the handshake may use.
+fn proven(i: synapse.Inbound) -> marrow.record.Record<synapse.ConnectionRecord> fails { synapse.Fault } {
+    if i.sender_key.is_none() && i.sender_did.is_none() { fail refuse("nobody proved who sent the message") }
+    i.connection.clone() ?? fail refuse("the message has no connection")
+}
