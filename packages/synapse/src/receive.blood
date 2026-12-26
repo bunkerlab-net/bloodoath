@@ -109,16 +109,15 @@ priv fn claim(mut i: Inbound, plain: str) needs { sql.Db, std.sys.Random } fails
 /// `Conflict` if this call lost the message to another one, because it took too long.
 pub fn Inbound.settle(i: Inbound) needs { sql.Db } fails { Fault } {
     if i.claim.is_empty() { return }
-    let held = marrow.once.take(i.tenant, RECEIVED, i.claim) catch { e => fail Fault.Database(e) }
     let done = "done:${i.ticket}"
-    if held != .Some(i.ticket.clone()) && held != .Some(done.clone()) { fail Fault.Conflict }
-    if !(marrow.once.put(i.tenant, RECEIVED, i.claim, done, REMEMBER_MS) catch { e => fail Fault.Database(e) }) { fail Fault.Conflict }
+    // In one step. If the mark went and came back, another replica could take the message for a new one in between.
+    let is_mine = marrow.once.change(i.tenant, RECEIVED, i.claim, [i.ticket.clone(), done.clone()], done, REMEMBER_MS) catch { e => fail Fault.Database(e) }
+    if !is_mine { fail Fault.Conflict }
 }
 
 /// Lets the message be handled again, because this time did not work.
 priv fn release(i: Inbound) needs { sql.Db } fails { Fault } {
-    let known = marrow.once.peek(i.tenant, RECEIVED, i.claim) catch { e => fail Fault.Database(e) }
-    if known == .Some(i.ticket.clone()) { let _ = marrow.once.take(i.tenant, RECEIVED, i.claim) catch { e => fail Fault.Database(e) } }
+    let _ = marrow.once.remove(i.tenant, RECEIVED, i.claim, i.ticket) catch { e => fail Fault.Database(e) }
 }
 
 // Opening

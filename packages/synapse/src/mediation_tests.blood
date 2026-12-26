@@ -219,7 +219,7 @@ priv fn all_act(pool: sql.pg.Pool, what: str, text: str) -> Vec<str>
     out
 }
 
-priv fn before_race() -> str needs { Stage } fails { Fault, sql.Error, spleen.Fault, genome.Fault } {
+priv fn before_race() -> Vec<str> needs { Stage } fails { Fault, sql.Error, spleen.Fault, genome.Fault } {
     let m = plasma.Tenant.root()
     for i in 0..REPLICAS {
         grant(m, "r$i")?
@@ -229,7 +229,9 @@ priv fn before_race() -> str needs { Stage } fails { Fault, sql.Error, spleen.Fa
     let bob = new_did(tenant_b(), .V1, "https://bob.example")?
     connect(tenant_a(), "ab", alice, bob, .V1)?
     connect(tenant_b(), "ba", bob, alice, .V1)?
-    sealed(tenant_a(), "ab", message(CHANGE)?)?
+    let texts: Vec<str> = []
+    for _ in 0..REPLICAS { texts.push(sealed(tenant_a(), "ab", message(CHANGE)?)?) }
+    texts
 }
 
 test "of many replicas, one registers, one makes the key, and each message is handled once" {
@@ -238,10 +240,10 @@ test "of many replicas, one registers, one makes the key, and each message is ha
             let pool = vial.postgres(url)?
             defer pool.close()
             provide { vial.Keys.Memory() } {
-                let text = ""
+                let texts: Vec<str> = []
                 provide { sql.pg.Pooled(pool), Shelf([]), cannula.Cannula.Canned([]), Protocols() } {
                     let _ = marrow.migrate()?
-                    provide { genome.Registrars.Builtin() } { text = before_race()? }
+                    provide { genome.Registrars.Builtin() } { texts = before_race()? }
                 }
                 let lists = all_act(pool, "keylist", "")
                 assert lists.count({ r => r == "success" }) == 1 && lists.count({ r => r == "client_error" }) == REPLICAS - 1
@@ -249,8 +251,9 @@ test "of many replicas, one registers, one makes the key, and each message is ha
                 assert keys.all({ k => k == keys[0] })
                 let got = all_act(pool, "queue", "")
                 for i in 0..REPLICAS { assert got.count({ g => g == "message $i" }) == 1 }
-                let _ = all_act(pool, "receive", text)
-                provide { sql.pg.Pooled(pool) } { assert notes(tenant_b(), "change")?.len() == 1 }
+                // A gap of a moment in which a message counts as new shows only now and then.
+                for one in texts { let _ = all_act(pool, "receive", one) }
+                provide { sql.pg.Pooled(pool) } { assert notes(tenant_b(), "change")?.len() == texts.len() }
             }
         }
     }

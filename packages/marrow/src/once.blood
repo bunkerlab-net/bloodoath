@@ -23,6 +23,21 @@ pub fn take(tenant: plasma.Tenant, scope: str, key: str) -> Option<str> needs { 
     sql"DELETE FROM oath_once WHERE digest = ${marrow.digest(tenant, scope, key)} AND expires_at > ${marrow.clock()} RETURNING body".scalar_opt<str>()?
 }
 
+/// Writes a new value over one of `held`, and returns whether that was still there. The key is in use all the time,
+/// so nobody can [[put]] it in between, as they could after [[take]].
+pub fn change(tenant: plasma.Tenant, scope: str, key: str, held: [str], body: str, ttl: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let now = marrow.clock()
+    sql"""
+        UPDATE oath_once SET body = $body, expires_at = $now + $ttl
+        WHERE digest = ${marrow.digest(tenant, scope, key)} AND expires_at > $now AND ${marrow.among(sql.frag("body"), held)}
+        """.exec()? > 0
+}
+
+/// Removes the value if it is still `held`, so that its key can be used again.
+pub fn remove(tenant: plasma.Tenant, scope: str, key: str, held: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM oath_once WHERE digest = ${marrow.digest(tenant, scope, key)} AND body = $held".exec()? > 0
+}
+
 /// Looks at the value and leaves it.
 pub fn peek(tenant: plasma.Tenant, scope: str, key: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
     sql"SELECT body FROM oath_once WHERE digest = ${marrow.digest(tenant, scope, key)} AND expires_at > ${marrow.clock()}".scalar_opt<str>()?

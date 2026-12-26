@@ -25,6 +25,14 @@ priv fn check_values() needs { sql.Db } fails { sql.Error, marrow.lease.Lost } {
     assert marrow.once.put(one(), "nonce", "old", "v", 60_000)?
     age("oath_once", "expires_at")?
     assert marrow.once.take(one(), "nonce", "old")?.is_none() && marrow.once.put(one(), "nonce", "old", "w", 60_000)?
+    // A value that changes keeps its key, and only whoever knows it can change it.
+    assert !marrow.once.change(one(), "id", "k", ["mine"], "done", 60_000)? && marrow.once.put(one(), "id", "k", "mine", 60_000)?
+    assert !marrow.once.change(one(), "id", "k", ["theirs"], "done", 60_000)? && !marrow.once.change(two(), "id", "k", ["mine"], "done", 60_000)?
+    for _ in 0..2 { assert marrow.once.change(one(), "id", "k", ["mine", "done"], "done", 60_000)? }
+    assert !marrow.once.put(one(), "id", "k", "new", 60_000)? && !marrow.once.remove(one(), "id", "k", "mine")? && marrow.once.peek(one(), "id", "k")? == .Some("done")
+    assert marrow.once.remove(one(), "id", "k", "done")? && marrow.once.put(one(), "id", "k", "new", 60_000)?
+    age("oath_once", "expires_at")?
+    assert !marrow.once.change(one(), "id", "k", ["new"], "done", 60_000)?
 
     marrow.cache.set(one(), "did", "k", "v", 60_000)?
     marrow.cache.set(one(), "did", "k", "w", 60_000)?
