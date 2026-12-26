@@ -1,0 +1,109 @@
+namespace clot
+
+/// The remainder of eight limbs in the plain way: long division by the prime, bit by bit.
+priv fn remainder(w: [u64; 8], p: [u64; 4]) -> [u64; 4] {
+    let rest: [u64; 5] = [0; 5]
+    let wide: [u64; 5] = [p[0], p[1], p[2], p[3], 0]
+    for step: u64 in 0..512 {
+        let bit = 511 - step
+        for i: u64 in 0..4 { rest[4 - i] = (rest[4 - i] << 1) | (rest[3 - i] >> 63) }
+        rest[0] = (rest[0] << 1) | ((w[bit >> 6] >> (bit & 63)) & 1)
+        if limbs_less(rest, wide, 5) == 0 { let _ = limbs_sub(mut rest, wide, 5) }
+    }
+    [rest[0], rest[1], rest[2], rest[3]]
+}
+
+priv fn canonical(a: [u64; 4], p: [u64; 4]) -> [u64; 4] {
+    let out = a
+    fold_canonical(mut out, p)
+    out
+}
+
+/// Numbers around each place where a carry or a borrow can go wrong, and some without a pattern.
+priv fn samples(p: [u64; 4], c: u64) -> Vec<[u64; 4]> {
+    let top = std.u64.MAX
+    let all: Vec<[u64; 4]> = [
+        FOLD_ZERO, FOLD_ONE, [c, 0, 0, 0], [0, 1, 0, 0], [top, 0, 0, 0], [0, 0, 0, 1u64 << 63], [top, top, 0, 0],
+        p, [p[0] - 1, p[1], p[2], p[3]], [p[0] + 1, p[1], p[2], p[3]], [top, top, top, top], [top - 1, top, top, top], [top - c + 1, top, top, top], [top - c, top, top, top],
+    ]
+    for i: u64 in 0..12 {
+        let hash = std.crypto.sha256("sample $i")
+        let one = FOLD_ZERO
+        for j: u64 in 0..4 { one[j] = std.bytes.load_u64_le(hash, 8 * j) }
+        all.push(one)
+    }
+    all
+}
+
+priv fn check_fold(p: [u64; 4], c: u64) {
+    let all = samples(p, c)
+    for a in all {
+        let square: [u64; 8] = [0; 8]
+        limbs_mul(mut square, a, a, 4)
+        assert canonical(fold_square(a, c), p) == remainder(square, p)
+        for b in all {
+            let product: [u64; 8] = [0; 8]
+            limbs_mul(mut product, a, b, 4)
+            assert canonical(fold_mul(a, b, c), p) == remainder(product, p)
+            let sum: [u64; 8] = [a[0], a[1], a[2], a[3], 0, 0, 0, 0]
+            let wide: [u64; 8] = [b[0], b[1], b[2], b[3], 0, 0, 0, 0]
+            let _ = limbs_add(mut sum, wide, 8)
+            assert canonical(fold_add(a, b, c), p) == remainder(sum, p)
+            // The difference, plus what was taken away, is where it began.
+            assert canonical(fold_add(fold_sub(a, b, c), b, c), p) == canonical(a, p)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn check_both() {
+    check_fold([0xffff_ffff_ffff_ffed, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, 0x7fff_ffff_ffff_ffff], FOLD_25519)
+    check_fold([0xffff_fffe_ffff_fc2f, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff], FOLD_K1)
+}
+
+test "arithmetic modulo both primes agrees with long division" { check_both() }
+
+/// The bytes of a point. The sign of x stays 0, because the conversion does not look at it.
+priv fn e_bytes(p: [[u64; 4]; 3]) -> [u8; 32] {
+    let y = e_mul(p[1], e_invert(p[2]))
+    fold_canonical(mut y, ED_P)
+    let out: [u8; 32] = [0; 32]
+    for i: u64 in 0..4 { std.bytes.store_u64_le_slice(mut out, 8 * i, y[i]) }
+    out
+}
+
+priv fn e_point(key: [u8; 32]) -> [[u64; 4]; 3] {
+    let y = FOLD_ZERO
+    for i: u64 in 0..4 { y[i] = std.bytes.load_u64_le(key, 8 * i) }
+    y[3] = y[3] & 0x7fff_ffff_ffff_ffff
+    let yy = e_mul(y, y)
+    [e_root_of_ratio(e_sub(yy, FOLD_ONE), e_add(e_mul(ED_D, yy), FOLD_ONE)) ?? FOLD_ZERO, y, FOLD_ONE]
+}
+
+test "only keys in the group of the base point convert" {
+    // A point of order 8, whose multiples are all points of small order.
+    let bytes = hex("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a")
+    let small: [u8; 32] = [0; 32]
+    for i: u64 in 0..32 { small[i] = bytes[i] }
+    let step = e_point(small)
+    for i: u64 in 0..10 {
+        let seed = std.crypto.sha256("seed $i")
+        let key = std.crypto.ed25519_public_slice(seed)
+        assert ed25519_public_to_x25519(key) == .Some(std.crypto.x25519_public(ed25519_seed_to_x25519(seed)))
+        let shifted = e_point(key)
+        for n: u64 in 1..9 {
+            shifted = e_sum(shifted, step)
+            // After eight steps it is the first point again.
+            assert ed25519_public_to_x25519(e_bytes(shifted)).is_some() == (n == 8)
+        }
+    }
+    let alone = step
+    for _: u64 in 0..8 {
+        assert ed25519_public_to_x25519(e_bytes(alone)).is_none()
+        alone = e_sum(alone, step)
+    }
+    // y = 2 is on no point of the curve.
+    let two: [u8; 32] = [0; 32]
+    two[0] = 2
+    assert ed25519_public_to_x25519(two).is_none()
+}

@@ -24,27 +24,52 @@ priv fn e_equal(a: [u64; 4], b: [u64; 4]) -> bool {
     limbs_eq(left, right, 4) == 1
 }
 
-priv fn e_invert(a: [u64; 4]) -> [u64; 4] {
-    let two: [u64; 4] = [2, 0, 0, 0]
-    let power = ED_P
-    let _ = limbs_sub(mut power, two, 4)
-    fold_pow(a, power, FOLD_25519)
+/// `a` squared `n` times.
+priv fn e_squares(a: [u64; 4], n: u64) -> [u64; 4] {
+    let out = a
+    for _ in 0..n { out = fold_square(out, FOLD_25519) }
+    out
 }
 
-/// A square root of `a`, if it has one. The power is `(p + 3) / 8`.
-priv fn e_root(a: [u64; 4]) -> Option<[u64; 4]> {
-    let power: [u64; 4] = [0xffff_ffff_ffff_fffe, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, 0x0fff_ffff_ffff_ffff]
-    let root = fold_pow(a, power, FOLD_25519)
-    if e_equal(e_mul(root, root), a) { return .Some(root) }
-    root = e_mul(root, ED_I)
-    if e_equal(e_mul(root, root), a) { .Some(root) } else { .None }
+/// `a^(2^250 - 1)` and `a^11`, from which the powers below follow. The chain is that of the first Curve25519 software.
+priv fn e_chain(a: [u64; 4]) -> ([u64; 4], [u64; 4]) {
+    let a2 = e_squares(a, 1)
+    let a9 = e_mul(e_squares(a2, 2), a)
+    let a11 = e_mul(a9, a2)
+    let x5 = e_mul(e_squares(a11, 1), a9)
+    let x10 = e_mul(e_squares(x5, 5), x5)
+    let x20 = e_mul(e_squares(x10, 10), x10)
+    let x40 = e_mul(e_squares(x20, 20), x20)
+    let x50 = e_mul(e_squares(x40, 10), x10)
+    let x100 = e_mul(e_squares(x50, 50), x50)
+    let x200 = e_mul(e_squares(x100, 100), x100)
+    (e_mul(e_squares(x200, 50), x50), a11)
+}
+
+/// `a^(p - 2)`, which is 0 for 0.
+priv fn e_invert(a: [u64; 4]) -> [u64; 4] {
+    let (x250, a11) = e_chain(a)
+    e_mul(e_squares(x250, 5), a11)
+}
+
+/// A square root of `u / v`, if it has one (RFC 8032, section 5.1.3).
+priv fn e_root_of_ratio(u: [u64; 4], v: [u64; 4]) -> Option<[u64; 4]> {
+    let v3 = e_mul(e_squares(v, 1), v)
+    let v7 = e_mul(e_squares(v3, 1), v)
+    let (x250, _) = e_chain(e_mul(u, v7))
+    // To the power (p - 5) / 8.
+    let power = e_mul(e_squares(x250, 2), e_mul(u, v7))
+    let root = e_mul(e_mul(u, v3), power)
+    let check = e_mul(v, e_squares(root, 1))
+    if e_equal(check, u) { return .Some(root) }
+    if e_equal(check, e_sub(FOLD_ZERO, u)) { .Some(e_mul(root, ED_I)) } else { .None }
 }
 
 /// The sum of two points `(x, y, z)`, which stand for `(x/z, y/z)`. The formula of Bernstein and others
 /// (2008) has no special cases on this curve.
 priv fn e_sum(p: [[u64; 4]; 3], q: [[u64; 4]; 3]) -> [[u64; 4]; 3] {
     let a = e_mul(p[2], q[2])
-    let b = e_mul(a, a)
+    let b = e_squares(a, 1)
     let c = e_mul(p[0], q[0])
     let d = e_mul(p[1], q[1])
     let e = e_mul(ED_D, e_mul(c, d))
@@ -53,6 +78,49 @@ priv fn e_sum(p: [[u64; 4]; 3], q: [[u64; 4]; 3]) -> [[u64; 4]; 3] {
     let cross = e_sub(e_mul(e_add(p[0], p[1]), e_add(q[0], q[1])), e_add(c, d))
     [e_mul(a, e_mul(f, cross)), e_mul(a, e_mul(g, e_add(d, c))), e_mul(f, g)]
 }
+
+/// `p + p`, by the shorter formula from the same paper.
+priv fn e_double(p: [[u64; 4]; 3]) -> [[u64; 4]; 3] {
+    let b = e_squares(e_add(p[0], p[1]), 1)
+    let c = e_squares(p[0], 1)
+    let d = e_squares(p[1], 1)
+    let both = e_add(c, d)
+    let f = e_sub(d, c)
+    let h = e_squares(p[2], 1)
+    let j = e_sub(f, e_add(h, h))
+    [e_mul(e_sub(b, both), j), e_mul(f, e_sub(FOLD_ZERO, both)), e_mul(f, j)]
+}
+
+/// Whether the order of the base point, times this point, is the neutral point.
+priv fn e_is_in_group(x: [u64; 4], y: [u64; 4]) -> bool {
+    let point: [[u64; 4]; 3] = [x, y, FOLD_ONE]
+    // The odd multiples 1, 3, .. 15.
+    let odd: [[[u64; 4]; 3]; 8] = [point; 8]
+    let twice = e_double(point)
+    for i: u64 in 1..8 { odd[i] = e_sum(odd[i - 1], twice) }
+    // Bit 252 is the point itself. Then come windows of up to four bits that start and end with a 1.
+    let acc = point
+    let bit: u64 = 252
+    while bit > 0 {
+        if !order_bit(bit - 1) {
+            acc = e_double(acc)
+            bit -= 1
+            continue
+        }
+        let width = std.num.min(4, bit)
+        while !order_bit(bit - width) { width -= 1 }
+        let window: u64 = 0
+        for i in 1..width + 1 {
+            acc = e_double(acc)
+            window = window * 2 + if order_bit(bit - i) { 1 } else { 0 }
+        }
+        acc = e_sum(acc, odd[window / 2])
+        bit -= width
+    }
+    e_equal(acc[0], FOLD_ZERO) && e_equal(acc[1], acc[2])
+}
+
+priv fn order_bit(bit: u64) -> bool { (ED_L[bit >> 6] >> (bit & 63)) & 1 == 1 }
 
 /// The X25519 key of an Ed25519 key. Like libsodium, this refuses bytes that are no point, and points
 /// outside of the group that the base point makes. Nobody has a private key for those.
@@ -63,21 +131,10 @@ fn ed25519_public_to_x25519(key: [u8; 32]) -> Option<[u8; 32]> {
     // Another spelling of a smaller number.
     if limbs_less(y, ED_P, 4) == 0 { return .None }
     // x^2 = (y^2 - 1) / (d * y^2 + 1). The sign of x changes nothing here.
-    let yy = e_mul(y, y)
-    let xx = e_mul(e_sub(yy, FOLD_ONE), e_invert(e_add(e_mul(ED_D, yy), FOLD_ONE)))
-    let .Some(x) = e_root(xx) else { return .None }
-
-    let zero: [[u64; 4]; 3] = [FOLD_ZERO, FOLD_ONE, FOLD_ONE]
-    let point: [[u64; 4]; 3] = [x, y, FOLD_ONE]
-    let acc = zero
-    for step: u64 in 0..253 {
-        let bit = 252 - step
-        acc = e_sum(acc, acc)
-        if (ED_L[bit >> 6] >> (bit & 63)) & 1 == 1 { acc = e_sum(acc, point) }
-    }
-    if !e_equal(acc[0], FOLD_ZERO) || !e_equal(acc[1], acc[2]) { return .None }
-    // The neutral point, which has no place on the other curve.
-    if e_equal(y, FOLD_ONE) { return .None }
+    let yy = e_squares(y, 1)
+    let .Some(x) = e_root_of_ratio(e_sub(yy, FOLD_ONE), e_add(e_mul(ED_D, yy), FOLD_ONE)) else { return .None }
+    // The neutral point is in the group, but has no place on the other curve.
+    if e_equal(y, FOLD_ONE) || !e_is_in_group(x, y) { return .None }
 
     let u = e_mul(e_add(FOLD_ONE, y), e_invert(e_sub(FOLD_ONE, y)))
     fold_canonical(mut u, ED_P)

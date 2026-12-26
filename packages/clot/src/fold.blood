@@ -13,55 +13,113 @@ const FOLD_25519: u64 = 38
 const FOLD_ZERO: [u64; 4] = [0; 4]
 const FOLD_ONE: [u64; 4] = [1, 0, 0, 0]
 
+/// 1 for a carry.
+@inline(always)
+priv fn one_if(carry: bool) -> u64 { std.u64.carrying_add(0, 0, carry).0 }
+
 /// `a + b`. A carry counts `c`, and adding that can carry once more, which leaves a small number.
-@inline
+@inline(always)
+@overflow(wrap)
 fn fold_add(a: [u64; 4], b: [u64; 4], c: u64) -> [u64; 4] {
-    let out = a
-    let carry = limbs_add(mut out, b, 4)
-    for _: u64 in 0..2 {
-        let extra: [u64; 4] = [carry * c, 0, 0, 0]
-        carry = limbs_add(mut out, extra, 4)
-    }
-    out
+    let (r0, k) = std.u64.carrying_add(a[0], b[0], false)
+    let (r1, k) = std.u64.carrying_add(a[1], b[1], k)
+    let (r2, k) = std.u64.carrying_add(a[2], b[2], k)
+    let (r3, k) = std.u64.carrying_add(a[3], b[3], k)
+    let (r0, k) = std.u64.carrying_add(r0, one_if(k) * c, false)
+    let (r1, k) = std.u64.carrying_add(r1, 0, k)
+    let (r2, k) = std.u64.carrying_add(r2, 0, k)
+    let (r3, k) = std.u64.carrying_add(r3, 0, k)
+    [r0 + one_if(k) * c, r1, r2, r3]
 }
 
 /// `a - b`. A borrow stands for 2^256 too much, and taking `c` away can borrow once more.
-@inline
+@inline(always)
+@overflow(wrap)
 fn fold_sub(a: [u64; 4], b: [u64; 4], c: u64) -> [u64; 4] {
-    let out = a
-    let borrow = limbs_sub(mut out, b, 4)
-    for _: u64 in 0..2 {
-        let extra: [u64; 4] = [borrow * c, 0, 0, 0]
-        borrow = limbs_sub(mut out, extra, 4)
-    }
-    out
+    let (r0, k) = std.u64.borrowing_sub(a[0], b[0], false)
+    let (r1, k) = std.u64.borrowing_sub(a[1], b[1], k)
+    let (r2, k) = std.u64.borrowing_sub(a[2], b[2], k)
+    let (r3, k) = std.u64.borrowing_sub(a[3], b[3], k)
+    let (r0, k) = std.u64.borrowing_sub(r0, one_if(k) * c, false)
+    let (r1, k) = std.u64.borrowing_sub(r1, 0, k)
+    let (r2, k) = std.u64.borrowing_sub(r2, 0, k)
+    let (r3, k) = std.u64.borrowing_sub(r3, 0, k)
+    [r0 - one_if(k) * c, r1, r2, r3]
 }
 
-@inline
-priv fn fold_reduce(w: [u64; 8], c: u64) -> [u64; 4] {
-    let out: [u64; 4] = [w[0], w[1], w[2], w[3]]
-    let high: [u64; 4] = [w[4], w[5], w[6], w[7]]
-    // The carry is at most `c`, so its product with `c` takes two limbs, and a last carry can only leave
-    // a number below 2^67.
-    let more = add_mul_row(mut out, high, c, 4).mul_wide(c)
-    let extra: [u64; 4] = [more.lo, more.hi, 0, 0]
-    let last: [u64; 4] = [limbs_add(mut out, extra, 4) * c, 0, 0, 0]
-    let _ = limbs_add(mut out, last, 4)
-    out
+/// `(a0, a1, a2, a3) + b * x`, in five limbs.
+@inline(always)
+@overflow(wrap)
+priv fn fold_row(a0: u64, a1: u64, a2: u64, a3: u64, b: [u64; 4], x: u64) -> (u64, u64, u64, u64, u64) {
+    let p0 = b[0].mul_wide(x)
+    let p1 = b[1].mul_wide(x)
+    let p2 = b[2].mul_wide(x)
+    let p3 = b[3].mul_wide(x)
+    let (r0, k) = std.u64.carrying_add(a0, p0.lo, false)
+    let (r1, k) = std.u64.carrying_add(a1, p1.lo, k)
+    let (r2, k) = std.u64.carrying_add(a2, p2.lo, k)
+    let (r3, k) = std.u64.carrying_add(a3, p3.lo, k)
+    let (r4, _) = std.u64.carrying_add(p3.hi, 0, k)
+    let (r1, k) = std.u64.carrying_add(r1, p0.hi, false)
+    let (r2, k) = std.u64.carrying_add(r2, p1.hi, k)
+    let (r3, k) = std.u64.carrying_add(r3, p2.hi, k)
+    let (r4, _) = std.u64.carrying_add(r4, 0, k)
+    (r0, r1, r2, r3, r4)
 }
 
-@inline
+/// Eight limbs modulo the prime.
+@inline(always)
+@overflow(wrap)
+priv fn fold_reduce(w0: u64, w1: u64, w2: u64, w3: u64, high: [u64; 4], c: u64) -> [u64; 4] {
+    let (r0, r1, r2, r3, r4) = fold_row(w0, w1, w2, w3, high, c)
+    // `r4` is at most `c`, so its product with `c` takes two limbs, and a last carry can only leave a number below 2^67.
+    let more = r4.mul_wide(c)
+    let (r0, k) = std.u64.carrying_add(r0, more.lo, false)
+    let (r1, k) = std.u64.carrying_add(r1, more.hi, k)
+    let (r2, k) = std.u64.carrying_add(r2, 0, k)
+    let (r3, k) = std.u64.carrying_add(r3, 0, k)
+    let (r0, k) = std.u64.carrying_add(r0, one_if(k) * c, false)
+    [r0, r1 + one_if(k), r2, r3]
+}
+
 fn fold_mul(a: [u64; 4], b: [u64; 4], c: u64) -> [u64; 4] {
-    let w: [u64; 8] = [0; 8]
-    limbs_mul(mut w, a, b, 4)
-    fold_reduce(w, c)
+    let (w0, r1, r2, r3, r4) = fold_row(0, 0, 0, 0, a, b[0])
+    let (w1, r2, r3, r4, r5) = fold_row(r1, r2, r3, r4, a, b[1])
+    let (w2, r3, r4, r5, r6) = fold_row(r2, r3, r4, r5, a, b[2])
+    let (w3, r4, r5, r6, r7) = fold_row(r3, r4, r5, r6, a, b[3])
+    fold_reduce(w0, w1, w2, w3, [r4, r5, r6, r7], c)
 }
 
-@inline
+/// The six products of different limbs count twice, so this takes ten products and not sixteen.
+@overflow(wrap)
 fn fold_square(a: [u64; 4], c: u64) -> [u64; 4] {
-    let w: [u64; 8] = [0; 8]
-    limbs_sqr(mut w, a, 4)
-    fold_reduce(w, c)
+    let p01 = a[0].mul_wide(a[1])
+    let p02 = a[0].mul_wide(a[2])
+    let p03 = a[0].mul_wide(a[3])
+    let p12 = a[1].mul_wide(a[2])
+    let p13 = a[1].mul_wide(a[3])
+    let p23 = a[2].mul_wide(a[3])
+    let (w2, k) = std.u64.carrying_add(p01.hi, p02.lo, false)
+    let (w3, k) = std.u64.carrying_add(p02.hi, p03.lo, k)
+    let (w4, k) = std.u64.carrying_add(p03.hi, p13.lo, k)
+    let (w5, k) = std.u64.carrying_add(p13.hi, p23.lo, k)
+    let (w6, _) = std.u64.carrying_add(p23.hi, 0, k)
+    let (w3, k) = std.u64.carrying_add(w3, p12.lo, false)
+    let (w4, k) = std.u64.carrying_add(w4, p12.hi, k)
+    let (w5, k) = std.u64.carrying_add(w5, 0, k)
+    let (w6, _) = std.u64.carrying_add(w6, 0, k)
+    let s0 = a[0].mul_wide(a[0])
+    let s1 = a[1].mul_wide(a[1])
+    let s2 = a[2].mul_wide(a[2])
+    let s3 = a[3].mul_wide(a[3])
+    let (r1, k) = std.u64.carrying_add(p01.lo << 1, s0.hi, false)
+    let (r2, k) = std.u64.carrying_add((w2 << 1) | (p01.lo >> 63), s1.lo, k)
+    let (r3, k) = std.u64.carrying_add((w3 << 1) | (w2 >> 63), s1.hi, k)
+    let (r4, k) = std.u64.carrying_add((w4 << 1) | (w3 >> 63), s2.lo, k)
+    let (r5, k) = std.u64.carrying_add((w5 << 1) | (w4 >> 63), s2.hi, k)
+    let (r6, k) = std.u64.carrying_add((w6 << 1) | (w5 >> 63), s3.lo, k)
+    let (r7, _) = std.u64.carrying_add(s3.hi, w6 >> 63, k)
+    fold_reduce(s0.lo, r1, r2, r3, [r4, r5, r6, r7], c)
 }
 
 /// `a` to a power that is public. The time depends on the power and not on `a`.
