@@ -162,7 +162,7 @@ priv fn Desk.push(d: Desk, checked: Checked, parameters: std.json.Value) -> std.
     let redirect = vein.optional_text(parameters, "redirect_uri")? ?? fail vein.invalid_request("Missing required 'redirect_uri' parameter.")
     vein.vp.check_redirect(redirect) catch { e => fail vein.invalid_request("Invalid 'redirect_uri' parameter.") }
     let server = d.issuer.chained(chain.externalAuthorizationServerUrl) ?? fail server_fault("the issuer does not have the chained authorization server of the session any more")
-    let own = Authorizing.chain(d.tenant, session, server, checked.configuration_ids.clone())? ?? {
+    let own = Authorizing.chain(d.tenant, session, server, checked.configuration_ids)? ?? {
         let scopes = chained_scopes(server, checked.scopes) catch { e => fail server_fault(e.why()) }
         ChainParameters { scopes, redirect_uris: server.redirectUris.clone() }
     }
@@ -348,7 +348,7 @@ fn Desk.take_challenge(d: Desk, call: vein.Call) -> vein.Reply needs { Serving }
     }
     if session.body.presentation.is_none() { fail bad_state() }
 
-    let own = Authorizing.presentation(d.tenant, session, checked.configuration_ids.clone(), checked.scopes.clone())?
+    let own = Authorizing.presentation(d.tenant, session, checked.configuration_ids, checked.scopes)?
     if vein.vp.find_session(d.tenant, own.request.session.id)?.is_none() { fail server_fault("'Authorizing.presentation' made a request with a verifier of another tenant") }
     let secret = own.request.session.body.presentationDuringIssuanceSession.clone() ?? vein.random_text(32)?
     if own.request.session.body.presentationDuringIssuanceSession.is_none() {

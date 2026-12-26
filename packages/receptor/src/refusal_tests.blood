@@ -41,7 +41,7 @@ priv fn accepts(queries: str, answers: Vec<dcql.PresentedCredentials>) -> bool f
 
 priv fn accepts_one(queries: str, id: str, c: Credential) -> bool fails { Fault } {
     let answers: Vec<dcql.PresentedCredentials> = []
-    answers.push(answer(id.clone(), one(c)))
+    answers.push(answer(id, one(c)))
     accepts(queries, answers)?
 }
 
@@ -137,7 +137,7 @@ test "a required query without an answer refuses the presentation" {
 test "a credential that is bound to no holder is refused unless the query allows it" {
     let c = good()?
     let unbound = Credential { id: "c", format: .SdJwtDc, claims: c.claims.clone(), types: ["urn:t"], authorities: c.authorities.clone() }
-    assert !accepts_one(WANTED.clone(), "a", unbound.clone())?
+    assert !accepts_one(WANTED.clone(), "a", unbound)?
     let allows = "{'id':'a','format':'dc+sd-jwt','meta':{'vct_values':['urn:t']},'require_cryptographic_holder_binding':false}"
     assert accepts_one(allows, "a", unbound)?
 
@@ -206,7 +206,7 @@ test "two descriptors can't share a credential that satisfies only one" {
     let child = sd_jwt("{'vct':'urn:t','iss':'https://issuer','name':'Ada','age':12}", "urn:t")?
     let grown = sd_jwt("{'vct':'urn:t','age':40}", "urn:t")?
     let both = "${entry("name", "vc+sd-jwt", "$$[0]")},${entry("adult", "vc+sd-jwt", "$$[0]")}"
-    assert !takes("$NAME,$ADULT", both, presented_many(.SdJwtDc, child.clone(), grown.clone()))?
+    assert !takes("$NAME,$ADULT", both, presented_many(.SdJwtDc, child, grown))?
     let each = "${entry("name", "vc+sd-jwt", "$$[0]")},${entry("adult", "vc+sd-jwt", "$$[1]")}"
     assert takes("$NAME,$ADULT", each, presented_many(.SdJwtDc, child, grown))?
 }
