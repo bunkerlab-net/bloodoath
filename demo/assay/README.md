@@ -18,6 +18,9 @@ bun install --frozen-lockfile
 bun run self-test
 ```
 
+`bun run parity` compares `docs/parity.md` with both libraries: each public function of Credo has a row, and each function
+of Bloodoath that a row names exists.
+
 The peer runs without Askar: records are in memory, and `peer/src/keys.ts` adds the one cipher that Credo has in Askar
 only and DIDComm v1 needs. Both agents trust every certificate and keep their keys in memory, and whoever reaches the
 port can use them, so they are for tests only.

@@ -1,6 +1,7 @@
 # Credo's functions in Bloodoath
 
-One row for each public function of the `*Api.ts` files in Credo 0.7.5, with the function of Bloodoath that does the same.
+One row for each public function of the `*Api.ts` files in Credo 0.7.5, with the function of Bloodoath that does the same. CI
+checks that no function is missing, with `demo/assay/peer/src/parity.ts`.
 The README of each package lists what it refuses although Credo 0.7.5 accepts it, and why.
 
 Every function takes the tenant where Credo has an agent context. Constructors and `config` are left out, because Bloodoath has
@@ -161,6 +162,7 @@ Demo: the student card. Acme gets a proof that its holder is over 18, without th
 
 | Credo | Bloodoath |
 | --- | --- |
+| `OpenId4VcApi.issuer`, `verifier`, `holder` | The namespaces `vein.vci` and `vein.vp`. Each role is there without being turned on |
 | `OpenId4VcVerifierApi.createVerifier` | `vein.vp.create_verifier` |
 | `OpenId4VcVerifierApi.getVerifierByVerifierId` | `vein.vp.find_verifier` |
 | `OpenId4VcVerifierApi.getAllVerifiers` | `marrow.record.search` with `vein.vp.OpenId4VcVerifierRecord` |
@@ -214,6 +216,12 @@ query is a `marrow.record.Query` on the tag with this name.
 
 | Credo | Bloodoath |
 | --- | --- |
+| `DidCommApi.registerInboundTransport`, `unregisterInboundTransport`, `inboundTransports` | None. The application's server gives its requests to `oath.answer` |
+| `DidCommApi.registerOutboundTransport`, `unregisterOutboundTransport`, `outboundTransports` | None. HTTP and WebSocket are built in, and go through `cannula.Cannula` |
+| `DidCommApi.registerMessageHandlers` | A layer of `synapse.Handlers` |
+| `DidCommApi.registerMessageHandlerMiddleware`, `messageHandlerMiddlewares` | A layer of `synapse.Handlers` that wraps the one around it |
+| `DidCommApi.setFallbackMessageHandler`, `fallbackMessageHandler` | The outermost layer of `synapse.Handlers` gets what no protocol knows |
+| `DidCommApi.features` | `nerve.Config.features` for those of the application, and `nerve.features` for all |
 | `DidCommOutOfBandApi.createInvitation` | `nerve.create_invitation` |
 | `DidCommOutOfBandApi.createLegacyInvitation` | `nerve.create_legacy_invitation` |
 | `DidCommOutOfBandApi.createLegacyConnectionlessInvitation` | `nerve.create_legacy_connectionless_invitation` |
@@ -269,7 +277,8 @@ Demo: the page "Connections", with both versions of DIDComm.
 | `DidCommCredentialsApi.acceptCredential` | `nerve.accept_credential` |
 | `DidCommCredentialsApi.sendRevocationNotification` | `nerve.send_revocation_notification` |
 | `DidCommCredentialsApi.sendProblemReport` | `nerve.send_credential_problem` |
-| `DidCommCredentialsApi.getFormatData`, and those that find one message | `nerve.credential_format_data` |
+| `DidCommCredentialsApi.getFormatData` | `nerve.credential_format_data` |
+| `DidCommCredentialsApi.findProposalMessage`, `findOfferMessage`, `findRequestMessage`, `findCredentialMessage` | `synapse.find_message` with the type of the message and the id of the exchange |
 | `DidCommCredentialsApi.getAll`, `findAllByQuery` | `nerve.find_credential_exchanges` |
 | `DidCommCredentialsApi.getById`, `findById` | `nerve.find_credential_exchange` |
 | `DidCommCredentialsApi.deleteById` | `nerve.delete_credential_exchange` |
@@ -281,7 +290,8 @@ Demo: the page "Connections", with both versions of DIDComm.
 | `DidCommProofsApi.acceptPresentation` | `nerve.accept_presentation` |
 | `DidCommProofsApi.selectCredentialsForRequest`, `getCredentialsForRequest` | `nerve.ProofCandidates.select`, `nerve.proof_candidates` |
 | `DidCommProofsApi.sendProblemReport` | `nerve.send_proof_problem` |
-| `DidCommProofsApi.getFormatData`, and those that find one message | `nerve.proof_format_data` |
+| `DidCommProofsApi.getFormatData` | `nerve.proof_format_data` |
+| `DidCommProofsApi.findProposalMessage`, `findRequestMessage`, `findPresentationMessage` | `synapse.find_message` with the type of the message and the id of the exchange |
 | `DidCommProofsApi.getAll`, `findAllByQuery` | `nerve.find_proof_exchanges` |
 | `DidCommProofsApi.getById`, `findById` | `nerve.find_proof_exchange` |
 | `DidCommProofsApi.getByThreadAndConnectionId`, `getByParentThreadAndConnectionId` | `nerve.find_proof_exchanges` with the tags `threadId` or `parentThreadId`, and `connectionId` |
