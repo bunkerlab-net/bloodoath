@@ -1,0 +1,33 @@
+/// What an application decides about credentials and proofs.
+namespace nerve
+
+/// What the application says about a message that waits for an answer.
+pub enum CredentialChoice {
+    /// What the auto-accept setting of the exchange or the agent says.
+    Rules,
+    /// Nobody answers now. The application calls [[accept_credential_offer]] and the like later, on any replica.
+    Wait,
+    Accept(CredentialAnswer),
+    /// The other side gets a problem report with this text.
+    Decline { why: str },
+}
+
+/// The place where an application decides. A handler asks after it has checked a message, and stores the message, the
+/// decision and what follows from it in one transaction. So a decision is never only in memory.
+///
+/// It can be asked twice about one message, if the first try could not be stored. It must not change anything itself.
+pub service Choices {
+    /// About an exchange in one of the states [[PROPOSAL_RECEIVED]], [[OFFER_RECEIVED]], [[REQUEST_RECEIVED]] and
+    /// [[CREDENTIAL_RECEIVED]]. `data` has the same content as [[credential_format_data]].
+    fn credential(tenant: plasma.Tenant, exchange_id: str, exchange: CredentialRecord, data: std.json.Value) -> CredentialChoice fails { synapse.Fault }
+}
+
+/// Only the auto-accept settings decide.
+pub layer Choices.Settings(): Choices {
+    fn credential(_tenant: plasma.Tenant, _exchange_id: str, _exchange: CredentialRecord, _data: std.json.Value) -> CredentialChoice fails { synapse.Fault } { .Rules }
+}
+
+/// What the formats of credentials and proofs need besides `synapse.Tools`.
+pub bundle Papers = { antibody.Registries, tissue.Contexts, tissue.Grafts, serum.TypeMetadata }
+/// What a step of a credential or a proof needs.
+pub bundle Desk = { synapse.Tools, Papers }

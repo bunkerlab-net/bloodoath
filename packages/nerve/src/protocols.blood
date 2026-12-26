@@ -24,11 +24,18 @@ pub fn run_errand(config: Config, errand: marrow.outbox.Errand) needs { synapse.
 /// Every protocol of this package that the settings turn on. Put layers with more protocols above it, or below it if
 /// they are needed to make a connection:
 ///
-///     provide { synapse.Handlers.Nothing(), nerve.Protocols(config), Credentials(..) } { .. }
-pub layer Protocols(config: Config): synapse.Handlers needs { synapse.Wire } {
-    fn handles(kind: synapse.MessageType) -> bool { provide { Messages(config), Links(config) } { synapse.Handlers.handles(kind) } }
-    fn handle(inbound: synapse.Inbound) -> Option<synapse.Outbound> fails { synapse.Fault } { provide { Messages(config), Links(config) } { synapse.Handlers.handle(inbound)? } }
-    fn welcome(inbound: synapse.Inbound) -> Option<str> fails { synapse.Fault } { provide { Messages(config), Links(config) } { synapse.Handlers.welcome(inbound)? } }
+///     provide { synapse.Handlers.Nothing(), nerve.Protocols(config), Own(..) } { .. }
+pub layer Protocols(config: Config): synapse.Handlers needs { synapse.Wire, Papers, Choices } {
+    fn handles(kind: synapse.MessageType) -> bool { provide { Exchanges(config), Messages(config), Links(config) } { synapse.Handlers.handles(kind) } }
+    fn handle(inbound: synapse.Inbound) -> Option<synapse.Outbound> fails { synapse.Fault } { provide { Exchanges(config), Messages(config), Links(config) } { synapse.Handlers.handle(inbound)? } }
+    fn welcome(inbound: synapse.Inbound) -> Option<str> fails { synapse.Fault } { provide { Exchanges(config), Messages(config), Links(config) } { synapse.Handlers.welcome(inbound)? } }
+}
+
+/// The protocols about credentials and proofs.
+pub layer Exchanges(config: Config): synapse.Handlers needs { synapse.Handlers, Desk, Choices } {
+    fn handles(kind: synapse.MessageType) -> bool { provide { IssueCredential(config) } { synapse.Handlers.handles(kind) } }
+    fn handle(inbound: synapse.Inbound) -> Option<synapse.Outbound> fails { synapse.Fault } { provide { IssueCredential(config) } { synapse.Handlers.handle(inbound)? } }
+    fn welcome(inbound: synapse.Inbound) -> Option<str> fails { synapse.Fault } { synapse.Handlers.welcome(inbound)? }
 }
 
 /// The protocols that make, change and end connections, and the ways to them.

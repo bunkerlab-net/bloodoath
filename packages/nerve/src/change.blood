@@ -37,6 +37,14 @@ enum Write {
     Call(marrow.record.Record<DrpcRecord>),
     /// Messages that left the queue of a connection for good.
     Unqueue { connection_id: str, ids: Vec<str> },
+    NewCredential { id: str, body: CredentialRecord },
+    Credential(marrow.record.Record<CredentialRecord>),
+    /// A message that belongs to an exchange, in the place of the last one of its type.
+    Keep { message: synapse.Message, role: str, associated: str },
+    NewAnonCreds { id: str, body: antibody.AnonCredsCredentialRecord },
+    /// Deletes an exchange, or a credential by the type that its exchange noted.
+    Forget { kind: str, id: str },
+    ForgetMessages(str),
 }
 
 pub struct Change {
@@ -122,6 +130,17 @@ priv fn save<T: marrow.record.Kept + std.Json>(tenant: plasma.Tenant, move own: 
     }
 }
 
+/// Deletes what an exchange brought. That it is gone already is fine.
+priv fn forget(tenant: plasma.Tenant, kind: str, id: str) needs { sql.Db } fails { synapse.Fault } {
+    let _ = try {
+        match kind {
+            "anoncreds" => marrow.record.delete<antibody.AnonCredsCredentialRecord>(tenant, id)?
+            "CredentialRecord" => marrow.record.delete<CredentialRecord>(tenant, id)?
+            _ => false
+        }
+    } catch { e => fail synapse.Fault.Database(e) }
+}
+
 /// Writes one part, and gives the reply back with the id of its row in the outbox.
 priv fn Change.write(c: Change, one: Write) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
     match one {
@@ -139,6 +158,15 @@ priv fn Change.write(c: Change, one: Write) -> Option<synapse.Outbound> needs { 
         .NewCall { id, body } => create(c.tenant, id, body.clone())?
         .Call(own) => save(c.tenant, own.clone())?
         .Unqueue { connection_id, ids } => marrow.pickup.remove(c.tenant, connection_id, ids) catch { e => fail synapse.Fault.Database(e) }
+        .NewCredential { id, body } => create(c.tenant, id, body.clone())?
+        .Credential(own) => save(c.tenant, own.clone())?
+        .Keep { message, role, associated } => synapse.save_or_update_message(c.tenant, message, role, associated)?
+        .NewAnonCreds { id, body } => create(c.tenant, id, body.clone())?
+        .Forget { kind, id } => forget(c.tenant, kind, id)?
+        .ForgetMessages(id) => {
+            let all = marrow.record.search<synapse.MessageRecord>(c.tenant, .tag("associatedRecordId", id), marrow.record.Page {}) catch { e => fail synapse.Fault.Database(e) }
+            for one in all { let _ = marrow.record.delete<synapse.MessageRecord>(c.tenant, one.id) catch { e => fail synapse.Fault.Database(e) } }
+        }
         .NewDid(own) => {
             let _ = genome.save_did_record(c.tenant, own.clone()) catch {
                 genome.Fault.Invalid { .. } | genome.Fault.NotFound { .. } | genome.Fault.Unsupported { .. } => fail bad("the DID document names a key that it does not have")

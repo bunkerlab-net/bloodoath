@@ -6,10 +6,11 @@
 namespace nerve
 
 /// Everything of `synapse.Wire` but the handlers, which depend on who gets a message.
-bundle Ground = { spleen.Keys, genome.Resolvers, cannula.Cannula, sql.Db, std.sys.Clock, std.sys.Random, std.Log }
-bundle Stage = { synapse.Wire, Notes, std.test.Asserts }
+bundle Ground = { spleen.Keys, genome.Resolvers, cannula.Cannula, sql.Db, std.sys.Clock, std.sys.Random, std.Log, Papers, Choices }
+bundle Stage = { synapse.Wire, Papers, Choices, Notes, std.sys.Fs, std.test.Asserts }
 
-struct Person { tenant: plasma.Tenant, config: Config }
+/// `says` is what the application answers in a state of an exchange.
+struct Person { tenant: plasma.Tenant, config: Config, says: Vec<(str, CredentialChoice)> = [] }
 
 fn tenant_of(digit: str) -> plasma.Tenant { plasma.Tenant.parse("0000000000000000000000000000000$digit") ?? plasma.Tenant.root() }
 
@@ -30,7 +31,7 @@ fn World.config_of(w: World, tenant: plasma.Tenant) -> Config {
     Config {}
 }
 
-const EVERYTHING: Spoken = Spoken { action_menu: true, question_answer: true, drpc: true }
+const EVERYTHING: Spoken = Spoken { issue_credential_v1: true, action_menu: true, question_answer: true, drpc: true }
 
 /// The handlers of whoever gets a message.
 layer Folk(world: World): synapse.Handlers needs { Ground } {
@@ -87,7 +88,7 @@ layer OverSqlite(world: World, path: str): cannula.Cannula needs { cannula.Cannu
     fn send(request: cannula.Request) -> cannula.Response fails { cannula.Fault } {
         if is_inside(request.url) { fail cannula.Fault.Private { host: "inside" } }
         try {
-            provide { sql.sqlite.Open(path, trusted: true), OverSqlite(world, path), genome.Resolvers.Builtin(genome.Config {}), Folk(world) } { serve(world, request) }
+            provide { sql.sqlite.Open(path, trusted: true), OverSqlite(world, path), genome.Resolvers.Builtin(genome.Config {}), Ledger(), tissue.Contexts.Bundled(), tissue.Grafts.Nothing(), serum.TypeMetadata.Https(), Says(world), Folk(world) } { serve(world, request) }
         } catch { _ => fail cannula.Fault.Dropped }
     }
     fn open(request: cannula.Request) -> cannula.Socket fails { cannula.Fault } { cannula.Cannula.open(request)? }
@@ -109,7 +110,7 @@ layer OverPostgres(world: World, url: str, schema: str): cannula.Cannula
         if is_inside(request.url) { fail cannula.Fault.Private { host: "inside" } }
         let pool = open_pool(url, schema) catch { _ => fail cannula.Fault.Dropped }
         defer pool.close()
-        provide { sql.pg.Pooled(pool), OverPostgres(world, url, schema), genome.Resolvers.Builtin(genome.Config {}), Folk(world) } { serve(world, request) }
+        provide { sql.pg.Pooled(pool), OverPostgres(world, url, schema), genome.Resolvers.Builtin(genome.Config {}), Ledger(), tissue.Contexts.Bundled(), tissue.Grafts.Nothing(), serum.TypeMetadata.Https(), Says(world), Folk(world) } { serve(world, request) }
     }
     fn open(request: cannula.Request) -> cannula.Socket fails { cannula.Fault } { cannula.Cannula.open(request)? }
     fn transmit(mut socket: cannula.Socket, message: cannula.Message) fails { cannula.Fault } { cannula.Cannula.transmit(mut socket, message)? }

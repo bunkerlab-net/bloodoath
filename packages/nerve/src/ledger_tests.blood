@@ -1,0 +1,111 @@
+/// A ledger that every person in a scene can read, with full and with old identifiers, as Credo's
+/// `InMemoryAnonCredsRegistry`. It reads the records of the issuer, who is always Alice.
+///
+/// The keys of the definitions come from `packages/antibody/testdata/rust.json`, so that no test looks for safe primes.
+namespace nerve
+
+const PARTY: str = "did:indy:pool:localtest:A4CYPASJYRZRt98YWrac3H"
+
+priv fn at_issuer(name: str, id: str) -> marrow.record.Query { if antibody.is_unqualified(id) { .tag("unqualified${name[0..1].upper()}${name[1..]}", id) } else { .tag(name, id) } }
+
+layer Ledger(): antibody.Registries needs { sql.Db } {
+    fn describe(identifier: str) -> Option<antibody.RegistryInfo> {
+        if identifier.starts_with("did:indy:") || antibody.is_unqualified(identifier) { .Some(antibody.RegistryInfo { method_name: "indy" }) } else { .None }
+    }
+    fn get_schema(_tenant: plasma.Tenant, id: str) -> antibody.Found<antibody.Schema> fails { sql.Error } {
+        let .Some(record) = marrow.record.find_one<antibody.AnonCredsSchemaRecord>(tenant_of("a"), at_issuer("schemaId", id))? else { return antibody.Found.nothing<antibody.Schema>("notFound", "no schema") }
+        antibody.Found.of<antibody.Schema>(if antibody.is_unqualified(id) { record.body.schema.unqualified() } else { record.body.schema.clone() }, pool_note())
+    }
+    fn get_credential_definition(_tenant: plasma.Tenant, id: str) -> antibody.Found<antibody.CredentialDefinition> fails { sql.Error } {
+        let found = marrow.record.find_one<antibody.AnonCredsCredentialDefinitionRecord>(tenant_of("a"), at_issuer("credentialDefinitionId", id))?
+        let definition: Option<antibody.CredentialDefinition> = if found is .Some(record) { record.body.credential_definition.clone() } else { .None }
+        let .Some(own) = definition else { return antibody.Found.nothing<antibody.CredentialDefinition>("notFound", "no definition") }
+        antibody.Found.of<antibody.CredentialDefinition>(if antibody.is_unqualified(id) { own.unqualified() } else { own.clone() }, pool_note())
+    }
+    fn get_revocation_registry_definition(_tenant: plasma.Tenant, id: str) -> antibody.Found<antibody.RevocationRegistryDefinition> fails { sql.Error } {
+        let .Some(record) = marrow.record.find_one<antibody.AnonCredsRevocationRegistryDefinitionRecord>(tenant_of("a"), at_issuer("revocationRegistryDefinitionId", id))? else {
+            return antibody.Found.nothing<antibody.RevocationRegistryDefinition>("notFound", "no registry")
+        }
+        let own = record.body.revocation_registry_definition
+        antibody.Found.of<antibody.RevocationRegistryDefinition>(if antibody.is_unqualified(id) { own.unqualified() } else { own.clone() }, pool_note())
+    }
+    /// Only the newest list, which is enough for a proof about now.
+    fn get_revocation_status_list(_tenant: plasma.Tenant, id: str, _timestamp: u64) -> antibody.Found<antibody.RevocationStatusList> fails { sql.Error } {
+        let .Some(record) = marrow.record.find_unique<antibody.AnonCredsRevocationStatusListRecord>(tenant_of("a"), "revocationRegistryDefinitionId", id)? else {
+            return antibody.Found.nothing<antibody.RevocationStatusList>("notFound", "no list")
+        }
+        antibody.Found.of<antibody.RevocationStatusList>(record.body.list.clone(), pool_note())
+    }
+    fn register_schema(_tenant: plasma.Tenant, schema: antibody.Schema, _options: std.json.Value) -> antibody.Registered fails { sql.Error, antibody.Fault } {
+        antibody.Registered.finished("${schema.issuer_id}/anoncreds/v0/SCHEMA/${schema.name}/${schema.version}")
+    }
+    fn register_credential_definition(_tenant: plasma.Tenant, definition: antibody.CredentialDefinition, _options: std.json.Value) -> antibody.Registered fails { sql.Error, antibody.Fault } {
+        antibody.Registered.finished("${definition.issuer_id}/anoncreds/v0/CLAIM_DEF/16908/${definition.tag}")
+    }
+    fn register_revocation_registry_definition(_tenant: plasma.Tenant, registry: antibody.RevocationRegistryDefinition, _options: std.json.Value) -> antibody.Registered fails { sql.Error, antibody.Fault } {
+        antibody.Registered.finished("${registry.issuer_id}/anoncreds/v0/REV_REG_DEF/16908/person/${registry.tag}")
+    }
+    fn register_revocation_status_list(_tenant: plasma.Tenant, list: antibody.RevocationStatusList, _options: std.json.Value) -> antibody.Registered fails { sql.Error, antibody.Fault } {
+        antibody.Registered.finished(list.rev_reg_def_id ?? "")
+    }
+}
+
+priv fn pool_note() -> std.json.Value {
+    let out = genome.empty_object()
+    genome.put_member(mut out, "didIndyNamespace", genome.text_value("pool:localtest"))
+    out
+}
+
+/// A recorded key as `antibody.KeySet.seal` writes it: the length of the private part in 4 bytes, that part, and the
+/// public one. The keys are not secret: they were made for tests.
+priv fn recorded_key(name: str) -> Vec<u8> needs { std.sys.Fs } fails { synapse.Fault } {
+    let made: Option<Vec<u8>> = try {
+        let all = std.json.Value.parse(std.sys.Fs.read_text("packages/antibody/testdata/rust.json")?)?
+        let id = "did:webvh:QmRecordedByAnoncredsRs:issuer.example/resources/$name-definition"
+        let nothing = std.json.Value.Null
+        let key = member(member(all, "keys") ?? nothing, id) ?? nothing
+        let definition = antibody.read_value<antibody.CredentialDefinition>(member(member(all, "definitions") ?? nothing, id) ?? nothing)?
+        let private = (member(member(key, "private") ?? nothing, "value") ?? nothing).encode()
+        let out: Vec<u8> = []
+        for shift in [24u64, 16, 8, 0] { out.push(((private.len() >> shift) & 255).to_u8()) }
+        out.push_bytes(std.bytes.of_str(private))
+        out.push_bytes(std.bytes.of_str("{\"public\":${std.json.encode(definition.key())},\"proof\":${(member(key, "proof") ?? nothing).encode()}}"))
+        out
+    }
+    made ?? fail synapse.Fault.NotFound { what: "the recorded key $name" }
+}
+
+/// The recorded definitions: `job` has `employer` and `salary`. `person` has `First Name`, `age`, `sex` and `height`,
+/// and can be revoked.
+fn seed_definition(issuer: Person, name: str) -> str needs { Stage } fails { synapse.Fault, sql.Error } {
+    let sealed = std.crypto.Secret.new(recorded_key(name)?)
+    defer sealed.wipe()
+    let made: Option<str> = try {
+        let names: Vec<str> = if name == "job" { ["employer", "salary"] } else { ["First Name", "age", "sex", "height"] }
+        let schema = antibody.register_schema(issuer.tenant, antibody.new_schema(PARTY, name, "1.0", names)?, genome.empty_object())?.id ?? ""
+        let wish = antibody.create_credential_definition(issuer.tenant, antibody.NewDefinition { issuer_id: PARTY, schema_id: schema, tag: name.clone(), support_revocation: name == "person", options: genome.empty_object() })?
+        let key = plasma.KeyRef.parse(wish.body.key ?? "") ?? fail synapse.Fault.NotFound { what: "the name of the key" }
+        let _ = spleen.Keys.keep(issuer.tenant, .Some(key.id.clone()), sealed)?
+        antibody.work(marrow.outbox.take(antibody.errands(), 60_000)? ?? fail synapse.Fault.NotFound { what: "the errand" })?
+        antibody.find_credential_definition(issuer.tenant, wish.id)?.unwrap_or(wish).body.credential_definition_id ?? fail synapse.Fault.NotFound { what: "the id" }
+    }
+    made ?? fail synapse.Fault.NotFound { what: "the definition $name" }
+}
+
+/// A registry with few places for the definition `person`.
+fn seed_registry(issuer: Person, places: u32) -> str needs { Stage } fails { synapse.Fault } {
+    let made: Option<antibody.Registered> = try antibody.register_revocation_registry(issuer.tenant, antibody.NewRevocationRegistry {
+        issuer_id: PARTY, cred_def_id: "$PARTY/anoncreds/v0/CLAIM_DEF/16908/person", tag: "0", max_cred_num: places, tails_url: "https://alice.example/tails", options: genome.empty_object(),
+    })
+    let own = made ?? fail synapse.Fault.NotFound { what: "the registry" }
+    own.id ?? fail synapse.Fault.NotFound { what: own.reason ?? "the registry" }
+}
+
+
+/// What the application of a person says, which a scene chooses.
+layer Says(world: World): Choices {
+    fn credential(tenant: plasma.Tenant, _exchange_id: str, exchange: CredentialRecord, _data: std.json.Value) -> CredentialChoice fails { synapse.Fault } {
+        for one in world.people { if one.tenant == tenant { for said in one.says { if said.0 == exchange.state { return said.1.clone() } } } }
+        .Rules
+    }
+}

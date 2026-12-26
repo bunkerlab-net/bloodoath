@@ -15,6 +15,13 @@ priv fn world_of(name: str) -> World {
     let both = name.starts_with("v2") || name.starts_with("both")
     let config = if both || name.starts_with("race") { ON } else { plain }
     if name == "v2 strict" { config.auto_create_connection_on_first_message = false }
+    if name.starts_with("deal") {
+        config = ON
+        config.credential_formats = [.AnonCreds, .Indy]
+        config.spoken.issue_credential_v1 = true
+        if name.contains("approved") { config.auto_accept_credentials = .ContentApproved }
+        if name.contains("always") { config.auto_accept_credentials = .Always }
+    }
     World { people: [person("a", "alice.example", config), person("b", "bob.example", config), person("e", "eve.example", config)], pages: if name == "urls" { shorteners() } else { [] } }
 }
 
@@ -67,6 +74,8 @@ priv fn play(name: str, world: World) needs { Stage, cannula.Recorded, std.tasks
         "race of reuse" => same_reuse(world)?
         "race of first messages" => first_messages(world)?
         "race of everything else" => once_each(world)?
+        "deal by hand" => deal_by_hand(world)?
+        "deal, always" => deal_always(world)?
         _ => std.test.assert_eq("there is no scene $name", true, false)
     }
 }
@@ -88,7 +97,7 @@ priv fn run(name: str) needs { Backstage } fails { synapse.Fault, sql.Error, pg.
     let socket = [cannula.Reply.Accept([.Message(.Text("{}")), .Closed { code: 1000 }]) for _ in 0..4]
     provide { Diary(), vial.Keys.Memory(), cannula.Cannula.Canned(socket) } {
         let path = vial.sqlite([m.up.clone() for m in marrow.migrations()])?
-        provide { sql.sqlite.Open(path, trusted: true), OverSqlite(world, path), genome.Resolvers.Builtin(genome.Config {}), Folk(world) } { act(name, world)? }
+        provide { sql.sqlite.Open(path, trusted: true), OverSqlite(world, path), genome.Resolvers.Builtin(genome.Config {}), Ledger(), tissue.Contexts.Bundled(), tissue.Grafts.Nothing(), serum.TypeMetadata.Https(), Says(world), Folk(world) } { act(name, world)? }
         if vial.postgres_url() is .Some(url) {
             let pool = vial.postgres(url)?
             defer pool.close()
@@ -97,7 +106,7 @@ priv fn run(name: str) needs { Backstage } fails { synapse.Fault, sql.Error, pg.
                 let _ = marrow.migrate()?
                 schema = sql"SELECT current_schema()".scalar<str>()?
             }
-            provide { sql.pg.Pooled(pool), OverPostgres(world, url, schema), genome.Resolvers.Builtin(genome.Config {}), Folk(world) } { act(name, world)? }
+            provide { sql.pg.Pooled(pool), OverPostgres(world, url, schema), genome.Resolvers.Builtin(genome.Config {}), Ledger(), tissue.Contexts.Bundled(), tissue.Grafts.Nothing(), serum.TypeMetadata.Https(), Says(world), Folk(world) } { act(name, world)? }
         }
     }
 }
@@ -149,3 +158,9 @@ test "first messages at the same time make one connection" { provide { std.sys.H
 test "a message in an invitation can't pretend to be from somebody else" { provide { std.sys.Host, std.tasks.PoolTasks } { run("both poisoned")? } }
 test "replicas that get the same message handle it once" { provide { std.sys.Host, std.tasks.PoolTasks } { run("race of everything else")? } }
 test "without the setting, a first message makes no connection" { provide { std.sys.Host, std.tasks.PoolTasks } { run("v2 strict")? } }
+
+// The arithmetic of AnonCreds takes seconds in a test build.
+@tag("slow")
+test "a credential goes from the proposal to the acknowledgement by hand" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal by hand")? } }
+@tag("slow")
+test "a credential goes to its last state by itself" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal, always")? } }

@@ -1,0 +1,170 @@
+/// Who the other side of an exchange is, with a connection or without one. Credo's
+/// `assertConnectionOrOutOfBandExchange`, `matchIncomingMessageToRequestMessageInOutOfBandExchange` and
+/// `getOutboundDidCommMessageContext`.
+///
+/// Without a connection, an exchange starts with a message in an invitation. Credo finds both sides again in the
+/// `~service` of the messages that it stored. Here the record of the exchange has them, and they never change: whoever
+/// answered first is the other side until the end.
+namespace nerve
+
+/// Our side of an exchange without a connection.
+@derive(std.Json)
+pub struct OwnEnd {
+    /// The way to us, which is the `~service` of our messages.
+    pub route: synapse.Route,
+    pub sender: synapse.Sender,
+}
+
+/// Both sides of an exchange without a connection.
+@derive(std.Json)
+pub struct Ends {
+    pub ours: Option<OwnEnd> = .None,
+    pub theirs: Option<synapse.Route> = .None,
+    /// The DIDs of both sides, in version 2.
+    pub our_did: Option<str> = .None,
+    pub their_did: Option<str> = .None,
+}
+
+/// What a record of an exchange says about the other side.
+struct Bond {
+    connection_id: Option<str> = .None,
+    ends: Option<Ends> = .None,
+    parent_thread_id: Option<str> = .None,
+    /// Our invitation, which this message used up.
+    used: Option<marrow.record.Record<OutOfBandRecord>> = .None,
+}
+
+/// A message that came inside of an invitation has no envelope. A worker of ours handed it over.
+fn is_enclosed(i: synapse.Inbound) -> bool { !i.is_sealed && i.sender_key.is_none() && i.sender_did.is_none() }
+
+priv fn invited_by(tenant: plasma.Tenant, role: str, thread: str) -> Option<marrow.record.Record<OutOfBandRecord>> needs { sql.Db } fails { synapse.Fault } {
+    let all = find_out_of_bands(tenant, .All([.tag("invitationRequestsThreadIds", thread), .tag("role", role)]), marrow.record.Page { limit: .Some(2) })?
+    if all.len() > 1 { fail refuse("several invitations have a message with this thread") }
+    if all.is_empty() { .None } else { .Some(all[0].clone()) }
+}
+
+/// The other side of an exchange that starts with this message.
+fn Bond.first(i: synapse.Inbound) -> Bond needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { synapse.Fault } {
+    let parent = i.message.parent_thread_id()
+    if !is_enclosed(i) {
+        // Credo also takes a sealed message with a `~service` from anybody. Nothing tells who that is.
+        return Bond { connection_id: .Some(i.ready_connection()?.id.clone()), parent_thread_id: parent }
+    }
+    let own = invited_by(i.tenant, OOB_RECEIVER, i.message.thread_id())? ?? fail refuse("the message has no connection, and is in no invitation")
+    if i.connection.is_some() {
+        // The invitation made this connection, or the user chose it.
+        return Bond { connection_id: .Some(i.ready_connection_unproven()?.id.clone()), parent_thread_id: parent }
+    }
+    let v = own.body.invitation()?
+    if v.version() is .V2 { fail refuse("a message in an invitation of DIDComm v2 needs a connection") }
+    Bond { ends: .Some(Ends { theirs: .Some(v.routes(i.tenant)?[0].clone()) }), parent_thread_id: parent }
+}
+
+priv fn names_key(keys: [synapse.Address], key: Option<clot.Platelet>) -> bool { if key is .Some(own) { keys.any({ k => k.key == own.to_multikey() }) } else { false } }
+
+/// Fails unless the message is from the other side of the exchange. Our own first message can have been in an
+/// invitation, and then this message can be the first one from the other side.
+fn Bond.next(i: synapse.Inbound, own: Bond) -> Bond needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { synapse.Fault } {
+    if own.connection_id is .Some(id) {
+        if i.ready_connection()?.id != id { fail refuse("the message is not from the connection of this exchange") }
+        return own.clone()
+    }
+    if is_enclosed(i) { fail refuse("only the first message of an exchange can be in an invitation") }
+    let .Some(ends) = own.ends else { return answered_first(i)? }
+    if ends.their_did is .Some(did) {
+        let is_theirs = if i.sender_did is .Some(from) { genome.is_same_did(from, did) } else { false }
+        let is_ours = if i.recipient_did is .Some(to) { if ends.our_did is .Some(mine) { genome.is_same_did(to, mine) } else { false } } else { false }
+        if !i.is_sealed || !is_theirs || !is_ours { fail refuse("the message is not from the other side of this exchange") }
+        return own.clone()
+    }
+    let (.Some(mine), .Some(theirs)) = (ends.ours, ends.theirs) else { fail refuse("this exchange does not wait for a message") }
+    if !i.is_sealed || !names_key(theirs.recipients, i.sender_key) || !names_key(mine.route.recipients, i.recipient_key) { fail refuse("the message is not from the other side of this exchange") }
+    own.clone()
+}
+
+/// The first answer to a message in an invitation of ours.
+priv fn answered_first(i: synapse.Inbound) -> Bond needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { synapse.Fault } {
+    let own = invited_by(i.tenant, OOB_SENDER, i.message.thread_id())? ?? fail refuse("there is no invitation with a message in this thread")
+    if own.body.legacyInvitationType != .Some(InvitationKind.Connectionless.text()) && i.message.parent_thread_id() != .Some(own.body.invitationId.clone()) {
+        fail refuse("an answer to a message in an invitation must name the invitation as its parent thread")
+    }
+    if own.body.reusable { fail refuse("an invitation with a message can't be used twice") }
+    let used = own.clone()
+    used.body.state = OOB_DONE
+    let parent: Option<str> = if own.body.legacyInvitationType == .Some(InvitationKind.Connectionless.text()) { .None } else { .Some(own.body.invitationId.clone()) }
+    if i.connection.is_some() {
+        let connection = i.ready_connection()?
+        if own.body.state == OOB_DONE {
+            if connection.body.outOfBandId != .Some(own.id.clone()) { fail refuse("the connection is not from the invitation with this message") }
+            return Bond { connection_id: .Some(connection.id.clone()), parent_thread_id: parent }
+        }
+        if own.body.state != OOB_AWAIT_RESPONSE { fail refuse("the invitation is not in the state for this") }
+        return Bond { connection_id: .Some(connection.id.clone()), parent_thread_id: parent, used: .Some(used) }
+    }
+    if own.body.state != OOB_AWAIT_RESPONSE { fail refuse("somebody else used this invitation") }
+    if !i.is_sealed { fail refuse("nobody proved who sent the message") }
+    if i.version is .V2 {
+        let theirs = i.sender_did.clone() ?? fail refuse("nobody proved who sent the message")
+        let ours = i.recipient_did.clone() ?? fail refuse("the message is not for the invitation")
+        if own.body.recipientDid != .Some(genome.short_form_did(ours)) { fail refuse("the message is not for the DID in the invitation") }
+        return Bond { ends: .Some(Ends { our_did: .Some(ours), their_did: .Some(theirs) }), parent_thread_id: parent, used: .Some(used) }
+    }
+    let theirs = i.message.service()? ?? fail refuse("a message without a connection needs ~service")
+    if !names_key(theirs.recipients, i.sender_key) { fail refuse("the sender's key is not in ~service") }
+    let v = own.body.invitation()?
+    for route in v.routes(i.tenant)? {
+        if !names_key(route.recipients, i.recipient_key) { continue }
+        return Bond { ends: .Some(Ends { ours: .Some(OwnEnd { route: route.clone(), sender: sender_in(i, own.body, v, route)? }), theirs: .Some(theirs) }), parent_thread_id: parent, used: .Some(used) }
+    }
+    fail refuse("the message is not for a key in the invitation")
+}
+
+/// Our key in an invitation of ours, of its inline services or of a DID.
+priv fn sender_in(i: synapse.Inbound, own: OutOfBandRecord, v: Invitation, route: synapse.Route) -> synapse.Sender needs { genome.Resolvers, sql.Db, std.sys.Clock } fails { synapse.Fault } {
+    let key = (i.recipient_key.clone() ?? fail refuse("the message is not for the invitation")).to_multikey()
+    for one in own.invitationInlineServiceKeys { if one.key == key { return synapse.Sender { key_ref: one.kms_key_id.clone(), address: synapse.Address { key } } } }
+    for did in v.dids()? {
+        let found = try synapse.sender_for(i.tenant, did, .V1, route)
+        if found is .Ok(sender) { if sender.address.key == key { return sender.clone() } }
+    }
+    fail synapse.Fault.NotFound { what: "our key in the invitation" }
+}
+
+/// Addresses a message of an exchange. Without a connection, the first message of ours gets a new key, whose route
+/// `change` stores.
+fn Bond.address(mut b: Bond, tenant: plasma.Tenant, config: Config, mut message: synapse.Message, mut change: Change) -> synapse.Outbound needs { synapse.Tools } fails { synapse.Fault } {
+    if b.connection_id is .Some(id) {
+        let _ = ready(tenant, id)?
+        return synapse.Outbound { message: message.clone(), connection_id: .Some(id.clone()) }
+    }
+    let ends = b.ends.clone() ?? fail refuse("nobody has answered this exchange, so a message has no receiver")
+    if ends.their_did is .Some(did) {
+        let route = synapse.routes_of(tenant, did, .V2)?
+        if route.is_empty() { fail refuse("the other side can't be reached") }
+        let sender = synapse.sender_for(tenant, ends.our_did ?? fail refuse("the exchange has no DID of ours"), .V2, route[0])?
+        return synapse.Outbound { message: message.clone(), route: .Some(route[0].clone()), sender: .Some(sender), version: .Some(.V2) }
+    }
+    let theirs = ends.theirs.clone() ?? fail refuse("the exchange has no other side")
+    if ends.ours.is_none() {
+        let invited = invited_by(tenant, OOB_RECEIVER, message.thread_id())?
+        let routing: Option<Routing> = if invited is .Some(own) { own.body.recipientRouting.clone() } else { .None }
+        let made = if routing is .Some(own) { own.clone() } else {
+            let own = create_routing(tenant, config, .V1, if invited is .Some(from) { from.body.mediatorId.clone() } else { .None })?
+            change.writes.push(.Expect(own.recipient_key.clone()))
+            own
+        }
+        let address = synapse.Address { key: made.recipient_key.key.clone() }
+        if made.endpoints.is_empty() { fail refuse("we have no endpoint for the answer") }
+        let route = synapse.Route { id: "#inline", endpoint: made.endpoints[0].clone(), recipients: [address.clone()], routing: [synapse.Address { key: k.clone() } for k in made.routing_keys] }
+        ends.ours = .Some(OwnEnd { route, sender: synapse.Sender { key_ref: made.recipient_key.kms_key_id.clone(), address } })
+        b.ends = .Some(ends.clone())
+    }
+    let ours = ends.ours.clone() ?? fail refuse("the exchange has no key of ours")
+    message.set_service(ours.route)?
+    // Whoever has no connection may have no address either.
+    message.set_return_route(.All)
+    synapse.Outbound { message: message.clone(), route: .Some(theirs), sender: .Some(ours.sender.clone()), version: .Some(.V1) }
+}
+
+/// Marks our invitation as used.
+fn Change.used(mut c: Change, own: Bond) { if own.used is .Some(invitation) { if invitation.body.state == OOB_DONE { c.invitation(invitation, OOB_AWAIT_RESPONSE) } } }
