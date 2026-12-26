@@ -145,6 +145,56 @@ priv fn check_generic() needs { sql.Db } fails { sql.Error, std.json.Bad, marrow
     assert find<GenericRecord>(tenant("2"), "a")?.is_none()
 }
 
+/// The tags and unique values that the tables have for a record.
+priv fn stored(own: plasma.Tenant, id: str) -> str needs { sql.Db } fails { sql.Error } {
+    let marks = [("${one.is_unique} ${one.name}=${one.value}") for one in marks_of(own, Draft { kind: "Note", id: id.clone(), body: "", tags: [], uniques: [] })?]
+    marks.sort()
+    std.text.join(marks, ", ")
+}
+
+priv fn check_marks() needs { sql.Db } fails { sql.Error } {
+    let _ = marrow.migrate()?
+    let own = tenant("1")
+    // A tag that a record names twice is there once.
+    let made = create(own, "a", note("one", ["red", "red", "blue"], .Some("7")))?
+    assert stored(own, "a")? == "0 colors=blue, 0 colors=red, 0 text=one, 1 number=7"
+    let _ = create(own, "b", note("one", ["red"], .Some("8")))?
+
+    // Only what differs changes, and nothing of another record.
+    let _ = change(own, "a", |mut n: Note| -> () { n.colors = ["blue", "green"] })?
+    assert stored(own, "a")? == "0 colors=blue, 0 colors=green, 0 text=one, 1 number=7"
+    assert stored(own, "b")? == "0 colors=red, 0 text=one, 1 number=8"
+
+    // With the same tags, the version still decides, and it still counts up.
+    let same = change(own, "a", |mut n: Note| -> () { n.colors = ["green", "blue", "green"] })?
+    assert same.version == 3 && same.body.colors.len() == 3 && stored(own, "a")? == "0 colors=blue, 0 colors=green, 0 text=one, 1 number=7"
+    let first: Option<()> = try save(own, mut made)
+    let late = Record { id: "a", body: same.body.clone(), version: 2, created_at: 0, updated_at: 0 }
+    let second: Option<()> = try save(own, mut late)
+    assert first.is_none() && second.is_none()
+
+    // A value that another record has is refused, and then nothing changed.
+    assert (try change(own, "a", |mut n: Note| -> () { n.text = "two"; n.number = .Some("8") })) is .Err(.UniqueViolation)
+    assert stored(own, "a")? == "0 colors=blue, 0 colors=green, 0 text=one, 1 number=7"
+    assert (find<Note>(own, "a")?.map({ move r => r.version })) == .Some(3)
+
+    // It's free again as soon as the other one gives it up.
+    let _ = change(own, "b", |mut n: Note| -> () { n.number = .None; n.colors = [] })?
+    let _ = change(own, "a", |mut n: Note| -> () { n.number = .Some("8"); n.colors = [] })?
+    assert stored(own, "a")? == "0 text=one, 1 number=8" && stored(own, "b")? == "0 text=one"
+}
+
+test "a change writes the tags that differ, or nothing" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } { check_marks()? }
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_marks()? }
+        }
+    }
+}
+
 test "generic records keep any JSON and are found by their tags" {
     provide { std.sys.Host } {
         provide { sql.sqlite.Memory } { check_generic()? }

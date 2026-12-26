@@ -62,6 +62,10 @@ sql.tx_write(|mut tx: sql.Tx| -> () {
 
 - Use `sql.tx_write` for anything that writes. With `sql.tx`, two SQLite writers can fail each other.
 - Never call another server inside a transaction. It holds locks and a connection.
+- If any failure ends the whole transaction, use `marrow.Joined(tx.id())` in place of `sql.InTx(tx.id())`. It needs no
+  savepoint for each change, which saves two statements. If a failure is caught inside and the transaction goes on, it
+  has to be `sql.InTx`.
+- `outbox.is_due` says whether `take` can find anything. It only reads, so ask it before calling `take` for several kinds.
 - The compiler can't expand such a block inside a generic function. Put it into a function without type parameters.
 - `once.take` inside a transaction comes back if that transaction fails. If a failure must use up the value, take it
   before.

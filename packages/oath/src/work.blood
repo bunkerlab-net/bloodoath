@@ -21,10 +21,20 @@ pub enum Lane {
 /// An errand that fails is tried again later. It fails here only if the database does.
 pub fn work(config: Config, lane: Lane) -> bool needs { Body } fails { sql.Error } {
     if lane is .Long { return work_long()? }
+    if !marrow.outbox.is_due(quick_errands())? { return false }
     let has_sent = send_message(config)?
     let has_opened = run_protocol(config)?
     let has_cleaned = clean_sessions()?
     has_sent || has_opened || has_cleaned
+}
+
+priv fn quick_errands() -> Vec<str> {
+    let all: Vec<str> = []
+    for one in synapse.ERRANDS { all.push(one.clone()) }
+    for one in nerve.ERRANDS { all.push(one.clone()) }
+    for one in vein.errands() { all.push(one.clone()) }
+    for one in capsid.errands() { all.push(one.clone()) }
+    all
 }
 
 /// How long to take an errand for: longer than it can take, or another worker would do the same at the same time.

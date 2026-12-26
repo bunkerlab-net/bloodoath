@@ -1,0 +1,35 @@
+/// A transaction inside of a transaction, without a savepoint.
+namespace marrow
+
+/// Like `sql.InTx`, for a transaction that ends completely when any part of it fails. What starts a transaction of its
+/// own in here joins this one. That saves two statements each time, which SQLite would also parse again.
+///
+/// If a part fails, everything is undone at once, and nothing works in here any more. So use `sql.InTx` where a failure,
+/// such as a value that is taken, is caught and the transaction goes on.
+pub layer Joined(tx_id: u64): sql.Db needs { sql.Db } {
+    let has_failed: std.sync.Mutex<bool> = std.sync.Mutex.new<bool>(false)
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+    fn run(scope: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        must_go_on(has_failed)?
+        sql.Db.run(only(tx_id, scope)?, kind, s, params, stmt_id)?
+    }
+    fn run_batch(scope: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        must_go_on(has_failed)?
+        sql.Db.run_batch(only(tx_id, scope)?, ops)?
+    }
+    fn exec_script(_s: str) fails { sql.Error } { fail sql.Error.Usage }
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } { must_go_on(has_failed)?; tx_id }
+    fn commit(_id: u64) fails { sql.Error } { must_go_on(has_failed)? }
+    fn rollback(_id: u64) fails { sql.Error } {
+        if has_failed.with({ mut h => { let before = h; h = true; before } }) { return }
+        sql.Db.rollback(tx_id)?
+    }
+}
+
+priv fn must_go_on(has_failed: std.sync.Mutex<bool>) fails { sql.Error } { if has_failed.with({ mut h => h }) { fail sql.Error.Transaction } }
+
+/// The scope of this transaction, for whoever asks for it or for none.
+priv fn only(tx_id: u64, scope: sql.TxScope) -> sql.TxScope fails { sql.Error } {
+    if scope is .In(id) && id != tx_id { fail sql.Error.Transaction }
+    .In(tx_id)
+}

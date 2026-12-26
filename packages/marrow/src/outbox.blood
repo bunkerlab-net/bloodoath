@@ -57,6 +57,11 @@ pub fn load(tenant: plasma.Tenant, kind: str, receiver: str) -> Load needs { sql
     found ?? Load { errands: 0, bytes: 0 }
 }
 
+/// Whether [[take]] may find an errand of one of these kinds. It only reads, so ask this before several calls of [[take]].
+pub fn is_due(kinds: [str]) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT 1 FROM oath_outbox WHERE ${marrow.among(sql.frag("kind"), kinds)} AND run_at <= ${marrow.clock()} AND attempts <= ${DELAYS.len.to_i64()} LIMIT 1".scalar_opt<i64>()?.is_some()
+}
+
 /// How often [[take]] looks again after another worker took an errand for the same receiver.
 priv const TRIES: u64 = 5
 

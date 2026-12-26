@@ -49,6 +49,7 @@ priv fn check_outbox() needs { sql.Db, std.sys.Random } fails { sql.Error, std.o
     let _ = migrate()?
     let _ = marrow.outbox.put(one(), "later", "z", 60_000)?
     let id = marrow.outbox.put(one(), "send", "hello", 0)?
+    assert marrow.outbox.is_due(["other", "send"])? && !marrow.outbox.is_due(["other", "later"])? && !marrow.outbox.is_due([])?
     assert marrow.outbox.take(["other", "later"], 60_000)?.is_none() && marrow.outbox.take([], 60_000)?.is_none()
     let .Some(errand) = marrow.outbox.take(["other", "send"], 60_000)? else { fail sql.Error.NotFound }
     assert errand == marrow.outbox.Errand { id: id.clone(), tenant_id: one().id(), kind: "send", body: "hello", attempts: 1 }
@@ -75,6 +76,7 @@ priv fn check_outbox() needs { sql.Db, std.sys.Random } fails { sql.Error, std.o
     assert marrow.outbox.count_lost()? == 1
     let _ = marrow.outbox.put(one(), "send", "bye", 0)?
     let .Some(bye) = marrow.outbox.take(["send"], 60_000)? else { fail sql.Error.NotFound }
+    assert !marrow.outbox.is_due(["send"])?
     assert marrow.outbox.finish(bye)? && marrow.outbox.take(["send"], 60_000)?.is_none()
     let _ = marrow.outbox.put(one(), "send", "refused", 0)?
     let .Some(refused) = marrow.outbox.take(["send"], 60_000)? else { fail sql.Error.NotFound }

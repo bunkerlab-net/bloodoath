@@ -92,12 +92,52 @@ priv fn draft<T: Kept + std.Json>(id: str, body: T) -> Draft {
     Draft { kind: kind_of<T>(), id: id.clone(), body: std.json.encode(body), tags: Kept.tags(body), uniques: Kept.uniques(body) }
 }
 
-priv fn put_tags(tenant: plasma.Tenant, d: Draft) needs { sql.Db } fails { sql.Error } {
+/// A tag or a unique value of a record, as the database has it.
+@derive(sql.Row, Eq)
+priv struct Mark { is_unique: i64, name: str, value: str }
+
+priv fn Draft.marks(d: Draft) -> Vec<Mark> {
+    let out: Vec<Mark> = Vec.with_capacity(d.tags.len() + d.uniques.len())
     for tag in d.tags {
-        let _ = sql"INSERT INTO oath_record_tag (tenant_id, kind, record_id, name, value) VALUES (${tenant.id()}, ${d.kind}, ${d.id}, ${tag.0}, ${tag.1}) ON CONFLICT DO NOTHING".exec()?
+        let one = Mark { is_unique: 0, name: tag.0.clone(), value: tag.1.clone() }
+        if !out.contains(one) { out.push(move one) }
     }
-    for unique in d.uniques {
-        let _ = sql"INSERT INTO oath_record_unique (tenant_id, kind, name, value, record_id) VALUES (${tenant.id()}, ${d.kind}, ${unique.0}, ${unique.1}, ${d.id})".exec()?
+    for unique in d.uniques { out.push(Mark { is_unique: 1, name: unique.0.clone(), value: unique.1.clone() }) }
+    out
+}
+
+priv fn marks_of(tenant: plasma.Tenant, d: Draft) -> Vec<Mark> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT 0 AS is_unique, name, value FROM oath_record_tag WHERE tenant_id = ${tenant.id()} AND kind = ${d.kind} AND record_id = ${d.id}
+        UNION ALL
+        SELECT 1 AS is_unique, name, value FROM oath_record_unique WHERE tenant_id = ${tenant.id()} AND kind = ${d.kind} AND record_id = ${d.id}
+        """.query_as<Mark>()?
+}
+
+/// Adds all of them with one statement for the tags and one for the unique values.
+priv fn put_marks(tenant: plasma.Tenant, d: Draft, marks: [Mark]) needs { sql.Db } fails { sql.Error } {
+    let tags = sql.frag("")
+    let uniques = sql.frag("")
+    let has_tags = false
+    let has_uniques = false
+    for one in marks {
+        if one.is_unique == 0 {
+            tags = if has_tags { sql"$tags, (${tenant.id()}, ${d.kind}, ${d.id}, ${one.name}, ${one.value})" } else { sql"(${tenant.id()}, ${d.kind}, ${d.id}, ${one.name}, ${one.value})" }
+            has_tags = true
+        } else {
+            uniques = if has_uniques { sql"$uniques, (${tenant.id()}, ${d.kind}, ${one.name}, ${one.value}, ${d.id})" } else { sql"(${tenant.id()}, ${d.kind}, ${one.name}, ${one.value}, ${d.id})" }
+            has_uniques = true
+        }
+    }
+    if has_tags { let _ = sql"INSERT INTO oath_record_tag (tenant_id, kind, record_id, name, value) VALUES $tags".exec()? }
+    if has_uniques { let _ = sql"INSERT INTO oath_record_unique (tenant_id, kind, name, value, record_id) VALUES $uniques".exec()? }
+}
+
+priv fn drop_mark(tenant: plasma.Tenant, d: Draft, one: Mark) needs { sql.Db } fails { sql.Error } {
+    let _ = if one.is_unique == 0 {
+        sql"DELETE FROM oath_record_tag WHERE tenant_id = ${tenant.id()} AND kind = ${d.kind} AND record_id = ${d.id} AND name = ${one.name} AND value = ${one.value}".exec()?
+    } else {
+        sql"DELETE FROM oath_record_unique WHERE tenant_id = ${tenant.id()} AND kind = ${d.kind} AND name = ${one.name} AND value = ${one.value} AND record_id = ${d.id}".exec()?
     }
 }
 
@@ -109,25 +149,36 @@ priv fn insert(tenant: plasma.Tenant, d: Draft) -> Stamp needs { sql.Db } fails 
                 INSERT INTO oath_record (tenant_id, kind, id, body, version, created_at, updated_at)
                 VALUES (${tenant.id()}, ${d.kind}, ${d.id}, ${d.body}, 1, $now, $now) RETURNING version, created_at, updated_at
                 """.returning_one<Stamp>()?
-            put_tags(tenant, d)?
+            put_marks(tenant, d, d.marks())?
             stamp
         }
     })?
 }
 
+priv fn put_body(tenant: plasma.Tenant, d: Draft, version: i64) -> Option<Stamp> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        UPDATE oath_record SET body = ${d.body}, version = version + 1, updated_at = ${marrow.clock()}
+        WHERE tenant_id = ${tenant.id()} AND kind = ${d.kind} AND id = ${d.id} AND version = $version
+        RETURNING version, created_at, updated_at
+        """.returning_opt<Stamp>()?
+}
+
 /// Writes the body and tags if the record still has this version.
+///
+/// Tags change only together with the version. So what is read here is right if the version still is, and most changes
+/// leave the tags as they are.
 priv fn overwrite(tenant: plasma.Tenant, d: Draft, version: i64) -> Option<Stamp> needs { sql.Db } fails { sql.Error } {
+    let old = marks_of(tenant, d)?
+    let new = d.marks()
+    let gone = [one.clone() for one in old if !new.contains(one)]
+    let added = [one.clone() for one in new if !old.contains(one)]
+    if gone.is_empty() && added.is_empty() { return put_body(tenant, d, version)? }
     sql.tx_write(|mut tx: sql.Tx| -> Option<Stamp> {
         provide { sql.InTx(tx.id()) } {
-            let stamp = sql"""
-                UPDATE oath_record SET body = ${d.body}, version = version + 1, updated_at = ${marrow.clock()}
-                WHERE tenant_id = ${tenant.id()} AND kind = ${d.kind} AND id = ${d.id} AND version = $version
-                RETURNING version, created_at, updated_at
-                """.returning_opt<Stamp>()?
+            let stamp = put_body(tenant, d, version)?
             if stamp.is_some() {
-                let _ = sql"DELETE FROM oath_record_tag WHERE tenant_id = ${tenant.id()} AND kind = ${d.kind} AND record_id = ${d.id}".exec()?
-                let _ = sql"DELETE FROM oath_record_unique WHERE tenant_id = ${tenant.id()} AND kind = ${d.kind} AND record_id = ${d.id}".exec()?
-                put_tags(tenant, d)?
+                for one in gone { drop_mark(tenant, d, one)? }
+                put_marks(tenant, d, added)?
             }
             stamp
         }
