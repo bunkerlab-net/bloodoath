@@ -15,7 +15,12 @@ pub struct Event {
 
 /// Adds an event. Call it in the transaction of the change that it is about.
 pub fn emit(tenant: plasma.Tenant, topic: str, record_id: str, body: str) needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
-    let _ = sql"INSERT INTO oath_event (id, tenant_id, topic, record_id, body, created_at) VALUES (${plasma.new_id()?}, ${tenant.id()}, $topic, $record_id, $body, ${marrow.clock()})".exec()?
+    // Many events fit into one millisecond. Each gets a later time than the last one of its tenant, to keep their order.
+    let _ = sql"""
+        INSERT INTO oath_event (id, tenant_id, topic, record_id, body, created_at)
+        SELECT ${plasma.new_id()?}, ${tenant.id()}, $topic, $record_id, $body, CASE WHEN last.at < last.now THEN last.now ELSE last.at + 1 END
+        FROM (SELECT COALESCE(MAX(created_at), 0) AS at, ${marrow.clock()} AS now FROM oath_event WHERE tenant_id = ${tenant.id()}) AS last
+        """.exec()?
 }
 
 /// Events since a time, the oldest first. A transaction that took long adds its events later than their
