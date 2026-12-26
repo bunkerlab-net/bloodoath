@@ -351,6 +351,34 @@ priv fn Seen.reveals(s: Seen, name: str) -> bool {
     false
 }
 
+priv fn Seen.has_attribute(s: Seen, name: str) -> bool {
+    let wanted = common_name(name)
+    s.facts.schema.attr_names.any({ a => common_name(a) == wanted })
+}
+
+/// The names of one requested attribute that stay hidden. One credential must have all names of a group. anoncreds-rs
+/// looks for each name by itself, so a holder can mix the values of several credentials.
+priv fn hidden_names(all: [Seen], asked: RequestedAttribute, interval: Option<Interval>, accepted: [Accepted]) -> Vec<str> fails { Fault } {
+    let names = asked.all_names()
+    let found = Set.new<str>()
+    let best: Option<Vec<str>> = .None
+    for s in all {
+        if !s.fits(asked.restrictions, interval, accepted) { continue }
+        let own: Vec<str> = []
+        for name in names { if s.has_attribute(name) { let _ = found.insert(name.clone()); own.push(name.clone()) } }
+        if own.len() != names.len() { continue }
+        let hidden: Vec<str> = []
+        for name in names { if !s.reveals(name) { hidden.push(name.clone()) } }
+        if hidden.is_empty() { return hidden }
+        // The one that reveals the most is the answer.
+        let is_better = if best is .Some(so_far) { hidden.len() < so_far.len() } else { true }
+        if is_better { best = .Some(hidden) }
+    }
+    if best is .Some(hidden) { return hidden.clone() }
+    for name in names { if !found.contains(name) { fail rejected("Presentation does not contain attribute $name") } }
+    fail rejected("Presentation does not contain one credential with the attributes ${std.text.join(names, ", ")}")
+}
+
 /// Checks a presentation in the W3C form. It is valid if this does not fail. Returns the requested attributes that
 /// the holder keeps hidden, although a credential has them.
 pub fn verify_w3c_presentation(document: std.json.Value, request: ProofRequest, published: Published) -> Vec<str> fails { Fault } {
@@ -372,14 +400,7 @@ pub fn verify_w3c_presentation(document: std.json.Value, request: ProofRequest, 
     let hidden: Vec<str> = []
     for asked in request.requested_attributes.values_view() {
         let interval = if asked.non_revoked.is_some() { asked.non_revoked } else { request.non_revoked }
-        for name in asked.all_names() {
-            if all.any({ s => s.reveals(name) && s.fits(asked.restrictions, interval, published.accepted) }) { continue }
-            let own = common_name(name)
-            if !all.any({ s => s.facts.schema.attr_names.any({ a => common_name(a) == own }) && s.fits(asked.restrictions, interval, published.accepted) }) {
-                fail rejected("Presentation does not contain attribute $name")
-            }
-            hidden.push(name.clone())
-        }
+        hidden.append_cloned(hidden_names(all, asked, interval, published.accepted)?)
     }
     for asked in request.requested_predicates.values_view() {
         let interval = if asked.non_revoked.is_some() { asked.non_revoked } else { request.non_revoked }

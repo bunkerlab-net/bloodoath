@@ -122,6 +122,7 @@ These are stricter, because Credo or anoncreds-rs accepts what is wrong:
   instead, so a revoked credential passes with a status from before. An interval without any time is never fulfilled.
 - A condition on a value that stays hidden fails, also in `$neq` and `$not`. So does the opposite of a condition that
   nobody can check, such as `$gt` or an unknown tag.
+- One credential must have all names of a group, also in the W3C form. anoncreds-rs takes them from several there.
 
 From Credo 0.8, because 0.7.5 is wrong here:
 
