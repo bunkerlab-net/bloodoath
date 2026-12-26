@@ -19,6 +19,7 @@ priv fn world_of(name: str) -> World {
         config = ON
         config.credential_formats = [.AnonCreds, .Indy]
         config.spoken.issue_credential_v1 = true
+        if name.contains("signed") { config.credential_formats = [.DataIntegrity, .JsonLd, .W3cV2SdJwt, .SdJwtVc] }
         if name.contains("approved") { config.auto_accept_credentials = .ContentApproved }
         if name.contains("always") { config.auto_accept_credentials = .Always }
     }
@@ -76,6 +77,9 @@ priv fn play(name: str, world: World) needs { Stage, cannula.Recorded, std.tasks
         "race of everything else" => once_each(world)?
         "deal by hand" => deal_by_hand(world)?
         "deal, always" => deal_always(world)?
+        "deal signed, linked" => deal_linked(world)?
+        "deal signed, integrity" => deal_integrity(world)?
+        "deal signed, tokens" => deal_tokens(world)?
         _ => std.test.assert_eq("there is no scene $name", true, false)
     }
 }
@@ -158,6 +162,9 @@ test "first messages at the same time make one connection" { provide { std.sys.H
 test "a message in an invitation can't pretend to be from somebody else" { provide { std.sys.Host, std.tasks.PoolTasks } { run("both poisoned")? } }
 test "replicas that get the same message handle it once" { provide { std.sys.Host, std.tasks.PoolTasks } { run("race of everything else")? } }
 test "without the setting, a first message makes no connection" { provide { std.sys.Host, std.tasks.PoolTasks } { run("v2 strict")? } }
+test "a credential with a linked data proof is proposed, offered and issued" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal signed, linked")? } }
+test "a credential with Data Integrity is bound to the holder's key" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal signed, integrity")? } }
+test "SD-JWTs are issued with what the offer promised" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal signed, tokens")? } }
 
 // The arithmetic of AnonCreds takes seconds in a test build.
 @tag("slow")

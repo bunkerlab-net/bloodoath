@@ -1,0 +1,179 @@
+/// The formats whose credentials an issuer signs with the key of a DID: `v2.ldproof.*.test.ts`,
+/// `data-integrity-flow-w3c.test.ts` and `data-integrity-flow-vcdm2.test.ts` of Credo, and the cases of the 0.8.0 alpha
+/// for `w3cV2SdJwt` and `sdJwtVc`.
+namespace nerve
+
+/// A new `did:key`, and the URL of its key.
+fn new_did(who: Person, shape: spleen.KeyShape) -> (str, str) needs { Stage } fails { synapse.Fault } {
+    let made = provide { genome.Registrars.Builtin() } { genome.create(who.tenant, genome.CreateOptions { method: .Some("key"), create_key: .Some(genome.NewKey { shape }) }) }
+    let did = made.did_state.did.clone() ?? fail synapse.Fault.NotFound { what: "a new DID: ${made.did_state.reason ?? ""}" }
+    let document = made.did_state.did_document.clone() ?? fail synapse.Fault.NotFound { what: "the document of a new DID" }
+    let methods = document.methods_by_purpose([.AssertionMethod]) catch { _ => fail synapse.Fault.NotFound { what: "the key of a new DID" } }
+    (did, methods[0].id.clone())
+}
+
+fn parsed(text: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(text)? }
+
+/// The credential of Credo's tests with JSON-LD. Its own context is not one of the bundled ones, so its terms get
+/// their names from a `@vocab`.
+fn resident_card(issuer: str) -> std.json.Value fails { std.json.Bad } {
+    parsed(fill("""
+        {"@context":["https://www.w3.org/2018/credentials/v1",{"@vocab":"https://w3id.org/citizenship#"}],"id":"https://issuer.oidp.uscis.gov/credentials/83627465",
+         "type":["VerifiableCredential","PermanentResidentCard"],"issuer":"@@","issuanceDate":"2019-12-03T12:19:52Z","expirationDate":"2039-12-03T12:19:52Z",
+         "identifier":"83627465","name":"Permanent Resident Card",
+         "credentialSubject":{"id":"did:example:b34ca6cd37bbf23","type":["PermanentResident","Person"],"givenName":"JOHN","familyName":"SMITH","gender":"Male","birthCountry":"Bahamas","birthDate":"1958-07-17"}}
+        """, issuer))?
+}
+
+/// The credential of `data-integrity-flow-w3c.test.ts`, whose terms no context defines.
+fn plain_card(issuer: str) -> std.json.Value fails { std.json.Bad } {
+    parsed(fill("""
+        {"@context":["https://www.w3.org/2018/credentials/v1","https://w3id.org/security/data-integrity/v2",{"@vocab":"https://www.w3.org/ns/credentials/issuer-dependent#"}],
+         "type":["VerifiableCredential"],"issuer":"@@","issuanceDate":"2024-01-01T00:00:00Z","credentialSubject":{"name":"John","age":25}}
+        """, issuer))?
+}
+
+/// A credential of version 2.0.
+fn degree(issuer: str) -> std.json.Value fails { std.json.Bad } {
+    parsed(fill("""
+        {"@context":["https://www.w3.org/ns/credentials/v2",{"@vocab":"https://www.w3.org/ns/credentials/examples#"}],"type":["VerifiableCredential","ExampleDegreeCredential"],
+         "issuer":"@@","validFrom":"2024-01-01T00:00:00Z","credentialSubject":{"degree":{"type":"ExampleBachelorDegree","name":"Bachelor of Science"},"grade":"A"}}
+        """, issuer))?
+}
+
+fn employee(issuer: str) -> std.json.Value fails { std.json.Bad } { parsed(fill("{\"iss\":\"@@\",\"vct\":\"https://employer.example/badge\",\"name\":\"John\",\"address\":{\"city\":\"Bern\",\"zip\":\"3000\"}}", issuer))? }
+
+/// An exchange from the offer to the acknowledgement, where both people say what they want. The result has the holder's
+/// record.
+fn trade(world: World, didcomm: synapse.Version, want: CredentialOffers, accept: CredentialAnswer, issue: CredentialAnswer) -> CredentialRecord
+    needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad }
+{
+    let (alice, bob) = (world.people[0].clone(), world.people[1].clone())
+    let (at_alice, at_bob) = connected(world, didcomm)?
+    let hers = offer_credential(alice.tenant, alice.config, at_alice, want)?
+    settle(world)?
+    let his = deal_of(bob.tenant, .Some(at_bob))?
+    let _ = accept_credential_offer(bob.tenant, bob.config, his.id, accept)?
+    settle(world)?
+    let _ = accept_credential_request(alice.tenant, alice.config, hers.id, issue)?
+    settle(world)?
+    let _ = accept_credential(bob.tenant, bob.config, his.id)?
+    settle(world)?
+    same(deal_states(alice.tenant, hers.id)?, "offer-sent request-received credential-issued done")
+    same(deal_states(bob.tenant, his.id)?, "offer-received request-sent credential-received done")
+    need_credential(bob.tenant, his.id)?.body.clone()
+}
+
+/// The types of the credentials that an exchange stored.
+fn stored(own: CredentialRecord) -> str { std.text.join([c.credentialRecordType.clone() for c in own.credentials], " ") }
+
+fn w3c_of(who: Person, own: CredentialRecord, at: u64 = 0) -> std.json.Value needs { Stage } fails { synapse.Fault, sql.Error } {
+    let id = own.credentials[at].credentialRecordId
+    if own.credentials[at].credentialRecordType == "w3c" {
+        let record = marrow.record.find<tissue.W3cCredentialRecord>(who.tenant, id)? ?? fail synapse.Fault.NotFound { what: "the stored credential" }
+        return (tissue.Folder.first(record.body) catch { e => fail of_tissue(e) }).to_value()
+    }
+    let record = marrow.record.find<tissue.W3cV2CredentialRecord>(who.tenant, id)? ?? fail synapse.Fault.NotFound { what: "the stored credential" }
+    (tissue.Folder.first(record.body) catch { e => fail of_tissue(e) }).to_value()
+}
+
+/// A DID whose key has the type of 2020. A `did:key` has the one of 2018.
+fn new_did_of_2020(who: Person) -> str needs { Stage } fails { synapse.Fault, std.json.Bad } {
+    let (key, public) = spleen.Keys.create(who.tenant, .None, .Ed25519, .Sign) catch { e => fail synapse.Fault.Key(e) }
+    let own = (public ?? fail synapse.Fault.NotFound { what: "the new key" }).to_multikey()
+    let document = genome.DidDocument.from_value(parsed(fill("""
+        {"@context":["https://www.w3.org/ns/did/v1","https://w3id.org/security/suites/ed25519-2020/v1"],"id":"",
+         "verificationMethod":[{"id":"#key-1","type":"Ed25519VerificationKey2020","controller":"#id","publicKeyMultibase":"@@"}],"authentication":["#key-1"],"assertionMethod":["#key-1"]}
+        """, own))?) catch { _ => fail synapse.Fault.NotFound { what: "a valid document" } }
+    let made = provide { genome.Registrars.Builtin() } {
+        genome.create(who.tenant, genome.CreateOptions { method: .Some("peer"), num_algo: .Some(4), did_document: .Some(document), keys: [genome.DidDocumentKey { kms_key_id: key.text(), relative_id: "#key-1" }] })
+    }
+    made.did_state.did.clone() ?? fail synapse.Fault.NotFound { what: "a new DID: ${made.did_state.reason ?? ""}" }
+}
+
+/// JSON-LD, from the holder's proposal on, with both suites.
+fn deal_linked(world: World) needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (alice, bob) = (world.people[0].clone(), world.people[1].clone())
+    let (did, _) = new_did(alice, .Ed25519)?
+    let (at_alice_first, _) = connected(world)?
+    let unfit = CredentialOffers { json_ld: .Some(LinkedDetail { credential: resident_card(did)?, proof_type: "Ed25519Signature2020" }) }
+    refused(try offer_credential(alice.tenant, alice.config, at_alice_first, unfit), "Unable to find a verification method of ours for issuer")
+    let foreign = CredentialOffers { json_ld: .Some(LinkedDetail { credential: resident_card(new_did(bob, .Ed25519)?.0)?, proof_type: "Ed25519Signature2018" }) }
+    refused(try offer_credential(alice.tenant, alice.config, at_alice_first, foreign), "Unable to find a verification method of ours for issuer")
+
+    let ways: Vec<(str, str, synapse.Version)> = [("Ed25519Signature2018", did, .V1), ("Ed25519Signature2020", new_did_of_2020(alice)?, .V2)]
+    for way in ways {
+        let (at_alice, at_bob) = connected(world, way.2)?
+        let his = propose_credential(bob.tenant, bob.config, at_bob, CredentialProposals { json_ld: .Some(LinkedDetail { credential: resident_card(way.1)?, proof_type: way.0.clone() }) })?
+        settle(world)?
+        let hers = deal_of(alice.tenant, .Some(at_alice))?
+        let _ = accept_credential_proposal(alice.tenant, alice.config, hers.id)?
+        settle(world)?
+        let _ = accept_credential_offer(bob.tenant, bob.config, his.id)?
+        settle(world)?
+        let _ = accept_credential_request(alice.tenant, alice.config, hers.id)?
+        settle(world)?
+        let _ = accept_credential(bob.tenant, bob.config, his.id)?
+        settle(world)?
+        same(deal_states(bob.tenant, his.id)?, "proposal-sent offer-received request-sent credential-received done")
+        let got = need_credential(bob.tenant, his.id)?.body
+        same(stored(got), "w3c")
+        let credential = w3c_of(bob, got)?
+        same(genome.member_text(member(credential, "proof") ?? std.json.Value.Null, "type") ?? "", way.0)
+        same(genome.member_text(member(credential, "credentialSubject") ?? std.json.Value.Null, "givenName") ?? "", "JOHN")
+    }
+}
+
+/// Data Integrity without a link secret, for both data models and every key that has a suite.
+fn deal_integrity(world: World) needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (alice, bob) = (world.people[0].clone(), world.people[1].clone())
+    let (_, holder) = new_did(bob, .Ed25519)?
+    let accept = CredentialAnswer { data_integrity_request: IntegrityRequest { proof: .Some(.Did { did_url: holder }) } }
+
+    let (did, key) = new_did(alice, .Ed25519)?
+    let old = CredentialOffers { data_integrity: .Some(IntegrityOffer { credential: plain_card(did)?, binding_required: true, signed_attachment: .Some(ProofDemand {}) }) }
+    let got = trade(world, .V1, old, accept, CredentialAnswer { data_integrity: IntegrityIssue { credential_subject_id: .Some(did.clone()), issuer_verification_method: .Some(key) } })?
+    same(stored(got), "w3c")
+    let subject = member(w3c_of(bob, got)?, "credentialSubject") ?? std.json.Value.Null
+    same(genome.member_text(subject, "id") ?? "", did)
+    same(genome.member_text(subject, "name") ?? "", "John")
+
+    let suites: [(spleen.KeyShape, str); 3] = [(.Ed25519, "eddsa-jcs-2022"), (.P256, "ecdsa-jcs-2019"), (.P384, "ecdsa-jcs-2019")]
+    for suite in suites {
+        let (issuer, _) = new_did(alice, suite.0)?
+        let offer = CredentialOffers { data_integrity: .Some(IntegrityOffer { credential: degree(issuer)?, binding_required: true, signed_attachment: .Some(ProofDemand {}) }) }
+        let made = trade(world, .V2, offer, accept, CredentialAnswer {})?
+        same(stored(made), "w3c-v2")
+        same(genome.member_text(member(w3c_of(bob, made)?, "proof") ?? std.json.Value.Null, "cryptosuite") ?? "", suite.1)
+    }
+}
+
+/// SD-JWTs of both kinds, bound to a DID and to a bare key.
+fn deal_tokens(world: World) needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (alice, bob) = (world.people[0].clone(), world.people[1].clone())
+    let (did, _) = new_did(alice, .P256)?
+    let (holder, holder_key) = new_did(bob, .Ed25519)?
+    let frame = parsed("{\"credentialSubject\":{\"_sd\":[\"grade\"]}}")?
+    let w3c = CredentialOffers { w3c_v2_sd_jwt: .Some(W3cSdJwtOffer { credential: degree(did)?, binding_required: true, signed_attachment: .Some(ProofDemand {}), frame: .Some(frame) }) }
+    let got = trade(world, .V1, w3c, CredentialAnswer { w3c_v2_sd_jwt_proof: .Some(.Did { did_url: holder_key.clone() }) }, CredentialAnswer {})?
+    same(stored(got), "w3c-v2")
+
+    let badge = SdJwtVcOffer { credential: employee(did)?, binding_required: true, signed_attachment: .Some(ProofDemand { allows_jwk: true }), claims: [parsed("[\"name\"]")?, parsed("[\"address\",\"city\"]")?] }
+    let (bare, _) = spleen.Keys.create(bob.tenant, .None, .P256, .Sign) catch { e => fail synapse.Fault.Key(e) }
+    let proofs: Vec<(HolderProof, str)> = [(.Did { did_url: holder_key.clone() }, "kid"), (.Key(bare), "jwk")]
+    for proof in proofs {
+        let own = trade(world, .V2, CredentialOffers { sd_jwt_vc: .Some(badge.clone()) }, CredentialAnswer { sd_jwt_vc_proof: .Some(proof.0.clone()) }, CredentialAnswer {})?
+        same(stored(own), "sd-jwt-vc")
+        let record = marrow.record.find<serum.SdJwtVcRecord>(bob.tenant, own.credentials[0].credentialRecordId)? ?? fail synapse.Fault.NotFound { what: "the stored SD-JWT VC" }
+        let token = (record.body.first() catch { e => fail of_serum(e) }).sd_jwt
+        std.test.assert_eq("bound by ${proof.1}", (member(token.claims, "cnf") ?? std.json.Value.Null).get_view(proof.1).is_some(), true)
+        std.test.assert_eq("two claims can be held back", token.places.len(), 2)
+    }
+
+    // Two formats in one exchange give two credentials.
+    let (linked, _) = new_did(alice, .Ed25519)?
+    let both = CredentialOffers { json_ld: .Some(LinkedDetail { credential: resident_card(linked)?, proof_type: "Ed25519Signature2018" }), sd_jwt_vc: .Some(badge.clone()) }
+    let pair = trade(world, .V1, both, CredentialAnswer { sd_jwt_vc_proof: .Some(.Did { did_url: holder_key }) }, CredentialAnswer {})?
+    same(stored(pair), "w3c sd-jwt-vc")
+    std.test.assert_eq("the holder's DID", holder.starts_with("did:key:"), true)
+}

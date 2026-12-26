@@ -42,6 +42,9 @@ enum Write {
     /// A message that belongs to an exchange, in the place of the last one of its type.
     Keep { message: synapse.Message, role: str, associated: str },
     NewAnonCreds { id: str, body: antibody.AnonCredsCredentialRecord },
+    NewW3c { id: str, body: tissue.W3cCredentialRecord },
+    NewW3cV2 { id: str, body: tissue.W3cV2CredentialRecord },
+    NewSdJwtVc { id: str, body: serum.SdJwtVcRecord },
     /// Deletes an exchange, or a credential by the type that its exchange noted.
     Forget { kind: str, id: str },
     ForgetMessages(str),
@@ -135,6 +138,9 @@ priv fn forget(tenant: plasma.Tenant, kind: str, id: str) needs { sql.Db } fails
     let _ = try {
         match kind {
             "anoncreds" => marrow.record.delete<antibody.AnonCredsCredentialRecord>(tenant, id)?
+            "w3c" => marrow.record.delete<tissue.W3cCredentialRecord>(tenant, id)?
+            "w3c-v2" => marrow.record.delete<tissue.W3cV2CredentialRecord>(tenant, id)?
+            "sd-jwt-vc" => marrow.record.delete<serum.SdJwtVcRecord>(tenant, id)?
             "CredentialRecord" => marrow.record.delete<CredentialRecord>(tenant, id)?
             _ => false
         }
@@ -162,6 +168,9 @@ priv fn Change.write(c: Change, one: Write) -> Option<synapse.Outbound> needs { 
         .Credential(own) => save(c.tenant, own.clone())?
         .Keep { message, role, associated } => synapse.save_or_update_message(c.tenant, message, role, associated)?
         .NewAnonCreds { id, body } => create(c.tenant, id, body.clone())?
+        .NewW3c { id, body } => create(c.tenant, id, body.clone())?
+        .NewW3cV2 { id, body } => create(c.tenant, id, body.clone())?
+        .NewSdJwtVc { id, body } => create(c.tenant, id, body.clone())?
         .Forget { kind, id } => forget(c.tenant, kind, id)?
         .ForgetMessages(id) => {
             let all = marrow.record.search<synapse.MessageRecord>(c.tenant, .tag("associatedRecordId", id), marrow.record.Page {}) catch { e => fail synapse.Fault.Database(e) }
