@@ -95,7 +95,7 @@ Each change of a session writes one event with the topic `SESSION_CHANGED` in th
 
 `Issuing.issue` gets the session, the request, and the keys that the wallet has proven, and returns one `Draft` for each key or `Decision.Later`. `vein` checks that each draft fits the configuration and its key, and signs it. A request can be refused after `issue` was asked, for example because another replica was faster. So it must not do anything that may happen only once, such as taking a payment or a place in a status list that nobody frees. Do that on the event `Completed`.
 
-For a presentation during issuance, set `Config.verifier`, and let `Authorizing.presentation` call `vein.vp.create_request` with a verifier of the same tenant. Serve `vein.vp.answer` too.
+For a presentation during issuance, set `Config.verifier`, and let `Authorizing.presentation` call `vein.vp.create_request` with a verifier of the same tenant. Serve `vein.vp.answer` too. Without a verified presentation, `/credential` then refuses every token. So such an offer can't have a pre-authorized code too.
 
 The wallet needs `vein.vci.Binding`, which chooses the keys for a credential.
 
@@ -216,6 +216,10 @@ Of Oath alone, for OpenID4VCI:
 - The answer of an introspection counts only if the token is active, and is for this issuer if it says for whom it is.
 - A proof for a client attestation without `iat` may be valid for five minutes at most.
 - An access token of another server needs `exp`.
+- An access token counts only if its server is the one that the offer names for this grant. Otherwise a wallet could go around a transaction code, a login or a presentation. Credo takes a token of any server of the issuer.
+- `/credential` wants a verified presentation if the session requires one, whatever the token says.
+- `dpop_required` counts for tokens of other servers too, also with an offer. Credo looks at it only without an offer.
+- A DID can sign an attestation of a wallet or of its keys only if `Trusts` names it. Credo accepts every DID.
 - Client secrets are references to `spleen` (`clientSecretKey`), and not in the record.
 - The wallet stores nothing by itself. It refuses a credential that is bound to another key than those that it proved.
 
@@ -223,11 +227,11 @@ Of Oath alone, for OpenID4VP:
 
 - `request_uri_method: .Post` and `response_code` on the side of the verifier.
 - A wallet gets no reason why a presentation was refused. The session has it.
+- The submission is compared with the definition, and the number of credentials with the query, before any presentation is verified. The first presentation that is wrong ends the rest. Credo verifies all of them first.
 - An address with a user name is refused everywhere.
 - A redirect can't have a scheme that a browser runs, such as `javascript:`.
 - The wallet refuses an expired request, and an `x509_san_dns` request whose `response_uri` has another host.
 - The key of a session is deleted when the session ends, or a minute after it expires.
-- The submission is compared with the definition, and the number of credentials with the query, before any presentation is verified. The first presentation that is wrong ends the rest. Credo verifies all of them first.
 - A wallet answers a request of draft 24 by `did` or `redirect_uri` as draft 24. Credo's wallet answers as 1.0, and Credo's verifier then refuses mdocs and everything over the Digital Credentials API.
 - `x509_hash` is newer than draft 24. A verifier can't use both for mdocs or over the Digital Credentials API, because wallets would take the request for 1.0.
 

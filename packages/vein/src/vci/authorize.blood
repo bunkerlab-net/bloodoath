@@ -45,11 +45,11 @@ priv fn Desk.session_for(d: Desk, call: vein.Call, parameters: std.json.Value, f
         issuer_id: d.issuer.issuerId.clone(), client_id: vein.optional_text(parameters, "client_id")?, configuration_ids: [one.0.clone() for one in with_scopes(all, scopes)], scopes, flows: flows.clone(),
         access_token: .None, client_attestation: call.header("OAuth-Client-Attestation"),
     }
-    d.begin(ask, .None)?
+    store_session(d.tenant, d.plan(ask, .None, .None)?)?
 }
 
-/// Starts a session without an offer, if the application wants that. `subject` is of an access token that exists.
-fn Desk.begin(d: Desk, ask: DynamicAsk, subject: Option<str>) -> marrow.record.Record<OpenId4VcIssuanceSessionRecord> needs { Serving } fails { vein.Error } {
+/// A session without an offer, if the application wants that. `subject` and `server` are of an access token that exists.
+fn Desk.plan(d: Desk, ask: DynamicAsk, subject: Option<str>, server: Option<str>) -> OpenId4VcIssuanceSessionRecord needs { Serving } fails { vein.Error } {
     let can_fall_back = d.config.allow_dynamic_issuance_sessions && ask.flows.contains(.External)
     let own = Authorizing.begin(d.tenant, ask)? ?? if can_fall_back { DynamicSession { flow: .External, configuration_ids: ask.configuration_ids.clone() } } else {
         fail hidden("access_denied", "the application issues nothing without an offer here")
@@ -69,8 +69,11 @@ fn Desk.begin(d: Desk, ask: DynamicAsk, subject: Option<str>) -> marrow.record.R
         authorization: .Some(if is_external { SessionAuthorization { subject: subject.clone() } } else { SessionAuthorization { issuerState: .Some(vein.random_text(32)?) } }),
         issuanceMetadata: own.issuance_metadata.clone(),
     }
-    if !is_external {
-        if own.require_dpop is .Some(wanted) { record.dpop = .Some(SessionDpop { required: wanted }) }
+    if own.require_dpop is .Some(wanted) { record.dpop = .Some(SessionDpop { required: wanted }) }
+    if is_external {
+        // Only this server's tokens belong to the session, as with an offer that names it.
+        if server is .Some(url) { genome.put_member(mut record.credentialOfferPayload, "grants", vein.object_of([("authorization_code", vein.object_of([("authorization_server", vein.text_value(url))]))])) }
+    } else {
         if own.require_wallet_attestation is .Some(wanted) { record.walletAttestation = .Some(SessionAttestation { required: wanted }) }
         if own.require_pkce is .Some(wanted) { record.pkce = .Some(SessionPkce { required: wanted }) }
         record.generateRefreshTokens = own.generate_refresh_tokens
@@ -83,7 +86,7 @@ fn Desk.begin(d: Desk, ask: DynamicAsk, subject: Option<str>) -> marrow.record.R
         .Presentation => record.presentation = .Some(SessionPresentation {})
         .External => if subject.is_none() { fail server_fault("the access token has no 'sub'") }
     }
-    store_session(d.tenant, record)?
+    record
 }
 
 /// Whether the session wants something, or else the settings do.

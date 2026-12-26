@@ -55,6 +55,14 @@ fn Desk.session_of(d: Desk, claims: std.json.Value) -> Option<marrow.record.Reco
     .Some(session)
 }
 
+/// Whether the grant that an access token comes from was for the server that made the token. Each server has rules of its
+/// own, such as a transaction code or a login. With an offer in hand, a wallet could otherwise go to the server that asks
+/// for less.
+fn Desk.is_from_its_server(d: Desk, access: Access, own: OpenId4VcIssuanceSessionRecord) -> bool {
+    let grant = if vein.has(access.payload, "pre-authorized_code") { PRE_AUTHORIZED } else { "authorization_code" }
+    access.server == (own.grant_server(grant) ?? d.url)
+}
+
 /// `POST /token`.
 fn Desk.take_token_request(d: Desk, call: vein.Call) -> vein.Reply needs { Serving } fails { vein.Error } {
     let parameters = call.parameters()?
@@ -67,6 +75,7 @@ fn Desk.take_token_request(d: Desk, call: vein.Call) -> vein.Reply needs { Servi
     let session = found ?? fail bad_grant()
     let own = session.body
     if !grant.allows(own.state) { fail bad_grant() }
+    if grant is .PreAuthorized { .. } && (own.grant_server(PRE_AUTHORIZED) ?? d.url) != d.url { fail bad_grant() }
     if is_past(own.expiresAt, d.now_ms) { fail vein.oauth("invalid_grant", "Session expired") }
     let authorization = own.authorization.clone() ?? SessionAuthorization {}
 

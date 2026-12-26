@@ -282,6 +282,12 @@ fn roaming_cases(c: vein.vp.Cast, t: Town) needs { Stage } fails { vein.Error, s
         provide { Authorizing.Nothing() } {
             let request = request_for("degree", [proof_by(c, c.holder, ISSUER, nonce_of(config))?])
             assert_fault("nobody to ask", post_json(config, "$ISSUER/credential", ticket.access_token, request), "400 access_denied")
+            // The setting counts for tokens of other servers too, and a stolen one leaves nothing behind.
+            let strict = open.clone()
+            strict.dpop_required = true
+            let before = marrow.record.count<OpenId4VcIssuanceSessionRecord>(c.issuing, .Every)?
+            assert_fault("no key, but one is required", post_json(strict, "$ISSUER/credential", ticket.access_token, request), "401 Bearer error=\"invalid_dpop_proof\"")
+            assert marrow.record.count<OpenId4VcIssuanceSessionRecord>(c.issuing, .Every)? == before
             assert_fault("nobody has to be asked", post_json(open, "$ISSUER/credential", ticket.access_token, request), "200 ")
         }
 
@@ -302,6 +308,32 @@ fn roaming_cases(c: vein.vp.Cast, t: Town) needs { Stage } fails { vein.Error, s
         let (link, _) = create_stateless_offer(c.issuing, config, "faber", ["degree"], OUTSIDE, .None)?
         assert resolve_offer(c.holding, Wallet {}, link)?.configurations().len() == 1
         assert (try create_stateless_offer(c.issuing, config, "faber", ["degree"], ISSUER, .None)).is_err()
+
+        // Each grant is for one server. With an offer in hand, a wallet can't go to one that asks for less.
+        let shown = offer(c, by_code(.None, true))?
+        let state = (shown.session.body.authorization.clone() ?? SessionAuthorization {}).issuerState ?? ""
+        let around: Vec<(str, std.json.Value)> = [("aud", vein.text_value(ISSUER)), ("sub", vein.text_value("erika")), ("scope", vein.text_value("degree"))]
+        let ask = request_for("degree", [proof_by(c, c.holder, ISSUER, nonce_of(config))?])
+        let with_state = around.clone()
+        with_state.push(("issuer_state", vein.text_value(state)))
+        assert_fault("around the presentation", post_json(config, "$ISSUER/credential", token_by(c, o.key, "at+jwt", with_state)?, ask), "400 credential_request_denied")
+        let locked = offer(c, OfferDraft { configuration_ids: ["degree"], pre_authorized: .Some(PreAuthorizedFlow { tx_code: .Some(TxCode {}) }), version: .V1 })?
+        let with_code = around.clone()
+        with_code.push(("pre-authorized_code", vein.text_value(locked.session.body.preAuthorizedCode.clone() ?? "")))
+        assert_fault("around the transaction code", post_json(config, "$ISSUER/credential", token_by(c, o.key, "at+jwt", with_code)?, ask), "400 credential_request_denied")
+        for one in [shown, locked] { std.test.assert_eq_str("nothing happened", stands(c, one)?, "OfferCreated") }
+        let theirs = offer(c, OfferDraft { configuration_ids: ["degree"], pre_authorized: .Some(PreAuthorizedFlow { authorization_server: .Some(OUTSIDE) }), version: .V1 })?
+        assert_fault("a code for the other server", post_form(config, "$ISSUER/token", code_fields(theirs, []), []), "400 invalid_grant")
+
+        // Even the right server can't stand in for a presentation that is required.
+        let made = offer(c, by_code(.Some(OUTSIDE), false))?
+        let _ = marrow.record.change<OpenId4VcIssuanceSessionRecord>(c.issuing, made.session.id, |mut one: OpenId4VcIssuanceSessionRecord| -> () { one.presentation = .Some(SessionPresentation {}) })?
+        let with_state = around.clone()
+        with_state.push(("issuer_state", vein.text_value((made.session.body.authorization.clone() ?? SessionAuthorization {}).issuerState ?? "")))
+        assert_fault("no presentation", post_json(config, "$ISSUER/credential", token_by(c, o.key, "at+jwt", with_state)?, ask), "400 credential_request_denied")
+        let both = by_code(.None, true)
+        both.pre_authorized = .Some(PreAuthorizedFlow {})
+        assert (try create_credential_offer(c.issuing, config, "faber", both)).is_err()
     }
 }
 
