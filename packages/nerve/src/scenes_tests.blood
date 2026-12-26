@@ -30,7 +30,19 @@ priv fn world_of(name: str) -> World {
             config.auto_accept_proofs = .Always
         }
     }
-    World { people: [person("a", "alice.example", config), person("b", "bob.example", config), person("e", "eve.example", config)], pages: if name == "urls" { shorteners() } else { [] } }
+    if name == "deal signed, stale" { config.max_presentation_age_seconds = -1_000 }
+    let world = World { people: [person("a", "alice.example", config), person("b", "bob.example", config), person("e", "eve.example", config)], pages: if name == "urls" { shorteners() } else { [] } }
+    if name == "deal signed, decided" {
+        world.people[0].says = [(PROPOSAL_RECEIVED, .Decline { why: "we make no such thing" })]
+        world.people[1].says = [(OFFER_RECEIVED, .Accept(CredentialAnswer {}))]
+        world.people[1].answers = [(REQUEST_RECEIVED, .Decline { why: "that is private" })]
+    }
+    if name == "deal signed, always at once" {
+        world.people[1].config.auto_accept_credentials = .Never
+        world.people[1].config.auto_accept_proofs = .Never
+    }
+    if name == "deal, places" { world.people[0].says = [(PROPOSAL_RECEIVED, .Accept(CredentialAnswer { anoncreds: AnonCredsAnswer { revocation_registry_definition_id: .Some(PERSON_REGISTRY) } }))] }
+    world
 }
 
 priv fn play(name: str, world: World) needs { Stage, cannula.Recorded, std.tasks.Tasks } fails { synapse.Fault, sql.Error, std.json.Bad } {
@@ -93,6 +105,15 @@ priv fn play(name: str, world: World) needs { Stage, cannula.Recorded, std.tasks
         "deal, old proofs" => old_proofs(world)?
         "deal, link secret" => linked_integrity(world)?
         "deal, unconnected" => unconnected(world)?
+        "deal signed, wrong credentials" => wrong_credentials(world)?
+        "deal signed, given up" => given_up(world)?
+        "deal signed, wrong presentations" => wrong_presentations(world)?
+        "deal signed, forwarded" => forwarded(world)?
+        "deal signed, stale" => stale(world)?
+        "deal signed, decided" => decided(world)?
+        "deal signed, approved" => approved(world)?
+        "deal signed, always at once" => issued_once(world)?
+        "deal, places" => places_once(world)?
         _ => std.test.assert_eq("there is no scene $name", true, false)
     }
 }
@@ -180,6 +201,14 @@ test "a credential with Data Integrity is bound to the holder's key" { provide {
 test "SD-JWTs are issued with what the offer promised" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal signed, tokens")? } }
 test "a verifier gets what its presentation definition asks for" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal signed, then shown")? } }
 test "a verifier gets what its DCQL query asks for" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal signed, then queried")? } }
+test "a credential that is not what was agreed is refused" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal signed, wrong credentials")? } }
+test "either side can give up an exchange" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal signed, given up")? } }
+test "a presentation that is not what was asked for is refused" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal signed, wrong presentations")? } }
+test "a holder does not answer a request that somebody forwards" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal signed, forwarded")? } }
+test "an old presentation is refused" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal signed, stale")? } }
+test "the application decides about credentials and proofs" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal signed, decided")? } }
+test "what was said before is accepted, and something new waits" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal signed, approved")? } }
+test "replicas issue and verify once" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal signed, always at once")? } }
 
 // The arithmetic of AnonCreds takes seconds in a test build.
 @tag("slow")
@@ -194,3 +223,5 @@ test "Present Proof 1.0 goes from a proposal to the acknowledgement" { provide {
 test "a credential with a link secret answers a presentation definition" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal, link secret")? } }
 @tag("slow")
 test "offers and requests in invitations need no connection" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal, unconnected")? } }
+@tag("slow")
+test "replicas never give out a revocation index twice" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal, places")? } }

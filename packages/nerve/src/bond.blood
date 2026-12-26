@@ -70,7 +70,12 @@ fn Bond.next(i: synapse.Inbound, own: Bond) -> Bond needs { genome.Resolvers, sq
         return own.clone()
     }
     if is_enclosed(i) { fail refuse("only the first message of an exchange can be in an invitation") }
-    let .Some(ends) = own.ends else { return answered_first(i)? }
+    let .Some(ends) = own.ends else {
+        let made = answered_first(i)?
+        // An invitation of the old form has no id for the answer, so the exchange keeps the parent that it began with.
+        if made.parent_thread_id.is_none() { made.parent_thread_id = own.parent_thread_id.clone() }
+        return made
+    }
     if ends.their_did is .Some(did) {
         let is_theirs = if i.sender_did is .Some(from) { genome.is_same_did(from, did) } else { false }
         let is_ours = if i.recipient_did is .Some(to) { if ends.our_did is .Some(mine) { genome.is_same_did(to, mine) } else { false } } else { false }

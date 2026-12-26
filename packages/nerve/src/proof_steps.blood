@@ -366,6 +366,8 @@ pub struct ProofOptions {
     /// Only for requests of version 2: whether we promise an acknowledgement.
     pub will_confirm: bool = true,
     pub auto_accept: Option<AutoAccept> = .None,
+    /// See [[CredentialOptions.parent_thread_id]].
+    pub parent_thread_id: Option<str> = .None,
     pub remarks: Remarks = Remarks {},
 }
 
@@ -385,7 +387,7 @@ pub fn propose_proof(tenant: plasma.Tenant, config: Config, connection_id: str, 
     needs { synapse.Tools } fails { synapse.Fault }
 {
     check_proof_version(config, options.protocol_version)?
-    let s = ProofStep.start(PROVER, options.protocol_version, new_id()?, connection_for(tenant, connection_id, options.protocol_version)?)?
+    let s = ProofStep.start(PROVER, options.protocol_version, new_id()?, connection_for(tenant, connection_id, options.protocol_version, options.parent_thread_id)?)?
     s.set_auto(options.auto_accept)
     let m = s.write_proposal(config, want, options.remarks)?
     m.set_id(s.own.threadId)?
@@ -395,12 +397,28 @@ pub fn propose_proof(tenant: plasma.Tenant, config: Config, connection_id: str, 
     s.commit(tenant, mut change)?
 }
 
+/// Makes a proposal without a receiver, for an invitation.
+pub fn create_proof_proposal(tenant: plasma.Tenant, config: Config, want: ProofProposals, options: ProofOptions = ProofOptions {}) -> (marrow.record.Record<ProofRecord>, synapse.Message)
+    needs { synapse.Tools } fails { synapse.Fault }
+{
+    check_proof_version(config, options.protocol_version)?
+    let s = ProofStep.start(PROVER, options.protocol_version, new_id()?, Bond { parent_thread_id: options.parent_thread_id.clone() })?
+    s.set_auto(options.auto_accept)
+    let m = s.write_proposal(config, want, options.remarks)?
+    m.set_id(s.own.threadId)?
+    m.set_thread(synapse.Thread { thread_id: .Some(s.own.threadId.clone()), parent_thread_id: options.parent_thread_id.clone() })
+    s.messages.push((m.clone(), synapse.SENDER))
+    s.enter(PROPOSAL_SENT)
+    let change = Change.new(tenant)
+    (s.commit(tenant, mut change)?, m)
+}
+
 /// Asks a connection for a proof.
 pub fn request_proof(tenant: plasma.Tenant, config: Config, connection_id: str, want: ProofDemands, options: ProofOptions = ProofOptions {}) -> marrow.record.Record<ProofRecord>
     needs { synapse.Tools } fails { synapse.Fault }
 {
     check_proof_version(config, options.protocol_version)?
-    let s = ProofStep.start(VERIFIER, options.protocol_version, new_id()?, connection_for(tenant, connection_id, options.protocol_version)?)?
+    let s = ProofStep.start(VERIFIER, options.protocol_version, new_id()?, connection_for(tenant, connection_id, options.protocol_version, options.parent_thread_id)?)?
     s.set_auto(options.auto_accept)
     let m = s.write_request(tenant, config, want, options.will_confirm, options.remarks)?
     m.set_id(s.own.threadId)?
@@ -416,11 +434,11 @@ pub fn create_proof_request(tenant: plasma.Tenant, config: Config, want: ProofDe
     needs { synapse.Tools } fails { synapse.Fault }
 {
     check_proof_version(config, options.protocol_version)?
-    let s = ProofStep.start(VERIFIER, options.protocol_version, new_id()?, Bond {})?
+    let s = ProofStep.start(VERIFIER, options.protocol_version, new_id()?, Bond { parent_thread_id: options.parent_thread_id.clone() })?
     s.set_auto(options.auto_accept)
     let m = s.write_request(tenant, config, want, options.will_confirm, options.remarks)?
     m.set_id(s.own.threadId)?
-    m.set_thread(synapse.Thread { thread_id: .Some(s.own.threadId.clone()) })
+    m.set_thread(synapse.Thread { thread_id: .Some(s.own.threadId.clone()), parent_thread_id: options.parent_thread_id.clone() })
     s.messages.push((m.clone(), synapse.SENDER))
     s.enter(REQUEST_SENT)
     let change = Change.new(tenant)

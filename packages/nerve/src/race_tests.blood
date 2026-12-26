@@ -127,3 +127,72 @@ fn once_each(world: World) needs { Stage, std.tasks.Tasks } fails { synapse.Faul
     let _ = rush(alice, asks)
     assert marrow.record.count<ActionMenuRecord>(alice.tenant, .Every)? == 1
 }
+
+/// Copies of one message, each with an id of its own, so that only the exchange can tell that they are the same.
+priv fn copies(from: Person, connection_id: str, m: synapse.Message) -> Vec<str> needs { Stage } fails { synapse.Fault, std.json.Bad } {
+    let out: Vec<str> = []
+    for _ in 0..REPLICAS { out.push(sealed(from, connection_id, rethread(m, m.thread_id())?)?) }
+    out
+}
+
+/// One request for a credential and one presentation, at every replica of somebody who answers by themselves.
+fn issued_once(world: World) needs { Stage, std.tasks.Tasks } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (alice, bob, eve) = (world.people[0].clone(), world.people[1].clone(), world.people[2].clone())
+    let (issuer, _) = new_did(alice, .Ed25519)?
+    let (holder, _) = new_did(bob, .Ed25519)?
+    for is_same in [true, false] {
+        let (at_alice, at_bob) = connected(world)?
+        let hers = offer_credential(alice.tenant, alice.config, at_alice, CredentialOffers { json_ld: .Some(LinkedDetail { credential: card_for(issuer, holder)?, proof_type: "Ed25519Signature2018" }) })?
+        settle(world)?
+        let his = deal_of(bob.tenant, .Some(at_bob.clone()))?
+        let _ = accept_credential_offer(bob.tenant, bob.config, his.id)?
+        lose_errands()?
+        let request = message_of(bob.tenant, REQUEST_CREDENTIAL_V2, his.id)?
+        let requests: Vec<str> = if is_same { [sealed(bob, at_bob, request)?] } else { copies(bob, at_bob, request)? }
+        let statuses = rush(alice, requests)
+        if is_same { demand_calm(statuses) }
+        same(deal_states(alice.tenant, hers.id)?, "offer-sent request-received credential-issued")
+        std.test.assert_eq("one credential is sent", sql"SELECT count(*) FROM oath_outbox".scalar<i64>()?, 1)
+        settle(world)?
+        let _ = accept_credential(bob.tenant, bob.config, his.id)?
+        settle(world)?
+        same(deal_states(alice.tenant, hers.id)?, "offer-sent request-received credential-issued done")
+
+        let (at_eve, for_bob) = join(world, 2, 1)?
+        let asked = request_proof(eve.tenant, eve.config, at_eve, ProofDemands { presentation_exchange: .Some(ExchangeDemand { definition: parsed(CARD_DEFINITION)? }) })?
+        settle(world)?
+        let wanted = proof_of(bob.tenant, .Some(for_bob.clone()))?
+        let _ = accept_proof_request(bob.tenant, bob.config, wanted.id)?
+        lose_errands()?
+        let shown = message_of(bob.tenant, PRESENTATION_V2, wanted.id)?
+        let presentations: Vec<str> = if is_same { [sealed(bob, for_bob, shown)?] } else { copies(bob, for_bob, shown)? }
+        let _ = rush(eve, presentations)
+        same(proof_states(eve.tenant, asked.id)?, "request-sent presentation-received done")
+        std.test.assert_eq("one acknowledgement is sent", sql"SELECT count(*) FROM oath_outbox".scalar<i64>()?, 1)
+        settle(world)?
+    }
+}
+
+/// Many proposals at once, which Alice accepts with a credential that can be revoked. Each gets a place of its own.
+fn places_once(world: World) needs { Stage, std.tasks.Tasks } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (alice, bob) = (world.people[0].clone(), world.people[1].clone())
+    let _ = seed_definition(alice, "person")?
+    same(seed_registry(alice, 40)?, PERSON_REGISTRY)
+    let (_, at_bob) = connected(world)?
+    let all: Vec<str> = []
+    for _ in 0..REPLICAS {
+        let want = AnonCredsProposal { credential_definition_id: .Some(PERSON), attributes: .Some(person_offer(PERSON_REGISTRY).attributes) }
+        let own = propose_credential(bob.tenant, bob.config, at_bob, CredentialProposals { anoncreds: .Some(want) })?
+        all.push(sealed(bob, at_bob, message_of(bob.tenant, PROPOSE_CREDENTIAL_V2, own.id)?)?)
+    }
+    lose_errands()?
+    let _ = rush(alice, all)
+    let _ = rush(alice, all)
+    let places: Vec<str> = []
+    for one in find_credential_exchanges(alice.tenant)? {
+        let (_, index) = one.body.revocation() ?? continue
+        std.test.assert_eq("the place $index is given out once", places.contains(index), false)
+        places.push(index)
+    }
+    std.test.assert_eq("every proposal got an offer: ${places.len()}\n${diary()}", places.len(), REPLICAS)
+}

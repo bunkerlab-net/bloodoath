@@ -1,0 +1,345 @@
+/// What both protocols refuse: messages of somebody else, for another exchange or in a wrong state, and credentials and
+/// presentations that are not what was agreed. A refused message changes nothing.
+namespace nerve
+
+/// The same message in another thread, with a new id.
+fn rethread(m: synapse.Message, thread: str) -> synapse.Message needs { std.sys.Random } fails { synapse.Fault, std.json.Bad } {
+    let v = m.to_value()
+    genome.remove_member(mut v, "@id")
+    genome.put_member(mut v, "~thread", parsed("{\"thid\":\"$thread\"}")?)
+    message(v.encode())?
+}
+
+fn message_of(tenant: plasma.Tenant, kind: str, id: str) -> synapse.Message needs { sql.Db } fails { synapse.Fault } {
+    synapse.find_message(tenant, kind, id)? ?? fail synapse.Fault.NotFound { what: "the message $kind" }
+}
+
+/// Brings a message that has to be refused, and looks whether it left something behind.
+fn turned_away(to: Person, from: Person, connection_id: str, m: synapse.Message, why: str) needs { Stage } fails { synapse.Fault, sql.Error } {
+    let before = traces()?
+    refused(try give(to, sealed(from, connection_id, m)?), why)
+    same(traces()?, before)
+}
+
+/// A message with these formats and attachments.
+fn crafted(kind: str, list: str, thread: str, formats: str, attachments: str) -> synapse.Message needs { std.sys.Random } fails { synapse.Fault, std.json.Bad } {
+    message("{\"@type\":\"$kind\",\"~thread\":{\"thid\":\"$thread\"},\"formats\":[$formats],\"$list\":[$attachments]}")?
+}
+
+fn format_entry(id: str, format: str) -> str { "{\"attach_id\":\"$id\",\"format\":\"$format\"}" }
+fn json_file(id: str, content: str = "{}") -> str { "{\"@id\":\"$id\",\"mime-type\":\"application/json\",\"data\":{\"json\":$content}}" }
+
+fn wrong_credentials(world: World) needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (alice, bob, eve) = (world.people[0].clone(), world.people[1].clone(), world.people[2].clone())
+    let (issuer, _) = new_did(alice, .Ed25519)?
+    let (_, bobs_key) = new_did(bob, .Ed25519)?
+    let (_, eves_key) = new_did(eve, .Ed25519)?
+    let (at_alice, at_bob) = connected(world)?
+    let (to_eve, from_eve) = join(world, 0, 2)?
+    let badge = CredentialOffers { sd_jwt_vc: .Some(SdJwtVcOffer { credential: employee(issuer)?, binding_required: true, signed_attachment: .Some(ProofDemand {}) }) }
+    let hers = offer_credential(alice.tenant, alice.config, at_alice, badge)?
+    settle(world)?
+    let his = deal_of(bob.tenant, .Some(at_bob.clone()))?
+    let thread = his.body.threadId.clone()
+
+    // Another tenant does not even see the exchange.
+    refused(try accept_credential_offer(eve.tenant, eve.config, his.id), "NotFound")
+    // An offer needs the proof that it asks for, and only keys that are ours can give it.
+    refused(try accept_credential_offer(bob.tenant, bob.config, his.id), "proof")
+    refused(try accept_credential_offer(bob.tenant, bob.config, his.id, CredentialAnswer { sd_jwt_vc_proof: .Some(.Did { did_url: eves_key.clone() }) }), "Refused")
+    refused(try accept_credential_request(alice.tenant, alice.config, hers.id), "invalid state offer-sent")
+    refused(try accept_credential(bob.tenant, bob.config, his.id), "invalid state offer-received")
+
+    // Requests that say too little, too much, or something else.
+    let (list, good) = ("requests~attach", format_entry("a", SD_REQUEST))
+    turned_away(alice, bob, at_bob, crafted(REQUEST_CREDENTIAL_V2, list, thread, good, "")?, "one attachment for each format")?
+    turned_away(alice, bob, at_bob, crafted(REQUEST_CREDENTIAL_V2, list, thread, "", json_file("a"))?, "no format that is on")?
+    turned_away(alice, bob, at_bob, crafted(REQUEST_CREDENTIAL_V2, list, thread, format_entry("a", LD_DETAIL), json_file("a"))?, "is not in the message that this one answers")?
+    turned_away(alice, bob, at_bob, crafted(REQUEST_CREDENTIAL_V2, list, thread, format_entry("a", "somebody/else@v1.0"), json_file("a"))?, "no format that is on")?
+    turned_away(alice, bob, at_bob, crafted(REQUEST_CREDENTIAL_V2, list, thread, "$good,$good", json_file("a"))?, "same attachment")?
+    turned_away(alice, bob, at_bob, crafted(REQUEST_CREDENTIAL_V2, list, thread, "$good,${format_entry("b", SD_REQUEST)}", "${json_file("a")},${json_file("b")}")?, "a format twice")?
+    let many = std.text.join([json_file("f$i") for i in 0..11], ",")
+    turned_away(alice, bob, at_bob, crafted(REQUEST_CREDENTIAL_V2, list, thread, good, many)?, "TooLarge")?
+    turned_away(alice, bob, at_bob, crafted(REQUEST_CREDENTIAL_V2, list, "11111111-1111-4111-8111-111111111111", good, json_file("a"))?, "no offer in this thread")?
+    turned_away(alice, bob, at_bob, crafted(ISSUE_CREDENTIAL_V2, "credentials~attach", thread, format_entry("a", SD_CREDENTIAL), json_file("a"))?, "no request in this thread")?
+
+    let _ = accept_credential_offer(bob.tenant, bob.config, his.id, CredentialAnswer { sd_jwt_vc_proof: .Some(.Did { did_url: bobs_key.clone() }) })?
+    refused(try accept_credential_offer(bob.tenant, bob.config, his.id), "invalid state request-sent")
+    let request = message_of(bob.tenant, REQUEST_CREDENTIAL_V2, his.id)?
+    turned_away(alice, eve, from_eve, rethread(request, thread)?, "somebody else")?
+    turned_away(eve, bob, join(world, 2, 1)?.1, rethread(request, thread)?, "no offer in this thread")?
+    settle(world)?
+    turned_away(alice, bob, at_bob, rethread(request, thread)?, "invalid state request-received")?
+    let _ = accept_credential_request(alice.tenant, alice.config, hers.id)?
+    refused(try accept_credential_request(alice.tenant, alice.config, hers.id), "invalid state credential-issued")
+    let issued = message_of(alice.tenant, ISSUE_CREDENTIAL_V2, hers.id)?
+
+    // Eve gets the same kind of credential for her key, and Alice sends it to Bob.
+    let for_eve = offer_credential(alice.tenant, alice.config, to_eve, badge)?
+    lose_errands()?
+    let _ = give(eve, sealed(alice, to_eve, message_of(alice.tenant, OFFER_CREDENTIAL_V2, for_eve.id)?)?)?
+    let eves = deal_of(eve.tenant, .Some(from_eve))?
+    let _ = accept_credential_offer(eve.tenant, eve.config, eves.id, CredentialAnswer { sd_jwt_vc_proof: .Some(.Did { did_url: eves_key }) })?
+    settle(world)?
+    let _ = accept_credential_request(alice.tenant, alice.config, for_eve.id)?
+    lose_errands()?
+    let foreign = message_of(alice.tenant, ISSUE_CREDENTIAL_V2, for_eve.id)?
+    turned_away(bob, alice, at_alice, rethread(foreign, thread)?, "not the key of the binding proof")?
+    // One that says something else than the offer.
+    let file = issued.attachments("credentials~attach")?[0].clone()
+    let other = employee(issuer)?
+    genome.put_member(mut other, "name", genome.text_value("Jane"))
+    let signer = issuer_method(alice.tenant, issuer, .None, [])?
+    let draft = serum.SignOptions { payload: other, issuer: .Did { did_url: signer }, holder: .Some(.Did { did_url: bobs_key }), now_ms: plasma.now_ms() }
+    let made = serum.sign(alice.tenant, draft) catch { e => fail of_serum(e) }
+    let changed = issued.to_value()
+    let own = std.json.object()
+    own.push("credential", genome.text_value(made.sd_jwt.without_key_binding()))
+    genome.put_member(mut changed, "credentials~attach", genome.list_value([synapse.Attachment.of_json(file.id, own.finish()).to_value()]))
+    turned_away(bob, alice, at_alice, rethread(message(changed.encode())?, thread)?, "Refused")?
+    // The right one is still welcome, once.
+    let _ = give(bob, sealed(alice, at_alice, rethread(issued, thread)?)?)?
+    turned_away(bob, alice, at_alice, rethread(issued, thread)?, "invalid state credential-received")?
+    // A request without the proof that the offer demands ends the exchange of the holder, and is not stored.
+    let (at_issuer, at_holder) = connected(world)?
+    let open = offer_credential(alice.tenant, alice.config, at_issuer, badge)?
+    settle(world)?
+    let bare = deal_of(bob.tenant, .Some(at_holder.clone()))?
+    let _ = give(alice, sealed(bob, at_holder, crafted(REQUEST_CREDENTIAL_V2, list, open.body.threadId, good, json_file("a"))?)?)?
+    settle(world)?
+    same(need_credential(alice.tenant, open.id)?.body.state, OFFER_SENT)
+    same(need_credential(bob.tenant, bare.id)?.body.errorMessage ?? "", "issuance-abandoned: Binding is required but no binding proof was provided")
+}
+
+/// Both sides can give up, and the other one hears it.
+fn given_up(world: World) needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (alice, bob) = (world.people[0].clone(), world.people[1].clone())
+    let (issuer, _) = new_did(alice, .Ed25519)?
+    let offer = CredentialOffers { json_ld: .Some(LinkedDetail { credential: resident_card(issuer)?, proof_type: "Ed25519Signature2018" }) }
+    let ways: [synapse.Version; 2] = [.V1, .V2]
+    for didcomm in ways {
+        let (at_alice, at_bob) = connected(world, didcomm)?
+        let hers = offer_credential(alice.tenant, alice.config, at_alice, offer)?
+        settle(world)?
+        let his = deal_of(bob.tenant, .Some(at_bob.clone()))?
+        let _ = decline_credential_offer(bob.tenant, bob.config, his.id, .Some("no, thanks"))?
+        settle(world)?
+        same(need_credential(bob.tenant, his.id)?.body.state, DECLINED)
+        let told = need_credential(alice.tenant, hers.id)?.body
+        same(told.state, ABANDONED)
+        same(told.errorMessage ?? "", "issuance-abandoned: no, thanks")
+
+        let asked = request_proof(alice.tenant, alice.config, at_alice, ProofDemands { presentation_exchange: .Some(ExchangeDemand { definition: parsed(CARD_DEFINITION)? }) })?
+        settle(world)?
+        let wanted = proof_of(bob.tenant, .Some(at_bob))?
+        let _ = send_proof_problem(bob.tenant, bob.config, wanted.id, "not now")?
+        settle(world)?
+        // As in Credo, our own state stays.
+        same(need_proof(bob.tenant, wanted.id)?.body.state, REQUEST_RECEIVED)
+        same(need_proof(alice.tenant, asked.id)?.body.errorMessage ?? "", "abandoned: not now")
+        let _ = decline_proof_request(bob.tenant, bob.config, wanted.id)?
+        same(proof_states(bob.tenant, wanted.id)?, "request-received declined")
+        delete_proof_exchange(bob.tenant, wanted.id)?
+        delete_credential_exchange(bob.tenant, his.id)?
+        std.test.assert_eq("nothing is left", find_proof_exchange(bob.tenant, wanted.id)?.is_none() && synapse.find_message(bob.tenant, OFFER_CREDENTIAL_V2, his.id)?.is_none(), true)
+    }
+}
+
+/// Bob gets a badge and a card to show.
+fn stocked(world: World) needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (alice, bob) = (world.people[0].clone(), world.people[1].clone())
+    let (issuer, _) = new_did(alice, .Ed25519)?
+    let (holder, key) = new_did(bob, .Ed25519)?
+    let offers = CredentialOffers {
+        json_ld: .Some(LinkedDetail { credential: card_for(issuer, holder)?, proof_type: "Ed25519Signature2018" }),
+        sd_jwt_vc: .Some(SdJwtVcOffer { credential: employee(issuer)?, binding_required: true, signed_attachment: .Some(ProofDemand {}), claims: [parsed("[\"name\"]")?] }),
+    }
+    let _ = trade(world, .V1, offers, CredentialAnswer { sd_jwt_vc_proof: .Some(.Did { did_url: key }) }, CredentialAnswer {})?
+}
+
+/// The presentation that Bob sends for a request, which he does not send.
+priv fn withheld(world: World, at_eve: str, at_bob: str, want: ProofDemands) -> (marrow.record.Record<ProofRecord>, synapse.Message) needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (bob, eve) = (world.people[1].clone(), world.people[2].clone())
+    let hers = request_proof(eve.tenant, eve.config, at_eve, want)?
+    settle(world)?
+    let found = find_proof_exchanges(bob.tenant, .All([.tag("threadId", hers.body.threadId), .tag("connectionId", at_bob)]))?
+    let _ = accept_proof_request(bob.tenant, bob.config, found[0].id)?
+    lose_errands()?;
+    (hers, message_of(bob.tenant, PRESENTATION_V2, found[0].id)?)
+}
+
+/// A presentation that ends the exchange, for this reason.
+priv fn caught(world: World, at_bob: str, asked: marrow.record.Record<ProofRecord>, m: synapse.Message, why: str) needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (bob, eve) = (world.people[1].clone(), world.people[2].clone())
+    let _ = give(eve, sealed(bob, at_bob, rethread(m, asked.body.threadId)?)?)?
+    let own = need_proof(eve.tenant, asked.id)?.body
+    same(own.state, ABANDONED)
+    std.test.assert_eq("[${own.errorMessage ?? ""}] has [$why]", (own.errorMessage ?? "").contains(why) && own.isVerified == .Some(false), true)
+}
+
+/// Changes the only attachment of a presentation.
+priv fn altered(m: synapse.Message, content: std.json.Value) -> synapse.Message needs { std.sys.Random } fails { synapse.Fault, std.json.Bad } {
+    let v = m.to_value()
+    let file = m.attachments("presentations~attach")?[0].clone()
+    genome.put_member(mut v, "presentations~attach", genome.list_value([synapse.Attachment.of_json(file.id, content).to_value()]))
+    message(v.encode())?
+}
+
+fn wrong_presentations(world: World) needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (alice, bob, eve) = (world.people[0].clone(), world.people[1].clone(), world.people[2].clone())
+    stocked(world)?
+    let (at_eve, at_bob) = join(world, 2, 1)?
+    let badge = ProofDemands { dcql: .Some(DcqlDemand { query: badge_query()? }) }
+    let card = ProofDemands { presentation_exchange: .Some(ExchangeDemand { definition: parsed(CARD_DEFINITION)? }) }
+
+    let (first, shown) = withheld(world, at_eve, at_bob, badge)?
+    let (second, _) = withheld(world, at_eve, at_bob, badge)?
+    // It answers the first request, and not the second one with its other nonce.
+    caught(world, at_bob, second, shown, "nonce")?
+    // Alice has a connection with Eve, and got hold of Bob's presentation.
+    let (_, from_alice) = join(world, 2, 0)?
+    turned_away(eve, alice, from_alice, rethread(shown, first.body.threadId)?, "somebody else")?
+    turned_away(eve, bob, at_bob, rethread(shown, "33333333-3333-4333-8333-333333333333")?, "no request in this thread")?
+    let _ = give(eve, sealed(bob, at_bob, rethread(shown, first.body.threadId)?)?)?
+    same(need_proof(eve.tenant, first.id)?.body.state, PRESENTATION_RECEIVED)
+    turned_away(eve, bob, at_bob, rethread(shown, first.body.threadId)?, "invalid state presentation-received")?
+    let _ = accept_presentation(eve.tenant, eve.config, first.id)?
+    refused(try accept_presentation(eve.tenant, eve.config, first.id), "invalid state done")
+
+    // One claim is taken out, one letter is changed, and one credential is missing.
+    let (third, whole) = withheld(world, at_eve, at_bob, badge)?
+    let content = whole.attachments("presentations~attach")?[0].content_json()?
+    let token = genome.elements(member(member(content, "vp_token") ?? std.json.Value.Null, "badge") ?? std.json.Value.Null)[0].as_str() ?? ""
+    let parts = token.split("~")
+    let bare = parsed("{\"vp_token\":{\"badge\":[\"${parts[0]}~${parts[parts.len() - 1]}\"]}}")?
+    caught(world, at_bob, third, altered(whole, bare)?, "sd_hash")?
+    let (fourth, again) = withheld(world, at_eve, at_bob, badge)?
+    let flipped = parsed(again.attachments("presentations~attach")?[0].content_json()?.encode().replace("~ey", "~eY"))?
+    caught(world, at_bob, fourth, altered(again, flipped)?, "Refused")?
+    let two = parsed("""
+        {"credentials":[{"id":"badge","format":"dc+sd-jwt","meta":{"vct_values":["https://employer.example/badge"]}},
+                        {"id":"card","format":"ldp_vc","meta":{"type_values":[["https://w3id.org/citizenship#PermanentResidentCard"]]}}]}
+        """)?
+    let (fifth, both) = withheld(world, at_eve, at_bob, ProofDemands { dcql: .Some(DcqlDemand { query: two }) })?
+    let half = both.attachments("presentations~attach")?[0].content_json()?
+    let tokens = member(half, "vp_token") ?? std.json.Value.Null
+    genome.remove_member(mut tokens, "card")
+    genome.put_member(mut half, "vp_token", tokens)
+    caught(world, at_bob, fifth, altered(both, half)?, "Refused")?
+    genome.put_member(mut tokens, "extra", genome.list_value([genome.text_value("x")]))
+    genome.put_member(mut half, "vp_token", tokens)
+    let (sixth, _) = withheld(world, at_eve, at_bob, badge)?
+    caught(world, at_bob, sixth, altered(both, half)?, "not in the request")?
+
+    // Presentation Exchange: another challenge, a changed claim, and a format that nobody asked for.
+    let (seventh, old) = withheld(world, at_eve, at_bob, card)?
+    let (eighth, _) = withheld(world, at_eve, at_bob, card)?
+    caught(world, at_bob, eighth, old, "Refused")?
+    let jane = parsed(old.attachments("presentations~attach")?[0].content_json()?.encode().replace("JOHN", "JANE"))?
+    caught(world, at_bob, seventh, altered(old, jane)?, "Refused")?
+    let (ninth, _) = withheld(world, at_eve, at_bob, card)?
+    caught(world, at_bob, ninth, shown, "is not in the message that this one answers")?
+    let (tenth, _) = withheld(world, at_eve, at_bob, card)?
+    caught(world, at_bob, tenth, crafted(PRESENTATION_V2, "presentations~attach", "x", format_entry("a", "somebody/else@v1.0"), json_file("a"))?, "no format that is on")?
+    settle(world)?
+}
+
+/// Alice wants Bob's proof for Eve, so she forwards Eve's request as her own.
+fn forwarded(world: World) needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (alice, bob, eve) = (world.people[0].clone(), world.people[1].clone(), world.people[2].clone())
+    stocked(world)?
+    let badge = ProofDemands { dcql: .Some(DcqlDemand { query: badge_query()? }) }
+    let ways: [synapse.Version; 2] = [.V1, .V2]
+    for didcomm in ways {
+        let (to_alice, _) = join(world, 2, 0, didcomm)?
+        let asked = request_proof(eve.tenant, eve.config, to_alice, badge)?
+        settle(world)?
+        let (at_alice, at_bob) = connected(world, didcomm)?
+        let theirs = rethread(message_of(eve.tenant, REQUEST_PROOF_V2, asked.id)?, new_id()?)?
+        let answer = give(bob, sealed(alice, at_alice, theirs)?, didcomm)?
+        std.test.assert_eq("Bob has no exchange", find_proof_exchanges(bob.tenant, .tag("connectionId", at_bob))?.len(), 0)
+        std.test.assert_eq("no answer on the way back", answer.is_none(), true)
+        // What goes to Alice is a problem report.
+        let _ = work(world)?
+    }
+
+    // Whoever makes a connection with an invitation can have the request of somebody else in it.
+    let (_, request) = create_proof_request(eve.tenant, eve.config, ProofDemands { dcql: .Some(DcqlDemand { query: badge_query()?, audience_did: .Some(new_did(eve, .Ed25519)?.0) }) })?
+    let invited = create_invitation(alice.tenant, alice.config, InvitationOptions { messages: [request.clone()] })?
+    let _ = receive_invitation(bob.tenant, bob.config, invited.body.invitation()?)?
+    let _ = work(world)?
+    std.test.assert_eq("still no exchange", find_proof_exchanges(bob.tenant)?.len(), 0)
+    // And without a connection, the audience must be the service that gets the answer.
+    let alone = create_invitation(alice.tenant, alice.config, InvitationOptions { handshake: false, messages: [request] })?
+    let _ = receive_invitation(bob.tenant, bob.config, alone.body.invitation()?)?
+    let _ = work(world)?
+    std.test.assert_eq("nor now", find_proof_exchanges(bob.tenant)?.len(), 0)
+    refused(try create_proof_request(eve.tenant, eve.config, badge), "need audience_did")
+}
+
+/// Eve takes no presentation that is older than the setting says.
+fn stale(world: World) needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    stocked(world)?
+    let queries = [badge_query()?, parsed(r#"{"credentials":[{"id":"card","format":"ldp_vc","meta":{"type_values":[["https://w3id.org/citizenship#PermanentResidentCard"]]}}]}"#)?]
+    for query in queries {
+        let (hers, _) = prove(world, .V1, ProofDemands { dcql: .Some(DcqlDemand { query: query.clone() }) })?
+        same(hers.body.state, ABANDONED)
+        let why = hers.body.errorMessage ?? ""
+        std.test.assert_eq("too old: $why", why.contains("too old") || why.contains("accepted window"), true)
+    }
+}
+
+/// The application decides: Bob takes offers but shows nothing, and Alice refuses proposals.
+fn decided(world: World) needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (alice, bob) = (world.people[0].clone(), world.people[1].clone())
+    let (issuer, _) = new_did(alice, .Ed25519)?
+    let detail = LinkedDetail { credential: resident_card(issuer)?, proof_type: "Ed25519Signature2018" }
+    let (at_alice, at_bob) = connected(world)?
+    let hers = offer_credential(alice.tenant, alice.config, at_alice, CredentialOffers { json_ld: .Some(detail.clone()) })?
+    settle(world)?
+    same(need_credential(alice.tenant, hers.id)?.body.state, REQUEST_RECEIVED)
+    let his = propose_credential(bob.tenant, bob.config, at_bob, CredentialProposals { json_ld: .Some(detail) })?
+    settle(world)?
+    same(need_credential(bob.tenant, his.id)?.body.errorMessage ?? "", "issuance-abandoned: we make no such thing")
+    let asked = request_proof(alice.tenant, alice.config, at_alice, ProofDemands { presentation_exchange: .Some(ExchangeDemand { definition: parsed(CARD_DEFINITION)? }) })?
+    settle(world)?
+    same(need_proof(alice.tenant, asked.id)?.body.errorMessage ?? "", "abandoned: that is private")
+}
+
+/// With `contentApproved`, everything goes by itself until somebody says something new.
+fn approved(world: World) needs { Stage } fails { synapse.Fault, sql.Error, std.json.Bad } {
+    let (alice, bob, eve) = (world.people[0].clone(), world.people[1].clone(), world.people[2].clone())
+    let (issuer, _) = new_did(alice, .Ed25519)?
+    let (holder, _) = new_did(bob, .Ed25519)?
+    let detail = LinkedDetail { credential: card_for(issuer, holder)?, proof_type: "Ed25519Signature2018" }
+    let (at_alice, at_bob) = connected(world)?
+    let his = propose_credential(bob.tenant, bob.config, at_bob, CredentialProposals { json_ld: .Some(detail.clone()) })?
+    settle(world)?
+    let hers = deal_of(alice.tenant, .Some(at_alice.clone()))?
+    same(hers.body.state, PROPOSAL_RECEIVED)
+    let _ = accept_credential_proposal(alice.tenant, alice.config, hers.id)?
+    settle(world)?
+    same(deal_states(alice.tenant, hers.id)?, "proposal-received offer-sent request-received credential-issued done")
+    same(deal_states(bob.tenant, his.id)?, "proposal-sent offer-received request-sent credential-received done")
+    // Another offer than the proposal waits for Bob.
+    let next = propose_credential(bob.tenant, bob.config, at_bob, CredentialProposals { json_ld: .Some(detail.clone()) })?
+    settle(world)?
+    let theirs = find_credential_exchanges(alice.tenant, .tag("threadId", next.body.threadId))?
+    let _ = negotiate_credential_proposal(alice.tenant, alice.config, theirs[0].id, CredentialOffers { json_ld: .Some(LinkedDetail { credential: resident_card(issuer)?, proof_type: "Ed25519Signature2018" }) })?
+    settle(world)?
+    same(need_credential(bob.tenant, next.id)?.body.state, OFFER_RECEIVED)
+
+    let (for_eve, from_bob) = join(world, 2, 1)?
+    let proposal = propose_proof(bob.tenant, bob.config, from_bob, ProofProposals { presentation_exchange: .Some(parsed(CARD_DEFINITION)?) })?
+    settle(world)?
+    let asked = proof_of(eve.tenant, .Some(for_eve))?
+    let _ = accept_proof_proposal(eve.tenant, eve.config, asked.id)?
+    settle(world)?
+    same(proof_states(eve.tenant, asked.id)?, "proposal-received request-sent presentation-received done")
+    same(proof_states(bob.tenant, proposal.id)?, "proposal-sent request-received presentation-sent done")
+    // A request that Bob did not propose waits for him.
+    let (to_bob, at_home) = join(world, 2, 1)?
+    let _ = request_proof(eve.tenant, eve.config, to_bob, ProofDemands { presentation_exchange: .Some(ExchangeDemand { definition: parsed(CARD_DEFINITION)? }) })?
+    settle(world)?
+    same(proof_of(bob.tenant, .Some(at_home))?.body.state, REQUEST_RECEIVED)
+}

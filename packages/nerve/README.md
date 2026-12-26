@@ -1,10 +1,8 @@
 # nerve
 
-The protocols of DIDComm: invitations, connections, messages between people, mediation, and the smaller ones. v1 is
-Credo 0.7.5, v2 is the 0.8.0 alpha (commit `4c6f49b`) with DIDComm Messaging v2.1. `synapse` opens and seals the
-messages.
-
-Issue Credential, Present Proof and Revocation Notification are not here yet.
+The protocols of DIDComm: invitations, connections, messages between people, mediation, credentials, proofs, and the
+smaller ones. v1 is Credo 0.7.5, v2 is the 0.8.0 alpha (commit `4c6f49b`) with DIDComm Messaging v2.1. `synapse` opens
+and seals the messages.
 
 ## Protocols
 
@@ -20,9 +18,12 @@ Issue Credential, Present Proof and Revocation Notification are not here yet.
 | `problem_reports` | `notification/1.0/problem-report`; Report Problem 2.0, Empty 1.0 | v1; v2 |
 | `mediation` | Coordinate Mediation 1.0, 2.0 | v1, v2 |
 | `message_pickup` | Message Pickup 1.0 and 2.0, 4.0 | v1, v2 |
+| `issue_credential`, `issue_credential_v1` | Issue Credential 2.0; 1.0 | both; v1 |
+| `present_proof`, `present_proof_v1` | Present Proof 2.0; 1.0 | both; v1 |
+| `revocation_notification` | Revocation Notification 1.0, 2.0, for holders | both |
 | `action_menu`, `question_answer`, `drpc` | Action Menu 1.0, Question Answer 1.0, DRPC 1.0 | v1 |
 
-The last row is off by default, because these are separate packages in Credo. DIDComm v2 is off until
+The last row and the two versions 1.0 are off by default, because these are separate packages in Credo. DIDComm v2 is off until
 `Config.wire.didcomm_versions` has it. A message on a connection of the other version is refused with a problem report.
 
 ## What an application calls
@@ -58,6 +59,47 @@ send something store the message with the change, and a worker sends it. Only a 
 | Menus | `request_menu`, `send_menu`, `perform_action`, `find_active_menu`, `clear_active_menu` |
 | Questions | `send_question`, `send_answer`, `find_questions`, `find_question` |
 | Calls | `send_drpc_request`, `send_drpc_response`, `find_calls`, `find_call`, `delete_call` |
+| Credentials, issuer | `offer_credential`, `create_credential_offer`, `accept_credential_proposal`, `negotiate_credential_proposal`, `accept_credential_request`, `send_revocation_notification` |
+| Credentials, holder | `propose_credential`, `accept_credential_offer`, `negotiate_credential_offer`, `decline_credential_offer`, `accept_credential` |
+| Credentials, both | `send_credential_problem`, `credential_format_data`, `find_credential_exchange`, `find_credential_exchanges`, `delete_credential_exchange` |
+| Proofs, verifier | `request_proof`, `create_proof_request`, `accept_proof_proposal`, `negotiate_proof_proposal`, `accept_presentation` |
+| Proofs, holder | `propose_proof`, `create_proof_proposal`, `proof_candidates`, `ProofCandidates.select`, `accept_proof_request`, `negotiate_proof_request`, `decline_proof_request` |
+| Proofs, both | `send_proof_problem`, `proof_format_data`, `find_proof_exchange`, `find_proof_exchanges`, `delete_proof_exchange` |
+
+### Credentials and proofs
+
+| `Config.credential_formats` | Default | Content |
+|---|---|---|
+| `AnonCreds` | On | AnonCreds |
+| `Indy` | Off | The same with old identifiers. The only format of version 1.0 |
+| `DataIntegrity` | On | RFC 0809: a link secret (`anoncreds-2023`), or a proof for version 1.1 or 2.0 (`eddsa-jcs-2022`, `ecdsa-jcs-2019`) |
+| `JsonLd` | On | RFC 0593: version 1.1 with `Ed25519Signature2018` or `Ed25519Signature2020` |
+| `W3cV2SdJwt` | On | RFC 0881: version 2.0 as an SD-JWT |
+| `SdJwtVc` | Off, experimental | RFC 0884: SD-JWT VC |
+
+| `Config.proof_formats` | Default | Content |
+|---|---|---|
+| `AnonCreds`, `Indy` | On, off | AnonCreds, with new and old identifiers |
+| `PresentationExchange` | On | RFC 0510: W3C credentials of version 1.1, and AnonCreds in their W3C form |
+| `Dcql` | Off, experimental | RFC 0882: `dc+sd-jwt`, `vc+sd-jwt`, `ldp_vc` |
+
+The formats in one request for a proof are alternatives, as in RFC 0454 and Credo: the holder can answer one of them. What
+is asked for inside of a format must all be there. With `contentApproved`, a presentation needs every format to be
+acknowledged by itself.
+
+**Who decides.** `auto_accept_credentials` and `auto_accept_proofs`, or `auto_accept` of one exchange, answer by themselves.
+Before that, a handler asks the service `Choices`, where an application says `Rules`, `Wait`, `Accept` or `Decline`. The
+message, the decision and the answer are stored in one transaction. After `Wait`, any replica can go on with the
+functions above. `Choices.Settings()` leaves everything to the settings. If an answer can't be made, for example because
+the key is missing, the message is stored and waits for the application.
+
+**Services.** `Protocols` also needs the bundle `Papers`: `antibody.Registries`, `tissue.Contexts`, `tissue.Grafts` and
+`serum.TypeMetadata`. `tissue.Grafts.Nothing()` is right, because this package calls `antibody` itself.
+
+**What a presentation is made for.** The nonce of an AnonCreds or DCQL request is always new. Presentation Exchange gets a
+random challenge, and our DID in the connection as its domain, unless the caller gives others. Use a challenge of your
+own only once. A DCQL request names our DID as its audience. Without a connection, the caller names the DID of the
+invitation's service in `audience_did`.
 
 ### Without an endpoint
 
@@ -83,6 +125,8 @@ whole record as in Credo. Two events of one millisecond have no order, so follow
 | `ActionMenuRecord`, one for each role in a connection | Requester: `awaiting-root-menu`, `preparing-selection`, `done`. Responder: `preparing-root-menu`, `awaiting-selection`, `done`. Both: `null` | `ActionMenuStateChanged` |
 | `QuestionAnswerRecord` | `question-sent`, `answer-received`; `question-received`, `answer-sent` | `QuestionAnswerStateChanged` |
 | `DrpcRecord` | `request-sent` or `request-received`, then `completed` | `DrpcRequestStateChanged`, `DrpcResponseStateChanged` |
+| `CredentialRecord` | Issuer: `proposal-received`, `offer-sent`, `request-received`, `credential-issued`, `done`. Holder: `proposal-sent`, `offer-received`, `request-sent`, `credential-received`, `done`, `declined`. Both: `abandoned` | `DidCommCredentialStateChanged`, `DidCommRevocationNotificationReceived` |
+| `ProofRecord` | Verifier: `proposal-received`, `request-sent`, `presentation-received`, `done`. Prover: `proposal-sent`, `request-received`, `presentation-sent`, `done`, `declined`. Both: `abandoned` | `DidCommProofStateChanged` |
 
 Events without a record: `DidCommTrustPingReceivedEvent`, `DidCommTrustPingResponseReceivedEvent`,
 `DidCommFeatureQueryReceived`, `DidCommFeatureDisclosureReceived`, `DidCommMessagePickupCompleted`, and
@@ -103,6 +147,8 @@ Events without a record: `DidCommTrustPingReceivedEvent`, `DidCommTrustPingRespo
 Records are saved with the version that was read, so of two replicas with the same request, response or reuse one wins.
 The other answers 503 or 409, and the sender tries again. An invitation for one use is closed in the transaction that
 stores its connection. Two first messages of v2 give their connection the same id, so there is one.
+Different requests or presentations for one exchange at the same time are answered once. `antibody` reserves the places in
+a revocation registry, and a step that is lost can leave a place unused, but never gives one out twice.
 
 ## What Credo 0.7.5 accepts and this refuses
 
@@ -118,6 +164,15 @@ stores its connection. Two first messages of v2 give their connection the same i
 | | An answer that the question did not offer |
 | | An empty list of DRPC requests, and a menu with two options of one name |
 | | Lists with more than 100 entries, and more than 10 services or 10 keys of a service |
+| `revocation-notification-holder-role` | A revocation notification from a holder, or from anybody but the issuer of the exchange |
+| `verify-di-v1-credential` | A credential of version 1.1 in the format `dataIntegrity` whose proof is wrong |
+| `w3c-v2-sd-jwt-0881-binding-rules` | A proof of a key with an algorithm, DID method or purpose that the offer does not have, and a credential that is bound to another key. The same for `dataIntegrity` |
+| `credential-offer-parent-thread-id` | A message with a parent thread in an invitation |
+| | A request for `jsonld` that differs from the offer. 0.7.5 signs what the request says |
+| | A request without an offer in its thread, which 0.7.5 stores and can't answer |
+| | A sealed message with only a `~service`, from somebody without a connection and in no invitation |
+| | Messages with a format or an attachment twice, or with more than 10 formats |
+| | A presentation with a credential that is bound to nobody, or that its submission does not name |
 
 Also from the alpha, as they change neither the wire nor a default: padded and standard base64 in URLs, short URLs that
 keep the kind of the invitation, reuse for each DID of an invitation and for the older forms of a DID, and the removal of
@@ -137,6 +192,12 @@ a connection's keys at the mediator after a hangup.
 - `recvRequest` and `recvResponse` of DRPC, `returnWhenIsConnected` and the synchronous queries of features wait in
   memory in Credo. Here the application reads the event or the record.
 - Attributes of a feature other than `id` and `roles` are kept in the event and can't be sent.
+- Linked attachments of credential previews don't exist in 0.7.5, and neither do they here.
+- One DCQL presentation that is wrong makes the whole answer wrong. The alpha drops it and looks at the rest.
+- A DCQL query with a format that nobody knows is refused, also if it is optional.
+- `w3cV2SdJwt` can be issued to a bare key, but our holder only proves the key of a DID: the stored credential has no place
+  for the name of the key.
+- `expiresTime` of proof requests is a feature of the alpha that nobody acts on, and is not here.
 
 ## Known weaknesses
 
@@ -162,7 +223,11 @@ These cases of Credo have no test here:
 |---|---|
 | `*Module.test.ts`, `*ModuleConfig.test.ts` | They test modules and dependency injection |
 | `ConnectionRepository.test.ts` | Connections are not cached |
-| `ConnectionService.test.ts`: `assertConnectionOrOutOfBandExchange`, `getById` and the like | The first belongs to messages without a connection, which only credentials and proofs send. The others test a mock |
+| `ConnectionService.test.ts`: `getById` and the like | They test a mock |
+| `v1-connectionless-proofs.e2e.test.ts`: both sides with a mediator | `mediation_tests.blood` has the way through a mediator, and the scenes for proofs the exchange without a connection |
+| `V*CredentialProtocol*.test.ts`, `V*ProofProtocol.test.ts` | They test mocks. The scenes go through the same steps with real formats |
+| `anoncreds/src/updates/**` | They upgrade databases of old versions of Credo |
+| The recorded messages of Credo's tests for credentials and proofs, and the examples of RFC 0036, 0037, 0453, 0454, 0592, 0593, 0809 and 0510 | Missing. Both sides of every scene are this package, so only the interop test can show that Credo reads what it writes |
 | `MessagePickupSessionService.test.ts`, `MessagePickupApi.test.ts` | There is no table of sessions. `Socket` belongs to one socket |
 | `mediation.test.ts`: restart of the recipient | Every step here runs with a new connection to the database |
 | `models/did/*.test.ts` | They test classes. `old_document_tests.blood` tests what becomes of such a document |

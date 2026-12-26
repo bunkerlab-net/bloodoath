@@ -183,6 +183,8 @@ pub fn create_invitation(tenant: plasma.Tenant, config: Config, options: Invitat
     let version = options.version ?? (if config.wire.has(.V2) && !is_v1_only { synapse.Version.V2 } else { .V1 })
     if !config.wire.has(version) { fail synapse.Fault.VersionOff { version } }
     if options.multi_use && !options.messages.is_empty() { fail bad("Attribute 'multiUseInvitation' can not be 'true' when 'messages' is defined.") }
+    // An answer names the invitation as its parent thread, so the receiver could not name this one.
+    if options.messages.any({ one => one.parent_thread_id().is_some() }) { fail bad("a message with a parent thread can't be in an invitation") }
     if options.routing.is_some() && options.invitation_did.is_some() { fail bad("Both 'routing' and 'invitationDid' cannot be provided at the same time.") }
     let change = Change.new(tenant)
     let body = if version is .V1 { new_v1(tenant, config, options, mut change)? } else { new_v2(tenant, config, options, mut change)? }
