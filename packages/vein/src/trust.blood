@@ -35,10 +35,13 @@ pub enum Cause {
     ClientAttestation { session: str, jwt: str, payload: std.json.Value },
 }
 
+/// Whether somebody vouches for a wallet or its keys.
+fn Cause.is_attestation(c: Cause) -> bool { c is .KeyAttestation { .. } | .ClientAttestation { .. } }
+
 /// Credo's `getTrustedIssuersForVerification`. An application puts its own layer here.
 pub service Trusts {
-    /// `.None` leaves it to the default: every DID is accepted, and no certificate. A list is complete, so an empty one
-    /// trusts nobody.
+    /// `.None` leaves it to the default: every DID is accepted, and no certificate. For the causes `KeyAttestation` and
+    /// `ClientAttestation` the default is nobody. A list is complete, so an empty one trusts nobody.
     fn trusted(tenant: plasma.Tenant, signer: Signer, cause: Cause) -> Option<Vec<serum.TrustedIssuer>> fails { Error }
 }
 
@@ -47,7 +50,8 @@ pub layer Trusts.Unset(): Trusts {
     fn trusted(_tenant: plasma.Tenant, _signer: Signer, _cause: Cause) -> Option<Vec<serum.TrustedIssuer>> fails { Error } { .None }
 }
 
-/// The same certificates for every purpose and tenant, as Credo's `trustedCertificates`. DIDs keep the default.
+/// The same certificates for every purpose and tenant, as Credo's `trustedCertificates`. DIDs keep the default, so an
+/// attestation has to be signed with a certificate.
 pub layer Trusts.Certificates(roots: view Vec<clot.Certificate>): Trusts {
     fn trusted(_tenant: plasma.Tenant, signer: Signer, _cause: Cause) -> Option<Vec<serum.TrustedIssuer>> fails { Error } {
         if signer is .X509 { .. } { .Some([serum.TrustedIssuer.X509(capsid.Trust { issuance: roots.to_owned() })]) } else { .None }

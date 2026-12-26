@@ -88,7 +88,7 @@ Each change of a session writes one event with the topic `SESSION_CHANGED` in th
 | `vein.vci.Issuing` | None. Only the application knows what to issue |
 | `vein.vci.Authorizing` | `Authorizing.Nothing()`: offers only, without a presentation and without wallets that come by themselves |
 | `vein.vci.Approving` | `Approving.Everything()`: no further checks (`verifiedRequestHandler`) |
-| `vein.Trusts` | `Trusts.Unset()` trusts no certificate, so no attestation that is signed with one. Attestations need `Trusts.Certificates(roots)` or a layer of the application |
+| `vein.Trusts` | `Trusts.Unset()` trusts no certificate and nobody's attestation. Attestations need `Trusts.Certificates(roots)`, and a certificate that signs them, or a layer of the application that names DIDs |
 | `vein.vp.Vetting` | `Vetting.Nothing()` |
 | `cannula.Cannula`, `genome.Resolvers`, `serum.TypeMetadata`, `tissue.Contexts`, `tissue.Grafts` | As for `vein.vp` |
 | `spleen.Keys`, `sql.Db`, `std.sys.Clock`, `std.sys.Random` | |
@@ -118,7 +118,7 @@ Between the steps, the application keeps `Started`, `Tokens` and `Deferred`. The
 
 | Service | What |
 |---|---|
-| `vein.Trusts` | Whom to trust for what (`getTrustedIssuersForVerification`). `Trusts.Unset()` accepts every DID and no certificate. `Trusts.Certificates(roots)` adds certificates |
+| `vein.Trusts` | Whom to trust for what (`getTrustedIssuersForVerification`). `Trusts.Unset()` accepts every DID and no certificate. `Trusts.Certificates(roots)` adds certificates. For `Cause.ClientAttestation` and `Cause.KeyAttestation`, the default is nobody for DIDs too, because every wallet can make a DID and attest itself |
 | `vein.vci.Issuing`, `Authorizing`, `Approving`, `Binding` | See above |
 | `vein.vp.Vetting` | Further checks before a session counts as verified (`verifiedAuthorizationResponseHandler`). `Vetting.Nothing()` has none |
 

@@ -74,15 +74,18 @@ fn did_key(tenant: plasma.Tenant, did_url: str) -> clot.Platelet needs { genome.
 ///
 /// The certificates come from `trusted` if it is set, and otherwise from [[Trusts]]. Without a `cause`, only the
 /// signature counts, as for a proof that somebody has a key.
+///
+/// Nobody attests anything unless [[Trusts]] names them. Everybody can make a DID, so a wallet could attest itself.
 pub fn verify_jwt(tenant: plasma.Tenant, token: serum.Token, signer: Signer, cause: Option<Cause>, trusted: Option<Vec<clot.Certificate>>, moment: capsid.Moment, revocation: serum.RevocationCheck) -> clot.Platelet
     needs { Trusts, cannula.Cannula, genome.Resolvers, sql.Db, std.sys.Clock } fails { Error }
 {
     if token.seal().is_symmetric() { fail refused("a symmetric algorithm can't show who signed") }
     let key = match signer {
         .Did { did_url } => {
-            if cause is .Some(why) && Trusts.trusted(tenant, signer, why)? is .Some(list) {
+            if cause is .Some(why) {
                 let own = genome.parse_did(did_url) ?? fail malformed("this is no DID URL")
-                let is_trusted = (dids_in(.Some(list)) ?? []).contains(own.did)
+                let known = dids_in(Trusts.trusted(tenant, signer, why)?)
+                let is_trusted = if known is .Some(all) { all.contains(own.did) } else { !why.is_attestation() }
                 if !is_trusted { fail refused("the signer ${excerpt(own.did)} is not trusted") }
             }
             did_key(tenant, did_url)?

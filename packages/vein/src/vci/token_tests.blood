@@ -127,7 +127,10 @@ fn wallet_cases(c: vein.vp.Cast, t: Town) needs { Stage } fails { vein.Error, st
         // reject-jwk-wallet-attestations, and signers that nobody trusts.
         let other = vein.vp.new_key(c.verifying, .P256)?
         let own_root = vein.vp.certify(c.verifying, "CN=Me", other.1, "CN=Me", other, (-1, 100), false, [])?
+        // The trusted certificates say nothing about DIDs, and that means nobody here.
+        let own_did = vein.vp.person(c.verifying, .P256)?
         let bad: Vec<(str, str)> = [
+            ("signed by a DID that the wallet made", wallet_attestation(c, .Did { did_url: own_did.kid.clone() }, "wallet-1", c.device.1, 3_600)?),
             ("signed by the wallet itself", wallet_attestation(c, .Jwk { key: other.0.clone() }, "wallet-1", c.device.1, 3_600)?),
             ("signed by an unknown certificate", wallet_attestation(c, .X509 { chain: [own_root], key: other.0.clone() }, "wallet-1", c.device.1, 3_600)?),
             ("expired", wallet_attestation(c, provider(c), "wallet-1", c.device.1, -50)?), ("damaged", "${good.jwt}x"),
@@ -221,7 +224,9 @@ fn key_cases(c: vein.vp.Cast) needs { Stage } fails { vein.Error, std.json.Bad }
         // reject-jwk-wallet-attestations is for these too.
         let other = vein.vp.new_key(c.verifying, .P256)?
         let own_root = vein.vp.certify(c.verifying, "CN=Me", other.1, "CN=Me", other, (-1, 100), false, [])?
+        let own_did = vein.vp.person(c.verifying, .P256)?
         let cases: Vec<(str, vein.OwnSigner, str, str)> = [
+            ("signed by a DID that the wallet made", .Did { did_url: own_did.kid.clone() }, "iso_18045_high", "is not trusted"),
             ("a weaker level", provider(c), "iso_18045_enhanced-basic", "Insufficient key_storage"), ("signed by the wallet itself", .Jwk { key: other.0.clone() }, "iso_18045_high", "Error verifying key attestation jwt"),
             ("signed by an unknown certificate", .X509 { chain: [own_root], key: other.0.clone() }, "iso_18045_high", "Error verifying key attestation jwt"),
         ]
