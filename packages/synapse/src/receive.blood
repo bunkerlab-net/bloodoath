@@ -37,6 +37,8 @@ pub struct Inbound {
     priv recipient: Option<OwnKey> = .None,
     /// Whether the envelope proves that the other side of the connection sent this.
     priv is_peer: bool = false,
+    /// The other side used this DID before, and has another one now.
+    priv is_replaced: bool = false,
     /// The name of the message in `marrow.once`, and who is handling it.
     priv claim: str = "",
     priv ticket: str = "",
@@ -47,6 +49,17 @@ pub struct Inbound {
 pub fn Inbound.ready_connection(i: Inbound) -> marrow.record.Record<ConnectionRecord> fails { Fault } {
     let own = i.ready_connection_unproven()?
     if !i.is_peer { fail Fault.Refused { why: "nobody proved that the message is from the other side of the connection" } }
+    own
+}
+
+/// The connection, if its other side sent the message with the DID that it has now. Everything that decides who the other
+/// side is or what it gets from us asks for this: a new DID, an end, mediation and the queue.
+///
+/// In version 1, a message from the DID before can still be on its way. But somebody else may have the keys of that DID,
+/// which can be the reason why the other side has a new one.
+pub fn Inbound.current_connection(i: Inbound) -> marrow.record.Record<ConnectionRecord> fails { Fault } {
+    let own = i.ready_connection()?
+    if i.is_replaced { fail Fault.Refused { why: "the sender's DID was replaced by another one" } }
     own
 }
 
@@ -136,7 +149,14 @@ priv fn now_ms() -> i64 needs { std.sys.Clock } { plasma.now_ms() }
 priv fn open_sealed_v1(tenant: plasma.Tenant, config: Config, sealed: BoxV1) -> Unpacked needs { Wire } fails { Fault } {
     let opened = open_v1(tenant, sealed)?
     let connection: Option<marrow.record.Record<ConnectionRecord>> = .None
-    if opened.sender is .Some(key) { connection = find_by_keys(tenant, opened.recipient.public, key)? }
+    let is_replaced = false
+    if opened.sender is .Some(key) {
+        if find_by_keys(tenant, opened.recipient.public, key)? is .Some(found) {
+            found.record.body.demand(.V1)?
+            is_replaced = !found.is_current
+            connection = .Some(found.record.clone())
+        }
+    }
     let read = try Message.parse(opened.plain, config)
     let message = match read {
         .Ok(own) => own.clone()
@@ -146,7 +166,7 @@ priv fn open_sealed_v1(tenant: plasma.Tenant, config: Config, sealed: BoxV1) -> 
         }
     }
     let inbound = Inbound {
-        tenant: tenant.clone(), message, version: .V1, is_peer: connection.is_some(), connection, sender_key: opened.sender.clone(),
+        tenant: tenant.clone(), message, version: .V1, is_peer: connection.is_some(), is_replaced, connection, sender_key: opened.sender.clone(),
         recipient_key: .Some(opened.recipient.public.clone()), recipient: .Some(opened.recipient.clone()),
         recipient_did: opened.recipient.did.clone(), is_sealed: true, received_at: now_ms(),
     }
@@ -210,6 +230,7 @@ priv fn find_peer(mut i: Inbound, ours: str) needs { Wire } fails { Fault } {
     let found: Option<marrow.record.Record<ConnectionRecord>> = .None
     if i.sender_did is .Some(theirs) { found = find_by_dids(i.tenant, ours, theirs)? }
     if found is .Some(own) {
+        own.body.demand(.V2)?
         if i.sender_did is .Some(theirs) {
             // The other side has replaced this DID, so whoever has its keys now is not the other side.
             if own.body.theirDid is .Some(current) { if !genome.is_same_did(current, theirs) { fail Fault.Refused { why: "the sender's DID was replaced by another one" } } }
@@ -220,6 +241,7 @@ priv fn find_peer(mut i: Inbound, ours: str) needs { Wire } fails { Fault } {
         let is_new = found.is_none()
         if is_new { found = find_by_dids(i.tenant, ours, succession.prior)? }
         if found is .Some(own) {
+            own.body.demand(.V2)?
             let next = own.clone()
             let was_ready = own.body.is_ready()
             let result = follow(i.tenant, mut next, succession, i.sender_did.clone())?
@@ -286,7 +308,8 @@ fn take_in(owner: Option<plasma.Tenant>, config: Config, letter: Letter, connect
     let unpacked = unpack(tenant, config, letter, connection_id)?
     let inbound = unpacked.inbound
     check_attachments(inbound.message, config)?
-    inbound.can_answer = way != .Nothing && inbound.is_sealed && inbound.sender_key.is_some() && inbound.message.has_any_return_route()
+    // Whoever has the keys of a DID that was replaced may be somebody else, so the answer goes to the new one.
+    inbound.can_answer = way != .Nothing && inbound.is_sealed && inbound.sender_key.is_some() && !inbound.is_replaced && inbound.message.has_any_return_route()
     inbound.is_lasting = inbound.can_answer && way == .Lasting
     // A message without an envelope comes from a protocol, which knows what it does, or changes nothing.
     if inbound.is_sealed || inbound.sender_did.is_some() { claim(mut inbound, unpacked.plain)? }

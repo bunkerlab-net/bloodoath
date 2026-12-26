@@ -108,7 +108,7 @@ priv fn rotate_problem(i: synapse.Inbound, code: str, why: str) -> synapse.Outbo
 /// The other side has a new DID. Only the envelope says who they are: DID Rotate has no proof that they have the new
 /// one, so whoever they name gets our messages.
 priv fn take_rotate(i: synapse.Inbound) -> Option<synapse.Outbound> needs { genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { synapse.Fault } {
-    let own = i.ready_connection()?
+    let own = i.current_connection()?
     let next = need_text(i.message.to_value(), "to_did")?
     let old = own.body.theirDid.clone() ?? fail refuse("the connection has no other side")
     let change = Change.after(i)
@@ -142,7 +142,7 @@ priv fn take_rotate(i: synapse.Inbound) -> Option<synapse.Outbound> needs { geno
 }
 
 priv fn take_rotate_ack(i: synapse.Inbound) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
-    let own = i.ready_connection()?
+    let own = i.current_connection()?
     let step = rotating(own.body) ?? fail refuse("No did rotation data found for this connection")
     if step.threadId != i.message.thread_id() { fail refuse("Existing did rotation flow thread id does not match incoming message") }
     let old = own.body.did.clone()
@@ -158,7 +158,7 @@ priv fn take_rotate_ack(i: synapse.Inbound) -> Option<synapse.Outbound> needs { 
 }
 
 priv fn take_rotate_problem(i: synapse.Inbound) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
-    let own = i.ready_connection()?
+    let own = i.current_connection()?
     let step = rotating(own.body) ?? fail refuse("No did rotation data found for this connection")
     // Credo 0.7.5 writes no thread here.
     if i.message.thread().thread_id is .Some(id) { if id != step.threadId { fail refuse("Existing did rotation flow thread id does not match incoming message") } }
@@ -169,7 +169,7 @@ priv fn take_rotate_problem(i: synapse.Inbound) -> Option<synapse.Outbound> need
 }
 
 priv fn take_hangup(i: synapse.Inbound) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
-    let own = i.ready_connection()?
+    let own = i.current_connection()?
     let previous = own.body.state.clone()
     let old = own.body.theirDid.clone()
     if old is .Some(did) { own.body.previousTheirDids.push(did.clone()) }

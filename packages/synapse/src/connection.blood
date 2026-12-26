@@ -53,6 +53,12 @@ pub struct Label { pub name: str, pub value: str }
 
 pub fn ConnectionRecord.version(c: ConnectionRecord) -> Version { c.didcommVersion ?? .V1 }
 
+/// Refuses an envelope of the other version. The same person can often make both, but the checks of the two versions
+/// differ, and nobody may choose the weaker ones for a connection.
+fn ConnectionRecord.demand(c: ConnectionRecord, version: Version) fails { Fault } {
+    if c.version() != version { fail Fault.Refused { why: "the connection uses the other version of DIDComm" } }
+}
+
 pub fn ConnectionRecord.is_ready(c: ConnectionRecord) -> bool { c.state == COMPLETED || c.state == RESPONSE_SENT }
 
 /// A `did:peer:4` is found by both of its forms.
@@ -117,9 +123,12 @@ pub fn find_by_dids(tenant: plasma.Tenant, ours: str, theirs: str) -> Option<mar
     if found.len() == 1 { .Some(found[0].clone()) } else { .None }
 }
 
+/// A connection that a key belongs to. `is_current` is false if only a DID has it that the other side has replaced.
+struct Known { record: marrow.record.Record<ConnectionRecord>, is_current: bool }
+
 /// The connection of two keys, which the DIDs on both sides have. A key can be in several DIDs, so every pair is
 /// looked at.
-fn find_by_keys(tenant: plasma.Tenant, ours: clot.Platelet, theirs: clot.Platelet) -> Option<marrow.record.Record<ConnectionRecord>> needs { sql.Db } fails { Fault } {
+fn find_by_keys(tenant: plasma.Tenant, ours: clot.Platelet, theirs: clot.Platelet) -> Option<Known> needs { sql.Db } fails { Fault } {
     let mine = dids_with(tenant, ours, .Created)?
     let others = dids_with(tenant, theirs, .Received)?
     let found: Vec<marrow.record.Record<ConnectionRecord>> = []
@@ -128,7 +137,8 @@ fn find_by_keys(tenant: plasma.Tenant, ours: clot.Platelet, theirs: clot.Platele
             if find_by_dids(tenant, our_did, their_did)? is .Some(one) { if !found.any({ f => f.id == one.id }) { found.push(one.clone()) } }
         }
     }
-    if found.len() == 1 { .Some(found[0].clone()) } else { .None }
+    if found.len() != 1 { return .None };
+    .Some(Known { record: found[0].clone(), is_current: others.any({ did => is_did(did, found[0].body.theirDid) }) })
 }
 
 priv fn dids_with(tenant: plasma.Tenant, key: clot.Platelet, role: genome.DidRole) -> Vec<str> needs { sql.Db } fails { Fault } {

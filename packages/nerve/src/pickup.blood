@@ -100,7 +100,7 @@ priv fn has_way(i: synapse.Inbound, c: synapse.ConnectionRecord) -> bool needs {
 
 /// Version 1.0 has no confirmation. So the messages leave the queue in the transaction that stores the answer.
 priv fn take_batch_pickup(config: Config, i: synapse.Inbound) -> Option<synapse.Outbound> needs { genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { synapse.Fault } {
-    let connection = i.ready_connection()?
+    let connection = i.current_connection()?
     if !has_way(i, connection.body)? { fail refuse("there is no way to deliver the messages") }
     let all = take_queued(i.tenant, config, connection.id, .None, count_of(i.message.to_value(), "batch_size")? ?? fail bad("batch_size is missing"))?
     let batch: Vec<std.json.Value> = []
@@ -126,7 +126,7 @@ priv fn take_batch_pickup(config: Config, i: synapse.Inbound) -> Option<synapse.
 }
 
 priv fn take_status_request(i: synapse.Inbound, is_v4: bool) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
-    let connection = i.ready_connection()?
+    let connection = i.current_connection()?
     let v = i.message.to_value()
     let out = status_message(i, is_v4, waiting(i, connection.id, recipient_of(v, is_v4)?)?)?
     copy_recipient(v, mut out, is_v4)
@@ -134,7 +134,7 @@ priv fn take_status_request(i: synapse.Inbound, is_v4: bool) -> Option<synapse.O
 }
 
 priv fn take_delivery_request(config: Config, i: synapse.Inbound, is_v4: bool) -> Option<synapse.Outbound> needs { genome.Resolvers, sql.Db, std.sys.Clock, std.sys.Random } fails { synapse.Fault } {
-    let connection = i.ready_connection()?
+    let connection = i.current_connection()?
     if !has_way(i, connection.body)? { fail refuse("there is no way to deliver the messages") }
     let v = i.message.to_value()
     let name = if is_v4 { "message_count_limit" } else { "limit" }
@@ -147,7 +147,7 @@ priv fn take_delivery_request(config: Config, i: synapse.Inbound, is_v4: bool) -
 }
 
 priv fn take_messages_received(i: synapse.Inbound, is_v4: bool) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
-    let connection = i.ready_connection()?
+    let connection = i.current_connection()?
     let ids = texts_of(i.message.to_value(), "message_id_list", MAX_IDS)? ?? fail bad("message_id_list is missing")
     // Before the count, because a message that was handed out more than a minute ago waits again. Deleting it twice has
     // the same result as once, so it does not need the transaction of the answer.
@@ -162,7 +162,7 @@ priv fn can_live(config: Config, i: synapse.Inbound) -> bool { i.is_lasting && !
 
 /// Credo 0.7.5 also says yes on a single HTTP request, and then never delivers anything.
 priv fn take_live_change(config: Config, i: synapse.Inbound, is_v4: bool) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
-    let connection = i.ready_connection()?
+    let connection = i.current_connection()?
     let wants = flag_of(i.message.to_value(), "live_delivery")? ?? fail bad("live_delivery is missing")
     if wants && is_v4 && !can_live(config, i) {
         let report = synapse.Message.new(PICKUP_PROBLEM_V4)?
@@ -417,7 +417,7 @@ pub layer MessagePickup(config: Config): synapse.Handlers needs { synapse.Wire }
 }
 
 priv fn take_pickup_problem(i: synapse.Inbound) -> Option<synapse.Outbound> needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
-    let connection = i.ready_connection()?
+    let connection = i.current_connection()?
     let v = i.message.to_value()
     let body = note_of(i, connection.id)
     push_text(mut body, "parentThreadId", i.message.parent_thread_id())

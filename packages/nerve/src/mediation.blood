@@ -203,7 +203,7 @@ fn leave_mediator(mut change: Change, config: Config, mediation: marrow.record.R
 
 /// The mediation of ours that an answer of the mediator is about.
 priv fn asked(i: synapse.Inbound, is_v2: bool) -> marrow.record.Record<synapse.MediationRecord> needs { sql.Db } fails { synapse.Fault } {
-    let connection = i.ready_connection()?
+    let connection = i.current_connection()?
     let own = find_mediation_by_connection(i.tenant, connection.id, synapse.RECIPIENT)? ?? fail refuse("this connection was not asked for mediation")
     if is_mediation_v2(own.body) != is_v2 { fail refuse("the mediation uses the other version of the protocol") }
     own
@@ -225,7 +225,7 @@ priv fn take_grant(i: synapse.Inbound, is_v2: bool) -> Option<synapse.Outbound> 
         own.body.endpoint = .Some(need_text(v, "endpoint")?)
         let keys = texts_of(v, "routing_keys", MAX_KEYS)? ?? fail bad("the grant has no routing_keys")
         own.body.routingKeys = [synapse.Address.of_verkey(k)?.verkey()? for k in keys]
-        let connection = i.ready_connection()?
+        let connection = i.current_connection()?
         let state = connection.body.state.clone()
         if note_did_keys(mut connection.body, MEDIATION_PROTOCOL, keys.any({ k => k.starts_with("did:key:") })) { change.connection(connection, state) }
     }
@@ -397,7 +397,7 @@ priv fn grant(tenant: plasma.Tenant, config: Config, mut own: synapse.MediationR
 }
 
 priv fn take_request(config: Config, i: synapse.Inbound, is_v2: bool) -> Option<synapse.Outbound> needs { synapse.Tools } fails { synapse.Fault } {
-    let connection = i.ready_connection()?
+    let connection = i.current_connection()?
     let change = Change.after(i)
     let known = find_mediation_by_connection(i.tenant, connection.id, synapse.MEDIATOR)?
     if known is .Some(own) {
@@ -448,7 +448,7 @@ pub fn deny_mediation(tenant: plasma.Tenant, config: Config, mediation_id: str) 
 
 /// The mediation that we grant to whoever sent the message.
 priv fn served(i: synapse.Inbound, is_v2: bool) -> marrow.record.Record<synapse.MediationRecord> needs { sql.Db } fails { synapse.Fault } {
-    let own = synapse.granted_to(i.tenant, i.ready_connection()?.id)?
+    let own = synapse.granted_to(i.tenant, i.current_connection()?.id)?
     if is_mediation_v2(own.body) != is_v2 { fail refuse("the mediation uses the other version of the protocol") }
     own
 }
@@ -478,7 +478,7 @@ priv fn take_keylist_update(config: Config, i: synapse.Inbound, is_v2: bool) -> 
     out.set(if is_v2 { "updated" } else { "updated" }, genome.list_value(move updated))
     let change = Change.after(i)
     if !is_v2 {
-        let connection = i.ready_connection()?
+        let connection = i.current_connection()?
         if note_did_keys(mut connection.body, MEDIATION_PROTOCOL, changes.any({ c => c.recipient.starts_with("did:key:") })) { change.connection(connection, connection.body.state) }
     }
     change.reply(synapse.Outbound { message: out })

@@ -229,9 +229,45 @@ priv fn plaintext() needs { Stage } fails { Fault, sql.Error, spleen.Fault, geno
     let look = message(LOOK)?
     receive_plain(b, BOTH, look.to_value(), .Some("plain"))?
     assert notes(b, "look")?.contains(look.id()) && !noted_for(b, "change")?.contains("plain")
-    // Over the network nobody can name a connection at all.
-    assert (try receive_http(BOTH, V1_MEDIA, message(LOOK)?.to_json())) is .Err(.Refused { .. })
+    // Over the network it is refused, whatever it names and whichever way it comes.
+    let open = message(LOOK)?.to_json()
+    assert (try receive_http(BOTH, V1_MEDIA, open)) is .Err(.Malformed { .. })
     assert (try receive_http(BOTH, V2_ENCRYPTED_MEDIA, letter(.Some(alice), [bob])?.encode())) is .Err(.Malformed { .. })
+    let session = Session.new(BOTH, .Some(b.clone()))
+    assert (try session.receive(open)) is .Err(.Malformed { .. }) && (try take_bytes(b, BOTH, open)) is .Err(.Malformed { .. })
+    assert (try receive_sealed(b, BOTH, open)) is .Err(.Malformed { .. })
+}
+
+/// Each version has checks of its own, so nobody can choose the other one for a connection. The keys are right here.
+priv fn other_version(version: Version) needs { Stage } fails { Fault, sql.Error, spleen.Fault, genome.Fault } {
+    let (a, b) = (tenant_a(), tenant_b())
+    let name = "other-${version.text()}"
+    let alice = new_did(a, version, "https://alice.example")?
+    let bob = new_did(b, version, "https://bob.example")?
+    connect(a, name, alice, bob, version)?
+    connect(b, name, bob, alice, version)?
+    let look = message(LOOK)?
+    deliver_to(version, sealed(a, name, look)?)?
+    assert notes(b, "look")?.contains(look.id())
+    let _ = marrow.record.change<ConnectionRecord>(b, name, |mut c: ConnectionRecord| -> () { c.didcommVersion = .Some(match version { .V1 => .V2, .V2 => .V1 }) })?
+    let made = try deliver_to(version, sealed(a, name, message(LOOK)?)?)
+    let .Err(.Refused { why }) = made else { fail Fault.NoRecipient }
+    assert why.contains("other version")
+}
+
+/// A message that is only signed is for whoever it names, and each name costs a lookup.
+priv fn crowds() needs { Stage } fails { Fault, sql.Error, spleen.Fault, genome.Fault } {
+    let alice = new_agent(tenant_a(), .X25519)?
+    let bob = new_agent(tenant_b(), .X25519)?
+    for (count, is_good) in [(8u64, true), (9, false)] {
+        let to: Vec<str> = [bob.did.clone()]
+        while to.len() < count { to.push("did:web:nobody${to.len()}.example") }
+        let look = Message.new("https://example.org/test/1.0/crowd")?
+        let signed = pack_signed(tenant_a(), look.to_v2(Headers { from: .Some(alice.did.clone()), to }), alice.signer, alice.signer_kid)?
+        let made = try receive_http(BOTH, V2_SIGNED_MEDIA, signed, .Some(tenant_b()))
+        assert made.is_ok() == is_good
+        if !is_good { assert made is .Err(.TooLarge { .. }) }
+    }
 }
 
 priv fn play_refusals() needs { Bench0 } fails { Fault, sql.Error, spleen.Fault, genome.Fault } {
@@ -240,6 +276,9 @@ priv fn play_refusals() needs { Bench0 } fails { Fault, sql.Error, spleen.Fault,
             refusals(.V1)?
             refusals(.V2)?
             plaintext()?
+            other_version(.V1)?
+            other_version(.V2)?
+            crowds()?
         }
     }
 }
