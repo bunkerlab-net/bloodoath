@@ -22,7 +22,7 @@ pub struct Config {
     /// The time for a call with all its redirects, and for each message that a WebSocket sends. Credo's
     /// DIDComm transport waits as long.
     pub total_timeout_ms: u64 = 15_000,
-    /// The largest body of an answer, or message of a WebSocket.
+    /// The largest body of an answer, or message of a WebSocket, unless the request says otherwise.
     pub max_response_bytes: u64 = 2_097_152,
     /// Certificate authorities to trust beside the system's, as DER.
     pub authorities: Vec<Vec<u8>> = [],
@@ -47,8 +47,8 @@ pub struct Request {
     pub administrator: bool = false,
     /// The time for the whole call, if it is less than what the config allows.
     pub limit_ms: u64 = std.u64.MAX,
-    /// The largest answer, if it is less than what the config allows.
-    pub max_bytes: u64 = std.u64.MAX,
+    /// The largest answer, instead of what the config says. See [[Request.at_most]].
+    pub max_bytes: Option<u64> = .None,
 }
 
 pub fn Request.get(url: str) -> Request { Request { url: url.clone() } }
@@ -69,8 +69,10 @@ pub fn Request.from_administrator(move r: Request) -> Request {
     r
 }
 
+/// Sets the largest answer for this call, below or above what the config says. The answer is held in memory, so
+/// the limit must come from the caller's own rules and never from the other server alone.
 pub fn Request.at_most(move r: Request, bytes: u64) -> Request {
-    r.max_bytes = bytes
+    r.max_bytes = .Some(bytes)
     r
 }
 

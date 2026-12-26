@@ -33,7 +33,7 @@ A `Fault` can name the host, but never a path, a query, a header or a body.
 | --- | --- | --- |
 | Look up, connect and TLS handshake | 5 s | |
 | Whole call with its redirects, or one message of a WebSocket that is sent | 15 s | `within` lowers it |
-| Body of an answer, or one message of a WebSocket | 2 MiB | `at_most` lowers it |
+| Body of an answer, or one message of a WebSocket | 2 MiB | `at_most` lowers or raises it |
 
 The head of an answer may be 64 KiB.
 

@@ -197,10 +197,12 @@ test "an answer may only be as large as the limit, whatever its framing" {
             ], { port => [outcome(here(port)), outcome(here(port)), outcome(here(port)), outcome(here(port)), outcome(here(port).at_most(1)), outcome(here(port).at_most(2))] })?
             assert seen == ["too_large", "too_large", "too_large", "garbled", "too_large", "200 hi"]
         }
-        // The default is 2 MiB, and a call cannot ask for more.
+        // The default is 2 MiB, and a call can ask for more.
         provide { Cannula.Live(Config {}) } {
-            let (seen, _) = staged([.Say("HTTP/1.1 200 OK\r\nContent-Length: 2097153\r\n\r\n")], { port => [outcome(here(port).at_most(3_000_000))] })?
-            assert seen == ["too_large"]
+            let large = "x".repeat(2_097_153)
+            let answer = "HTTP/1.1 200 OK\r\nContent-Length: 2097153\r\n\r\n$large"
+            let (seen, _) = staged([.Say(answer.clone()), .Say(answer.clone()), .Say(answer)], { port => [outcome(here(port)), outcome(here(port).at_most(2_097_152)), outcome(here(port).at_most(2_097_153))] })?
+            assert seen == ["too_large", "too_large", "200 $large"]
         }
     }
 }
