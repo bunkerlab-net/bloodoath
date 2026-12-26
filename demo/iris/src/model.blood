@@ -9,7 +9,7 @@ pub enum Msg {
     Search(u64), CreateDid,
     Poll, ReadLink(str), TakeOffer, OpenItem(str), AnswerRequest, ViewCard(str, str),
     SelectForm(str), SubmitForm,
-    Peer(str), Invite, Talk(str),
+    Peer(str), Invite, Talk(str), Develop,
 }
 
 struct Pending { id: u32, path: str, background: bool }
@@ -18,10 +18,14 @@ pub struct Model {
     outbox: Outbox = Outbox {}
     pending: Vec<Pending> = []
     ticking: bool = false
+    reduced: bool = false
+    development: u32 = 0
+    developing: bool = false
     page: Page = .Welcome
     menu: bool = false
     polling: bool = false
     data: Map<str, std.json.Value> = Map.new()
+    revoked: Map<str, bool> = Map.new()
     offset: u64 = 0
     link: str = ""
     code: Option<Code> = .None
@@ -62,6 +66,10 @@ fn Model.choice(s: Model, key: str, fallback: str) -> view str {
 
 fn date(value: std.json.Value, key: str) -> str {
     let .Some(t) = value.get_view(key) else { return "" }
+    if t.as_str_view() is .Some(sent) {
+        let time = std.time.parse_rfc3339(sent) catch { std.Malformed { .. } => return "" }
+        return std.time.format_civil(std.time.utc(time), "%Y-%m-%d %H:%M UTC")
+    }
     let ms = t.as_i64() ?? 0
     if ms <= 0 || ms > 9_223_372_036_854 { return "" }
     std.time.format_civil(std.time.utc(std.time.Timestamp { ns: ms * 1_000_000 }), "%Y-%m-%d %H:%M UTC")
@@ -99,6 +107,7 @@ fn Model.clear_form(mut s: Model) {
 
 fn Model.go(mut s: Model, page: Page) {
     s.clear_form()
+    s.development = 0
     s.pending.clear()
     s.data = Map.new()
     s.link = ""
@@ -114,7 +123,13 @@ fn Model.go(mut s: Model, page: Page) {
         }
         .People => if admin(s) { s.people_search(0) }
         .DIDs => s.send("dids", "{}")
-        .Welcome => { s.me = .Null; s.returning = ""; s.enrollment = ""; s.admin_link = false }
+        .Welcome => {
+            s.me = .Null
+            s.revoked = Map.new()
+            s.returning = ""
+            s.enrollment = ""
+            s.admin_link = false
+        }
         .Account => s.send("me", "{}")
     }
 }
@@ -217,9 +232,14 @@ fn Model.act(mut s: Model, move msg: Msg) {
     match move msg {
         .Start => s.ask("enrollment", "enrollment", "{}", false)
         .Tick => s.ticking = false
+        .Develop => {
+            s.developing = false
+            if s.development > 0 { s.development -= 1 }
+        }
         .Peer(id) => {
             s.clear_form()
             s.fields.insert("peer", move id)
+            s.develop()
             s.news(false)
         }
         .Invite => s.invite()
@@ -243,9 +263,10 @@ fn Model.act(mut s: Model, move msg: Msg) {
                     s.send("wallet/refresh", "{\"id\":${q(id)},\"shelf\":${q(shelf)}}")
                 }
                 s.data.insert("card", move found)
+                s.develop()
             }
         }
-        .SelectForm(id) => s.select_form(id)
+        .SelectForm(id) => { s.select_form(id); s.develop() }
         .SubmitForm => s.submit_form()
         .Reply(r) => s.reply(r)
         .Edit(key, value) | .Choose(key, value) => s.fields.insert(move key, move value)
@@ -269,12 +290,16 @@ fn Model.act(mut s: Model, move msg: Msg) {
 }
 
 pub fn on(mut s: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
-    if !(msg is .Tick | .Poll | .Reply(_) | .Edit(_, _)) {
+    if !(msg is .Tick | .Poll | .Reply(_) | .Edit(_, _) | .Develop) {
         if s.busy() { return move cmds }
         s.problem = ""
         s.note = ""
     }
     s.act(move msg)
+    if s.development > 0 && !s.developing {
+        cmds.after(std.time.millis(16), Msg.Develop)
+        s.developing = true
+    }
     if s.outbox.open > 0 && !s.ticking {
         cmds.after(std.time.millis(50), Msg.Tick)
         s.ticking = true
@@ -309,4 +334,13 @@ fn Model.news(mut s: Model, background: bool) {
         }
         _ => {}
     }
+}
+
+fn Model.develop(mut s: Model) {
+    if !s.reduced { s.development = 12 }
+}
+
+fn Model.progress(s: Model) -> f32 {
+    let left = s.development.to_f32() / 12.0
+    1.0 - left * left
 }

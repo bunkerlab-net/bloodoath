@@ -85,7 +85,7 @@ priv fn document(s: Model, mut v: ui.View<Msg>) {
             note(mut v, "Clear the address to remove the website from the public document.")
             let url = if s.field("website").is_empty() { "null" } else { q(s.field("website")) }
             action(mut v, "Update website", .Send("dids/change", "{\"id\":${q(did)},\"url\":$url}"))
-            danger(s, mut v, did, "Deactivate DID", "This permanently ends this identifier.", .Send("dids/end", by_id(did)))
+            danger(s, mut v, did.to_owned(), "Deactivate DID", "This permanently ends this identifier.", .Send("dids/end", by_id(did)))
         }
     }
     heading(mut v, "DID document")
@@ -95,7 +95,8 @@ priv fn document(s: Model, mut v: ui.View<Msg>) {
 fn dids(s: Model, mut v: ui.View<Msg>) {
     if !s.field("document").is_empty() { document(s, mut v); return }
     if s.field("mode") == "make" { make_did(s, mut v); return }
-    body(mut v, "A decentralised identifier (DID) points to a document with public keys. Look up any supported DID, including did:web.")
+    heading(mut v, "Look up public keys")
+    body(mut v, "Paste a decentralised identifier (DID) to see its document. You can also look up did:web addresses.")
     field(s, mut v, "resolve", "DID to look up")
     secondary(mut v, "Look up DID", .Send("dids/resolve", by_id(s.field("resolve"))))
     gap(mut v, 8.0)
@@ -103,14 +104,17 @@ fn dids(s: Model, mut v: ui.View<Msg>) {
     action(mut v, "New DID", .Choose("mode", "make"))
     let items = s.list("dids", "dids")
     if items.len == 0 && !s.busy() { note(mut v, "Create a DID to inspect its keys.") }
-    for item in items {
+    for i in 0..items.len {
+        let item = items[i]
+        divider(mut v)
         let did = text(item, "did")
         v.col(did, ui.Box { gap: 6.0 }) { mut v =>
+            sample(mut v, did, 66.0, yes(item, "is_deactivated"))
             let end = std.text.floor_char_boundary(did, std.num.min(46u64, did.len()))
             body(mut v, if end < did.len() { "${did[0..end]}…" } else { did.to_owned() })
             note(mut v, date(item, "created_at"))
             if yes(item, "is_deactivated") { body(mut v, "Deactivated") }
-            else { secondary(mut v, "View document", .Send("dids/resolve", by_id(did))); v.describe(0, did) }
+            else { secondary(mut v, numbered("View document", i, items.len), .Send("dids/resolve", by_id(did))); v.describe(0, did) }
         }
     }
 }

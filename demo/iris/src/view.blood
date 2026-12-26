@@ -5,9 +5,9 @@ const VEIN: u32 = 0x691c38
 const ARTERY: u32 = 0xb62849
 const CELL: u32 = 0xff807e
 const PLASMA: u32 = 0xffdb91
-const LIGHT: u32 = 0xfff2ef
-const ROSE: u32 = 0xf2bcc9
-const EDGE: u32 = 0xb67589
+const LIGHT: u32 = 0xfff7fa
+const ROSE: u32 = 0x734858
+const EDGE: u32 = 0xac818f
 
 fn ink(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
 fn wide(mut v: ui.View<Msg>) -> bool { v.width() >= 840.0 }
@@ -20,15 +20,17 @@ fn line(mut v: ui.View<Msg>, t: str, size: f32, face: u8, rgb: u32) {
     let style = typeface(mut v, size, face, rgb)
     v.text_box("", t, .Fill, .Fixed(size * 1.32), style)
 }
-fn title(mut v: ui.View<Msg>, t: str) { line(mut v, t, 32.0, ui.FACE_BOLD, LIGHT) }
-fn heading(mut v: ui.View<Msg>, t: str) { line(mut v, t, 21.0, ui.FACE_SEMIBOLD, LIGHT) }
+fn title(mut v: ui.View<Msg>, t: str) { line(mut v, t, 30.0, ui.FACE_BOLD, MARROW) }
+fn heading(mut v: ui.View<Msg>, t: str) { line(mut v, t, 21.0, ui.FACE_SEMIBOLD, MARROW) }
 
 // The web host paints one line per run. Break at spaces when possible and
 // at UTF-8 boundaries for long identifiers. Keep the copy action lossless.
-fn paragraph(mut v: ui.View<Msg>, t: str, size: f32, rgb: u32) {
+fn paragraph(mut v: ui.View<Msg>, t: str, size: f32, rgb: u32, form: bool = false, inset: f32 = 0.0) {
     if t.is_empty() { return }
-    let room = if wide(mut v) { std.num.min(420.0, v.width() * 0.54 - 86.0) } else { std.num.min(458.0, v.width() - 72.0) }
-    let limit = std.num.max(12u64, (room / (size * 0.54)).to_u64())
+    let room = if wide(mut v) {
+        if form { std.num.min(430.0, v.width() * 0.54 - 80.0) } else { std.num.min(610.0, v.width() - dark_width(mut v) - 96.0) }
+    } else { std.num.min(if form { 430.0 } else { 600.0 }, v.width() - 72.0) }
+    let limit = std.num.min(70u64, std.num.max(12u64, ((room - inset) / (size * 0.54)).to_u64()))
     let style = typeface(mut v, size, ui.FACE_REGULAR, rgb)
     v.col("", ui.Box {}) { mut v =>
         let at = 0u64
@@ -46,29 +48,74 @@ fn paragraph(mut v: ui.View<Msg>, t: str, size: f32, rgb: u32) {
         }
     }
 }
-fn body(mut v: ui.View<Msg>, t: str) { paragraph(mut v, t, 16.0, LIGHT) }
+fn body(mut v: ui.View<Msg>, t: str) { paragraph(mut v, t, 16.0, MARROW) }
 fn note(mut v: ui.View<Msg>, t: str) { paragraph(mut v, t, 14.0, ROSE) }
 
-fn button(mut v: ui.View<Msg>, key: str, label: str, primary: bool, move action: Msg) {
-    let fill = if primary { PLASMA } else { VEIN }
-    let fg = if primary { MARROW } else { LIGHT }
-    let hover = if primary { LIGHT } else { 0x892844u32 }
-    let style = v.style(ui.Style {
-        bg: .Some(ink(fill)), color: .Some(ink(fg)), hover_bg: .Some(ink(hover)),
-        pressed_bg: .Some(ink(LIGHT)), pressed_color: .Some(ink(MARROW)),
-        radius: 8.0, font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), text_align: .Some(.Center),
-    })
-    v.button_box(key, label, .Fill, .Fixed(46.0), style, move action)
+fn divider(mut v: ui.View<Msg>) {
+    v.rect("", ui.Box { h: .Fixed(1.0), style: paper(mut v, 0xe9ccd6) })
 }
-fn action(mut v: ui.View<Msg>, label: str, move msg: Msg) { button(mut v, label, label, true, move msg) }
-fn secondary(mut v: ui.View<Msg>, label: str, move msg: Msg) { button(mut v, label, label, false, move msg) }
+
+// List actions need an audible and visible distinction even when the
+// underlying credentials have identical titles.
+fn numbered(label: str, index: u64, count: u64) -> str {
+    if count <= 1 { label.clone() } else { "$label (${index + 1})" }
+}
+
+priv fn destination(mut v: ui.View<Msg>, label: str, active: bool, move msg: Msg) {
+    let style = v.style(ui.Style {
+        bg: .Some(ink(if active { ARTERY } else { LIGHT })), color: .Some(ink(if active { LIGHT } else { MARROW })),
+        hover_bg: .Some(ink(if active { VEIN } else { 0xf8dbe4u32 })), radius: 22.0,
+        font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD), text_align: .Some(.Center),
+    })
+    v.button_box(label, label, .Fixed(220.0), .Fixed(45.0), style, move msg)
+    v.describe(if active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+}
+// The web host estimates the advance of bold labels. Leave room inside
+// the clip for wide letters as well as the padding on the control.
+fn fit(mut v: ui.View<Msg>, label: str, pt: f32, pad: f32) -> ui.Sizing {
+    let w = v.measure_text(label, ui.Font.sized(pt, ui.FACE_SEMIBOLD))
+    .Fixed(w * 1.07 + pad * 2.0 + 6.0)
+}
+fn action(mut v: ui.View<Msg>, label: str, move msg: Msg) {
+    let style = v.style(ui.Style {
+        bg: .Some(ink(ARTERY)), color: .Some(ink(0xffffff)), hover_bg: .Some(ink(VEIN)),
+        radius: 23.0, pad: ui.Insets { left: 18.0, right: 18.0 }, font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), text_align: .Some(.Center),
+    })
+    let width = fit(mut v, label, 16.0, 18.0)
+    v.button_box(label, label, width, .Fixed(46.0), style, move msg)
+}
+fn secondary(mut v: ui.View<Msg>, label: str, move msg: Msg) {
+    let style = v.style(ui.Style {
+        bg: .Some(ink(0xf6dbe4)), color: .Some(ink(VEIN)), hover_bg: .Some(ink(0xf4c3d1)),
+        pad: ui.Insets { left: 12.0, right: 12.0 }, radius: 19.0,
+        font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), text_align: .Some(.Center),
+    })
+    let width = fit(mut v, label, 15.0, 12.0)
+    v.button_box(label, label, width, .Fixed(39.0), style, move msg)
+}
+
+fn option(mut v: ui.View<Msg>, key: str, label: str, selected: bool, move msg: Msg) {
+    let style = v.style(ui.Style {
+        bg: .Some(ink(if selected { 0xf8dbe4u32 } else { LIGHT })), color: .Some(ink(MARROW)),
+        hover_bg: .Some(ink(0xf4c3d1)), border: .Some(ink(if selected { ARTERY } else { EDGE })),
+        border_w: 1.0, radius: 7.0, pad: ui.Insets { left: 10.0, right: 10.0 }, font: ui.Font.sized(15.0, ui.FACE_MEDIUM), text_align: .Some(.Center),
+    })
+    let mark = if selected { "✓" } else { "○" }
+    v.row(key, ui.Box { align: .Center, gap: 4.0 }) { mut v =>
+        let symbol = typeface(mut v, 17.0, ui.FACE_SEMIBOLD, if selected { ARTERY } else { ROSE })
+        v.text_box("mark", mark, .Fixed(19.0), .Fixed(22.0), symbol)
+        let width = fit(mut v, label, 15.0, 10.0)
+        v.button_box("toggle", label, width, .Fixed(40.0), style, move msg)
+        v.describe_switch(selected)
+    }
+}
 fn field(s: Model, mut v: ui.View<Msg>, key: str, label: str) {
     let style = v.style(ui.Style {
-        bg: .Some(ink(MARROW)), color: .Some(ink(LIGHT)), border: .Some(ink(EDGE)), border_w: 1.5,
-        pressed_border: .Some(ink(PLASMA)), radius: 8.0, font: ui.Font.sized(16.0, ui.FACE_REGULAR),
+        bg: .Some(ink(0xffffff)), color: .Some(ink(MARROW)), border: .Some(ink(EDGE)), border_w: 1.0,
+        pressed_border: .Some(ink(VEIN)), radius: 8.0, font: ui.Font.sized(16.0, ui.FACE_REGULAR),
     })
     v.col("field-$key", ui.Box { gap: 5.0 }) { mut v =>
-        line(mut v, label, 15.0, ui.FACE_MEDIUM, LIGHT)
+        line(mut v, label, 15.0, ui.FACE_MEDIUM, MARROW)
         v.field(key, label, s.field(key), ui.FieldSpec { h: .Fixed(46.0), style }, { move t => Msg.Edit(key.clone(), move t) })
     }
 }
@@ -79,59 +126,33 @@ fn danger(s: Model, mut v: ui.View<Msg>, id: str, label: str, warning: str, move
             secondary(mut v, "Cancel", .Confirm(""))
             action(mut v, "Confirm", move msg)
         }
-    } else { secondary(mut v, label, .Confirm(id.clone())) }
-}
-
-// Concentric, off-axis impressions give each cell its pale rim and well.
-priv fn disc(mut v: ui.View<Msg>, x: f32, y: f32, d: f32, rgb: u32) {
-    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, d, d), fill: ink(rgb), radius: d / 2.0 })
-}
-fn cell(mut v: ui.View<Msg>, x: f32, y: f32, d: f32) {
-    disc(mut v, x, y, d, 0x961b3d)
-    disc(mut v, x, y, d * 0.96, CELL)
-    disc(mut v, x + d * 0.024, y + d * 0.041, d * 0.93, 0xe64052)
-    disc(mut v, x + d * 0.15, y + d * 0.13, d * 0.61, 0xff665e)
-    disc(mut v, x + d * 0.17, y + d * 0.14, d * 0.59, ARTERY)
-    disc(mut v, x + d * 0.25, y + d * 0.25, d * 0.48, 0x861936)
-    disc(mut v, x + d * 0.29, y + d * 0.32, d * 0.41, 0xa42446)
-}
-fn banner(mut v: ui.View<Msg>, big: bool) {
-    let style = v.style(ui.Style { bg: .Some(ink(VEIN)), clip_children: true })
-    let width = if big { std.num.min(v.width() * 0.46, 630.0) } else { v.width() }
-    let height = if big { std.num.max(580.0, v.height()) } else { 198.0 }
-    let p = if big { 52.0 } else { 22.0 }
-    v.col("film", ui.Box { style, w: .Fixed(width), h: .Fixed(height), pad: ui.Insets.all(p), justify: .Center }) { mut v =>
-        if big {
-            cell(mut v, -54.0, -105.0, 244.0)
-            cell(mut v, width * 0.51, -width * 0.32, width * 0.61)
-            cell(mut v, width * 0.79, height * 0.40, width * 0.26)
-            cell(mut v, -width * 0.24, height - width * 0.31, width * 0.56)
-            cell(mut v, width * 0.48, height - width * 0.46, width * 0.62)
-            cell(mut v, width * 0.29, height - width * 0.26, width * 0.23)
-        } else {
-            cell(mut v, width - 120.0, -45.0, 168.0)
-            cell(mut v, width - 166.0, 102.0, 72.0)
-            cell(mut v, width - 75.0, 144.0, 107.0)
-        }
-        line(mut v, "Oath", if big { 96.0 } else { 64.0 }, ui.FACE_BOLD, LIGHT)
-        line(mut v, "Trust in Blood", if big { 30.0 } else { 23.0 }, ui.FACE_LIGHT, PLASMA)
+    } else {
+        let style = v.style(ui.Style {
+            color: .Some(ink(ARTERY)), bg: .Some(ink(LIGHT)), hover_bg: .Some(ink(0xf7dce2)),
+            border: .Some(ink(EDGE)), border_w: 1.0, radius: 5.0, pad: ui.Insets { left: 10.0, right: 10.0 },
+            font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), text_align: .Some(.Center),
+        })
+        let name = "×  $label"
+        let width = fit(mut v, name, 14.0, 10.0)
+        v.button_box(label, name, width, .Fixed(37.0), style, .Confirm(id.clone()))
     }
 }
+
 fn feedback(s: Model, mut v: ui.View<Msg>) {
     if !s.problem.is_empty() {
         let style = v.style(ui.Style { bg: .Some(ink(PLASMA)), radius: 6.0 })
         v.col("problem", ui.Box { style, pad: ui.Insets.all(12.0) }) { mut v =>
-            paragraph(mut v, "!  ${s.problem}", 15.0, MARROW)
+            paragraph(mut v, "!  ${s.problem}", 15.0, MARROW, s.page == .Welcome)
         }
     } else if s.busy() { note(mut v, "Loading…") }
-    else if !s.note.is_empty() { paragraph(mut v, s.note, 16.0, PLASMA) }
+    else if !s.note.is_empty() { paragraph(mut v, s.note, 16.0, VEIN) }
 }
 fn welcome(s: Model, mut v: ui.View<Msg>) {
     let big = wide(mut v)
     let pad = if big { 40.0 } else { 22.0 }
     v.col("join", ui.Box { gap: 14.0, max_w: 510.0, pad: ui.Insets.all(pad) }) { mut v =>
-        heading(mut v, "Try a digital wallet")
-        paragraph(mut v, "Get a credential from Faber College. Choose what to show Acme and see how it checks your proof.", 16.0, LIGHT)
+        title(mut v, "Try a digital wallet")
+        paragraph(mut v, "Get a credential from Faber College. Choose what to show Acme and see how it checks your proof.", 16.0, MARROW, true)
         note(mut v, "Use made-up details. This is a demo.")
         feedback(s, mut v)
         if !s.returning.is_empty() {
@@ -140,7 +161,7 @@ fn welcome(s: Model, mut v: ui.View<Msg>) {
         } else {
             if !s.enrollment.is_empty() { body(mut v, if s.admin_link { "Invitation to register as an administrator." } else { "Invitation to register." }) }
             field(s, mut v, "username", "Username")
-            note(mut v, "3 to 32 lowercase letters, digits, dots, hyphens or underscores.")
+            paragraph(mut v, "3 to 32 lowercase letters, digits, dots, hyphens or underscores.", 14.0, ROSE, true)
             field(s, mut v, "name", "Display name (optional)")
             action(mut v, "Register with a passkey", .Register)
         }
@@ -148,33 +169,20 @@ fn welcome(s: Model, mut v: ui.View<Msg>) {
         else { secondary(mut v, "Sign in", .SignIn) }
     }
 }
+fn dark_width(mut v: ui.View<Msg>) -> f32 { std.num.min(660.0, v.width() * 0.38) }
+
 fn navigation(s: Model, mut v: ui.View<Msg>) {
-    let big = wide(mut v)
-    let width: ui.Sizing = if big { .Fixed(222.0) } else { .Fill }
-    v.col("nav", ui.Box { w: width, gap: 8.0, pad: ui.Insets.all(16.0) }) { mut v =>
-        v.row("brand", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-            v.col("seal", ui.Box { w: .Fixed(42.0), h: .Fixed(42.0) }) { mut v => cell(mut v, 0.0, 0.0, 42.0) }
-            line(mut v, "Oath", 28.0, ui.FACE_BOLD, LIGHT)
-            if !big { secondary(mut v, if s.menu { "Close" } else { "Menu" }, .Menu) }
-        }
-        if big { note(mut v, "Trust in Blood") }
-        if big || s.menu {
-            gap(mut v, 10.0)
-            button(mut v, "wallet", "Wallet", s.page == .Wallet, .Go(.Wallet))
-            button(mut v, "faber", "Faber College", s.page == .Faber, .Go(.Faber))
-            button(mut v, "acme", "Acme", s.page == .Acme, .Go(.Acme))
-            button(mut v, "connections", "Connections", s.page == .Connections, .Go(.Connections))
-            button(mut v, "dids", "DIDs", s.page == .DIDs, .Go(.DIDs))
-            button(mut v, "account", "Account", s.page == .Account, .Go(.Account))
-            if admin(s) { button(mut v, "people", "People", s.page == .People, .Go(.People)) }
-            secondary(mut v, "Sign out", .Send("sign-out", "{}"))
-        }
+    for page in [Page.Wallet, .Faber, .Acme, .Connections, .DIDs, .Account, .People] {
+        if page == .People && !admin(s) { continue }
+        destination(mut v, page_name(page), s.page == page, .Go(page))
     }
+    divider(mut v)
+    secondary(mut v, "Sign out", .Send("sign-out", "{}"))
 }
 fn page(s: Model, mut v: ui.View<Msg>) {
     let pad = if wide(mut v) { 38.0 } else { 20.0 }
     v.col("work", ui.Box { max_w: 710.0, pad: ui.Insets.all(pad), gap: 14.0 }) { mut v =>
-        title(mut v, page_name(s.page))
+        if s.menu { navigation(s, mut v); return }
         feedback(s, mut v)
         if s.busy() { return }
         if !s.problem.is_empty() { secondary(mut v, "Reload page", .Go(s.page)) }
@@ -192,36 +200,41 @@ fn page(s: Model, mut v: ui.View<Msg>) {
 
 pub fn draw(s: Model, mut v: ui.View<Msg>) {
     let big = wide(mut v)
-    let root = paper(mut v, MARROW)
+    let root = paper(mut v, LIGHT)
     v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
         if s.page == .Welcome {
-            v.scroll("welcome", ui.Box { h: .Fill }) { mut v =>
-                if big {
-                    v.row("spread", ui.Box { align: .Center }) { mut v =>
-                        banner(mut v, true)
-                        v.col("form", ui.Box { align: .Center }) { mut v => welcome(s, mut v) }
+            if big {
+                v.row("opening", ui.Box { h: .Fill }) { mut v =>
+                    specimen(s, mut v, true)
+                    v.scroll("welcome", ui.Box { h: .Fill }) { mut v =>
+                        v.col("form", ui.Box { align: .Center }) { mut v =>
+                            gap(mut v, std.num.max(0.0, (v.height() - 555.0) * 0.45))
+                            welcome(s, mut v)
+                        }
                     }
-                } else { banner(mut v, false); welcome(s, mut v) }
+                }
+            } else {
+                v.scroll("welcome", ui.Box { h: .Fill }) { mut v =>
+                    specimen(s, mut v, false)
+                    welcome(s, mut v)
+                }
             }
         } else if big {
             v.row("desk", ui.Box { h: .Fill }) { mut v =>
-                v.scroll("rail", ui.Box { w: .Fixed(222.0), h: .Fill, style: paper(mut v, 0x56152e) }) { mut v => navigation(s, mut v) }
-                v.scroll(page_name(s.page), ui.Box { h: .Fill }) { mut v =>
+                specimen(s, mut v, true)
+                v.scroll(if s.menu { "menu" } else { page_name(s.page) }, ui.Box { h: .Fill }) { mut v =>
                     v.col("column", ui.Box { align: .Center }) { mut v => page(s, mut v) }
                 }
             }
-        } else if s.menu {
-            v.scroll("menu", ui.Box { h: .Fill }) { mut v => navigation(s, mut v) }
         } else {
-            navigation(s, mut v)
-            v.scroll(page_name(s.page), ui.Box { h: .Fill }) { mut v => page(s, mut v) }
+            specimen(s, mut v, false)
+            v.scroll(if s.menu { "menu" } else { page_name(s.page) }, ui.Box { h: .Fill }) { mut v => page(s, mut v) }
         }
     }
 }
 
 fn choice(mut v: ui.View<Msg>, key: str, value: str, label: str, selected: bool) {
-    button(mut v, "$key-$value", label, selected, .Choose(key.clone(), value.clone()))
-    v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+    option(mut v, "$key-$value", label, selected, .Choose(key.clone(), value.clone()))
 }
 
 fn page_name(page: Page) -> str {

@@ -27,16 +27,21 @@ priv fn questions(s: Model, mut v: ui.View<Msg>) {
     field(s, mut v, "question", "Question")
     field(s, mut v, "choices", "Answers, separated by commas")
     action(mut v, "Send question", .Talk("connections/ask"))
-    for item in s.list("connections/talk", "questions") {
+    let questions = s.list("connections/talk", "questions")
+    for i in 0..questions.len {
+        let item = questions[i]
+        divider(mut v)
         let id = text(item, "id")
         v.col(id, ui.Box { gap: 8.0 }) { mut v =>
             body(mut v, text(item, "text"))
             if !text(item, "given").is_empty() { note(mut v, "Answer: ${text(item, "given")}") }
             else if yes(item, "is_mine") { note(mut v, "Waiting for an answer.") }
             else {
-                for option in s.rows(item, "answers") {
+                let answers = s.rows(item, "answers")
+                for j in 0..answers.len {
+                    let option = answers[j]
                     if option.as_str_view() is .Some(answer) {
-                        secondary(mut v, answer, .Send("connections/answer", "{\"question\":${q(id)},\"text\":${q(answer)}}"))
+                        secondary(mut v, numbered("Answer ${j + 1}: $answer", i, questions.len), .Send("connections/answer", "{\"question\":${q(id)},\"text\":${q(answer)}}"))
                     }
                 }
             }
@@ -51,9 +56,12 @@ priv fn menu(s: Model, mut v: ui.View<Msg>, id: str) {
     if s.data.get_view_str("connections/talk") is .Some(talk) && talk.get_view("menu") is .Some(m) && m.is_object() {
         body(mut v, text(m, "title"))
         note(mut v, text(m, "about"))
-        for opt in s.rows(m, "options") {
+        let options = s.rows(m, "options")
+        for i in 0..options.len {
+            let opt = options[i]
+            divider(mut v)
             note(mut v, text(opt, "about"))
-            action(mut v, text(opt, "title"), .Send("connections/menu/pick", "{\"id\":${q(id)},\"name\":${q(text(opt, "name"))}}"))
+            secondary(mut v, numbered("Choose ${text(opt, "title")}", i, options.len), .Send("connections/menu/pick", "{\"id\":${q(id)},\"name\":${q(text(opt, "name"))}}"))
         }
     }
 }
@@ -64,7 +72,10 @@ priv fn remote_calls(s: Model, mut v: ui.View<Msg>) {
     field(s, mut v, "method", "Method")
     field(s, mut v, "params", "Arguments (JSON)")
     action(mut v, "Send call", .Talk("connections/call"))
-    for item in s.list("connections/talk", "calls") {
+    let calls = s.list("connections/talk", "calls")
+    for i in 0..calls.len {
+        let item = calls[i]
+        divider(mut v)
         let id = text(item, "id").to_owned()
         v.col(id, ui.Box { gap: 8.0 }) { mut v =>
             body(mut v, text(item, "method"))
@@ -72,8 +83,8 @@ priv fn remote_calls(s: Model, mut v: ui.View<Msg>) {
             if item.get_view("result") is .Some(result) && result.is_str() { body(mut v, "Result: ${text(item, "result")}") }
             else if yes(item, "is_mine") { note(mut v, "Waiting for a result.") }
             else {
-                field(s, mut v, "reply-$id", "Result")
-                action(mut v, "Return result", .Send("connections/call/answer", "{\"id\":${q(id)},\"text\":${q(s.field("reply-$id"))}}"))
+                field(s, mut v, "reply-$id", numbered("Result", i, calls.len))
+                secondary(mut v, numbered("Return result", i, calls.len), .Send("connections/call/answer", "{\"id\":${q(id)},\"text\":${q(s.field("reply-$id"))}}"))
             }
         }
     }
@@ -110,8 +121,12 @@ priv fn conversation(s: Model, mut v: ui.View<Msg>, peer: std.json.Value) {
             if items.len == 0 { note(mut v, "Send a message to start the conversation.") }
             for item in items {
                 let from = if yes(item, "is_mine") { "You" } else { name.to_owned() }
-                note(mut v, "$from / ${date(item, "sent_at")}")
-                body(mut v, text(item, "text"))
+                let shade = if yes(item, "is_mine") { 0xf5d9e3u32 } else { 0xffebd6u32 }
+                let style = v.style(ui.Style { bg: .Some(ink(shade)), radius: 14.0 })
+                v.col("", ui.Box { style, gap: 6.0, pad: ui.Insets.all(12.0) }) { mut v =>
+                    note(mut v, "$from / ${date(item, "sent_at")}")
+                    body(mut v, text(item, "text"))
+                }
             }
         }
     }
@@ -135,12 +150,31 @@ fn connections(s: Model, mut v: ui.View<Msg>) {
     gap(mut v, 8.0)
     heading(mut v, "Conversations")
     if items.len == 0 { note(mut v, "Invite someone or paste a link to connect.") }
-    for item in items {
+    for i in 0..items.len {
+        let item = items[i]
+        divider(mut v)
         let id = text(item, "id")
         v.col(id, ui.Box { gap: 8.0 }) { mut v =>
-            body(mut v, text(item, "name"))
+            let joined = yes(item, "is_ready")
+            let double = text(item, "version") == "v2"
+            v.row("vessel", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                v.col("pair", ui.Box { w: .Fixed(98.0), h: .Fixed(39.0) }) { mut v =>
+                    if joined {
+                        for j in 0..(if double { 2u32 } else { 1u32 }) {
+                            let y = if double { 14.0 + j.to_f32() * 9.0 } else { 18.0 }
+                            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(19.0, y, 59.0, 3.0), fill: ink(ARTERY) })
+                        }
+                    }
+                    stain(mut v, 19.0, 19.0, 36.0, 22083, false)
+                    stain(mut v, 79.0, 19.0, 36.0, imprint(id), false)
+                }
+                heading(mut v, text(item, "name"))
+            }
             note(mut v, "DIDComm ${text(item, "version")} / ${text(item, "state")}")
-            if yes(item, "is_ready") { secondary(mut v, "Open conversation", .Peer(id.to_owned())); v.describe(0, text(item, "name")) }
+            if yes(item, "is_ready") {
+                let label = "Talk to ${text(item, "name")} / ${text(item, "version")}"
+                secondary(mut v, numbered(label, i, items.len), .Peer(id.to_owned()))
+            }
         }
     }
 }

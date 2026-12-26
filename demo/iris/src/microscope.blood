@@ -1,0 +1,154 @@
+namespace iris
+
+fn caption(mut v: ui.View<Msg>, t: str, x: f32, y: f32, pt: f32, rgb: u32, face: u8 = ui.FACE_REGULAR) {
+    let _ = v.paint_text(t, ui.PaintText { at: ui.Rect.new(x, y, 650.0, pt * 1.32), color: ink(rgb), font: ui.Font.sized(pt, face) })
+}
+
+fn sample(mut v: ui.View<Msg>, id: str, d: f32, ghost: bool) {
+    v.col("sample", ui.Box { w: .Fixed(d), h: .Fixed(d) }) { mut v =>
+        stain(mut v, d / 2.0, d / 2.0, d, imprint(id), ghost)
+    }
+}
+
+fn empty_stain(mut v: ui.View<Msg>, x: f32, y: f32, d: f32) {
+    for i in 0..4u32 {
+        let r = d * (1.0 - 0.118 * i.to_f32())
+        circle_at(mut v, x, y, r, ui.Color.clear(), ui.Color.from_rgb(CELL, 0.9 - i.to_f32() * 0.15), 1.3)
+    }
+    circle_at(mut v, x, y, 0.15 * d, ink(CELL))
+}
+
+// A consent form can show a different credential from the first in the list.
+priv fn disclosure(s: Model, mut v: ui.View<Msg>, req: std.json.Value, x: f32, y: f32, d: f32) -> bool {
+    for ask in s.rows(req, "asks") {
+        let index = s.field("pick-${text(ask, "id")}")
+        if index.is_empty() { continue }
+        let options = s.rows(ask, "options")
+        for i in 0..options.len {
+            if index != "$i" { continue }
+            let card = options[i]
+            stain(mut v, x, y, d, imprint(text(card, "id")), s.is_revoked(card))
+            return true
+        }
+    }
+    false
+}
+
+priv fn lens(s: Model, mut v: ui.View<Msg>, x: f32, y: f32, d: f32, work: ui.Id) {
+    let progress = s.progress()
+    match s.page {
+        .Wallet => {
+            for name in ["request", "item"] {
+                if s.data.get_view_str(name) is .Some(req) && disclosure(s, mut v, req, x, y, d) { return }
+            }
+            if s.data.get_view_str("card") is .Some(c) {
+                stain(mut v, x, y, d * (1.0 + progress * 0.18), imprint(text(c, "id")), s.is_revoked(c))
+            } else {
+                let cards = s.list("wallet/cards", "cards")
+                if cards.len == 0 { empty_stain(mut v, x, y, d); return }
+                let selected = 0u64
+                for i in 0..cards.len {
+                    if v.hover_within(work.child("credential").index(i)) { selected = i; break }
+                }
+                let c = cards[selected]
+                stain(mut v, x, y, d * (0.14 + 0.86 * progress), imprint(text(c, "id")), s.is_revoked(c))
+            }
+        }
+        .Faber => {
+            if s.field("selected").is_empty() {
+                for item in s.catalog() {
+                    let id = text(item, "id")
+                    if v.hover_within(work.child("type-$id")) { stain(mut v, x, y, d, imprint(id), false); return }
+                }
+                for i in 0..4u32 {
+                    let k = i.to_f32()
+                    stain(mut v, x + d * (k * 0.19 - 0.32), y - d * (k * 0.17 - 0.27), d * (0.68 - 0.12 * k), 71 + 890 * i, false)
+                }
+            } else { stain(mut v, x, y, d * (0.65 + progress * 0.35), imprint(s.field("selected")), false) }
+        }
+        .Acme => {
+            let history = s.list("acme/requests", "requests")
+            if !s.field("section").is_empty() && history.len > 0 && s.rows(history[0], "checks").len > 0 {
+                let ok = text(history[0], "state") == "verified"
+                well(mut v, x, y, d * 0.86, ok)
+            } else { empty_stain(mut v, x, y, d) }
+        }
+        .Connections => {
+            let delta = d * (0.51 - progress * 0.24)
+            stain(mut v, x - delta, y - d * 0.105, d * 0.58, 22083, false)
+            stain(mut v, x + delta, y + d * 0.105, d * 0.58, imprint(s.field("peer")), false)
+        }
+        .DIDs => {
+            let id = s.field("shown")
+            let identifiers = s.list("dids", "dids")
+            if !id.is_empty() { stain(mut v, x, y, d, imprint(id), false) }
+            else if identifiers.len > 0 {
+                let index = 0u64
+                for i in 0..identifiers.len {
+                    if v.hover_within(work.child(text(identifiers[i], "did"))) { index = i; break }
+                }
+                let item = identifiers[index]
+                stain(mut v, x, y, d, imprint(text(item, "did")), yes(item, "is_deactivated"))
+            } else { empty_stain(mut v, x, y, d) }
+        }
+        .People | .Account => {
+            if s.page == .People {
+                for p in s.list("people", "people") {
+                    let id = text(p, "id")
+                    if s.field("person") == id || v.hover_within(work.child(id)) {
+                        stain(mut v, x, y, d, imprint(id), yes(p, "is_disabled"))
+                        return
+                    }
+                }
+            }
+            if s.me.get_view("person") is .Some(p) {
+                let seed = imprint(text(p, "id"))
+                stain(mut v, x, y, d, seed, false)
+                if s.page == .People {
+                    for i in 0..5u32 {
+                        let angle = 2.1 + i.to_f32() * 0.62
+                        stain(mut v, x + angle.cos() * d * 0.61, y + angle.sin() * d * 0.61, d * 0.16, 20943 * i, false)
+                    }
+                }
+            }
+        }
+        .Welcome => stain(mut v, x, y, d, 76242, false)
+    }
+}
+
+fn specimen(s: Model, mut v: ui.View<Msg>, big: bool) {
+    let start = s.page == .Welcome
+    let w = if big { if start { v.width() * 0.48 } else { dark_width(mut v) } } else { v.width() }
+    let h = if big { v.height() } else if start { 230.0 } else { 147.0 }
+    let pad = if big { std.num.min(56.0, w * 0.09) } else { 22.0 }
+    let style = v.style(ui.Style { bg: .Some(ink(MARROW)), clip_children: true })
+    let scroll = v.scope_id().child(page_name(s.page))
+    let work = if big { scroll.child("column").child("work") } else { scroll.child("work") }
+    v.col("microscope", ui.Box { w: .Fixed(w), h: .Fixed(h), style, pad: ui.Insets.all(pad) }) { mut v =>
+        if start {
+            if big {
+                lens(s, mut v, w * 0.27, h * 0.90, std.num.min(w * 1.24, h * 0.92), work)
+                stain(mut v, w, -5.0, w * 0.56, 291001, false)
+            } else { lens(s, mut v, w * 0.98, 83.0, 308.0, work) }
+            gap(mut v, if big { h * 0.084 } else { 24.0 })
+            line(mut v, "Oath", if big { w * 0.238 } else { 69.0 }, ui.FACE_BOLD, LIGHT)
+            line(mut v, "Trust in Blood", if big { w * 0.066 } else { 25.0 }, ui.FACE_LIGHT, PLASMA)
+        } else {
+            let d = if big { std.num.min(w * 0.97, h * 0.58) } else { 147.0 }
+            lens(s, mut v, if big { w * 0.42 } else { w - 43.0 }, if big { h * 0.74 } else { 54.0 }, d, work)
+            v.row("brand", ui.Box { w: .Fixed(190.0), gap: 12.0, align: .Center }) { mut v =>
+                line(mut v, "Oath", 24.0, ui.FACE_BOLD, LIGHT)
+                let size = v.style(ui.Style { bg: .Some(ink(VEIN)), color: .Some(ink(LIGHT)), border: .Some(ink(CELL)), border_w: 1.0, radius: 22.0, font: ui.Font.sized(15.0, ui.FACE_MEDIUM), text_align: .Some(.Center) })
+                v.button_box("menu", if s.menu { "Close" } else { "Menu" }, .Fixed(84.0), .Fixed(40.0), size, .Menu)
+            }
+            gap(mut v, if big { 45.0 } else { 9.0 })
+            let label = page_name(s.page)
+            let fs = if big { std.num.min(75.0, w * (if label.len() > 9 { 0.12 } else { 0.165 })) } else if label.len() > 9 { 29.0 } else { 38.0 }
+            line(mut v, label, fs, ui.FACE_BOLD, LIGHT)
+            if big && s.page == .Wallet {
+                let count = s.list("wallet/cards", "cards").len
+                line(mut v, if count == 1 { "1 credential" } else { "$count credentials" }, 18.0, ui.FACE_MEDIUM, PLASMA)
+            }
+        }
+    }
+}

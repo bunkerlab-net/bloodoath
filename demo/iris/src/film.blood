@@ -1,0 +1,81 @@
+namespace iris
+
+// A visible fingerprint, not a trust signal. The bands, openings and
+// granules all follow the identifier; fresh renders never randomise it.
+fn imprint(id: str) -> u32 {
+    let n = 2166136261u32
+    let bytes: [u8] = id
+    for b in bytes { n = ((n ^ b.to_u32()).to_u64() * 16777619u64).to_u32() }
+    n
+}
+
+fn circle_at(mut v: ui.View<Msg>, x: f32, y: f32, d: f32, fill: ui.Color, border: ui.Color = ui.Color.clear(), weight: f32 = 0.0) {
+    let r = d * 0.5
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x - r, y - r, d, d), fill, radius: r, border_w: weight, border_color: border })
+}
+
+fn stain(mut v: ui.View<Msg>, x: f32, y: f32, d: f32, seed: u32, hollow: bool) {
+    let mode = seed % 3
+    let (lip, fold, core) = match mode {
+        0 => (0xffaf95u32, 0xec263bu32, 0x850f35u32)
+        1 => (0xf6a3d2u32, 0xa22e70u32, 0x490e44u32)
+        _ => (0xffe88au32, 0xff9c32u32, 0xce3718u32)
+    }
+    let clear = ui.Color.clear()
+    let phase = (seed % 1024).to_f32() * 0.006135923
+    let shift = 0.033 + ((seed >> 8) & 15).to_f32() * 0.011
+    let fx = phase.cos() * shift
+    let fy = phase.sin() * shift
+    let core_size = 0.11 + ((seed >> 17) & 7).to_f32() * 0.033
+    if !hollow {
+        circle_at(mut v, x, y, d, ink(lip))
+        circle_at(mut v, x + d * 0.014, y + d * 0.017, d * 0.95, ink(fold))
+        for i in 0..6u32 {
+            let t = i.to_f32() / 6.0
+            let r = d * (0.89 - t * 0.51)
+            circle_at(mut v, x + d * t * fx, y + d * t * fy, r, ui.Color.from_rgb(core, 0.22))
+        }
+    }
+    let count = (if d < 115.0 { 4u32 } else { 11u32 }) + (seed >> 16) % 6
+    let line = if hollow { ink(fold) } else { ui.Color.from_rgb(lip, 0.77) }
+    for i in 0..count {
+        let u = i.to_f32() / count.to_f32()
+        let t = if seed & 0x80 == 0 { u * u } else { u * (1.75 - 0.75 * u) }
+        let wave = (t * 4.6 + phase).sin() * 0.035
+        let px = x + d * (fx * t + wave)
+        let py = y + d * (fy * t - wave)
+        if !hollow || i % 2 == 0 { circle_at(mut v, px, py, d * (0.904 - (0.87 - core_size) * t), clear, line, std.num.max(0.85, d * 0.004)) }
+    }
+    if hollow { return }
+    let beads = 3u32 + (seed >> 11) % 11
+    for i in 0..beads {
+        let a = phase + i.to_f32() * 2.399963
+        let t = ((seed >> i) & 31).to_f32() / 31.0
+        let r = d * (0.19 + 0.245 * t)
+        let diameter = d * (0.035 + 0.092 * t * t)
+        let px = x + r * a.cos()
+        let py = y + r * a.sin()
+        circle_at(mut v, px, py, diameter, ink(if i % 3 == 0 { core } else { lip }))
+        if diameter > 6.0 { circle_at(mut v, px - diameter * 0.07, py - diameter * 0.1, diameter * 0.48, ink(fold)) }
+    }
+    let r = d * core_size
+    circle_at(mut v, x + d * fx, y + d * fy, r, ink(lip))
+    circle_at(mut v, x + d * fx, y + d * fy, r * 0.69, ink(core))
+    if seed & 4 == 0 {
+        circle_at(mut v, x + d * fx + r * 0.09, y + d * fy, r * 0.26, ink(fold))
+    }
+}
+
+fn well(mut v: ui.View<Msg>, x: f32, y: f32, d: f32, clear: bool) {
+    circle_at(mut v, x, y, d, ink(0xfffafd), ink(0xcaa6b6), 1.5)
+    circle_at(mut v, x, y, 0.82 * d, ink(0xffd2cd), ink(0xab385a), 1.0)
+    if clear {
+        circle_at(mut v, x, y, d * 0.58, ink(0xfff4ec))
+    } else {
+        for i in 0..17u32 {
+            let a = i.to_f32() * 2.4
+            let r = d * i.to_f32() * 0.018
+            circle_at(mut v, x + r * a.cos(), y + r * a.sin(), d * (0.12 + 0.045 * (i % 4).to_f32()), ink(if i % 3 == 0 { ARTERY } else { MARROW }))
+        }
+    }
+}

@@ -102,7 +102,12 @@ WebAssembly.instantiate = async (source, imports) => {
       if (view.getUint8(p + RUN.align) & 3) continue
       const start = view.getUint32(p + RUN.byteOff, true)
       const length = view.getUint32(p + RUN.byteLen, true)
-      if (start + length <= n) lines.push(text.decode(new Uint8Array(view.buffer, at + start, length)))
+      if (start + length <= n) {
+        const line = text.decode(new Uint8Array(view.buffer, at + start, length))
+        // The switch has its own accessible state. Only static check
+        // results need a spoken equivalent of their printed mark.
+        if (line !== '✓' && line !== '○') lines.push(line.replace(/^✓  /, 'Passed: ').replace(/^✕  /, 'Failed: '))
+      }
     }
     const reading = document.getElementById('reading')
     const copy = lines.join('\n')

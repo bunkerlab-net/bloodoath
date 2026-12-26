@@ -3,7 +3,7 @@
 Iris is the Oath demo in Blood and WebAssembly. Use test data only.
 
 Register with a passkey. In **Wallet**, choose **Get a credential** to open
-Faber College. Choose a format, create an offer and open it in your wallet.
+Faber College. Choose a credential, create an offer and open it in your wallet.
 After accepting, inspect the credential. Choose **Show proof to Acme** to
 make a request. In the wallet, check the details before you share them.
 Acme lists each check under **Requests**. Faber lists approvals, status
@@ -16,15 +16,24 @@ From the workspace root, run:
 ```sh
 scripts/build-iris.sh
 scripts/heavy.sh blood test demo/iris --engine vm
-scripts/heavy.sh scripts/test-iris.sh
+scripts/test-iris.sh
 ```
 
 The browser test uses Node with built-in WebSocket support and headless
 Chromium. Set `CHROMIUM` to the browser path if needed. It creates a new
 profile and virtual authenticator and writes screenshots to `.tmp/iris/`.
-The stand-in runs only in the test. Set `IRIS_URL` to a **local test**
-Compose instance to use real accounts and DIDs instead. This creates test
-accounts. Both modes intercept the other demo API calls.
+By default, the test supplies example API responses and measures scroll
+and hover work with 30 credentials. To use real accounts, passkeys, DIDs,
+issuance, verification and two DIDComm wallets instead, set `IRIS_URL` to
+a local test Compose instance. This mode creates accounts and sends every
+request to the demo. The test covers a request for one claim, a revoked
+degree, approval, a transaction code, a transcript that needs a degree
+and messages in both directions over DIDComm v1 and v2.
+
+Set `IRIS_WIDTH` to a single width and `IRIS_INPUT` to `keys` or `pointer`
+to run one case. Keyboard cases also request reduced motion.
+In a disposable local Compose project, set `IRIS_COMPOSE` to its project
+name to create a demo administrator and exercise the People page.
 
 The VM runs the state tests without compiling `ui`'s desktop host. On Linux
 with desktop headers installed, clang can reject its inline assembly.

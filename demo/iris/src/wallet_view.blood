@@ -22,7 +22,9 @@ priv fn review(s: Model, mut v: ui.View<Msg>, req: std.json.Value, inbox: bool) 
     note(mut v, text(req, "message"))
     if yes(req, "can_answer") {
         body(mut v, "Choose what to send. The recipient will see the details under each selected credential.")
-        for ask in s.rows(req, "asks") {
+        let asks = s.rows(req, "asks")
+        for a in 0..asks.len {
+            let ask = asks[a]
             let key = "pick-${text(ask, "id")}"
             v.col(key, ui.Box { gap: 8.0 }) { mut v =>
                 body(mut v, text(ask, "title"))
@@ -31,14 +33,20 @@ priv fn review(s: Model, mut v: ui.View<Msg>, req: std.json.Value, inbox: bool) 
                 for i in 0..options.len {
                     let option = options[i]
                     v.col_ix(i, ui.Box { gap: 6.0 }) { mut v =>
-                        body(mut v, text(option, "title"))
-                        note(mut v, text(option, "issuer"))
+                        divider(mut v)
+                        v.row("credential", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                            sample(mut v, text(option, "id"), 54.0, s.is_revoked(option))
+                            v.col("source", ui.Box { gap: 4.0 }) { mut v =>
+                                line(mut v, text(option, "title"), 18.0, ui.FACE_SEMIBOLD, MARROW)
+                                line(mut v, text(option, "issuer"), 14.0, ui.FACE_MEDIUM, ROSE)
+                            }
+                        }
                         claims(s, mut v, option, "shows")
                         proofs(s, mut v, option)
                         let selected = s.field(key) == "$i"
-                        button(mut v, "pick", "Use this credential", selected, .Choose(key.clone(), if selected { "" } else { "$i" }))
-                        v.describe(if selected { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE }, text(option, "title"))
-                        if selected { paragraph(mut v, "Selected for sharing", 14.0, PLASMA) }
+                        let label = numbered("Use ${text(option, "title")}", i, options.len)
+                        iris.option(mut v, "pick", numbered(label, a, asks.len), selected, .Choose(key.clone(), if selected { "" } else { "$i" }))
+                        if selected { paragraph(mut v, "Selected for sharing", 14.0, VEIN) }
                     }
                 }
             }
@@ -81,21 +89,22 @@ priv fn inbox_item(s: Model, mut v: ui.View<Msg>, item: std.json.Value) {
     if yes(item, "can_decline") { secondary(mut v, "Decline offer", .Send("wallet/inbox/decline", by_id(text(item, "id")))) }
 }
 
-priv fn card(s: Model, mut v: ui.View<Msg>, item: std.json.Value, details: bool) {
+priv fn card(s: Model, mut v: ui.View<Msg>, item: std.json.Value, details: bool, index: u64 = 0, count: u64 = 1) {
     let id = text(item, "id")
     let shelf = text(item, "shelf")
-    let style = v.style(ui.Style { bg: .Some(ink(VEIN)), radius: 18.0, clip_children: true })
-    v.col("$shelf-$id", ui.Box { style, gap: 6.0 }) { mut v =>
-        v.col("strip", ui.Box { h: .Fixed(52.0), style: paper(mut v, ARTERY) }) { mut v =>
-            cell(mut v, 22.0, -14.0, 96.0)
-            cell(mut v, 110.0, -38.0, 66.0)
-            cell(mut v, 145.0, 20.0, 46.0)
-        }
-        v.col("face", ui.Box { gap: 8.0, pad: ui.Insets.all(18.0) }) { mut v =>
-            body(mut v, text(item, "title"))
-            note(mut v, "${text(item, "issuer")} / ${text(item, "format")}")
-            paragraph(mut v, "Status: ${text(item, "status")}", 16.0, PLASMA)
-            if !details { action(mut v, "View credential", .ViewCard(shelf.to_owned(), id.to_owned())); v.describe(0, text(item, "title")) }
+    let status = text(item, "status")
+    let size = if wide(mut v) { 99.0 } else { 70.0 }
+    v.row_at("credential", index, ui.Box { gap: 16.0, align: .Center }) { mut v =>
+        sample(mut v, id, size, s.is_revoked(item))
+        v.col("face", ui.Box { gap: 4.0 }) { mut v =>
+            if details { heading(mut v, text(item, "title")) }
+            else { inspect(mut v, numbered("View ${text(item, "title")}", index, count), .ViewCard(shelf.to_owned(), id.to_owned())) }
+            line(mut v, text(item, "issuer"), 15.0, ui.FACE_MEDIUM, VEIN)
+            line(mut v, text(item, "format"), 14.0, ui.FACE_REGULAR, ROSE)
+            let caption = if s.is_revoked(item) { "Revoked" } else if status == "unknown" {
+                if details { "Status unavailable" } else { "Not checked yet" }
+            } else { "Status: $status" }
+            line(mut v, caption, 14.0, ui.FACE_SEMIBOLD, ARTERY)
         }
     }
     if details {
@@ -105,22 +114,25 @@ priv fn card(s: Model, mut v: ui.View<Msg>, item: std.json.Value, details: bool)
         if !expiry.is_empty() { note(mut v, "Expires $expiry") }
         claims(s, mut v, item, "claims")
         let ref = "{\"id\":${q(id)},\"shelf\":${q(shelf)}}"
-        secondary(mut v, "Check status", .Send("wallet/refresh", ref.clone()))
-        danger(s, mut v, id, "Remove credential", "Remove this credential and notify its issuer?", .Send("wallet/remove", move ref))
+        action(mut v, "Check status", .Send("wallet/refresh", ref.clone()))
+        danger(s, mut v, id.to_owned(), "Remove credential", "Remove this credential and notify its issuer?", .Send("wallet/remove", move ref))
     }
 }
 
 priv fn inbox(s: Model, mut v: ui.View<Msg>) {
     let items = s.list("wallet/inbox", "items")
+    if s.data.get_view_str("wallet/inbox").is_none() { return }
     heading(mut v, "Inbox")
     if items.len == 0 && !s.busy() { note(mut v, "Offers and requests from your connections appear here.") }
-    for item in items {
+    for i in 0..items.len {
+        let item = items[i]
+        divider(mut v)
         let id = text(item, "id")
         v.col("item-$id", ui.Box { gap: 8.0 }) { mut v =>
             body(mut v, text(item, "title"))
             note(mut v, "${text(item, "from")} / ${text(item, "state")}")
             note(mut v, text(item, "message"))
-            if yes(item, "can_answer") || yes(item, "can_decline") { secondary(mut v, "Review message", .OpenItem(id.to_owned())) }
+            if yes(item, "can_answer") || yes(item, "can_decline") { secondary(mut v, numbered("Review ${text(item, "title")}", i, items.len), .OpenItem(id.to_owned())) }
         }
     }
 }
@@ -140,12 +152,18 @@ fn wallet(s: Model, mut v: ui.View<Msg>) {
             body(mut v, "Start at Faber College. Make an offer, open it here and choose whether to accept it.")
             action(mut v, "Get a credential", .Go(.Faber))
         }
-        for item in cards { card(s, mut v, item, false) }
-        if cards.len > 0 { secondary(mut v, "Show proof to Acme", .Go(.Acme)) }
-        for item in s.list("wallet/waiting", "waiting") {
+        for i in 0..cards.len {
+            if i > 0 { divider(mut v) }
+            card(s, mut v, cards[i], false, i, cards.len)
+        }
+        if cards.len > 0 { action(mut v, "Show proof to Acme", .Go(.Acme)) }
+        let waiting = s.list("wallet/waiting", "waiting")
+        for i in 0..waiting.len {
+            let item = waiting[i]
+            divider(mut v)
             v.col(text(item, "id"), ui.Box { gap: 8.0 }) { mut v =>
                 body(mut v, "Waiting for ${text(item, "issuer")}: ${text(item, "title")}")
-                secondary(mut v, "Check for approval", .Send("wallet/fetch", by_id(text(item, "id"))))
+                secondary(mut v, numbered("Check ${text(item, "title")} approval", i, waiting.len), .Send("wallet/fetch", by_id(text(item, "id"))))
             }
         }
         gap(mut v, 6.0)
@@ -156,4 +174,13 @@ fn wallet(s: Model, mut v: ui.View<Msg>) {
         return
     }
     secondary(mut v, "Back to wallet", .Go(.Wallet))
+}
+
+fn inspect(mut v: ui.View<Msg>, name: str, move msg: Msg) {
+    let size = if name.len() >= 24 && !wide(mut v) { 15.0 } else { 18.0 }
+    let style = v.style(ui.Style {
+        bg: .Some(ink(LIGHT)), color: .Some(ink(MARROW)), hover_bg: .Some(ink(0xf5d5df)),
+        font: ui.Font.sized(size, ui.FACE_BOLD),
+    })
+    v.button_box(name, name, .Hug, .Fixed(36.0), style, move msg)
 }

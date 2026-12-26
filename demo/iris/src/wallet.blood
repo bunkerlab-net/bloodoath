@@ -91,7 +91,7 @@ fn Model.wallet_reply(mut s: Model, path: str, value: std.json.Value) {
             let waiting = if value.get_view("waiting") is .Some(w) { w.as_u64() ?? 0 } else { 0u64 }
             s.go(.Wallet)
             if waiting > 0 { s.note = "Saved: $count. Waiting for the issuer: $waiting." }
-            else if count > 0 { s.note = "Saved to your wallet. Open a credential to see the details." }
+            else if count > 0 { s.note = "Saved to your wallet. Open a credential to see the details."; s.develop() }
             else { s.problem = "No credentials were returned. Check the offer with the issuer." }
         }
         "wallet/answer-request" => {
@@ -101,12 +101,20 @@ fn Model.wallet_reply(mut s: Model, path: str, value: std.json.Value) {
             else { s.problem = "Proof refused. $message" }
         }
         "wallet/refresh" => {
+            let status = text(value, "status")
+            if status == "revoked" { s.revoked.insert(text(value, "id").to_owned(), true) }
+            s.note = if status == "unknown" { "The issuer couldn’t confirm the status. Try checking again." } else { "Status checked." }
             s.data.insert("card", value.clone())
-            s.note = "Status checked."
         }
         "wallet/remove" => { s.go(.Wallet); s.note = "Credential removed." }
         "wallet/inbox/accept" => { s.go(.Wallet); s.note = "Answer sent. Check your inbox for updates." }
         "wallet/decline-request" | "wallet/inbox/decline" => { s.go(.Wallet); s.note = "Declined." }
         _ => s.problem = "Open your wallet again."
     }
+}
+
+// The list reply contains no live status check. Never make a revoked
+// credential look usable again on the way back from its details.
+fn Model.is_revoked(s: Model, card: std.json.Value) -> bool {
+    text(card, "status") == "revoked" || s.revoked.get_view_str(text(card, "id")).is_some()
 }

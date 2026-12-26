@@ -2,8 +2,7 @@ namespace iris
 
 fn switch_option(s: Model, mut v: ui.View<Msg>, key: str, label: str) {
     let on = s.field(key) == "yes"
-    button(mut v, key, label, on, .Choose(key.clone(), if on { "" } else { "yes" }))
-    v.describe_switch(on)
+    option(mut v, key, label, on, .Choose(key.clone(), if on { "" } else { "yes" }))
 }
 
 priv fn delivery(s: Model, mut v: ui.View<Msg>, item: std.json.Value) {
@@ -36,7 +35,7 @@ priv fn delivery(s: Model, mut v: ui.View<Msg>, item: std.json.Value) {
 
 priv fn office_form(s: Model, mut v: ui.View<Msg>, item: std.json.Value) {
     let issuing = s.page == .Faber
-    body(mut v, text(item, "title"))
+    heading(mut v, text(item, "title"))
     note(mut v, text(item, "about"))
     if issuing {
         note(mut v, text(item, "format"))
@@ -57,25 +56,39 @@ priv fn office_form(s: Model, mut v: ui.View<Msg>, item: std.json.Value) {
         }
     }
     delivery(s, mut v, item)
-    if s.field("ways") == "openid" || (s.field("ways") == "didcomm" && s.office_ready()) {
-        action(mut v, if issuing { "Create offer" } else { "Create request" }, .SubmitForm)
+    v.row("submit", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        if s.field("ways") == "openid" || (s.field("ways") == "didcomm" && s.office_ready()) {
+            action(mut v, if issuing { "Create offer" } else { "Create request" }, .SubmitForm)
+        }
+        secondary(mut v, "Cancel", .Go(s.page))
     }
-    secondary(mut v, "Cancel", .Go(s.page))
 }
 
 fn share_link(mut v: ui.View<Msg>, link: str, code: str) {
     if !code.is_empty() { body(mut v, "Transaction code: $code"); note(mut v, "Give the code separately from the link.") }
-    action(mut v, "Open in my wallet", .ReadLink(link.clone()))
-    secondary(mut v, "Copy link", .Copy(link.clone()))
+    v.row("share", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        action(mut v, "Open in my wallet", .ReadLink(link.clone()))
+        secondary(mut v, "Copy link", .Copy(link.clone()))
+    }
     note(mut v, link)
 }
 
 priv fn checks(s: Model, mut v: ui.View<Msg>, item: std.json.Value) {
-    if text(item, "state") == "verified" { heading(mut v, "Verified") }
+    let status = text(item, "state")
+    if status == "verified" { heading(mut v, "Verified") }
+    else if status == "refused" { heading(mut v, "Refused") }
+    body(mut v, text(item, "message"))
     for check in s.rows(item, "checks") {
-        let result = if yes(check, "is_passed") { "Passed" } else { "!  Failed" }
-        body(mut v, "$result: ${text(check, "name")}")
-        note(mut v, text(check, "detail"))
+        let passed = yes(check, "is_passed")
+        let mark = if passed { "✓" } else { "✕" }
+        v.row("", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            v.col("well", ui.Box { w: .Fixed(43.0), h: .Fixed(43.0) }) { mut v =>
+                well(mut v, 21.5, 21.5, 42.0, passed)
+            }
+            paragraph(mut v, "$mark  ${text(check, "name")}", 16.0, if passed { MARROW } else { ARTERY }, false, 53.0)
+        }
+        let detail = text(check, "detail")
+        if detail != text(item, "message") { note(mut v, detail) }
     }
     claims(s, mut v, item, "claims")
 }
@@ -85,22 +98,30 @@ priv fn history(s: Model, mut v: ui.View<Msg>) {
     heading(mut v, if issuing { "Your offers" } else { "Your requests" })
     let items = if issuing { s.list("faber/offers", "offers") } else { s.list("acme/requests", "requests") }
     if items.len == 0 { note(mut v, "Choose from the catalogue to start.") }
-    for item in items {
+    for i in 0..items.len {
+        let item = items[i]
+        let subject = numbered(text(item, "title").to_owned(), i, items.len)
+        divider(mut v)
         let id = text(item, "id")
         let link = text(item, "link")
         let state = text(item, "state")
         v.col("past-$id", ui.Box { gap: 10.0 }) { mut v =>
-            body(mut v, text(item, "title"))
-            note(mut v, "${date(item, "created_at")} / ${text(item, "way")}")
-            paragraph(mut v, "Status: $state", 16.0, PLASMA)
-            body(mut v, text(item, "message"))
-            if !issuing { checks(s, mut v, item) }
-            if yes(item, "can_approve") { action(mut v, "Approve offer", .Send("faber/approve", by_id(id))) }
-            if yes(item, "can_revoke") { danger(s, mut v, "revoke-$id", "Revoke credential", "The credential will no longer pass a status check.", .Send("faber/revoke", by_id(id))) }
+            body(mut v, subject)
+            let way = if text(item, "way") == "openid" { "By link" } else { "Over a connection" }
+            note(mut v, "${date(item, "created_at")} / $way")
+            if issuing {
+                paragraph(mut v, "Status: $state", 16.0, VEIN)
+                body(mut v, text(item, "message"))
+            } else { checks(s, mut v, item) }
+            if yes(item, "can_approve") { secondary(mut v, "Approve $subject", .Send("faber/approve", by_id(id))) }
+            if yes(item, "can_revoke") { danger(s, mut v, "revoke-$id", "Revoke $subject", "The credential will no longer pass a status check.", .Send("faber/revoke", by_id(id))) }
             if !link.is_empty() && (state == "offered" || state == "asked" || state == "opened") {
-                share_link(mut v, link, text(item, "code"))
+                let code = text(item, "code")
+                if !code.is_empty() { body(mut v, "Transaction code: $code") }
+                secondary(mut v, "Open $subject", .ReadLink(link.to_owned()))
+                secondary(mut v, "Copy link for $subject", .Copy(link.to_owned()))
             }
-            danger(s, mut v, "delete-$id", if issuing { "Remove offer" } else { "Remove request" }, "Remove this entry from your history?", .Send("${s.office()}/remove", by_id(id)))
+            danger(s, mut v, "delete-$id", "Remove $subject", "Remove this entry from your history?", .Send("${s.office()}/remove", by_id(id)))
         }
     }
 }
@@ -122,7 +143,9 @@ fn office(s: Model, mut v: ui.View<Msg>) {
     if !s.field("selected").is_empty() {
         for item in s.catalog() { if text(item, "id") == s.field("selected") { office_form(s, mut v, item); return } }
     }
-    body(mut v, if issuing { "Choose a credential to offer. You can use the sample details or enter your own." } else { "Choose a question, then decide which details to request from a wallet." })
+    if s.field("section").is_empty() {
+        heading(mut v, if issuing { "What will you issue?" } else { "What do you need to know?" })
+    }
     v.row("section", ui.Box { gap: 8.0 }) { mut v =>
         choice(mut v, "section", "", "Catalogue", s.field("section").is_empty())
         choice(mut v, "section", "past", if issuing { "Offers" } else { "Requests" }, !s.field("section").is_empty())
@@ -132,13 +155,18 @@ fn office(s: Model, mut v: ui.View<Msg>) {
     for item in s.catalog() {
         let id = text(item, "id")
         v.col("type-$id", ui.Box { gap: 8.0 }) { mut v =>
-            gap(mut v, 6.0)
-            body(mut v, text(item, "title"))
-            note(mut v, text(item, "about"))
-            if issuing { note(mut v, if yes(item, "can_be_revoked") { "Revocable" } else { "Cannot be revoked" }) }
-            let label = if issuing { "Offer ${text(item, "format")}" } else { "Choose question" }
-            secondary(mut v, label, .SelectForm(id.to_owned()))
-            v.describe(0, text(item, "title"))
+            divider(mut v)
+            let title = text(item, "title")
+            let label = if issuing { "Offer $title" } else { "Ask: $title" }
+            v.row("select", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                if issuing && wide(mut v) { sample(mut v, id, 51.0, false) }
+                inspect(mut v, label, .SelectForm(id.to_owned()))
+            }
+            if issuing {
+                let revocable = if yes(item, "can_be_revoked") { "Revocable" } else { "Cannot be revoked" }
+                note(mut v, "${text(item, "format")} / $revocable")
+            }
+            body(mut v, text(item, "about"))
         }
     }
 }
