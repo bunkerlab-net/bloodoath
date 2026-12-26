@@ -72,3 +72,20 @@ test "four squares at strict predicate endpoints" {
     p.p_type = "LT"
     assert (try distance(p, decimal("-2147483648")?)).is_err()
 }
+
+@tag("slow")
+test "a proof without predicates binds the revealed value" {
+    provide { std.sys.Host } {
+        let j = fixture()?
+        let v = recorded_values()?
+        defer v.wipe()
+        let s = statement(move j.pk, Request { revealed_attrs: ["level"], predicates: [] })
+        let p = Prover.new(["master_secret"])?
+        p.add(s, Credential { signature: move j.sig }, v) catch { e => { p.wipe(); fail e } }
+        let proof = Prover.finish(move p, j.nonce)?
+        let items: [Statement; 1] = [move s]
+        verify(items, ["master_secret"], proof, j.nonce)?
+        proof.proofs[0].primary_proof.eq_proof.revealed_attrs.insert("level", "5")
+        assert (try verify(items, ["master_secret"], proof, j.nonce)) is .Err(.Rejected)
+    }
+}

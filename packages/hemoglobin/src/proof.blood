@@ -47,11 +47,11 @@ pub fn verify(statements: [Statement], common: [str], proof: Proof, nonce: str) 
         if p.non_revoc_proof is .Some(nr) {
             verify_non_revocation(s, nr, reduce_scalar(natural(eq.m2, 2433)?), reduce_scalar(c), mut transcript)?
         } else if s.registry.is_some() { fail .Rejected }
+        let powers = Comb.new(k.ring, k.s, if s.request.predicates.is_empty() { 0 } else { 3061 })
+        verify_equality(k, powers, s.request, eq, c, mut transcript)?
         let ps = p.primary_proof.ge_proofs
         if ps.len() != s.request.predicates.len() { fail .Rejected }
-        let powers = Comb.new(k.ring, k.s, 3061)
         let z = Comb.new(k.ring, k.z, if ps.is_empty() { 0 } else { 593 })
-        verify_equality(k, powers, s.request, eq, c, mut transcript)?
         let used = Vec.filled<bool>(ps.len(), false)
         for item in ps {
             let found = for j in 0..ps.len() {
@@ -82,8 +82,12 @@ priv fn verify_equality(k: Primary, s: Comb, req: Request, eq: Equality, c: Int,
     }
     if eq.revealed_attrs.len() != req.revealed_attrs.len() || count + eq.revealed_attrs.len() != k.bases.len() { fail .Rejected }
     t.commit(r.leave(a))
-    let terms = Powers.new(k.bases.len() + 3)
+    let v = decimal(eq.v)?
+    if !v.fits(3061) { fail .Invalid }
+    let terms = Powers.new(k.bases.len() + 4)
     defer terms.wipe()
+    // Without predicates s occurs just once, so use the joint product.
+    if req.predicates.is_empty() { terms.add(k.s, v, v.bits()) }
     for name in k.bases.keys_view() {
         let base = lookup(k.bases, name)?
         if req.revealed_attrs.contains(name) {
@@ -102,7 +106,8 @@ priv fn verify_equality(k: Primary, s: Comb, req: Request, eq: Equality, c: Int,
     terms.add(k.context, m2, m2.bits())
     let inverse_z = r.product(k.s, r.inverse(r.product(k.z, k.s))?)
     terms.add(inverse_z, c, c.bits())
-    let tau = r.product(terms.product(r), s.response(r, decimal(eq.v)?, 3061)?)
+    let tau = terms.product(r)
+    if !req.predicates.is_empty() { tau = r.product(tau, s.response(r, v, 3061)?) }
     r.leave(tau).append(mut t.tau)
 }
 
