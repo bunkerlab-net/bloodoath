@@ -1,10 +1,10 @@
-/// Where the demo joins Oath: the layers that Oath needs, and everything that runs inside of them.
+/// Where the demo joins Bloodoath: the layers that Bloodoath needs, and everything that runs inside of them.
 namespace heart
 
 /// What the layers below are made of.
 bundle Marrow = { cannula.Cannula, spleen.Keys, sql.Db, std.Log, std.sys.Clock, std.sys.Random }
 
-/// Oath's settings for a server at this URL. The demo speaks both versions of DIDComm and all protocols, and passes messages
+/// Bloodoath's settings for a server at this URL. The demo speaks both versions of DIDComm and all protocols, and passes messages
 /// on for whoever asks.
 fn agent_at(public_url: str) -> oath.Config {
     let config = oath.Config.at(public_url)
@@ -22,7 +22,7 @@ fn agent_at(public_url: str) -> oath.Config {
     config
 }
 
-/// Something to do with Oath.
+/// Something to do with Bloodoath.
 priv enum Job {
     Request(vein.Call),
     Errand(oath.Lane),
@@ -45,7 +45,7 @@ priv fn in_oath(agent: oath.Config, job: Job) -> Done needs { Marrow } fails { s
                         .Answered(oath.answer(agent, call))
                     }
                     .Errand(lane) => {
-                        // Making the student card is long work, and Oath's own long work goes first.
+                        // Making the student card is long work, and Bloodoath's own long work goes first.
                         .Worked(oath.work(agent, lane)? || (if lane is .Quick { open_offices(agent)? } else { prepare_student_card(agent)? }))
                     }
                     .Person { tenant, owner, name, action, wish } => .Said(at_desk(agent, tenant, owner, name, action, wish)?)
@@ -100,13 +100,13 @@ fn serve_person(agent: oath.Config, tenant: plasma.Tenant, owner: str, name: str
 
 priv fn for_person(e: vein.Error) -> http.Response needs { std.Log } {
     if e.is_ours() {
-        std.Log.warn("Oath did not do what a request needs", [.Str("why", e.why())])
+        std.Log.warn("Bloodoath did not do what a request needs", [.Str("why", e.why())])
         return unavailable()
     }
     problem(422, "refused", e.why())
 }
 
-/// Answers a request for Oath.
+/// Answers a request for Bloodoath.
 fn ask_oath(agent: oath.Config, call: vein.Call) -> http.Response needs { Marrow } {
     let made: Option<Done> = try in_oath(agent, .Request(call.clone()))
     let reply = match made { .Some(.Said(own)) => return own.clone(), .Some(.Answered(own)) => own.clone(), _ => return unavailable() }
@@ -118,14 +118,14 @@ fn ask_oath(agent: oath.Config, call: vein.Call) -> http.Response needs { Marrow
     out
 }
 
-/// Does one of Oath's errands, and returns whether there was one. If the database is away, there is none, and whoever
+/// Does one of Bloodoath's errands, and returns whether there was one. If the database is away, there is none, and whoever
 /// watches the database says so.
 fn work_for_oath(agent: oath.Config, lane: oath.Lane) -> bool needs { Marrow } {
     let made: Option<Done> = try in_oath(agent, .Errand(lane))
     if made is .Some(.Worked(did_one)) { did_one } else { false }
 }
 
-/// A request as Oath reads it.
+/// A request as Bloodoath reads it.
 fn call_for_oath(req: http.Request) -> Option<vein.Call> {
     let (.Ok(path), .Ok(query)) = (try req.path().to_str(), try req.query().to_str()) else { return .None }
     let headers: Vec<(str, str)> = []

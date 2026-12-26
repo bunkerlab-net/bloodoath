@@ -1,5 +1,5 @@
-// What two agents do with each other. Each side is an HTTP server with the actions of `main.ts`: Credo, or Oath behind
-// the same actions. So one list of cases tests Credo with Credo, Credo with Oath, and Oath with Credo.
+// What two agents do with each other. Each side is an HTTP server with the actions of `main.ts`: Credo, or Bloodoath behind
+// the same actions. So one list of cases tests Credo with Credo, Credo with Bloodoath, and Bloodoath with Credo.
 import assert from 'node:assert/strict'
 import { setTimeout as sleep } from 'node:timers/promises'
 import type { Actions } from './main.ts'

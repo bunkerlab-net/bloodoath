@@ -2,11 +2,11 @@
 ///
 ///     PORT=4100 PEER_URL=http://localhost:4100 assay
 ///
-/// `POST /do/<name>` runs an action, and everything else is Oath. Whoever reaches the port can use the agent, and its keys
+/// `POST /do/<name>` runs an action, and everything else is Bloodoath. Whoever reaches the port can use the agent, and its keys
 /// are in memory, so it is for tests only.
 namespace assay
 
-/// What the layers of Oath are made of.
+/// What the layers of Bloodoath are made of.
 bundle Marrow = { cannula.Cannula, spleen.Keys, sql.Db, std.Log, std.sys.Clock, std.sys.Random }
 
 /// What the server needs from its host.
@@ -102,7 +102,7 @@ priv fn run(port: u16, url: str, hosts: Vec<str>) needs { Host, std.Log } fails 
         defer pool.release()
         let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr: 0, port }) catch { std.sys.IoError { kind, .. } => fail Broken { why: kind.message() } }
         defer handle.release()
-        std.sys.Stdio.eprintln("Oath listens on port $port")
+        std.sys.Stdio.eprintln("Bloodoath listens on port $port")
         provide { http.SseHub.None, http.WorkerLane.FromPool(pool) } {
             scope {
                 let working = fork { work_forever(a, file) }
@@ -123,7 +123,7 @@ pub fn main() -> u8 {
         provide { std.Log.Null, log.Stderr(log.Stderr.Config { format: .Auto, min_level: .Info }) } {
             let port = std.num.parse_u64(std.sys.Env.var("PORT") ?? "4100") ?? 4_100
             let url = std.sys.Env.var("PEER_URL") ?? "http://localhost:$port"
-            // The other agent is on this machine or in this network, which Oath does not call unless it is told to.
+            // The other agent is on this machine or in this network, which Bloodoath does not call unless it is told to.
             let hosts = (std.sys.Env.var("PEER_HOSTS") ?? "localhost").split(",")
             run(port.to_u16(), url, hosts) catch {
                 Broken { why } => { std.sys.Stdio.eprintln("assay: $why"); return 1 }

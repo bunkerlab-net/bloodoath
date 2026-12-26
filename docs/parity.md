@@ -1,9 +1,9 @@
-# Credo's functions in Oath
+# Credo's functions in Bloodoath
 
-One row for each public function of the `*Api.ts` files in Credo 0.7.5, with the function of Oath that does the same.
+One row for each public function of the `*Api.ts` files in Credo 0.7.5, with the function of Bloodoath that does the same.
 The README of each package lists what it refuses although Credo 0.7.5 accepts it, and why.
 
-Every function takes the tenant where Credo has an agent context. Constructors and `config` are left out, because Oath has
+Every function takes the tenant where Credo has an agent context. Constructors and `config` are left out, because Bloodoath has
 layers and values in their place.
 
 The ledger packages `indy-vdr`, `cheqd` and `hedera` are left out. Below each table is where the demo shows these functions, or
@@ -11,7 +11,7 @@ why it does not.
 
 ## Records and tenants
 
-| Credo | Oath |
+| Credo | Bloodoath |
 | --- | --- |
 | `GenericRecordsApi.save` | `marrow.record.create` with a `GenericRecord` |
 | `GenericRecordsApi.update` | `marrow.record.save`, or `change` |
@@ -30,7 +30,7 @@ Demo: every visitor's wallet is a tenant with its own records. The offices are t
 
 ## Keys
 
-| Credo | Oath |
+| Credo | Bloodoath |
 | --- | --- |
 | `KeyManagementApi.createKey` | `spleen.Keys.create` |
 | `KeyManagementApi.createKeyForSignatureAlgorithm` | `spleen.Keys.create` with the `KeyShape` for the algorithm |
@@ -48,7 +48,7 @@ key and encrypting with a shared one are for programs only.
 
 ## DIDs
 
-| Credo | Oath |
+| Credo | Bloodoath |
 | --- | --- |
 | `DidsApi.resolve` | `genome.resolve` |
 | `DidsApi.resolveDidDocument` | `genome.resolve_did_document` |
@@ -66,7 +66,7 @@ a DID needs its private keys, so no page offers it.
 
 ## SD-JWT VC and status lists
 
-| Credo | Oath |
+| Credo | Bloodoath |
 | --- | --- |
 | `SdJwtVcApi.sign` | `serum.sign` |
 | `SdJwtVcApi.present` | `serum.SdJwtVc.present` |
@@ -82,7 +82,7 @@ Demo: the university degree and the transcript of records. Revoke one at Faber's
 
 ## Mobile documents
 
-| Credo | Oath |
+| Credo | Bloodoath |
 | --- | --- |
 | `MdocApi.sign` | `capsid.Mdoc.issue` |
 | `MdocApi.verify` | `capsid.Mdoc.verify` |
@@ -100,7 +100,7 @@ system, so the demo does not show them. `packages/capsid` tests them.
 
 ## W3C credentials
 
-| Credo | Oath |
+| Credo | Bloodoath |
 | --- | --- |
 | `W3cCredentialsApi.signCredential`, `W3cV2CredentialsApi.signCredential` | `tissue.sign_credential` |
 | `W3cCredentialsApi.verifyCredential`, `W3cV2CredentialsApi.verifyCredential` | `tissue.verify_credential` |
@@ -123,7 +123,7 @@ Integrity has no page of its own.
 
 ## X.509
 
-| Credo | Oath |
+| Credo | Bloodoath |
 | --- | --- |
 | `X509Api.createCertificate` | `clot.Certificate.build` |
 | `X509Api.createCertificateSigningRequest` | `clot.CertificateRequest.build` |
@@ -138,7 +138,7 @@ authorities, and the demo has none.
 
 ## AnonCreds
 
-| Credo | Oath |
+| Credo | Bloodoath |
 | --- | --- |
 | `AnonCredsApi.createLinkSecret` | `antibody.create_link_secret` |
 | `AnonCredsApi.getLinkSecretIds` | `antibody.get_link_secret_ids` |
@@ -159,7 +159,7 @@ Demo: the student card. Acme gets a proof that its holder is over 18, without th
 
 ## OpenID4VP
 
-| Credo | Oath |
+| Credo | Bloodoath |
 | --- | --- |
 | `OpenId4VcVerifierApi.createVerifier` | `vein.vp.create_verifier` |
 | `OpenId4VcVerifierApi.getVerifierByVerifierId` | `vein.vp.find_verifier` |
@@ -179,7 +179,7 @@ Demo: every question at Acme's desk, with DCQL or Presentation Exchange.
 
 ## OpenID4VCI
 
-| Credo | Oath |
+| Credo | Bloodoath |
 | --- | --- |
 | `OpenId4VcIssuerApi.createIssuer` | `vein.vci.create_issuer` |
 | `OpenId4VcIssuerApi.getIssuerByIssuerId` | `vein.vci.find_issuer` |
@@ -212,7 +212,7 @@ have no page.
 Nothing waits in memory for an answer of the other side, because any replica can get it. Read the event or the record. A
 query is a `marrow.record.Query` on the tag with this name.
 
-| Credo | Oath |
+| Credo | Bloodoath |
 | --- | --- |
 | `DidCommOutOfBandApi.createInvitation` | `nerve.create_invitation` |
 | `DidCommOutOfBandApi.createLegacyInvitation` | `nerve.create_legacy_invitation` |
@@ -258,7 +258,7 @@ Demo: the page "Connections", with both versions of DIDComm.
 
 ## Credentials and proofs over DIDComm
 
-| Credo | Oath |
+| Credo | Bloodoath |
 | --- | --- |
 | `DidCommCredentialsApi.proposeCredential` | `nerve.propose_credential` |
 | `DidCommCredentialsApi.offerCredential` | `nerve.offer_credential` |
@@ -293,7 +293,7 @@ the wallet has both. Proposals and other terms than those of the offer have no p
 
 ## Mediation and pickup
 
-| Credo | Oath |
+| Credo | Bloodoath |
 | --- | --- |
 | `DidCommMediationRecipientApi.requestMediation` | `nerve.request_mediation` |
 | `DidCommMediationRecipientApi.requestAndAwaitGrant` | `nerve.request_mediation`, then the event `DidCommMediationStateChanged` |
@@ -318,7 +318,7 @@ Demo: "Request mediation" in a connection. The demo's server has an address of i
 
 ## Menus, questions and calls
 
-| Credo | Oath |
+| Credo | Bloodoath |
 | --- | --- |
 | `ActionMenuApi.requestMenu` | `nerve.request_menu` |
 | `ActionMenuApi.sendMenu` | `nerve.send_menu` |

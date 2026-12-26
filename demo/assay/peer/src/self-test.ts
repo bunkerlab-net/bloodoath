@@ -1,4 +1,4 @@
-// Credo with itself. If this passes and a test with Oath fails, the peer is not to blame.
+// Credo with itself. If this passes and a test with Bloodoath fails, the peer is not to blame.
 import { play } from './cases.ts'
 import { serve } from './main.ts'
 

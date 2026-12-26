@@ -1,6 +1,6 @@
 # clot
 
-The cryptography of Oath: keys, signatures, encryption, tokens and certificates. It has no state and no I/O of its own. Callers provide the random source and pass the time as a number.
+The cryptography of Bloodoath: keys, signatures, encryption, tokens and certificates. It has no state and no I/O of its own. Callers provide the random source and pass the time as a number.
 
 It started as a copy of the package of the same name in [Hemlock](https://github.com/bunkerlab-net/hemlock).
 

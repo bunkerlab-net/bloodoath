@@ -1,4 +1,4 @@
-// Credo's key service for Node, with the one cipher that DIDComm v1 needs. Credo has it only in Askar, which Oath does
+// Credo's key service for Node, with the one cipher that DIDComm v1 needs. Credo has it only in Askar, which Bloodoath does
 // not use, not even in tests. It is `crypto_box` of libsodium, and `crypto_box_seal` if there is no sender.
 import { createHash, randomBytes } from 'node:crypto'
 import { type AgentContext, Kms } from '@credo-ts/core'

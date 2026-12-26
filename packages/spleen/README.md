@@ -64,7 +64,7 @@ is free again after a minute.
 
 The application's administrator does this once. `scripts/test-spleen.sh` runs these same blocks.
 
-The engines, and a policy that allows only what Oath does. `export` and `backup` would let a private key out, so they are
+The engines, and a policy that allows only what Bloodoath does. `export` and `backup` would let a private key out, so they are
 denied by name too, in case that another policy allows them.
 
 ```sh
@@ -101,7 +101,7 @@ $ bao write auth/kubernetes/config kubernetes_host=https://kubernetes.default.sv
 ```
 
 Elsewhere, OpenBao needs the cluster's certificate authority in `kubernetes_ca_cert`, `disable_local_ca_jwt=true`, and in
-`token_reviewer_jwt` the token of a service account with that role. Without `token_reviewer_jwt` it would ask with Oath's
+`token_reviewer_jwt` the token of a service account with that role. Without `token_reviewer_jwt` it would ask with Bloodoath's
 token, which Kubernetes refuses because its audience is `openbao` only. That token in OpenBao lives long, so prefer an
 OpenBao inside of the cluster, or the AppRole.
 
@@ -117,13 +117,13 @@ bao write auth/approle/role/oath \
     token_policies=oath token_no_default_policy=true token_type=batch token_ttl=10m token_max_ttl=10m
 ```
 
-Whoever deploys Oath writes a wrapped SecretID into the file, at the start and then at least every 50 minutes:
+Whoever deploys Bloodoath writes a wrapped SecretID into the file, at the start and then at least every 50 minutes:
 
 ```console
 $ bao write -f -wrap-ttl=15m -field=wrapping_token auth/approle/role/oath/secret-id > /run/oath/wrapped-secret-id
 ```
 
-- Keep `-wrap-ttl` above 7 minutes. Oath looks at the file when it logs in, which it does at least every 7 minutes.
+- Keep `-wrap-ttl` above 7 minutes. Bloodoath looks at the file when it logs in, which it does at least every 7 minutes.
 - Each replica needs a file of its own, because a wrapped SecretID can be unwrapped once.
 - If the log says that OpenBao refused a wrapped SecretID that was new, somebody else may have unwrapped it. Treat that
   as a theft, and destroy the SecretIDs of the role.
@@ -134,10 +134,10 @@ There is no setting for a token, on purpose.
 
 | What | How long |
 | --- | --- |
-| Token | 10 minutes. Oath logs in again after two thirds of that, and at once if OpenBao refuses it |
+| Token | 10 minutes. Bloodoath logs in again after two thirds of that, and at once if OpenBao refuses it |
 | SecretID in memory | Until the file has a new one or OpenBao refuses it, so for an hour at most |
-| Wrapped SecretID | 15 minutes, or until Oath unwraps it |
-| Service account token | 10 minutes. Oath reads the file at each login and keeps nothing |
+| Wrapped SecretID | 15 minutes, or until Bloodoath unwraps it |
+| Service account token | 10 minutes. Bloodoath reads the file at each login and keeps nothing |
 
 All threads share the token. One of them logs in, and the others go on with the old token while it is valid. After a
 login that failed, nobody tries again for 5 seconds, and calls without a valid token fail with `Unavailable`.
@@ -165,7 +165,7 @@ can take up to 10 seconds, and other calls only look at the clock.
   signature that nobody sees.
 - `cannula` opens a connection for each call, and does not wipe every copy of a request header, so parts of a token can
   stay in freed memory until its lease is over.
-- Oath doesn't check who wrapped the SecretID (`sys/wrapping/lookup`).
+- Bloodoath doesn't check who wrapped the SecretID (`sys/wrapping/lookup`).
 
 ## Tests
 

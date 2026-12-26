@@ -211,7 +211,7 @@ For OpenID4VCI:
 | `openid4vci-auth-code-flow-state`, `chained-upstream-dpop`, `chained-dpop-default-policy`, `chained-dpop-disable` | `authorize_tests` |
 | `issuer-attestation-jwts-verified-request-handler` | `refusal_tests` |
 
-Of Oath alone, for OpenID4VCI:
+Of Bloodoath alone, for OpenID4VCI:
 
 - The answer of an introspection counts only if the token is active, and is for this issuer if it says for whom it is.
 - A proof for a client attestation without `iat` may be valid for five minutes at most.
@@ -223,7 +223,7 @@ Of Oath alone, for OpenID4VCI:
 - Client secrets are references to `spleen` (`clientSecretKey`), and not in the record.
 - The wallet stores nothing by itself. It refuses a credential that is bound to another key than those that it proved.
 
-Of Oath alone, for OpenID4VP:
+Of Bloodoath alone, for OpenID4VP:
 
 - `request_uri_method: .Post` and `response_code` on the side of the verifier.
 - A wallet gets no reason why a presentation was refused. The session has it.
@@ -237,7 +237,7 @@ Of Oath alone, for OpenID4VP:
 
 ## Credo's functions
 
-| Credo | Oath |
+| Credo | Bloodoath |
 |---|---|
 | `verifier.createVerifier` | `vein.vp.create_verifier` |
 | `verifier.getVerifierByVerifierId`, `getAllVerifiers` | `vein.vp.find_verifier`, `marrow.record.search<OpenId4VcVerifierRecord>` |
@@ -271,6 +271,8 @@ Of Oath alone, for OpenID4VP:
 - Without DPoP, who steals an access token can use it for as long as it lasts, 3 minutes by default. DPoP is off by default, as in Credo.
 - A chained server without `redirectUris` lets a wallet name any https address or scheme of an app for the way back. Set them.
 - An external authorization server is asked for its metadata and keys at each request, because nothing is cached.
+- The status of a W3C credential is not read. `Shown.has_unexamined_status()` says that there is one, so that the
+  credential may be revoked.
 - `Vetting` can be asked twice about one answer that arrives twice at the same time.
 - A redirect without `adds_response_code` does not show that the browser belongs to who presented the credentials.
 - An unsigned request (`redirect_uri`) proves nothing about the verifier. Show its address to the user.
@@ -292,4 +294,4 @@ The cases of Credo's `openid4vci*.e2e.test.ts`, `openid4vc-batch-issuance`, `ope
 
 `vp/library_tests` reads what `@openid4vc/openid4vp` 0.6.0 made: requests in all three versions, encrypted answers, and how it guesses versions and names in 34 requests. `testdata/README.md` says how this was recorded. `format_tests` has the encrypted answer of OpenID4VP 1.0, section 8.3. The examples of that specification for session transcripts are in `capsid`.
 
-The cases of Credo's `openid4vp-*.e2e.test.ts` and `openid4vc-verifier.test.ts` are in `flow_tests`, `format_tests`, `choice_tests` and `ending_tests`. Issuing over OpenID4VCI, which some of those cases do first, is left out: the credentials are put into the wallet. `OpenId4VcVerifierModule.test.ts` is about Credo's dependency injection, which Oath does not have.
+The cases of Credo's `openid4vp-*.e2e.test.ts` and `openid4vc-verifier.test.ts` are in `flow_tests`, `format_tests`, `choice_tests` and `ending_tests`. Issuing over OpenID4VCI, which some of those cases do first, is left out: the credentials are put into the wallet. `OpenId4VcVerifierModule.test.ts` is about Credo's dependency injection, which Bloodoath does not have.

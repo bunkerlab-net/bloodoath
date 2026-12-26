@@ -1,6 +1,6 @@
 # Architecture
 
-Oath is a reimplementation of Credo 0.7.5 in Blood, as a library for other applications. This repository also has a demo, which is one of them. Names on the wire are Credo's. The blood names are for our own code.
+Bloodoath is a reimplementation of Credo 0.7.5 in Blood, as a library for other applications. This repository also has a demo, which is one of them. Names on the wire are Credo's. The blood names are for our own code.
 
 Four things come from a later release, Credo `v0.8.0-alpha-20261224071842`:
 
@@ -26,14 +26,14 @@ This page describes the target design. It does not report what works today.
 
 ## Library and application
 
-Oath is a library. It has no `main`, opens no port, reads no environment variable, and sets up no logs or metrics. That is the application's work:
+Bloodoath is a library. It has no `main`, opens no port, reads no environment variable, and sets up no logs or metrics. That is the application's work:
 
-| The application | Oath |
+| The application | Bloodoath |
 | --- | --- |
 | Provides the database connection as `sql.Db`, and OpenBao through `spleen` | Stores records and uses keys through them |
 | Fills in `oath.Config`, wherever its values come from | Has Credo's defaults for everything that Credo has one for |
 | Calls `oath.migrate` before it serves requests | Creates and changes its tables |
-| Runs the HTTP server, and gives the requests for Oath's paths to `oath.answer` | Answers them |
+| Runs the HTTP server, and gives the requests for Bloodoath's paths to `oath.answer` | Answers them |
 | Runs `oath.work` in two loops on each replica, one for quick errands and one for long jobs | Sends what is in the outbox, deletes keys that have no use any more, and finishes long jobs |
 | Calls `oath.sweep` once a minute | Removes what has expired |
 | Provides `std.Log` | Writes to it |
@@ -74,7 +74,7 @@ A program that needs only a part, such as SD-JWT, can depend on that package alo
 | `iris` | WebAssembly frontend |
 | `pulse` | JSON logs, Prometheus metrics, probe state |
 | `assay` | Interop against real Credo, browser and cluster tests |
-| `titer` | Oath's side of the benchmark against Credo. Credo's side is in the interop peer |
+| `titer` | Bloodoath's side of the benchmark against Credo. Credo's side is in the interop peer |
 
 Credo's packages for ledgers (`indy-vdr`, `cheqd`, `hedera`), Askar, React Native and Redis have no equivalent here. The DID resolver and the AnonCreds registry are services, so a ledger can be added as a layer.
 
@@ -82,7 +82,7 @@ Credo's packages for ledgers (`indy-vdr`, `cheqd`, `hedera`), Askar, React Nativ
 
 PostgreSQL 18 or 19 is for production, and high availability requires it. **SQLite supports exactly one replica**, because it is one local file.
 
-Oath lives in the application's database. Its tables start with `oath_`, and it tracks its own migrations, so the two never meet. The application provides the connection, and can put its own changes and Oath's into one transaction.
+Bloodoath lives in the application's database. Its tables start with `oath_`, and it tracks its own migrations, so the two never meet. The application provides the connection, and can put its own changes and Bloodoath's into one transaction.
 
 Replicas may start, stop and fail in any order. One at a time migrates, under a PostgreSQL advisory lock, and the others wait. Work that must happen once takes a lease or a row of the outbox, which another replica takes over when its time ends. Time limits use the database's clock.
 
@@ -90,13 +90,13 @@ Replicas may start, stop and fail in any order. One at a time migrates, under a 
 
 ## Keys
 
-Private keys live in OpenBao. A key that its transit engine can use never leaves it. OpenBao can't calculate with X25519, secp256k1, symmetric JOSE keys and AnonCreds keys, so they are in its KV engine. Oath reads one of them for one operation and wipes it.
+Private keys live in OpenBao. A key that its transit engine can use never leaves it. OpenBao can't calculate with X25519, secp256k1, symmetric JOSE keys and AnonCreds keys, so they are in its KV engine. Bloodoath reads one of them for one operation and wipes it.
 
 DIDComm v1 addresses people by Ed25519 key and encrypts to that same key converted to X25519, which transit can't do. Those keys are in KV too. DIDComm v2 has separate keys, so its signing keys are in transit and only its agreement keys are in KV. Ed25519 keys that sign credentials are in transit.
 
 A record stores a key as `plasma.KeyRef`, whose text says which engine has it: `t:<id>` or `k:<id>`.
 
-Oath signs in to OpenBao with a Kubernetes service account token or an AppRole, and holds a batch token for 10 minutes. There is no setting for a token.
+Bloodoath signs in to OpenBao with a Kubernetes service account token or an AppRole, and holds a batch token for 10 minutes. There is no setting for a token.
 
 ## Records
 
@@ -104,9 +104,9 @@ Records are stored unencrypted, as in Credo's Drizzle storage. Encrypt the datab
 
 ## Cryptography
 
-Blood's `std.crypto` and `tls` are pre-alpha and unaudited, and Oath adds more of its own. All of it needs an independent audit before Oath protects anything real.
+Blood's `std.crypto` and `tls` are pre-alpha and unaudited, and Bloodoath adds more of its own. All of it needs an independent audit before Bloodoath protects anything real.
 
 ## Known problems of Blood 0.0.23
 
-- Its TLS speaks version 1.3 only, so Oath can't reach a server that offers nothing newer than 1.2.
+- Its TLS speaks version 1.3 only, so Bloodoath can't reach a server that offers nothing newer than 1.2.
 - The system's resolver can't be interrupted, so a slow name server can hold a call beyond its time limit. Limit it in the system's settings, for example with `options timeout:2 attempts:1` in `resolv.conf`.

@@ -102,7 +102,7 @@ keeps the bytes in which it came.
 
 `blood test packages/capsid` runs on SQLite, and `scripts/test-marrow.sh` also on PostgreSQL. `NOTICE` lists where the
 vectors come from. The library also checked documents that this package made, in a container with its versions from
-Credo's lock file. That script is not here, because Oath has only Blood code. `demo/assay` will repeat it with Credo.
+Credo's lock file. That script is not here, because Bloodoath has only Blood code. `demo/assay` will repeat it with Credo.
 
 These cases of Credo's `modules/mdoc/__tests__` have no test here, or another one:
 

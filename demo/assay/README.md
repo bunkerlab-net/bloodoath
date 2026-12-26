@@ -1,13 +1,13 @@
 # assay
 
-Tests Oath against real Credo, each as the issuer, the verifier, the wallet and one end of a connection:
+Tests Bloodoath against real Credo, each as the issuer, the verifier, the wallet and one end of a connection:
 
 ```sh
 scripts/interop.sh
 ```
 
 Both sides are an agent behind an HTTP server, and a test tells it what to do: `POST /do/offer`, `/do/receive`,
-`/do/request` and so on. `src/` is the agent of Oath, and `peer/` the one of Credo 0.7.5. `peer/src/main.ts` lists the
+`/do/request` and so on. `src/` is the agent of Bloodoath, and `peer/` the one of Credo 0.7.5. `peer/src/main.ts` lists the
 actions, and `peer/src/cases.ts` has the cases, which work with any two servers that have these actions.
 
 If a case fails, see first whether Credo passes it with itself:

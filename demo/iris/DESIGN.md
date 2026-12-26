@@ -1,4 +1,4 @@
-# Oath: a blood film
+# Bloodoath: a blood film
 
 ## First pass
 
@@ -7,7 +7,7 @@ Use marrow `#411326` for the work surface, vein `#691C38` for navigation,
 artery `#B62849` and cell `#FF807E` in the illustration, plasma `#FFDB91`
 for actions and focus, and light `#FFF2EF` for type. Use dark ink on plasma.
 
-`ui.web` draws the system sans. Set Oath in bold at 64 to 96 px, with a
+`ui.web` draws the system sans. Set Bloodoath in bold at 64 to 96 px, with a
 light 26 px line underneath. Use 32 px page titles, 21 px section titles,
 16 px instructions and 14 px notes. Left-align the text and form fields.
 
@@ -22,7 +22,7 @@ Wide welcome                 Narrow welcome       Wallet
 
 A centred sign-in box against a dark field could belong to any password
 manager. Instead, draw the concave centres of overlapping red blood cells
-as displaced rings, like the O in Oath. Crop the same film to a strip on
+as displaced rings, like the O in Bloodoath. Crop the same film to a strip on
 credentials and to a small seal in the navigation. Leave other lists flat.
 On a phone, fold the navigation into a menu above the work.
 
@@ -83,7 +83,7 @@ the 2D path and a custom material fell back to its plain fill. Avoid both.
 | Surface | Weakest part of the first drawing | Revision |
 | --- | --- | --- |
 | Welcome | A timid crop for the largest cell | Bring it closer to the title. |
-| Navigation | The menu covered the cell on a phone | Anchor it beside Oath. |
+| Navigation | The menu covered the cell on a phone | Anchor it beside Bloodoath. |
 | Wallet | The pink button competed with the seal | Use type alone and magnify the hovered seal. |
 | Consent | A title alone made similar credentials hard to tell apart | Repeat the seal beside the issuer. |
 | Faber | Each catalogue entry started with another button | Lead with a bold, selectable title and an imprint. |

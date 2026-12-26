@@ -2,9 +2,9 @@
 
 Trust in Blood.
 
-This is the repository of Oath, a library for applications that issue, hold and verify digital credentials. It is [Credo](https://github.com/digital-credential-frameworks/credo-ts) 0.7.5 with DIDComm v2 added, rewritten in [Blood](https://github.com/anomalyco/blood), with its keys in [OpenBao](https://openbao.org).
+Bloodoath is a library for applications that issue, hold and verify digital credentials. It is [Credo](https://github.com/digital-credential-frameworks/credo-ts) 0.7.5 with DIDComm v2 added, rewritten in [Blood](https://github.com/anomalyco/blood), with its keys in [OpenBao](https://openbao.org). The package that you add is called `oath`.
 
-**Do not protect anything real with it.** Oath is unfinished, and nobody has audited its cryptography or Blood's.
+**Do not protect anything real with it.** Bloodoath is unfinished, and nobody has audited its cryptography or Blood's.
 
 - `packages/` is the library. [Library and application](docs/architecture.md#library-and-application) says what it does and what is left to you.
 - `demo/` is an application that uses it, with a server and a frontend.
@@ -21,7 +21,7 @@ hk install --mise
 
 `scripts/test-marrow.sh` also tests on PostgreSQL, and `scripts/test-spleen.sh` on OpenBao. Both need Docker.
 
-`scripts/bench.sh` runs the same operations in Oath and in Credo 0.7.5, by turns and on the same core, and prints a table. It needs an idle machine.
+`scripts/bench.sh` runs the same operations in Bloodoath and in Credo 0.7.5, by turns and on the same core, and prints a table. It needs an idle machine.
 
 ## Run the demo
 
@@ -40,10 +40,10 @@ wrapped SecretID works once, so replicas can't share one.
 ## Read
 
 - [Architecture](docs/architecture.md): the rules, and what each package owns
-- [Credo's functions in Oath](docs/parity.md): which function takes the place of which
+- [Credo's functions in Bloodoath](docs/parity.md): which function takes the place of which
 - [Storage](packages/marrow/README.md)
 - [Cryptography](packages/clot/README.md)
 
 ## License
 
-[Apache License 2.0](LICENSE). [NOTICE](NOTICE) names the projects that Oath builds on.
+[Apache License 2.0](LICENSE). [NOTICE](NOTICE) names the projects that Bloodoath builds on.

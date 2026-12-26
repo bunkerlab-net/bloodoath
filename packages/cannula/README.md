@@ -1,6 +1,6 @@
 # cannula
 
-Every outbound HTTP and WebSocket call of Oath goes through this package.
+Every outbound HTTP and WebSocket call of Bloodoath goes through this package.
 
 ```blood
 provide { cannula.Cannula.Live(cannula.Config {}) } {

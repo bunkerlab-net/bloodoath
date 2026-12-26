@@ -1,4 +1,4 @@
-# The image of the demo. Oath itself is a library and has none.
+# The image of the demo. Bloodoath itself is a library and has none.
 #
 # The Blood compiler needs glibc, so it can't run on Alpine. The WebAssembly build needs LLVM 21.
 FROM docker.io/debian:forky-slim@sha256:bb5ddb306e3f22778718ecf5a431d5238d01301ff307429a3f0ca9f3fbd0015c AS tools

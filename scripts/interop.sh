@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests Oath with real Credo 0.7.5, each as the issuer, the verifier, the wallet and one end of a connection.
+# Tests Bloodoath with real Credo 0.7.5, each as the issuer, the verifier, the wallet and one end of a connection.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

@@ -1,4 +1,4 @@
-// Compares Oath with Credo, one operation after the other, and prints a table. `scripts/bench.sh` starts it.
+// Compares Bloodoath with Credo, one operation after the other, and prints a table. `scripts/bench.sh` starts it.
 //
 //     node src/bench.ts TITER RESULTS.json [OPERATION...]
 //
@@ -48,7 +48,7 @@ type Sum = ReturnType<typeof sum>
 const compare = (oath: Sum, credo: Sum) => {
   if (oath.slowest <= credo.fastest && credo.slowest <= oath.fastest) return 'no difference'
   const ratio = oath.per_second / credo.per_second
-  return ratio > 1 ? `Oath ${ratio.toFixed(1)}x` : `Credo ${(1 / ratio).toFixed(1)}x`
+  return ratio > 1 ? `Bloodoath ${ratio.toFixed(1)}x` : `Credo ${(1 / ratio).toFixed(1)}x`
 }
 
 const show = (value: number) => (value >= 100 ? value.toFixed(0) : value.toPrecision(3))
@@ -66,7 +66,7 @@ for (const operation of operations) {
 
 const setup = { date: new Date().toISOString(), cpu: cpus()[core]?.model, core, kernel: release(), node: process.version, credo: '0.7.5', rounds, warm_ms: warm, run_ms: time }
 writeFileSync(results, `${JSON.stringify({ setup, rows }, null, 2)}\n`)
-console.log('| Operation | Faster | Oath, per second | Credo, per second | Oath p50 / p95 / p99 (µs) | Credo p50 / p95 / p99 (µs) | CPU per operation, Oath / Credo (µs) | Peak memory, Oath / Credo (MB) |')
+console.log('| Operation | Faster | Bloodoath, per second | Credo, per second | Bloodoath p50 / p95 / p99 (µs) | Credo p50 / p95 / p99 (µs) | CPU per operation, Bloodoath / Credo (µs) | Peak memory, Bloodoath / Credo (MB) |')
 console.log('|---|---|--:|--:|--:|--:|--:|--:|')
 for (const { operation, oath, credo, faster } of rows) {
   const times = (one: Sum) => `${show(one.p50_us)} / ${show(one.p95_us)} / ${show(one.p99_us)}`

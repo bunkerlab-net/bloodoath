@@ -5,7 +5,7 @@
 # OpenBao is set up with the blocks of packages/spleen/README.md. Its root token stays in this script. The
 # tests get files with credentials, as an application would.
 #
-# The Kubernetes login is real on both sides of OpenBao: Oath sends a signed service account token, OpenBao
+# The Kubernetes login is real on both sides of OpenBao: Bloodoath sends a signed service account token, OpenBao
 # checks its signature, and asks the TokenReview API of a cluster over TLS. That API is a stand-in here, which
 # looks at the time in the token and answers as Kubernetes does. So this does not cover the right to use that
 # API, for which a cluster looks at the service account of OpenBao, and the tokens that a kubelet writes.

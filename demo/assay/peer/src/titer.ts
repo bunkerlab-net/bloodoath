@@ -1,4 +1,4 @@
-// Runs one operation of Credo again and again, and prints what it cost as JSON. `demo/titer` does the same with Oath: the
+// Runs one operation of Credo again and again, and prints what it cost as JSON. `demo/titer` does the same with Bloodoath: the
 // same names, algorithms and sizes, and the same file of inputs. Keys and records are in memory on both sides.
 //
 //     node src/titer.ts sd-jwt-verify 2000 5000 ../../titer/inputs.json

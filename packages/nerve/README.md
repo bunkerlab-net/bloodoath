@@ -204,6 +204,10 @@ a connection's keys at the mediator after a hangup.
 - A DCQL query with a format that nobody knows is refused, also if it is optional.
 - `w3cV2SdJwt` can be issued to a bare key, but our holder only proves the key of a DID: the stored credential has no place
   for the name of the key.
+- A presentation definition can ask an AnonCreds credential only for what its proof covers: the issuer and the subject's
+  claims. Its `type`, context, dates and the `schema` of version 1 match nothing.
+- `tissue` accepts a W3C credential of version 2 whose `credentialStatus` nobody can read. Ask `Credential.has_status()`
+  before you rely on it.
 - `expiresTime` of proof requests is a feature of the alpha that nobody acts on, and is not here.
 
 ## Known weaknesses

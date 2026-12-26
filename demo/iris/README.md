@@ -1,6 +1,6 @@
 # Iris
 
-Iris is the Oath demo in Blood and WebAssembly. Use test data only.
+Iris is the Bloodoath demo in Blood and WebAssembly. Use test data only.
 
 Enter a name to open a wallet. The browser keeps it open with a cookie, and
 nobody signs in. In **Wallet**, choose **Get a credential** to open Faber College. Choose a credential, create an offer and open it in your wallet.
