@@ -2,13 +2,27 @@
 namespace serum
 
 /// A private key in the key service, with what a token needs to know about it.
-pub struct Signatory { pub key: plasma.KeyRef, pub public: clot.Platelet, pub seal: clot.Seal }
+pub struct Signatory {
+    pub key: plasma.KeyRef,
+    pub public: clot.Platelet,
+    pub seal: clot.Seal,
+    /// Whether the public key came from the key service, so that it can't be the wrong one.
+    priv is_pair: bool = false,
+}
 
 /// Uses the first algorithm of the key, as Credo does.
 pub fn Signatory.new(key: plasma.KeyRef, public: clot.Platelet) -> Signatory fails { Error } {
     let seals = public.seals()
     if seals.is_empty() { fail unsupported("signing with a key for key agreement") }
     Signatory { key: key.clone(), public: public.clone(), seal: seals[0] }
+}
+
+/// Like [[Signatory.new]], for a public key that the key service itself returned for this key. Then [[sign_token]] doesn't
+/// check its signature, which takes longer than to make it.
+pub fn Signatory.of_service(key: plasma.KeyRef, public: clot.Platelet) -> Signatory fails { Error } {
+    let own = Signatory.new(key, public)?
+    own.is_pair = true
+    own
 }
 
 /// Signs any JWT. `header` can have an `alg`, which must be the one of `by`. Otherwise it is added.
@@ -26,7 +40,7 @@ pub fn sign_token(tenant: plasma.Tenant, by: Signatory, header: std.json.Value, 
     out.push(".")
     out.push(base64url(payload.encode()))
     let signature = spleen.Keys.sign(tenant, by.key, by.seal, out) catch { e => fail Error.Key(e) }
-    if (try by.public.verify(by.seal, out, signature)).is_err() { fail refused("the key in the key service is not the one that the token names") }
+    if !by.is_pair && (try by.public.verify(by.seal, out, signature)).is_err() { fail refused("the key in the key service is not the one that the token names") }
     out.push(".")
     out.push(base64url(signature))
     out

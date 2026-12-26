@@ -36,7 +36,7 @@ A frame is Credo's `IDisclosureFrame`, for example `{"_sd": ["name"], "address":
 
 For other credentials that are SD-JWTs, with any `typ` and header.
 
-- `issue(tenant, signatory, Draft)`, `bind_key`, `sign_token`, `Signatory.new`
+- `issue(tenant, signatory, Draft)`, `bind_key`, `sign_token`, `Signatory.new`, and `Signatory.of_service` for a public key that the key service returned
 - `SdJwt.parse` applies all rules about digests and disclosures. `claims` is the processed payload, `places` says where
   each disclosure is.
 - `SdJwt.disclose`, `choose`, `disclosed_paths`, `without_key_binding`. A `Choice` is all, some paths, or Credo's frame.

@@ -233,7 +233,11 @@ priv fn rules_of(configuration: std.json.Value, dialect: Dialect, kind: str, wan
 
 /// Somebody who can sign a proof with one of the algorithms.
 priv fn signatory(key: plasma.KeyRef, public: clot.Platelet, algorithms: [str]) -> serum.Signatory fails { vein.Error } {
-    for one in algorithms { for seal in public.seals() { if seal.name() == one { return serum.Signatory { key: key.clone(), public: public.clone(), seal } } } }
+    for one in algorithms { for seal in public.seals() { if seal.name() == one {
+        let own = serum.Signatory.new(key, public) catch { e => fail vein.of_token(e) }
+        own.seal = seal
+        return own
+    } } }
     fail vein.refused("the key can't make a proof with one of the algorithms ${std.text.join(algorithms.to_vec(), ", ")}")
 }
 
