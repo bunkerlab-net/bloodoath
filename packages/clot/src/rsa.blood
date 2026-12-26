@@ -45,10 +45,10 @@ priv fn exponent_u64(e: [u8]) -> u64 {
 /// Accepts moduli of 2048 to 8192 bits and exponents from 65537 to 2^33, which is what `tls`
 /// verifies with. Larger values would let a hostile key burn CPU time.
 fn RsaPublic.new(n: [u8], e: [u8]) -> RsaPublic fails { Error } {
-    let n = trim_be(n)
-    let e = trim_be(e)
-    if !tls.rsa_key_ok(n, e) { fail Error.BadKey { why: "RSA needs a 2048 to 8192-bit modulus and an exponent of at least 65537" } }
-    RsaPublic { n: std.slice.to_vec(n), e: std.slice.to_vec(e) }
+    let n_be = trim_be(n)
+    let e_be = trim_be(e)
+    if !tls.rsa_key_ok(n_be, e_be) { fail Error.BadKey { why: "RSA needs a 2048 to 8192-bit modulus and an exponent of at least 65537" } }
+    RsaPublic { n: std.slice.to_vec(n_be), e: std.slice.to_vec(e_be) }
 }
 
 fn RsaPublic.verify_pkcs1(key: RsaPublic, hash: tls.HashAlg, digest: [u8], signature: [u8]) -> bool {
@@ -81,24 +81,24 @@ priv fn public_power(ring: Ring, x: [u64], e: u64) -> Vec<u64> {
 /// test that `p` and `q` are prime, which `RsaPrivate.is_sound` does.
 fn RsaPrivate.new(n: [u8], e: [u8], d: [u8], p: [u8], q: [u8], dp: [u8], dq: [u8], q_inv: [u8]) -> RsaPrivate fails { Error } {
     let public = RsaPublic.new(n, e)?
-    let p = trim_be(p)
-    let q = trim_be(q)
-    let d = trim_be(d)
-    let dp = trim_be(dp)
-    let dq = trim_be(dq)
-    let q_inv = trim_be(q_inv)
+    let p_be = trim_be(p)
+    let q_be = trim_be(q)
+    let d_be = trim_be(d)
+    let dp_be = trim_be(dp)
+    let dq_be = trim_be(dq)
+    let q_inv_be = trim_be(q_inv)
     let size = public.n.len()
-    if p.len == 0 || q.len == 0 || p.len >= size || q.len >= size { fail Error.BadKey { why: "RSA primes have the wrong size" } }
-    if p[p.len - 1] & 1 == 0 || q[q.len - 1] & 1 == 0 { fail Error.BadKey { why: "RSA primes must be odd" } }
-    if d.len == 0 || d.len > size || dp.len > p.len || dq.len > q.len || q_inv.len > p.len {
+    if p_be.len == 0 || q_be.len == 0 || p_be.len >= size || q_be.len >= size { fail Error.BadKey { why: "RSA primes have the wrong size" } }
+    if p_be[p_be.len - 1] & 1 == 0 || q_be[q_be.len - 1] & 1 == 0 { fail Error.BadKey { why: "RSA primes must be odd" } }
+    if d_be.len == 0 || d_be.len > size || dp_be.len > p_be.len || dq_be.len > q_be.len || q_inv_be.len > p_be.len {
         fail Error.BadKey { why: "RSA private exponents have the wrong size" }
     }
-    let k = (std.num.max(p.len, q.len) + 7) / 8
+    let k = (std.num.max(p_be.len, q_be.len) + 7) / 8
     let kn = (size + 7) / 8
     let pl = zeros(k)
     let ql = zeros(k)
-    limbs_from_be(mut pl, p)
-    limbs_from_be(mut ql, q)
+    limbs_from_be(mut pl, p_be)
+    limbs_from_be(mut ql, q_be)
     // The product may have more limbs than `n`, and then the top ones must be zero.
     let wide = std.num.max(2 * k, kn)
     let product = zeros(wide)
@@ -114,7 +114,7 @@ fn RsaPrivate.new(n: [u8], e: [u8], d: [u8], p: [u8], q: [u8], dp: [u8], dq: [u8
     }
     let key = RsaPrivate {
         public: move public,
-        d: std.slice.to_vec(d),
+        d: std.slice.to_vec(d_be),
         p: Ring.new(pl),
         q: Ring.new(ql),
         dp: zeros(k),
@@ -122,9 +122,9 @@ fn RsaPrivate.new(n: [u8], e: [u8], d: [u8], p: [u8], q: [u8], dp: [u8], dq: [u8
         q_inv: zeros(k),
         n: Ring.new(modulus[0..kn]),
     }
-    limbs_from_be(mut key.dp, dp)
-    limbs_from_be(mut key.dq, dq)
-    limbs_from_be(mut key.q_inv, q_inv)
+    limbs_from_be(mut key.dp, dp_be)
+    limbs_from_be(mut key.dq, dq_be)
+    limbs_from_be(mut key.q_inv, q_inv_be)
     wipe_limbs(mut pl)
     wipe_limbs(mut ql)
     let small = limbs_less(key.dp, key.p.n, k) & limbs_less(key.dq, key.q.n, k) & limbs_less(key.q_inv, key.p.n, k)

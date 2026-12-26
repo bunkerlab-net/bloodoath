@@ -433,24 +433,24 @@ priv fn find_reusable(tenant: plasma.Tenant, v: Invitation) -> Option<marrow.rec
 }
 
 priv fn reuse(tenant: plasma.Tenant, config: Config, own: marrow.record.Record<OutOfBandRecord>, v: Invitation, options: AcceptOptions, connection: marrow.record.Record<synapse.ConnectionRecord>) needs { sql.Db, std.sys.Random } fails { synapse.Fault } {
-    let own = own.clone()
-    let previous = own.body.state.clone()
-    own.body.state = OOB_PREPARE_RESPONSE
+    let updated = own.clone()
+    let previous = updated.body.state.clone()
+    updated.body.state = OOB_PREPARE_RESPONSE
     let change = Change.new(tenant)
     if v.requests.is_empty() {
         let message = synapse.Message.new(REUSE)?
         message.set_thread(synapse.Thread { thread_id: .Some(message.id()), parent_thread_id: .Some(v.id.clone()) })
-        own.body.reuseConnectionId = .Some(connection.id.clone())
+        updated.body.reuseConnectionId = .Some(connection.id.clone())
         change.send(synapse.Outbound { message: message.clone(), connection_id: .Some(connection.id.clone()) })
-        change.errand(REUSE_ERRAND, std.json.encode(Unanswered { outOfBandId: own.id.clone(), reuseId: message.id(), options: options.clone() }), config.reuse_wait_ms.to_i64())
-    } else { change.attached(own, .Some(connection.id.clone())) }
-    change.invitation(own, previous)
+        change.errand(REUSE_ERRAND, std.json.encode(Unanswered { outOfBandId: updated.id.clone(), reuseId: message.id(), options: options.clone() }), config.reuse_wait_ms.to_i64())
+    } else { change.attached(updated, .Some(connection.id.clone())) }
+    change.invitation(updated, previous)
     let _ = change.commit()?
 }
 
 /// Sends the first message of the first handshake protocol that both sides speak. The result is the new connection.
 fn shake_hands(tenant: plasma.Tenant, config: Config, own: marrow.record.Record<OutOfBandRecord>, v: Invitation, options: AcceptOptions) -> str needs { synapse.Tools } fails { synapse.Fault } {
-    let own = own.clone()
+    let updated = own.clone()
     let protocol = ""
     for one in spoken_handshakes(config) { if protocol.is_empty() && v.handshake_protocols.any({ p => is_same_protocol(one, p) }) { protocol = one.clone() } }
     if protocol.is_empty() { fail refuse("none of the handshake protocols of the invitation is supported") }
@@ -458,19 +458,19 @@ fn shake_hands(tenant: plasma.Tenant, config: Config, own: marrow.record.Record<
     if !is_exchange && options.our_did.is_some() { fail bad("Using an externally defined did for connections protocol is unsupported") }
     let change = Change.new(tenant)
     let id = new_id()?
-    let routing: Option<Routing> = if options.routing is .Some(given) { .Some(given.clone()) } else if own.body.recipientRouting is .Some(given) { .Some(given.clone()) } else if options.our_did.is_none() { .Some(create_routing(tenant, config, .V1, own.body.mediatorId)?) } else { .None }
+    let routing: Option<Routing> = if options.routing is .Some(given) { .Some(given.clone()) } else if updated.body.recipientRouting is .Some(given) { .Some(given.clone()) } else if options.our_did.is_none() { .Some(create_routing(tenant, config, .V1, updated.body.mediatorId)?) } else { .None }
     let (message, ours) = if is_exchange { exchange_request(tenant, config, v, options, routing)? } else { old_request(tenant, v, options, routing ?? fail bad("Routing is required for connections protocol"))? }
     let route = first_way(v.routes(tenant)?)?
-    let previous = own.body.state.clone()
-    own.body.state = OOB_PREPARE_RESPONSE
-    own.body.reuseConnectionId = .None
+    let previous = updated.body.state.clone()
+    updated.body.state = OOB_PREPARE_RESPONSE
+    updated.body.reuseConnectionId = .None
     change.our_did(ours)
     change.new_connection(id, synapse.ConnectionRecord {
         state: synapse.REQUEST_SENT, role: synapse.REQUESTER, did: .Some(ours.did()), theirLabel: v.label.clone(), alias: options.alias.clone(), imageUrl: v.image_url.clone(),
         autoAcceptConnection: options.auto_accept_connection, threadId: .Some(message.id()), mediatorId: ours.mediator_id.clone(), protocol: .Some(if is_exchange { DID_EXCHANGE_X } else { CONNECTIONS_X }),
-        outOfBandId: .Some(own.id.clone()), invitationDid: .Some(v.dids()?[0].clone()), didcommVersion: .Some(.V1),
+        outOfBandId: .Some(updated.id.clone()), invitationDid: .Some(v.dids()?[0].clone()), didcommVersion: .Some(.V1),
     })
-    change.invitation(own, previous)
+    change.invitation(updated, previous)
     change.send(synapse.Outbound { message, connection_id: .Some(id.clone()), route: .Some(route) })
     let _ = change.commit()?
     id
@@ -485,11 +485,11 @@ priv fn first_way(all: Vec<synapse.Route>) -> synapse.Route fails { synapse.Faul
 /// Version 2 has no handshake. The connection is ready on our side, and the first message of any protocol tells the
 /// sender about it.
 priv fn accept_v2(tenant: plasma.Tenant, config: Config, own: marrow.record.Record<OutOfBandRecord>, v: Invitation, options: AcceptOptions, known: Option<marrow.record.Record<synapse.ConnectionRecord>>) -> str needs { synapse.Tools } fails { synapse.Fault } {
-    let own = own.clone()
+    let updated = own.clone()
     let change = Change.new(tenant)
     let from = v.from() ?? fail bad("the invitation has no from")
     // Nobody knows the id of an invitation that was only a DID.
-    let parent: Option<str> = if own.body.isImplicit { .None } else { .Some(v.id.clone()) }
+    let parent: Option<str> = if updated.body.isImplicit { .None } else { .Some(v.id.clone()) }
     let id = ""
     if known is .Some(connection) {
         id = connection.id.clone()
@@ -501,19 +501,19 @@ priv fn accept_v2(tenant: plasma.Tenant, config: Config, own: marrow.record.Reco
         // A short form of a DID can only be read if its long form is known.
         let document = synapse.remember_did(tenant, (genome.parse_did(from) ?? fail bad("the invitation has no DID")).did)?
         let ours = if options.our_did is .Some(did) { existing_did(tenant, did)? } else {
-            let routing = if options.routing is .Some(given) { given.clone() } else if own.body.recipientRouting is .Some(given) { given.clone() } else { create_routing(tenant, config, .V2, own.body.mediatorId)? }
+            let routing = if options.routing is .Some(given) { given.clone() } else if updated.body.recipientRouting is .Some(given) { given.clone() } else { create_routing(tenant, config, .V2, updated.body.mediatorId)? }
             did_v2(tenant, config, routing, config.peer_num_algo_for_v2_oob)?
         }
         change.our_did(ours)
         change.new_connection(id, synapse.ConnectionRecord {
             state: synapse.COMPLETED, role: synapse.REQUESTER, did: .Some(ours.did()), theirDid: .Some(document.id()), alias: options.alias.clone(), autoAcceptConnection: options.auto_accept_connection,
-            mediatorId: ours.mediator_id.clone(), outOfBandId: .Some(own.id.clone()), invitationDid: .Some(document.id()), didcommVersion: .Some(.V2), nextParentThreadId: parent,
+            mediatorId: ours.mediator_id.clone(), outOfBandId: .Some(updated.id.clone()), invitationDid: .Some(document.id()), didcommVersion: .Some(.V2), nextParentThreadId: parent,
         })
     }
-    let previous = own.body.state.clone()
-    own.body.state = OOB_DONE
-    change.invitation(own, previous)
-    change.attached(own, .Some(id.clone()))
+    let previous = updated.body.state.clone()
+    updated.body.state = OOB_DONE
+    change.invitation(updated, previous)
+    change.attached(updated, .Some(id.clone()))
     let _ = change.commit()?
     id
 }
