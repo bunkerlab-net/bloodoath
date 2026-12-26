@@ -1,0 +1,16 @@
+namespace iris
+
+test "Questions trim answers and reject a single choice" {
+    assert std.json.encode(answer_choices("Yes, , No,")) == r#"["Yes","No"]"#
+    let s = Model { page: .Connections }
+    s.act(.Edit("choices", "Yes, "))
+    s.talk("connections/ask")
+    assert s.pending.is_empty() && !s.problem.is_empty()
+}
+
+test "A broken RPC argument is kept to correct and never sent" {
+    let s = Model { page: .Connections }
+    s.act(.Edit("params", "[wrong"))
+    s.talk("connections/call")
+    assert s.pending.is_empty() && !s.problem.is_empty() && s.field("params") == "[wrong"
+}

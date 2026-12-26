@@ -38,7 +38,7 @@ pub fn take_request(handle: u64, mut out: [u8]) -> u32 {
     if len <= out.len() {
         let bytes: Vec<u8> = std.bytes.of_str(s.model.outbox.waiting[0])
         for i in 0..len { out[i] = bytes[i] }
-        let _ = try s.model.outbox.waiting.remove(0)
+        let _ = s.model.outbox.waiting.remove(0) catch { std.NotFound {} => return 0u32 }
     }
     len.to_u32()
 }
@@ -48,7 +48,7 @@ pub fn take_request(handle: u64, mut out: [u8]) -> u32 {
 pub fn give_reply(handle: u64, data: [u8]) -> bool {
     let .Some(s) = std.hot.try_box_take<State>(handle) else { return false }
     defer { std.hot.box_put<State>(handle, move s) }
-    let reply = std.json.decode_bytes<Reply>(data) catch { _ => return false }
+    let reply = std.json.decode_bytes<Reply>(data) catch { std.json.Bad { .. } => return false }
     if s.model.outbox.open > 0 { s.model.outbox.open -= 1 }
     ui.dispatch_with(mut s.surface.win, mut s.model, Msg.Reply(move reply), draw, on)
     true

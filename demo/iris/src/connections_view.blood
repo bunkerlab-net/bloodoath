@@ -1,0 +1,146 @@
+namespace iris
+
+priv fn invitation(s: Model, mut v: ui.View<Msg>) {
+    heading(mut v, "Invite someone")
+    if !s.link.is_empty() {
+        body(mut v, "Send this link to the other wallet.")
+        action(mut v, "Copy invitation", .Copy(s.link.clone()))
+        note(mut v, s.link)
+    } else {
+        note(mut v, "Choose a version both wallets speak.")
+        let version = s.choice("version", "v2")
+        v.row("versions", ui.Box { gap: 8.0 }) { mut v =>
+            for id in ["v1", "v2"] { choice(mut v, "version", id, "DIDComm $id", version == id) }
+        }
+        if version == "v1" {
+            note(mut v, "How the wallets exchange identifiers")
+            let protocol = s.choice("protocol", "did-exchange")
+            choice(mut v, "protocol", "did-exchange", "DID Exchange", protocol == "did-exchange")
+            choice(mut v, "protocol", "connections", "Connections 1.0", protocol == "connections")
+        } else { note(mut v, "The first message establishes the connection without a separate handshake.") }
+        action(mut v, "Create invitation", .Invite)
+    }
+    secondary(mut v, "Back to connections", .Go(.Connections))
+}
+
+priv fn questions(s: Model, mut v: ui.View<Msg>) {
+    field(s, mut v, "question", "Question")
+    field(s, mut v, "choices", "Answers, separated by commas")
+    action(mut v, "Send question", .Talk("connections/ask"))
+    for item in s.list("connections/talk", "questions") {
+        let id = text(item, "id")
+        v.col(id, ui.Box { gap: 8.0 }) { mut v =>
+            body(mut v, text(item, "text"))
+            if !text(item, "given").is_empty() { note(mut v, "Answer: ${text(item, "given")}") }
+            else if yes(item, "is_mine") { note(mut v, "Waiting for an answer.") }
+            else {
+                for option in s.rows(item, "answers") {
+                    if option.as_str_view() is .Some(answer) {
+                        secondary(mut v, answer, .Send("connections/answer", "{\"question\":${q(id)},\"text\":${q(answer)}}"))
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn menu(s: Model, mut v: ui.View<Msg>, id: str) {
+    body(mut v, "Ask for a list of actions or send the demo menu to the other wallet.")
+    secondary(mut v, "Request menu", .Send("connections/menu/request", by_id(id)))
+    secondary(mut v, "Send menu", .Send("connections/menu/send", by_id(id)))
+    if s.data.get_view_str("connections/talk") is .Some(talk) && talk.get_view("menu") is .Some(m) && m.is_object() {
+        body(mut v, text(m, "title"))
+        note(mut v, text(m, "about"))
+        for opt in s.rows(m, "options") {
+            note(mut v, text(opt, "about"))
+            action(mut v, text(opt, "title"), .Send("connections/menu/pick", "{\"id\":${q(id)},\"name\":${q(text(opt, "name"))}}"))
+        }
+    }
+}
+
+priv fn remote_calls(s: Model, mut v: ui.View<Msg>) {
+    body(mut v, "Ask the other wallet to run a named operation and return its result.")
+    note(mut v, "DRPC. For example, call echo with {\"text\":\"Hello\"}.")
+    field(s, mut v, "method", "Method")
+    field(s, mut v, "params", "Arguments (JSON)")
+    action(mut v, "Send call", .Talk("connections/call"))
+    for item in s.list("connections/talk", "calls") {
+        let id = text(item, "id").to_owned()
+        v.col(id, ui.Box { gap: 8.0 }) { mut v =>
+            body(mut v, text(item, "method"))
+            note(mut v, text(item, "params"))
+            if item.get_view("result") is .Some(result) && result.is_str() { body(mut v, "Result: ${text(item, "result")}") }
+            else if yes(item, "is_mine") { note(mut v, "Waiting for a result.") }
+            else {
+                field(s, mut v, "reply-$id", "Result")
+                action(mut v, "Return result", .Send("connections/call/answer", "{\"id\":${q(id)},\"text\":${q(s.field("reply-$id"))}}"))
+            }
+        }
+    }
+}
+
+priv fn conversation(s: Model, mut v: ui.View<Msg>, peer: std.json.Value) {
+    let id = text(peer, "id")
+    let name = text(peer, "name")
+    body(mut v, name)
+    note(mut v, "DIDComm ${text(peer, "version")} / ${text(peer, "state")}")
+    secondary(mut v, "Back to connections", .Go(.Connections))
+    let tab = s.choice("tab", "Messages")
+    for pair in [["Messages", "Questions"], ["Action menu", "Remote calls"]] {
+        v.row(pair[0], ui.Box { gap: 8.0 }) { mut v =>
+            for label in pair { choice(mut v, "tab", label, label, tab == label) }
+        }
+    }
+    choice(mut v, "tab", "settings", "Delivery and connection", tab == "settings")
+    match tab {
+        "Questions" => questions(s, mut v)
+        "Action menu" => menu(s, mut v, id)
+        "Remote calls" => remote_calls(s, mut v)
+        "settings" => {
+            secondary(mut v, "Send ping", .Send("connections/ping", by_id(id)))
+            note(mut v, "Mediation lets this wallet pass messages on for you.")
+            if !text(peer, "mediation").is_empty() { body(mut v, "Mediation: ${text(peer, "mediation")}") }
+            secondary(mut v, "Request mediation", .Send("connections/mediate", by_id(id)))
+            danger(s, mut v, "end", "End connection", "Stop exchanging messages with $name?", .Send("connections/end", by_id(id)))
+        }
+        _ => {
+            field(s, mut v, "message", "Message")
+            action(mut v, "Send message", .Talk("connections/write"))
+            let items = s.list("connections/talk", "messages")
+            if items.len == 0 { note(mut v, "Send a message to start the conversation.") }
+            for item in items {
+                let from = if yes(item, "is_mine") { "You" } else { name.to_owned() }
+                note(mut v, "$from / ${date(item, "sent_at")}")
+                body(mut v, text(item, "text"))
+            }
+        }
+    }
+}
+
+fn connections(s: Model, mut v: ui.View<Msg>) {
+    if s.field("mode") == "invite" { invitation(s, mut v); return }
+    let items = s.list("connections", "connections")
+    if !s.field("peer").is_empty() {
+        for item in items {
+            if text(item, "id") == s.field("peer") && yes(item, "is_ready") { conversation(s, mut v, item); return }
+        }
+        body(mut v, "This connection isn’t ready. Return to the list and check its status.")
+        secondary(mut v, "Back to connections", .Go(.Connections))
+        return
+    }
+    body(mut v, "Exchange private messages with another wallet over DIDComm.")
+    action(mut v, "Invite someone", .Choose("mode", "invite"))
+    field(s, mut v, "invite", "Invitation link")
+    secondary(mut v, "Accept invitation", .Send("connections/accept", "{\"text\":${q(s.field("invite"))}}"))
+    gap(mut v, 8.0)
+    heading(mut v, "Conversations")
+    if items.len == 0 { note(mut v, "Invite someone or paste a link to connect.") }
+    for item in items {
+        let id = text(item, "id")
+        v.col(id, ui.Box { gap: 8.0 }) { mut v =>
+            body(mut v, text(item, "name"))
+            note(mut v, "DIDComm ${text(item, "version")} / ${text(item, "state")}")
+            if yes(item, "is_ready") { secondary(mut v, "Open conversation", .Peer(id.to_owned())); v.describe(0, text(item, "name")) }
+        }
+    }
+}

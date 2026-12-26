@@ -47,6 +47,8 @@ const claim={name:'degree',label:'Degree',value:degree.sample}
 const card={id:'credential',shelf:'sd',format,title,issuer,claims:[claim],status:'valid'}
 const request={verifier:'Acme',is_verified:true,purpose:'Confirm a graduate’s qualification.',can_answer:true,asks:[{id:'a',title:'Degree',is_needed:true,options:[{...card,shows:[claim],proves:[]}]}]}
 let cards,offers,requests
+let messages
+const peer={id:'peer',name:'Faber College',version:'v2',state:'connected',is_ready:true,created_at:1700000000000}
 function api(path,b) {
   switch(path) {
     case 'me': return signed?me():{error:'signed_out',message:'Sign in first.'}
@@ -77,6 +79,15 @@ function api(path,b) {
       assert.deepEqual(b,{question:'study',claims:['degree'],way:'openid',language:'dcql'})
       requests=[{...b,id:'request',title:question.title,link:'openid4vp:request',state:'asked',checks:[],claims:[],created_at:1700000000000}]
       return {id:'request',link:requests[0].link}
+    case 'connections': return {connections:[peer]}
+    case 'connections/invite': assert.deepEqual(b,{version:'v1',protocol:'connections'}); return {link:'https://example.org/?oob=invitation'}
+    case 'connections/talk':
+      assert.equal(b.id,peer.id)
+      return {messages,questions:[{id:'q',is_mine:false,text:'Are you attending?',answers:['Yes','No']}],calls:[{id:'r',is_mine:false,method:'echo',params:'{}'}],menu:{title:'Support',about:'How can we help?',options:[{name:'help',title:'Get help',about:'Ask for help'}]}}
+    case 'connections/write': assert.equal(b.text,'Hello'); messages.push({...b,is_mine:true,sent_at:1700000000000}); return
+    case 'connections/answer': assert.deepEqual(b,{question:'q',text:'Yes'}); return
+    case 'connections/menu/pick': assert.deepEqual(b,{id:'peer',name:'help'}); return
+    case 'connections/mediate': assert.equal(b.id,'peer'); return
     case 'sign-up/start': username=b.username; return create()
     case 'passkeys/start': return create()
     case 'sign-up/finish': case 'passkeys/finish':
@@ -157,6 +168,7 @@ async function use(name,role='button'){
 async function fill(name,text){await use(name,'textbox'); await send('Input.insertText',{text})}
 async function test(){
   signed=false; passkeys=[]; calls=[]; cards=[]; offers=[]; requests=[]
+  messages=[]
   const {authenticatorId}=await send('WebAuthn.addVirtualAuthenticator',{options:{protocol:'ctap2',ctap2Version:'ctap2_1',transport:'internal',hasResidentKey:true,hasUserVerification:true,isUserVerified:true,automaticPresenceSimulation:true}})
   await send('Emulation.setDeviceMetricsOverride',{width,height:844,deviceScaleFactor:1,mobile:false})
   await send('Page.navigate',{url:url+'/'})
@@ -176,6 +188,7 @@ async function test(){
   await locate('View credential','button')
   assert.equal(requests[0].state,'verified')
   await go('Acme'); await use('Requests'); await locate('Remove request','button'); await shot('verified')
+  assert.match(await evaluate('document.getElementById("reading").textContent'),/Verified[\s\S]*Passed: Signature/)
   await go('Account')
   await locate('Add a passkey','button'); await shot('account')
   if(width<840) await use('Menu')
@@ -187,6 +200,17 @@ async function test(){
   }
   await go('DIDs'); await locate('New DID','button'); await shot('dids')
   await use('New DID'); await use('Create DID'); await locate('Copy JSON','button')
+  await go('Connections')
+  await locate('Open conversation','button'); await shot('connections')
+  await use('Invite someone'); await use('DIDComm v1'); await use('Connections 1.0'); await use('Create invitation')
+  await locate('Copy invitation','button'); await use('Back to connections'); await use('Open conversation')
+  await fill('Message','Hello'); await use('Send message'); await locate('Send message','button')
+  assert.equal(messages[0].text,'Hello'); await shot('chat')
+  await use('Questions'); await use('Yes'); await use('Action menu'); await use('Get help')
+  await use('Remote calls'); await locate('Send call','button')
+  await use('Delivery and connection'); await use('Request mediation')
+  await locate('End connection','button')
+  assert(calls.includes('connections/mediate'))
   await send('WebAuthn.removeVirtualAuthenticator',{authenticatorId})
 }
 async function go(name){

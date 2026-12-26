@@ -1,0 +1,61 @@
+namespace iris
+
+fn Model.connect_reply(mut s: Model, path: str, value: std.json.Value) {
+    match path {
+        "connections/invite" => {
+            s.link = text(value, "link").to_owned()
+            if s.link.is_empty() { s.problem = "Missing invitation link. Create another invitation." }
+        }
+        "connections/accept" => { s.go(.Connections); s.note = "Invitation accepted. Open the conversation when it’s ready." }
+        "connections/end" => { s.go(.Connections); s.note = "Connection ended." }
+        _ => {
+            let peer = s.field("peer").to_owned()
+            let tab = s.choice("tab", "Messages").to_owned()
+            s.clear_form()
+            s.fields.insert("peer", move peer)
+            s.fields.insert("tab", move tab)
+            s.news(false)
+            s.note = match path {
+                "connections/mediate" => "Asked this connection to pass messages on."
+                "connections/ping" => "Ping sent."
+                "connections/menu/request" => "Menu requested."
+                _ => "Sent."
+            }
+        }
+    }
+}
+
+fn Model.invite(mut s: Model) {
+    let version = s.choice("version", "v2")
+    let protocol = if version == "v1" { ",\"protocol\":${q(s.choice("protocol", "did-exchange"))}" } else { "" }
+    let request = "{\"version\":${q(version)}$protocol}"
+    s.send("connections/invite", request)
+}
+
+fn Model.talk(mut s: Model, path: str) {
+    let id = q(s.field("peer"))
+    let payload = match path {
+        "connections/write" => "\"text\":${q(s.field("message"))}"
+        "connections/ask" => {
+            let answers = answer_choices(s.field("choices"))
+            if answers.len() < 2 { s.problem = "Enter at least two answers, separated by commas."; return }
+            "\"text\":${q(s.field("question"))},\"answers\":${std.json.encode(answers)}"
+        }
+        "connections/call" => {
+            let params = s.choice("params", "{}")
+            let _ = std.json.Value.parse(params) catch { std.json.Bad { .. } => { s.problem = "Enter valid JSON for the arguments."; return } }
+            "\"method\":${q(s.field("method"))},\"params\":${q(params)}"
+        }
+        _ => return
+    }
+    s.send(path, "{\"id\":$id,$payload}")
+}
+
+fn answer_choices(value: str) -> Vec<str> {
+    let answers: Vec<str> = []
+    for part in std.text.split_views(value, ",") {
+        let answer = part.trim()
+        if !answer.is_empty() { answers.push(move answer) }
+    }
+    move answers
+}

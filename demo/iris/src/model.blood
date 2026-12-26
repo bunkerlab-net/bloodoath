@@ -1,7 +1,7 @@
 namespace iris
 
 @derive(Copy, Eq, Show)
-enum Page { Welcome, Account, People, DIDs, Wallet, Faber, Acme }
+enum Page { Welcome, Account, People, DIDs, Wallet, Faber, Acme, Connections }
 
 pub enum Msg {
     Start, Tick, Reply(Reply), Go(Page), Menu, Edit(str, str), Choose(str, str),
@@ -9,6 +9,7 @@ pub enum Msg {
     Search(u64), CreateDid,
     Poll, ReadLink(str), TakeOffer, OpenItem(str), AnswerRequest, ViewCard(str, str),
     SelectForm(str), SubmitForm,
+    Peer(str), Invite, Talk(str),
 }
 
 struct Pending { id: u32, path: str, background: bool }
@@ -103,6 +104,7 @@ fn Model.go(mut s: Model, page: Page) {
     s.menu = false
     s.page = page
     match page {
+        .Connections => s.news(false)
         .Wallet => s.news(false)
         .Faber | .Acme => {
             s.send("${s.office()}/catalog", "{}")
@@ -124,7 +126,7 @@ priv fn Model.received(mut s: Model, path: str, body: str) {
         return
     }
     let value = if body.is_empty() { std.json.Value.Null } else {
-        std.json.Value.parse(body) catch { _ => { s.problem = "The reply was unreadable. Try again."; return } }
+        std.json.Value.parse(body) catch { std.json.Bad { .. } => { s.problem = "The reply was unreadable. Try again."; return } }
     }
     if !value.is_object() && !body.is_empty() { s.problem = "The reply was incomplete. Try again."; return }
     match path {
@@ -151,6 +153,8 @@ priv fn Model.received(mut s: Model, path: str, body: str) {
             s.note = if path == "sign-out-elsewhere" { "Other sessions ended." } else { "Passkeys updated." }
         }
         "copy" => s.note = "Copied."
+        "connections" | "connections/talk" => s.data.insert(path.clone(), move value)
+        "connections/invite" | "connections/accept" | "connections/end" | "connections/write" | "connections/ping" | "connections/ask" | "connections/answer" | "connections/menu/request" | "connections/menu/send" | "connections/menu/pick" | "connections/call" | "connections/call/answer" | "connections/mediate" => s.connect_reply(path, value)
         "wallet/cards" | "wallet/inbox" | "wallet/waiting" | "offices" | "faber/catalog" | "faber/offers" | "acme/catalog" | "acme/requests" => s.data.insert(path.clone(), move value)
         "wallet/read" | "wallet/accept-offer" | "wallet/fetch" | "wallet/answer-request" | "wallet/inbox/accept" | "wallet/inbox/decline" | "wallet/refresh" | "wallet/remove" | "wallet/decline-request" => s.wallet_reply(path, value)
         "faber/offer" | "acme/ask" => s.office_reply(value)
@@ -179,7 +183,7 @@ priv fn Model.received(mut s: Model, path: str, body: str) {
 fn Model.reply(mut s: Model, r: Reply) {
     // A reply from a screen we left must never replace the current form.
     let .Some(i) = s.pending.find_index({ p => p.id == r.id }) else { return }
-    let p = s.pending.remove(i) catch { _ => return }
+    let p = s.pending.swap_remove(i) catch { std.NotFound {} => return }
     if r.status >= 200 && r.status < 300 { s.received(p.path, r.body); return }
     if r.status == 0 && r.body == "Hidden" { return }
     if r.status == 401 {
@@ -188,7 +192,7 @@ fn Model.reply(mut s: Model, r: Reply) {
         if initial { return }
     }
     if p.path == "link" { s.go(.Welcome) }
-    let err = std.json.Value.parse(r.body) catch { _ => std.json.Value.Null }
+    let err = std.json.Value.parse(r.body) catch { std.json.Bad { .. } => std.json.Value.Null }
     s.problem = text(err, "message").to_owned()
     if s.problem.is_empty() {
         s.problem = if p.path.ends_with("/answer") { "The browser didn’t complete the passkey check. Try again on a device with a passkey." }
@@ -201,6 +205,13 @@ fn Model.act(mut s: Model, move msg: Msg) {
     match move msg {
         .Start => s.ask("enrollment", "enrollment", "{}", false)
         .Tick => s.ticking = false
+        .Peer(id) => {
+            s.clear_form()
+            s.fields.insert("peer", move id)
+            s.news(false)
+        }
+        .Invite => s.invite()
+        .Talk(path) => s.talk(path)
         .Poll => {
             s.polling = false
             if s.pending.is_empty() { s.news(true) }
@@ -251,7 +262,7 @@ pub fn on(mut s: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         cmds.after(std.time.millis(50), Msg.Tick)
         s.ticking = true
     }
-    if !s.polling && s.page is .Wallet | .Faber | .Acme {
+    if !s.polling && s.page is .Wallet | .Faber | .Acme | .Connections {
         cmds.after(std.time.millis(2000), Msg.Poll)
         s.polling = true
     }
@@ -259,7 +270,16 @@ pub fn on(mut s: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
 }
 
 fn Model.news(mut s: Model, background: bool) {
+    // An older poll may still be in flight while a mutation completes.
+    if !background { s.pending.retain({ p => !p.background }) }
     match s.page {
+        .Connections => {
+            s.fetch("connections", "{}", background)
+            if !s.field("peer").is_empty() {
+                let id = by_id(s.field("peer"))
+                s.fetch("connections/talk", id, background)
+            }
+        }
         .Wallet => {
             s.fetch("wallet/cards", "{}", background)
             s.fetch("wallet/inbox", "{}", background)
