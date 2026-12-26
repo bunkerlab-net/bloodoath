@@ -27,7 +27,8 @@ enum Write {
     Send(synapse.Outbound),
     /// The answer to the message that the step handles.
     Reply(synapse.Outbound),
-    Errand { kind: str, body: str, delay: i64 },
+    /// Of errands with the same receiver, one is done at a time.
+    Errand { kind: str, body: str, delay: i64, receiver: Option<str> },
     NewText { id: str, body: BasicMessageRecord },
     NewMenu { id: str, body: ActionMenuRecord },
     Menu(marrow.record.Record<ActionMenuRecord>),
@@ -80,7 +81,7 @@ fn Change.send(mut c: Change, own: synapse.Outbound) { c.writes.push(.Send(own.c
 
 fn Change.reply(mut c: Change, own: synapse.Outbound) { c.writes.push(.Reply(own.clone())) }
 
-fn Change.errand(mut c: Change, kind: str, body: str, delay: i64 = 0) { c.writes.push(.Errand { kind: kind.clone(), body: body.clone(), delay }) }
+fn Change.errand(mut c: Change, kind: str, body: str, delay: i64 = 0, receiver: Option<str> = .None) { c.writes.push(.Errand { kind: kind.clone(), body: body.clone(), delay, receiver: receiver.clone() }) }
 
 fn Change.new_connection(mut c: Change, id: str, body: synapse.ConnectionRecord) {
     c.state(synapse.CONNECTION_STATE_CHANGED, "connectionId", id, body.state, .None)
@@ -203,8 +204,8 @@ priv fn Change.write(c: Change, one: Write) -> Option<synapse.Outbound> needs { 
         .NoConnection(id) => { let _ = marrow.record.delete<synapse.ConnectionRecord>(c.tenant, id) catch { e => fail synapse.Fault.Database(e) } }
         .RoutingDid(did) => create(c.tenant, MEDIATOR_ROUTING_DID_ID, MediatorRoutingDidRecord { did: did.clone() })?
         .Once { scope, key, body, ttl } => { let _ = marrow.once.put(c.tenant, scope, key, body, ttl) catch { e => fail synapse.Fault.Database(e) } }
-        .Errand { kind, body, delay } => {
-            let _ = marrow.outbox.put(c.tenant, kind, body, delay) catch {
+        .Errand { kind, body, delay, receiver } => {
+            let _ = marrow.outbox.put(c.tenant, kind, body, delay, receiver) catch {
                 std.os.Errno { .. } => fail synapse.Fault.Key(.Unavailable { why: "the system gave no random bytes" })
                 e => fail synapse.Fault.Database(e)
             }

@@ -1,8 +1,9 @@
 /// Work in the background: messages to send, keys to delete, and long jobs.
 namespace oath
 
-/// The time for one message. It can have ten ways to its receiver, and each may take 15 seconds.
-priv const MESSAGE_TTL_MS: i64 = 180_000
+/// The time for the database, for OpenBao and for a slow name server, which no budget counts.
+priv const SLACK_MS: u64 = 60_000
+priv const DAY_MS: u64 = 86_400_000
 
 /// Work of one kind waits only for others of its kind.
 @derive(Copy, Eq, Show)
@@ -13,8 +14,9 @@ pub enum Lane {
     Long,
 }
 
-/// Does what waits in a lane, at most one errand of each package, and returns whether there was any. Each replica runs
-/// a loop for each lane. It calls this again at once after `true`, and after a second or two after `false`.
+/// Does what waits in a lane, at most one errand of each package, and returns whether there was any. A loop calls this
+/// again at once after `true`, and after a second or two after `false`. Any number of loops and replicas can do so at
+/// the same time, and none of them takes an errand for a receiver that another one is busy with.
 ///
 /// An errand that fails is tried again later. It fails here only if the database does.
 pub fn work(config: Config, lane: Lane) -> bool needs { Body } fails { sql.Error } {
@@ -25,14 +27,22 @@ pub fn work(config: Config, lane: Lane) -> bool needs { Body } fails { sql.Error
     has_sent || has_opened || has_cleaned
 }
 
-priv fn work_long() -> bool needs { antibody.Registries, spleen.Keys, sql.Db, std.sys.Random } fails { sql.Error } {
+/// How long to take an errand for: longer than it can take, or another worker would do the same at the same time.
+priv fn lease_of(config: Config) -> i64 { (std.num.min(config.errand_limit_ms, DAY_MS) + SLACK_MS).to_i64() }
+
+priv fn work_long() -> bool needs { antibody.Registries, cannula.Budget, spleen.Keys, sql.Db, std.sys.Random } fails { sql.Error } {
     let .Some(errand) = marrow.outbox.take(antibody.errands(), antibody.ERRAND_TTL_MS)? else { return false }
+    // Looking for primes counts too, so a new credential definition may need nearly all of its time before it calls anybody.
+    cannula.Budget.begin(antibody.ERRAND_TTL_MS.to_u64() - SLACK_MS)
+    defer cannula.Budget.end()
     antibody.work(errand)?
     true
 }
 
 priv fn send_message(config: Config) -> bool needs { Body } fails { sql.Error } {
-    let .Some(errand) = marrow.outbox.take(synapse.ERRANDS, MESSAGE_TTL_MS)? else { return false }
+    let .Some(errand) = marrow.outbox.take(synapse.ERRANDS, lease_of(config))? else { return false }
+    cannula.Budget.begin(config.errand_limit_ms)
+    defer cannula.Budget.end()
     let sent = provide { nerve.Protocols(config.didcomm) } { try synapse.run_errand(config.didcomm.wire, errand) }
     if sent is .Err(why) {
         if why is .Database(e) { fail e }
@@ -43,7 +53,9 @@ priv fn send_message(config: Config) -> bool needs { Body } fails { sql.Error } 
 
 /// What a protocol left for later, such as a message that a mediator had for us.
 priv fn run_protocol(config: Config) -> bool needs { Body } fails { sql.Error } {
-    let .Some(errand) = marrow.outbox.take(nerve.ERRANDS, nerve.ERRAND_TTL_MS)? else { return false }
+    let .Some(errand) = marrow.outbox.take(nerve.ERRANDS, lease_of(config))? else { return false }
+    cannula.Budget.begin(config.errand_limit_ms)
+    defer cannula.Budget.end()
     let done = provide { nerve.Protocols(config.didcomm) } { try nerve.run_errand(config.didcomm, errand) }
     if done is .Err(why) {
         if why is .Database(e) { fail e }

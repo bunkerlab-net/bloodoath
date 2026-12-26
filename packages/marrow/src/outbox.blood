@@ -3,6 +3,9 @@
 /// A row is added in the transaction of the change, so neither exists without the other. A worker in any
 /// replica takes it. If that replica dies, another one takes the row when the time of the first is over,
 /// so a receiver can see one message twice.
+///
+/// Errands for one receiver are done one after the other, in the order in which they became due. So a receiver that is
+/// slow, or that fails until the next attempt, holds up nobody else, and gets its messages in order.
 namespace marrow.outbox
 
 /// How long a failed errand waits for its next attempt, in milliseconds. After the last one, nobody tries again.
@@ -10,6 +13,9 @@ priv const DELAYS: [i64; 5] = [1_000, 5_000, 25_000, 125_000, 625_000]
 
 /// The time of an errand that nobody will take again.
 priv const NEVER: i64 = std.i64.MAX
+
+/// How long [[marrow.sweep]] leaves an errand that failed for good.
+pub const LOST_MS: i64 = 7 * 24 * 60 * 60 * 1_000
 
 @derive(sql.Row, Eq, Show)
 pub struct Errand {
@@ -22,21 +28,62 @@ pub struct Errand {
     pub attempts: i64,
 }
 
-/// Adds an errand that can start after `delay` milliseconds, and returns its id.
-pub fn put(tenant: plasma.Tenant, kind: str, body: str, delay: i64) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+/// Whether nobody will take the errand again if this attempt fails too.
+pub fn Errand.is_last_attempt(e: Errand) -> bool { e.attempts > DELAYS.len.to_i64() }
+
+/// Adds an errand that can start after `delay` milliseconds, and returns its id. `receiver` is a name for whoever the
+/// errand waits for, such as the id of a connection. Without one, the errand waits for no other.
+pub fn put(tenant: plasma.Tenant, kind: str, body: str, delay: i64, receiver: Option<str> = .None) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
     let id = plasma.new_id()?
-    let _ = sql"INSERT INTO oath_outbox (id, tenant_id, kind, body, attempts, run_at) VALUES ($id, ${tenant.id()}, $kind, $body, 0, ${marrow.clock()} + $delay)".exec()?
+    let queue: Option<str> = if receiver is .Some(name) { .Some(queue_of(tenant, name)) } else { .None }
+    // The place decides between errands of the same millisecond, whose ids are random. Blood's SQLite has no subquery
+    // in VALUES.
+    let _ = sql"""
+        INSERT INTO oath_outbox (id, tenant_id, kind, body, attempts, run_at, queue, place)
+        SELECT $id, ${tenant.id()}, $kind, $body, 0, ${marrow.clock()} + $delay, $queue, COALESCE(MAX(place), 0) + 1 FROM oath_outbox WHERE queue = $queue
+        """.exec()?
     id
 }
 
+/// A name of any length, for this tenant alone.
+priv fn queue_of(tenant: plasma.Tenant, receiver: str) -> str { marrow.digest(tenant, "outbox", receiver) }
+
+/// How many errands of a kind wait for a receiver, and the size of their bodies.
+@derive(sql.Row, Copy, Eq, Show)
+pub struct Load { pub errands: i64, pub bytes: i64 }
+
+pub fn load(tenant: plasma.Tenant, kind: str, receiver: str) -> Load needs { sql.Db } fails { sql.Error } {
+    let found = sql"SELECT count(*) AS errands, COALESCE(SUM(LENGTH(body)), 0) AS bytes FROM oath_outbox WHERE queue = ${queue_of(tenant, receiver)} AND kind = $kind AND run_at < $NEVER".query_opt<Load>()?
+    found ?? Load { errands: 0, bytes: 0 }
+}
+
+/// How often [[take]] looks again after another worker took an errand for the same receiver.
+priv const TRIES: u64 = 5
+
 /// Takes the errand of one of these kinds that has waited longest, for `ttl` milliseconds. Report
 /// the result with [[finish]] or [[fail_errand]] before they are over.
+///
+/// It passes over an errand for a receiver that another errand was started for and is not done, also if that one waits
+/// for its next attempt.
 pub fn take(kinds: [str], ttl: i64) -> Option<Errand> needs { sql.Db } fails { sql.Error } {
+    for _ in 0..TRIES {
+        // Two workers can choose two errands for one receiver at the same moment. The index on `holds` refuses the second.
+        let taken = try { take_one(kinds, ttl)? } catch {
+            sql.Error.UniqueViolation => continue
+            e => fail e
+        }
+        return taken
+    }
+    .None
+}
+
+priv fn take_one(kinds: [str], ttl: i64) -> Option<Errand> needs { sql.Db } fails { sql.Error } {
     let now = marrow.clock()
-    let last = DELAYS.len.to_i64()
     sql"""
-        UPDATE oath_outbox SET attempts = attempts + 1, run_at = CASE WHEN attempts >= $last THEN $NEVER ELSE $now + $ttl END
-        WHERE id = (SELECT id FROM oath_outbox WHERE ${marrow.among(sql.frag("kind"), kinds)} AND run_at <= $now ORDER BY run_at, id LIMIT 1 ${marrow.locking("FOR UPDATE SKIP LOCKED")})
+        UPDATE oath_outbox SET attempts = attempts + 1, holds = queue, run_at = $now + $ttl
+        WHERE id = (SELECT id FROM oath_outbox WHERE ${marrow.among(sql.frag("kind"), kinds)} AND run_at <= $now AND attempts <= ${DELAYS.len.to_i64()}
+            AND (queue IS NULL OR holds IS NOT NULL OR queue NOT IN (SELECT holds FROM oath_outbox WHERE holds IS NOT NULL))
+            ORDER BY run_at, place, id LIMIT 1 ${marrow.locking("FOR UPDATE SKIP LOCKED")})
         RETURNING id, tenant_id, kind, body, attempts
         """.returning_opt<Errand>()?
 }
@@ -50,14 +97,26 @@ pub fn finish(errand: Errand) -> bool needs { sql.Db } fails { sql.Error } {
 /// The errand failed. It is tried again later, or never if this was the last attempt.
 pub fn fail_errand(errand: Errand) needs { sql.Db } fails { sql.Error } {
     let n = errand.attempts - 1
-    if n < 0 || n >= DELAYS.len.to_i64() { return }
+    if n < 0 { return }
+    if errand.is_last_attempt() { return abandon(errand)? }
     let _ = sql"UPDATE oath_outbox SET run_at = ${marrow.clock()} + ${DELAYS[n.to_u64()]} WHERE id = ${errand.id} AND attempts = ${errand.attempts}".exec()?
 }
 
 /// The errand can never succeed, for example because the receiver refused it. Nobody tries it again.
 pub fn abandon(errand: Errand) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"UPDATE oath_outbox SET run_at = $NEVER WHERE id = ${errand.id} AND attempts = ${errand.attempts}".exec()?
+    let _ = sql"UPDATE oath_outbox SET run_at = $NEVER, holds = NULL, lost_at = ${marrow.clock()} WHERE id = ${errand.id} AND attempts = ${errand.attempts}".exec()?
 }
 
-/// How many errands failed for good and are still there for somebody to look at.
+/// How many errands failed for good and are still there for somebody to look at. [[marrow.sweep]] deletes each of them
+/// after [[LOST_MS]].
 pub fn count_lost() -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM oath_outbox WHERE run_at = $NEVER".scalar<i64>()? }
+
+/// Deletes errands that were lost long ago, and returns how many.
+fn sweep_lost(batch: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let now = marrow.database_time()?
+    // Their worker died in the last attempt. Until somebody notices, they hold up the others for their receiver.
+    let _ = sql"UPDATE oath_outbox SET run_at = $NEVER, holds = NULL, lost_at = $now WHERE run_at <= $now AND attempts > ${DELAYS.len.to_i64()}".exec()?
+    // Older versions left no time.
+    let _ = sql"UPDATE oath_outbox SET holds = NULL, lost_at = $now WHERE run_at = $NEVER AND lost_at IS NULL".exec()?
+    sql"DELETE FROM oath_outbox WHERE id IN (SELECT id FROM oath_outbox WHERE run_at = $NEVER AND lost_at < ${now - LOST_MS} ORDER BY lost_at LIMIT $batch)".exec()?
+}

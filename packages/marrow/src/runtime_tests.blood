@@ -82,6 +82,69 @@ priv fn check_outbox() needs { sql.Db, std.sys.Random } fails { sql.Error, std.o
     assert marrow.outbox.count_lost()? == 2
 }
 
+/// Takes one errand and returns its body, or nothing.
+priv fn next_body(mut last: Option<marrow.outbox.Errand>) -> str needs { sql.Db } fails { sql.Error } {
+    last = marrow.outbox.take(["send"], 60_000)?
+    if last is .Some(own) { own.body.clone() } else { "" }
+}
+
+priv fn check_fairness() needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let _ = migrate()?
+    let first: Option<marrow.outbox.Errand> = .None
+    let other: Option<marrow.outbox.Errand> = .None
+    let _ = marrow.outbox.put(one(), "send", "a1", 0, .Some("a"))?
+    assert next_body(mut first)? == "a1"
+    for (tenant, body, receiver) in [(one(), "a2", "a"), (one(), "b1", "b"), (two(), "c1", "a"), (one(), "a3", "a")] {
+        let _ = marrow.outbox.put(tenant, "send", body, 0, .Some(receiver.clone()))?
+    }
+    for _ in 0..2 { let _ = marrow.outbox.put(one(), "send", "n", 0)? }
+    assert marrow.outbox.load(one(), "send", "a")? == marrow.outbox.Load { errands: 3, bytes: 6 } && marrow.outbox.load(one(), "other", "a")? == marrow.outbox.Load { errands: 0, bytes: 0 }
+
+    // While somebody works for a receiver, only others get more. Another tenant's receiver has the same name by chance.
+    let rest: Vec<str> = []
+    for _ in 0..5 { rest.push(next_body(mut other)?) }
+    rest.sort()
+    assert rest == ["", "b1", "c1", "n", "n"]
+
+    // It stays the first one until it is done, also while it waits for its next attempt.
+    marrow.outbox.fail_errand(first ?? fail sql.Error.NotFound)?
+    assert next_body(mut other)? == ""
+    let _ = sql"UPDATE oath_outbox SET run_at = 1 WHERE body LIKE 'a%'".exec()?
+    assert next_body(mut first)? == "a1" && next_body(mut other)? == ""
+    assert marrow.outbox.finish(first ?? fail sql.Error.NotFound)? && next_body(mut first)? == "a2"
+    marrow.outbox.abandon(first ?? fail sql.Error.NotFound)?
+    assert marrow.outbox.count_lost()? == 1
+
+    // The worker of the last attempt dies. The sweep buries the errand, and the next one has its turn.
+    let _ = marrow.outbox.put(one(), "send", "a4", 0, .Some("a"))?
+    let _ = sql"UPDATE oath_outbox SET attempts = 5 WHERE body = 'a3'".exec()?
+    assert next_body(mut first)? == "a3" && (first ?? fail sql.Error.NotFound).is_last_attempt()
+    let _ = sql"UPDATE oath_outbox SET run_at = 1 WHERE body = 'a3'".exec()?
+    assert next_body(mut other)? == "" && marrow.outbox.count_lost()? == 1
+    assert marrow.sweep.run(10)? == 0 && marrow.outbox.count_lost()? == 2 && next_body(mut first)? == "a4"
+
+    // Lost errands count for a week.
+    let day: i64 = 86_400_000
+    let _ = sql"UPDATE oath_outbox SET lost_at = lost_at - ${7 * day - 60_000} WHERE lost_at IS NOT NULL".exec()?
+    assert marrow.sweep.run(10)? == 0 && marrow.outbox.count_lost()? == 2
+    let _ = sql"UPDATE oath_outbox SET lost_at = lost_at - 60_001 WHERE lost_at IS NOT NULL".exec()?
+    assert marrow.sweep.run(1)? == 1 && marrow.sweep.run(1)? == 1 && marrow.sweep.run(1)? == 0 && marrow.outbox.count_lost()? == 0
+    // One that an older version gave up has no time yet.
+    let _ = sql"UPDATE oath_outbox SET run_at = ${std.i64.MAX} WHERE body = 'a4'".exec()?
+    assert marrow.sweep.run(10)? == 0 && marrow.outbox.count_lost()? == 1
+    let _ = sql"UPDATE oath_outbox SET lost_at = 1 WHERE body = 'a4'".exec()?
+    assert marrow.sweep.run(10)? == 1
+
+    // Errands of one millisecond keep their order.
+    let _ = sql"DELETE FROM oath_outbox".exec()?
+    for n in 10..30u64 { let _ = marrow.outbox.put(one(), "send", "$n", 0, .Some("d"))? }
+    age("oath_outbox", "run_at")?
+    for n in 10..30u64 {
+        assert next_body(mut first)? == "$n"
+        assert marrow.outbox.finish(first ?? fail sql.Error.NotFound)?
+    }
+}
+
 priv fn check_messages() needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
     let _ = migrate()?
     let a = marrow.pickup.add(one(), "c1", ["did:a", "did:b"], "m1")?
@@ -167,6 +230,17 @@ test "errands are repeated, handed over and given up" {
             let pool = vial.postgres(url)?
             defer pool.close()
             provide { sql.pg.Pooled(pool) } { check_outbox()? }
+        }
+    }
+}
+
+test "a receiver has one errand at a time, in order" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } { check_fairness()? }
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check_fairness()? }
         }
     }
 }

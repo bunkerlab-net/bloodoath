@@ -25,6 +25,7 @@ priv fn act(pool: sql.pg.Pool, what: str, worker: u64) -> Option<bool>
                 "put" => marrow.once.put(one(), "s", "new", "$worker", 60_000)?
                 "take" => marrow.once.take(one(), "s", "new")?.is_some()
                 "outbox" => marrow.outbox.take(["send"], 60_000)?.is_some()
+                "receivers" => marrow.outbox.take(["fair"], 60_000)?.is_some()
                 "pickup" => !marrow.pickup.take(one(), "c", .None, 1)?.is_empty()
                 "count" => {
                     for _ in 0..5u64 { let _ = marrow.record.change(one(), "t", |mut t: Tally| -> () { t.count += 1 })? }
@@ -57,6 +58,8 @@ test "of many replicas, one wins" {
             assert winners(pool, "migrate") == 1
             provide { sql.pg.Pooled(pool) } {
                 let _ = marrow.outbox.put(one(), "send", "", 0)?
+                for _ in 0..REPLICAS { let _ = marrow.outbox.put(one(), "fair", "", 0, .Some("slow"))? }
+                for name in ["quick", "other"] { let _ = marrow.outbox.put(one(), "fair", "", 0, .Some(name.clone()))? }
                 let _ = marrow.pickup.add(one(), "c", [], "")?
                 let _ = marrow.record.create(one(), "t", Tally { count: 0 })?
             }
@@ -64,6 +67,8 @@ test "of many replicas, one wins" {
                 let won = winners(pool, what)
                 std.test.assert_eq("$what", "$won", "1")
             }
+            // One for each receiver, however many wait.
+            assert winners(pool, "receivers") == 3
             assert winners(pool, "count") == REPLICAS
             provide { sql.pg.Pooled(pool) } {
                 // No change is lost.

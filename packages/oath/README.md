@@ -12,8 +12,8 @@ let config = oath.Config.at("https://example.com")
 
 oath.migrate()?                              // once, before serving
 oath.answer(config, call)                    // for each request, on a worker thread
-oath.work(config, .Quick)?                   // in a loop on each replica
-oath.work(config, .Long)?                    // in another loop on each replica
+oath.work(config, .Quick)?                   // in four loops on each replica
+oath.work(config, .Long)?                    // in one more loop on each replica
 oath.sweep()?                                // once a minute
 oath.examine()                               // every few seconds, for the probes
 ```
@@ -24,6 +24,31 @@ oath.examine()                               // every few seconds, for the probe
 | `work(config, lane)` | Calls it again at once after `true`, and after a second or two after `false`. Long jobs have a lane of their own, so that messages don't wait for them |
 | `sweep()` | Calls it again at once until it returns 0 |
 | `examine()` | Tells the probes. A replica that is not ready gets no requests. It also renews the token of OpenBao |
+
+### How long a thread is busy
+
+Requests and messages can name servers of strangers, for example with a `did:web`, and we wait for those servers.
+
+- `config.request_limit_ms` is the time for all calls to other servers that one request causes, 20 seconds by default.
+  After that, each call fails at once as if nobody could reach the server. The database and OpenBao are not in it, and
+  neither is the wait for a mediator of ours to take a new key (`config.didcomm.mediator_wait_ms`).
+- So a few strangers can keep a few threads busy. Give `answer` worker threads of its own, apart from those for the
+  application's other pages.
+- `config.errand_limit_ms` is the same for one errand of the lane `Quick`. An errand of the lane `Long` has 14 minutes.
+- `nerve.Socket` and the functions that a person starts have no limit but that of each call. Call `cannula.Budget.begin(ms)`
+  before them and `cannula.Budget.end()` after them to set one.
+
+### How many loops
+
+Run four loops for `Quick` and one for `Long` on each replica. Loops and replicas share the work by themselves: an errand
+goes to one of them, and an errand for a receiver that another loop is busy with is passed over. So one slow receiver
+keeps one loop busy for up to `errand_limit_ms` at a time, delays its own messages, and nobody else's. Four slow
+receivers at the same moment keep four loops busy. Run more loops if `Quick` errands wait although the receivers are well.
+
+Messages for one connection go out in their order. If one fails, the next ones for this connection wait until it was
+sent, or given up after six attempts in 13 minutes.
+
+An errand that failed for good counts in `examine().lost_errands` for 7 days. Then `sweep` deletes it.
 
 `demo/heart` is an application that does all of this.
 
@@ -50,6 +75,7 @@ These functions need `oath.Body`. From the outside to the inside:
 | `std.Log` | The application's |
 | `cannula.Cannula` | `Cannula.Live(config)`. It reaches no private address unless told to |
 | `spleen.Keys`, `spleen.Access` | `Keys.Bao(config)` |
+| `cannula.Budget`, `cannula.Cannula` | `Cannula.Budgeted()`. Provide it anew for each request and each errand, or once for each thread. It holds the time that is left. It has to be inside of `Keys.Bao`, and outside of everything below, because a layer keeps the `Cannula` that it was provided with |
 | `genome.Resolvers`, `genome.Registrars` | `Resolvers.Builtin(config)`, `Registrars.Builtin()` |
 | `antibody.Registries` | `Registries.WebVh()` |
 | `serum.TypeMetadata` | `TypeMetadata.Https()` |

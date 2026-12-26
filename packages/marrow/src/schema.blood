@@ -103,10 +103,23 @@ CREATE TABLE oath_tails (
 );
 """
 
+/// Which receiver an errand is for, so that one receiver has one errand at work. `holds` is the same as `queue` from the
+/// first attempt until the end, and only one row can have each value.
+priv const FAIR_OUTBOX: str = """
+ALTER TABLE oath_outbox ADD COLUMN queue TEXT;
+ALTER TABLE oath_outbox ADD COLUMN holds TEXT;
+ALTER TABLE oath_outbox ADD COLUMN place BIGINT;
+ALTER TABLE oath_outbox ADD COLUMN lost_at BIGINT;
+CREATE UNIQUE INDEX oath_outbox_holds ON oath_outbox (holds);
+CREATE INDEX oath_outbox_queue ON oath_outbox (queue, place);
+CREATE INDEX oath_outbox_due ON oath_outbox (run_at);
+"""
+
 /// Every migration, oldest first.
 pub fn migrations() -> Vec<sql.Migration> {
     [
         sql.Migration { version: 1, name: "records", up: RECORDS },
         sql.Migration { version: 2, name: "runtime", up: RUNTIME },
+        sql.Migration { version: 3, name: "fair outbox", up: FAIR_OUTBOX },
     ]
 }

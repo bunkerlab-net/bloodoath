@@ -28,18 +28,28 @@ priv struct Parcel { message: std.json.Value, connectionId: Option<str>, route: 
 @derive(std.Json)
 struct Package { connectionId: str, recipient: str, body: str }
 
-fn put_errand(tenant: plasma.Tenant, kind: str, body: str, delay: i64) -> str needs { sql.Db, std.sys.Random } fails { Fault } {
-    marrow.outbox.put(tenant, kind, body, delay) catch {
+/// `receiver` is who the errand is for, so that others don't wait for them.
+fn put_errand(tenant: plasma.Tenant, kind: str, body: str, delay: i64, receiver: Option<str>) -> str needs { sql.Db, std.sys.Random } fails { Fault } {
+    marrow.outbox.put(tenant, kind, body, delay, receiver) catch {
         std.os.Errno { .. } => fail Fault.Key(.Unavailable { why: "the system gave no random bytes" })
         e => fail Fault.Database(e)
     }
 }
 
+/// The connection, or without one the key at the other end. Not the endpoint, which many can share.
+priv fn receiver_of(own: Outbound) -> Option<str> {
+    if own.connection_id.is_some() { return own.connection_id.clone() }
+    let .Some(route) = own.route else { return .None }
+    .Some(if route.recipients.is_empty() { route.endpoint.clone() } else { route.recipients[0].key.clone() })
+}
+
 /// Stores a message for sending. Call it in the transaction of the change that the message tells about. The result is
 /// the same message with the id of its row.
+///
+/// Messages for one receiver are sent one after the other. One that fails is tried again before the next one goes.
 pub fn post(tenant: plasma.Tenant, own: Outbound, delay: i64 = 0) -> Outbound needs { sql.Db, std.sys.Random } fails { Fault } {
     let parcel = Parcel { message: own.message.to_value(), connectionId: own.connection_id.clone(), route: own.route.clone(), sender: own.sender.clone(), version: own.version }
-    let id = put_errand(tenant, MESSAGE_ERRAND, std.json.encode(parcel), delay)?
+    let id = put_errand(tenant, MESSAGE_ERRAND, std.json.encode(parcel), delay, receiver_of(own))?
     Outbound { errand: .Some(id), ..own.clone() }
 }
 

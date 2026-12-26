@@ -71,8 +71,13 @@ sql.tx_write(|mut tx: sql.Tx| -> () {
 
 `outbox.take` gives an errand to one worker for a time. The worker calls `finish`, `fail_errand` or `abandon`. If it
 dies, another worker gets the errand when the time is over. An errand that fails is repeated after 1, 5, 25, 125 and
-625 seconds. After the sixth attempt its row stays, and `count_lost` counts it. A receiver may get a message twice, so it
-must remember ids with `once.put`.
+625 seconds. After the sixth attempt its row stays, and `count_lost` counts it for 7 days, until `sweep` deletes it. A
+receiver may get a message twice, so it must remember ids with `once.put`.
+
+`outbox.put` can name a `receiver`. Of the errands with the same receiver, one is at work at a time, in the order in
+which they became due. The next one waits until it is done or lost, also between two attempts. So any number of workers
+can take errands, and a slow receiver delays only itself. A unique index on `holds` makes sure of it. `outbox.load` says how much
+waits for a receiver.
 
 ## Migrations
 

@@ -55,11 +55,13 @@ priv fn trouble() needs { Stage } fails { Fault, sql.Error, spleen.Fault, genome
     connect(a, "two", ours, theirs, .V1)?
     post_to("two")?
     assert work(BOTH)? == ["done"]
-    // Both are down for now, so it is tried again later. Then one refuses the message for good, and one is private.
+    // Both are down for now, so it is tried again later, and a second message waits behind it. Then one refuses the first
+    // for good and one is private, and the second goes.
     post_to("two")?
-    assert work(BOTH)? == ["undeliverable"] && marrow.outbox.count_lost()? == 0
     post_to("two")?
-    assert work(BOTH)? == ["undeliverable"] && marrow.outbox.count_lost()? == 1
+    assert work(BOTH)? == ["undeliverable"] && work(BOTH)?.is_empty() && marrow.outbox.count_lost()? == 0
+    let _ = sql"UPDATE oath_outbox SET run_at = 0".exec()?
+    assert work(BOTH)? == ["undeliverable", "done"] && marrow.outbox.count_lost()? == 1
 
     // No connection, no service, a scheme that nobody knows, and a connection without a DID of ours.
     post_to("gone")?
@@ -71,7 +73,7 @@ priv fn trouble() needs { Stage } fails { Fault, sql.Error, spleen.Fault, genome
     post_to("half")?
     assert work(BOTH)? == ["undeliverable", "undeliverable", "undeliverable", "undeliverable"] && marrow.outbox.count_lost()? == 5
     let told = [e.body.clone() for e in marrow.event.since(a, 0, 100)? if e.topic == MESSAGE_SENT]
-    assert told.count({ t => t.contains("SentToTransport") }) == 1 && told.count({ t => t.contains("Undeliverable") }) == 5
+    assert told.count({ t => t.contains("SentToTransport") }) == 2 && told.count({ t => t.contains("Undeliverable") }) == 5
 
     // A way without a connection, as an invitation gives one.
     let mine = own_sender_v1(a, ours)? ?? fail Fault.NoRecipient
@@ -84,7 +86,7 @@ test "a message takes the first way that works, and tells when none does" {
     let gone = cannula.Response { status: 410, headers: http.ClientHeaders.new(), body: [] }
     let replies: Vec<cannula.Reply> = [
         .Fail(.Dropped), .Answer(ok.clone()), .Fail(.Dropped), .Fail(.Dropped),
-        .Answer(gone), .Fail(.Private { host: "two.example" }), .Answer(ok),
+        .Answer(gone), .Fail(.Private { host: "two.example" }), .Answer(ok.clone()), .Answer(ok),
     ]
     provide { std.sys.Host, std.Log.Null } {
         let path = vial.sqlite([m.up.clone() for m in marrow.migrations()])?

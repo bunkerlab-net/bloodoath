@@ -262,8 +262,11 @@ priv fn listen(tenant: plasma.Tenant, config: Config, mut socket: cannula.Socket
 priv fn completed(mut change: Change, i: synapse.Inbound, connection_id: str) { change.event(PICKUP_COMPLETED, connection_id, note_of(i, connection_id).finish()) }
 
 /// One sealed message inside of a delivery. What can't be read is confirmed too, because it would come again forever.
-priv fn Change.picked(mut c: Change, content: Option<std.json.Value>) {
-    if content is .Some(own) { if own.is_object() { c.errand(PICKED_ERRAND, own.encode()); return } }
+///
+/// Anybody can leave messages at a mediator, and reading one can mean to wait for their server. So those of one mediator
+/// are read one after the other, and take the time of nobody else.
+priv fn Change.picked(mut c: Change, connection_id: str, content: Option<std.json.Value>) {
+    if content is .Some(own) { if own.is_object() { c.errand(PICKED_ERRAND, own.encode(), 0, .Some("picked from $connection_id")); return } }
 }
 
 priv fn delivery_request(config: Config, i: synapse.Inbound, count: u64, is_v4: bool) -> synapse.Message needs { std.sys.Random } fails { synapse.Fault } {
@@ -280,7 +283,7 @@ priv fn take_batch(config: Config, i: synapse.Inbound) -> Option<synapse.Outboun
     let connection = i.ready_connection()?
     let all = list_of(i.message.to_value(), "messages~attach", MAX_DELIVERY)? ?? fail bad("messages~attach is missing")
     let change = Change.after(i)
-    for one in all { change.picked(member(one, "message")) }
+    for one in all { change.picked(connection.id, member(one, "message")) }
     if all.is_empty() { completed(mut change, i, connection.id) } else {
         let out = synapse.Message.new(BATCH_PICKUP)?
         out.set("batch_size", std.json.Value.from_u64(config.maximum_batch_size))
@@ -311,7 +314,7 @@ priv fn take_delivery(config: Config, i: synapse.Inbound, is_v4: bool) -> Option
     }
     for one in all {
         let read = try one.content_json()
-        change.picked(if read is .Ok(own) { .Some(own.clone()) } else { .None })
+        change.picked(connection.id, if read is .Ok(own) { .Some(own.clone()) } else { .None })
     }
     let out = synapse.Message.new(if is_v4 { MESSAGES_RECEIVED_V4 } else { MESSAGES_RECEIVED })?
     out.set("message_id_list", genome.texts_value([a.id.clone() for a in all]))

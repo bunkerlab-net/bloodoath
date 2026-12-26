@@ -204,7 +204,12 @@ priv fn refusals(version: Version) needs { Stage } fails { Fault, sql.Error, spl
     deliver_to(version, sealed(a, "ab-$name", unknown)?)?
     // Nothing else waits: Mallory's ping has an answer that nobody could get.
     let errands = ""
-    for _ in 0..2 { if marrow.outbox.take(ERRANDS, 60_000)? is .Some(e) { errands.push(e.body) } }
+    for _ in 0..2 {
+        if marrow.outbox.take(ERRANDS, 60_000)? is .Some(e) {
+            errands.push(e.body)
+            let _ = marrow.outbox.finish(e)?
+        }
+    }
     assert errands.contains("not-today") && errands.contains(failing.id()) && errands.contains(MESSAGE_PARSE_FAILURE) && errands.contains(unknown.id())
     assert marrow.outbox.take(ERRANDS, 60_000)?.is_none()
     let report = ProblemReport { code: "x" }.to_message()?

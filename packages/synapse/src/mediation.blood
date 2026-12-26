@@ -173,12 +173,19 @@ priv fn store_routing_key(tenant: plasma.Tenant, own: RoutingKey, public: clot.P
 @derive(sql.Row)
 priv struct Load { messages: i64, bytes: i64 }
 
+priv fn load_of(tenant: plasma.Tenant, connection_id: str) -> Load needs { sql.Db } fails { Fault } {
+    let load = sql"SELECT count(*) AS messages, COALESCE(SUM(LENGTH(body)), 0) AS bytes FROM oath_pickup WHERE tenant_id = ${tenant.id()} AND connection_id = $connection_id".query_opt<Load>() catch { e => fail Fault.Database(e) }
+    load ?? Load { messages: 0, bytes: 0 }
+}
+
+priv fn Load.demand_room(own: Load, config: Config, body: str) fails { Fault } {
+    if own.messages >= config.max_queued_messages || own.bytes + body.len().to_i64() > config.max_queued_bytes { fail Fault.QueueFull }
+}
+
 /// Keeps a sealed message until the receiver picks it up. Several replicas that add at the same moment can go over the
 /// limits by the messages that they hold, and no further.
 pub fn queue_message(tenant: plasma.Tenant, config: Config, connection_id: str, recipients: [str], body: str) -> str needs { sql.Db, std.sys.Random } fails { Fault } {
-    let load = sql"SELECT count(*) AS messages, COALESCE(SUM(LENGTH(body)), 0) AS bytes FROM oath_pickup WHERE tenant_id = ${tenant.id()} AND connection_id = $connection_id".query_opt<Load>() catch { e => fail Fault.Database(e) }
-    let (count, bytes) = if load is .Some(own) { (own.messages, own.bytes) } else { (0i64, 0i64) }
-    if count >= config.max_queued_messages || bytes + body.len().to_i64() > config.max_queued_bytes { fail Fault.QueueFull }
+    load_of(tenant, connection_id)?.demand_room(config, body)?
     marrow.pickup.add(tenant, connection_id, recipients, body) catch {
         std.os.Errno { .. } => fail Fault.Key(.Unavailable { why: "the system gave no random bytes" })
         e => fail Fault.Database(e)
@@ -228,7 +235,11 @@ fn forward(tenant: plasma.Tenant, config: Config, m: Message) needs { sql.Db, st
     let recipient = if own.next.starts_with("did:") { genome.short_form_did(own.next) } else { "did:key:$name" }
     for envelope in own.envelopes {
         if config.message_forwarding_strategy is .DirectDelivery {
-            put_errand(tenant, PACKAGE_ERRAND, std.json.encode(Package { connectionId: connection.id.clone(), recipient: recipient.clone(), body: envelope.clone() }), 0)?
+            // The outbox is no way around the limits: a forward ends in the queue if the receiver does not answer.
+            let waiting = marrow.outbox.load(tenant, PACKAGE_ERRAND, connection.id) catch { e => fail Fault.Database(e) }
+            let queued = load_of(tenant, connection.id)?
+            Load { messages: queued.messages + waiting.errands, bytes: queued.bytes + waiting.bytes }.demand_room(config, envelope)?
+            let _ = put_errand(tenant, PACKAGE_ERRAND, std.json.encode(Package { connectionId: connection.id.clone(), recipient: recipient.clone(), body: envelope.clone() }), 0, .Some(connection.id.clone()))?
         } else {
             let _ = queue_message(tenant, config, connection.id, [recipient.clone()], envelope)?
         }
