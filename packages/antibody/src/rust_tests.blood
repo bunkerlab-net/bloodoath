@@ -165,6 +165,28 @@ test "a revoked credential is refused" {
     std.test.assert_eq("accepted", verdict(r.presentation, late, trusting), "")
 }
 
+/// The large request with this interval for everything.
+fn asked_at(r: Recorded, interval: Interval) -> ProofRequest {
+    let out = r.asked.clone()
+    out.non_revoked = .Some(interval)
+    for referent in r.asked.requested_attributes.keys() {
+        if out.requested_attributes.get_view(referent) is .Some(found) { let one = found.to_owned(); one.non_revoked = .None; out.requested_attributes.insert(referent.clone(), one) }
+    }
+    for referent in r.asked.requested_predicates.keys() {
+        if out.requested_predicates.get_view(referent) is .Some(found) { let one = found.to_owned(); one.non_revoked = .None; out.requested_predicates.insert(referent.clone(), one) }
+    }
+    out
+}
+
+test "a status from before the revocation is no answer to a request with only an end" {
+    let r = provide { std.sys.Host } { recorded()? }
+    let published = r.published()?
+    // The presentation has the status of 1500, and the credential was revoked at 2000. anoncreds-rs accepts it.
+    std.test.assert_eq("only an end", verdict(r.presentation, asked_at(r, Interval { to: .Some(2000) }), published), "Invalid timestamp")
+    assert w3c_verdict(r.presentation_w3c, asked_at(r, Interval { to: .Some(2000) }), published).contains("does not contain attribute")
+    std.test.assert_eq("no time", verdict(r.presentation, asked_at(r, Interval {}), published), "the request wants a revocation status and names no time")
+}
+
 test "a holder can't hide that a credential is revoked" {
     let r = provide { std.sys.Host } { recorded()? }
     let published = r.published()?

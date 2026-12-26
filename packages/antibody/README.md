@@ -118,6 +118,8 @@ These are stricter, because Credo or anoncreds-rs accepts what is wrong:
 - An issuer refuses an encoding that does not follow from the value.
 - `did:webvh`: a question for a time before the first status list finds nothing. Credo answers with the newest list. The
   list must name its registry. Only the suite `eddsa-jcs-2022` counts, and a proof may not have expired.
+- A request for a revocation status with no `from` means the status at `to`, as Aries RFC 0441 says. anoncreds-rs takes 0
+  instead, so a revoked credential passes with a status from before. An interval without any time is never fulfilled.
 
 From Credo 0.8, because 0.7.5 is wrong here:
 

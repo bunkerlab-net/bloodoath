@@ -104,9 +104,15 @@ pub fn ProofRequest.find(r: ProofRequest, referent: str) -> Requested fails { Fa
     fail missing("Referent not found in proof request")
 }
 
+/// Where the interval starts. Aries RFC 0441: "If `from` is not specified, it defaults to `to`". Without this rule, a
+/// holder answers with a status from before the revocation.
+fn Interval.start(i: Interval) -> Option<u64> { if i.from.is_some() { i.from } else { i.to } }
+
 /// The latest start and the earliest end of two intervals.
 fn Interval.narrow(a: Interval, b: Interval) -> Interval {
-    let from = if a.from.is_none() { b.from } else if b.from.is_none() { a.from } else { Option.Some(std.num.max(a.from ?? 0, b.from ?? 0)) }
+    let first = a.start()
+    let second = b.start()
+    let from = if first.is_none() { second } else if second.is_none() { first } else { Option.Some(std.num.max(first ?? 0, second ?? 0)) }
     let to = if a.to.is_none() { b.to } else if b.to.is_none() { a.to } else { Option.Some(std.num.min(a.to ?? 0, b.to ?? 0)) }
     Interval { from, to }
 }

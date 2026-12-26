@@ -12,6 +12,14 @@ priv fn proof_refusal(tenant: plasma.Tenant, request: ProofRequest, presentation
     }
 }
 
+/// [[proof_refusal]] for the W3C form.
+priv fn w3c_refusal(tenant: plasma.Tenant, request: ProofRequest, document: std.json.Value) -> str needs { Registries, sql.Db } fails { sql.Error } {
+    try { let _ = verify_w3c_proof(tenant, request, document)?; "" } catch {
+        Fault.Invalid { why } | Fault.NotFound { why } | Fault.Rejected { why } | Fault.Full { why } | Fault.Busy { why } | Fault.Unavailable { why } => why
+        _ => ?
+    }
+}
+
 priv fn request_at(cred_def_id: str, at: Option<u64>) -> ProofRequest needs { std.sys.Random } fails { Fault, std.json.Bad } {
     let restriction = Restriction.of(std.json.Value.parse("[{\"cred_def_id\":\"$cred_def_id\"}]")?)?
     let out = ProofRequest { name: "r", version: "1.0", nonce: Nonce.new()?, requested_attributes: Map.new<str, RequestedAttribute>(), requested_predicates: Map.new<str, RequestedPredicate>() }
@@ -78,6 +86,13 @@ priv fn whole_life(cred_def_id: str, rev_reg_id: str) needs { Registries, cannul
     assert refused.contains("is revoked")
     // About the time before, the credential still proves that it was good.
     assert proof_refusal(tenant, request, create_proof(tenant, request, select_credentials(credentials_for_request(tenant, request, true)?)?)?)? == ""
+    // The same for a request with only an end, in both forms. The holder's document from before is still well signed.
+    let open_end = request.clone()
+    open_end.non_revoked = .Some(Interval { to: .Some(after) })
+    std.test.assert_eq("revoked, only an end", proof_refusal(tenant, open_end, presentation)?, "Invalid timestamp")
+    assert credentials_for_request(tenant, open_end, true)?.attributes[0].1.is_empty()
+    let early = create_w3c_proof(tenant, request, select_credentials(credentials_for_request(tenant, request, true)?)?, .V1_1)?
+    assert w3c_refusal(tenant, request, early)? == "" && w3c_refusal(tenant, open_end, early)?.contains("does not contain attribute")
 
     // Taking it back.
     let back = revoke(tenant, rev_reg_id, [], [index])?
@@ -91,6 +106,12 @@ priv fn whole_life(cred_def_id: str, rev_reg_id: str) needs { Registries, cannul
     let selection = select_credentials(credentials_for_request(tenant, again, true)?)?
     let document = create_w3c_proof(tenant, again, selection, .V2_0)?
     assert verify_w3c_proof(tenant, again, document)?.is_empty()
+    // An honest holder passes when the request has only an end, also when the list is older than that.
+    let ending = again.clone()
+    ending.non_revoked = .Some(Interval { to: .Some(restored + 30) })
+    let chosen = select_credentials(credentials_for_request(tenant, ending, true)?)?
+    std.test.assert_eq("only an end", proof_refusal(tenant, ending, create_proof(tenant, ending, chosen)?)?, "")
+    std.test.assert_eq("only an end, W3C", w3c_refusal(tenant, ending, create_w3c_proof(tenant, ending, chosen, .V2_0)?)?, "")
 
     assert delete_credential(tenant, first)? && !delete_credential(tenant, first)? && get_credentials(tenant, CredentialFilter {}, marrow.record.Page {})?.is_empty()
 }

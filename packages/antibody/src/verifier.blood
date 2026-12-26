@@ -50,9 +50,9 @@ struct Part { identifier: Identifier, asked: hemoglobin.Request, interval: Optio
 /// Fails unless the revocation status is from the right time.
 fn check_time(interval: Interval, rev_reg_id: str, timestamp: u64, accepted: [Accepted]) fails { Fault } {
     if interval.to is .Some(to) { if timestamp > to { fail rejected("Invalid timestamp") } }
-    if interval.from is .Some(from) {
-        if timestamp < from && !accepted.any({ a => a.rev_reg_id == rev_reg_id && a.from == from && a.timestamp == timestamp }) { fail rejected("Invalid timestamp") }
-    }
+    // Without any time, a status from before the revocation would do.
+    let .Some(from) = interval.start() else { fail rejected("the request wants a revocation status and names no time") }
+    if timestamp < from && !accepted.any({ a => a.rev_reg_id == rev_reg_id && a.from == from && a.timestamp == timestamp }) { fail rejected("Invalid timestamp") }
 }
 
 /// Whether the credential proves its revocation status, when somebody asks for it.
