@@ -41,6 +41,7 @@ pub struct Call {
     pub action: Action,
     pub cookie: str = "",
     pub origin: Option<str> = .None,
+    pub host: Option<str> = .None,
     pub content_type: Option<str> = .None,
     pub body: Vec<u8> = [],
 }
@@ -106,7 +107,7 @@ fn unavailable() -> http.Response { problem(503, "unavailable", "The server can'
 
 /// Answers a call. The caller learns of a failure of the database only that there was one, and the log gets its kind.
 pub fn answer(site: Site, agent: oath.Config, call: Call) -> http.Response needs { Marrow } {
-    if !(call.action is .Me) && !site.is_own_request(call.origin, call.content_type) { return problem(403, "foreign_request", "This request does not come from the page of this server.") }
+    if !(call.action is .Me) && !site.is_own_request(call.origin, call.host, call.content_type) { return problem(403, "foreign_request", "This request does not come from the page of this server.") }
     try { act(site, agent, call)? } catch {
         BadCall {} => problem(400, "bad_request", "The request is incomplete.")
         std.os.Errno { .. } => problem(500, "internal", "The server could not do this. Try again.")

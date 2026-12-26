@@ -53,6 +53,11 @@ test "a name opens a wallet, and nothing works without one or for a page of some
             Call { action: .Leave, cookie: "oath_wallet=$token", origin: .Some("http://demo.example"), content_type: .Some("application/json") },
             Call { action: .Leave, cookie: "oath_wallet=$token", origin: .Some(SITE), content_type: .Some("text/plain"), body: std.bytes.of_str("{}") },
         ] { assert verdict(reply(call)) == "403 foreign_request" }
+        // The page also works at the other addresses of this machine, but not for a page from elsewhere.
+        for one in [("http://192.168.0.10:8080", "192.168.0.10:8080", 200u16), ("http://Box.local:8080", "box.local:8080", 200), ("https://demo.example", "10.0.0.7", 200), ("http://evil.example", "192.168.0.10:8080", 403), ("http://192.168.0.10", "192.168.0.10:8080", 403), ("null", "null", 403), ("", "", 403)] {
+            let got = reply(Call { action: .Dids, cookie: "oath_wallet=$token", origin: .Some(one.0.clone()), host: .Some(one.1.clone()), content_type: .Some("application/json"), body: std.bytes.of_str("{}") })
+            std.test.assert_eq("${one.0} to ${one.1}", got.status, one.2)
+        }
         for route in routes() {
             let got = ask("eve", route.action, "{}")
             assert if route.action is .Visit { verdict(got) == "400 bad_request" } else { verdict(got) == "401 no_wallet" && (got.header("Set-Cookie") ?? "").contains("Max-Age=0") }

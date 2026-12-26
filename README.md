@@ -29,7 +29,7 @@ hk install --mise
 docker compose up --build --wait
 ```
 
-Then open <http://localhost:8080>. It runs two replicas behind a proxy, with PostgreSQL and OpenBao. Enter a name to get a
+Then open <http://localhost:8080>, or port 8080 of this machine from another device in your network. It runs two replicas behind a proxy, with PostgreSQL and OpenBao. Enter a name to get a
 wallet, take a credential from Faber College, and show it to Acme. There is no login: a cookie opens the wallet, so use
 made-up data. `compose.yaml` says how to stop the demo and how to delete its data. `scripts/test-demo.sh` tests all of this, also what happens when a replica or OpenBao is lost.
 

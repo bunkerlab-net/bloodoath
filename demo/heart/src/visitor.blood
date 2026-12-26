@@ -19,11 +19,15 @@ priv fn origin_of(url: str) -> Option<str> {
 
 pub fn Site.new(public_url: str) -> Option<Site> { .Some(Site { origin: origin_of(public_url)? }) }
 
-/// Whether a request that changes something comes from our own page. Another site can't set these two headers to these
-/// values, so it can't use the wallet of somebody who has one here.
-fn Site.is_own_request(s: Site, origin: Option<str>, content_type: Option<str>) -> bool {
+/// Whether a request that changes something comes from our own page: one at the public URL, or at the address that the
+/// request went to, such as that of this machine in a local network. A page of another site has another origin, and the
+/// browser says so.
+fn Site.is_own_request(s: Site, origin: Option<str>, host: Option<str>, content_type: Option<str>) -> bool {
     let kind = std.text.ascii_lower_str((content_type ?? "").split(";")[0].trim())
-    origin is .Some(own) && origin_of(own) == .Some(s.origin.clone()) && kind == "application/json"
+    let .Some(from) = origin_of(origin ?? "") else { return false }
+    let to = std.text.ascii_lower_str(host ?? "")
+    let is_here = from == s.origin || (!to.is_empty() && (from == "http://$to" || from == "https://$to"))
+    is_here && kind == "application/json"
 }
 
 const COOKIE: str = "oath_wallet"
