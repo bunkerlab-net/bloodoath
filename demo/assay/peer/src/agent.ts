@@ -1,0 +1,257 @@
+// One Credo agent that can be an issuer, a wallet, a verifier and a DIDComm agent. It trusts every certificate, because
+// the tests check the other side's trust.
+import { AnonCredsModule } from '@credo-ts/anoncreds'
+import {
+  Agent,
+  ClaimFormat,
+  ConsoleLogger,
+  DidJwk,
+  DidKey,
+  DidsModule,
+  JsonTransformer,
+  Kms,
+  LogLevel,
+  MdocRecord,
+  parseDid,
+  W3cCredential,
+  W3cCredentialRecord,
+  W3cCredentialSubject,
+  W3cIssuer,
+  W3cV2CredentialRecord,
+  w3cDate,
+  type X509Certificate,
+  X509Module,
+  X509Service,
+} from '@credo-ts/core'
+import { DidCommHttpOutboundTransport, DidCommModule, DidCommWsOutboundTransport } from '@credo-ts/didcomm'
+import { agentDependencies, DidCommHttpInboundTransport } from '@credo-ts/node'
+import {
+  type OpenId4VcIssuerModuleConfigOptions,
+  OpenId4VciCredentialFormatProfile as Format,
+  type OpenId4VciCredentialConfigurationsSupportedWithFormats,
+  type OpenId4VciCredentialRequestToCredentialMapper,
+  OpenId4VcModule,
+  type OpenId4VcVerifierModuleConfigOptions,
+} from '@credo-ts/openid4vc'
+import { WebVhAnonCredsRegistry, WebVhDidRegistrar, WebVhDidResolver, WebVhModule } from '@credo-ts/webvh'
+import { NativeAnoncreds } from '@hyperledger/anoncreds-nodejs'
+import type { Express } from 'express'
+import { PeerKeys } from './keys.ts'
+import { MemoryStorageModule } from './storage.ts'
+
+export const VCT = 'https://peer.example/degree'
+export const DOCTYPE = 'org.iso.18013.5.1.mDL'
+const NAMESPACE = 'org.iso.18013.5.1'
+const DAY = 86_400_000
+
+const proofs = { jwt: { proof_signing_alg_values_supported: ['ES256', 'EdDSA'] } }
+const w3cTypes: [string, ...string[]] = ['VerifiableCredential', 'UniversityDegreeCredential']
+
+/** What the issuer offers. The names say the format. */
+export const CONFIGURATIONS = {
+  'sd-jwt': {
+    format: Format.SdJwtDc,
+    vct: VCT,
+    scope: 'degree-sd-jwt',
+    cryptographic_binding_methods_supported: ['jwk', 'did:key', 'did:jwk'],
+    credential_signing_alg_values_supported: ['EdDSA', 'ES256'],
+    proof_types_supported: proofs,
+  },
+  // The name of the format before OpenID4VCI 1.0.
+  'sd-jwt-draft': {
+    format: Format.SdJwtVc,
+    vct: VCT,
+    scope: 'degree-sd-jwt-draft',
+    cryptographic_binding_methods_supported: ['jwk', 'did:key', 'did:jwk'],
+    credential_signing_alg_values_supported: ['EdDSA', 'ES256'],
+    proof_types_supported: proofs,
+  },
+  mdoc: {
+    format: Format.MsoMdoc,
+    doctype: DOCTYPE,
+    scope: 'licence',
+    cryptographic_binding_methods_supported: ['cose_key', 'jwk'],
+    proof_types_supported: { jwt: { proof_signing_alg_values_supported: ['ES256'] } },
+  },
+  jwt: {
+    format: Format.JwtVcJson,
+    scope: 'degree-jwt',
+    cryptographic_binding_methods_supported: ['did:key', 'did:jwk'],
+    credential_signing_alg_values_supported: ['EdDSA', 'ES256'],
+    credential_definition: { type: w3cTypes },
+    proof_types_supported: proofs,
+  },
+} satisfies OpenId4VciCredentialConfigurationsSupportedWithFormats
+
+type Identity = { did: string; didUrl: string; certificate: X509Certificate }
+
+const mapper =
+  (issuer: () => Identity): OpenId4VciCredentialRequestToCredentialMapper =>
+  async ({ holderBinding, credentialConfiguration }) => {
+    const { did, didUrl, certificate } = issuer()
+    if (credentialConfiguration.format === Format.SdJwtDc || credentialConfiguration.format === Format.SdJwtVc)
+      return {
+        type: 'credentials',
+        format: ClaimFormat.SdJwtDc,
+        credentials: holderBinding.keys.map((holder) => ({
+          payload: { vct: VCT, university: 'innsbruck', degree: 'bachelor', name: 'Alice' },
+          holder,
+          issuer: { method: 'did', didUrl },
+          disclosureFrame: { _sd: ['university', 'name'] },
+        })),
+      }
+    if (credentialConfiguration.format === Format.MsoMdoc)
+      return {
+        type: 'credentials',
+        format: ClaimFormat.MsoMdoc,
+        credentials: holderBinding.keys.map((holder) => {
+          if (holder.method !== 'jwk') throw new Error('an mdoc is bound to a key')
+          return {
+            issuerCertificate: certificate,
+            holderKey: holder.jwk,
+            docType: DOCTYPE,
+            validityInfo: { validUntil: new Date(Date.now() + 30 * DAY) },
+            namespaces: { [NAMESPACE]: { family_name: 'Doe', given_name: 'Alice', age_over_18: true } },
+          }
+        }),
+      }
+    if (credentialConfiguration.format === Format.JwtVcJson)
+      return {
+        type: 'credentials',
+        format: ClaimFormat.JwtVc,
+        credentials: holderBinding.keys.map((holder) => {
+          if (holder.method !== 'did') throw new Error('a W3C credential is bound to a DID')
+          return {
+            verificationMethod: didUrl,
+            credential: new W3cCredential({
+              type: w3cTypes,
+              issuer: new W3cIssuer({ id: did }),
+              issuanceDate: w3cDate(Date.now()),
+              credentialSubject: JsonTransformer.fromJSON({ id: parseDid(holder.didUrl).did, degree: 'bachelor' }, W3cCredentialSubject),
+            }),
+          }
+        }),
+      }
+    throw new Error(`nothing to issue as ${credentialConfiguration.format}`)
+  }
+
+/** Starts an agent whose OpenID routes are on `app`, and whose DIDComm messages come to `/didcomm` there. */
+export async function startAgent(app: Express, url: string): Promise<Peer> {
+  let identity: Identity | undefined
+  const issuer = () => {
+    if (!identity) throw new Error('the agent is not ready')
+    return identity
+  }
+  const agent = new Agent({
+    config: {
+      allowInsecureHttpUrls: true,
+      logger: new ConsoleLogger(process.env.PEER_LOG ? LogLevel.Debug : LogLevel.Off),
+    },
+    dependencies: agentDependencies,
+    modules: {
+      storage: new MemoryStorageModule(),
+      kms: new Kms.KeyManagementModule({ backends: [new PeerKeys()] }),
+      dids: new DidsModule({ resolvers: [new WebVhDidResolver()], registrars: [new WebVhDidRegistrar()] }),
+      webvh: new WebVhModule(),
+      anoncreds: new AnonCredsModule({ registries: [new WebVhAnonCredsRegistry()], anoncreds: NativeAnoncreds }),
+      x509: new X509Module({
+        getTrustedCertificatesForVerification: (_context, { certificateChain }) => certificateChain.map((one) => one.toString('pem')),
+      }),
+      openid4vc: new OpenId4VcModule({
+        app,
+        issuer: { baseUrl: `${url}/oid4vci`, credentialRequestToCredentialMapper: mapper(issuer) },
+        verifier: { baseUrl: `${url}/oid4vp` },
+      }),
+      didcomm: new DidCommModule({
+        endpoints: [`${url}/didcomm`],
+        transports: {
+          inbound: [new DidCommHttpInboundTransport({ app, path: '/didcomm', port: 0 })],
+          outbound: [new DidCommHttpOutboundTransport(), new DidCommWsOutboundTransport()],
+        },
+        connections: { autoAcceptConnections: true },
+      }),
+    },
+  })
+  await agent.initialize()
+
+  const made = await agent.dids.create({ method: 'key', options: { createKey: { type: { kty: 'OKP', crv: 'Ed25519' } } } })
+  const did = made.didState.did
+  if (!did) throw new Error(`no DID: ${JSON.stringify(made.didState)}`)
+  const key = await agent.kms.createKey({ type: { kty: 'EC', crv: 'P-256' } })
+  const certificate = await X509Service.createCertificate(agent.context, {
+    authorityKey: Kms.PublicJwk.fromPublicJwk(key.publicJwk),
+    issuer: { countryName: 'DE', commonName: 'Peer' },
+    validity: { notBefore: new Date(Date.now() - DAY), notAfter: new Date(Date.now() + 365 * DAY) },
+    extensions: { subjectAlternativeName: { name: [{ type: 'dns', value: new URL(url).hostname }] } },
+  })
+  // Whoever signs with the certificate looks for its key by this id.
+  certificate.publicJwk.keyId = key.keyId
+  identity = { did, didUrl: `${did}#${DidKey.fromDid(did).publicJwk.fingerprint}`, certificate }
+
+  const { issuerId } = await agent.openid4vc.issuer.createIssuer({ credentialConfigurationsSupported: CONFIGURATIONS })
+  const { verifierId } = await agent.openid4vc.verifier.createVerifier()
+  return { agent, identity, issuerId, verifierId }
+}
+
+type PeerModules = {
+  storage: MemoryStorageModule
+  kms: Kms.KeyManagementModule
+  dids: DidsModule
+  webvh: WebVhModule
+  anoncreds: AnonCredsModule
+  x509: X509Module
+  openid4vc: OpenId4VcModule<OpenId4VcIssuerModuleConfigOptions, OpenId4VcVerifierModuleConfigOptions>
+  didcomm: DidCommModule
+}
+
+export interface Peer {
+  agent: Agent<PeerModules>
+  identity: Identity
+  issuerId: string
+  verifierId: string
+}
+
+/** Makes a key for a new credential, and binds it by DID if the issuer allows that and the format needs it. */
+export async function receive({ agent }: Peer, offer: string, options: { txCode?: string; bindsToDid?: boolean }) {
+  const resolvedCredentialOffer = await agent.openid4vc.holder.resolveCredentialOffer(offer)
+  const token = await agent.openid4vc.holder.requestToken({ resolvedCredentialOffer, txCode: options.txCode })
+  const { credentials } = await agent.openid4vc.holder.requestCredentials({
+    resolvedCredentialOffer,
+    ...token,
+    credentialBindingResolver: async ({ supportedDidMethods, supportsAllDidMethods, supportsJwk, proofTypes }) => {
+      const key = await agent.kms.createKeyForSignatureAlgorithm({ algorithm: proofTypes.jwt?.supportedSignatureAlgorithms[0] ?? 'ES256' })
+      const publicJwk = Kms.PublicJwk.fromPublicJwk(key.publicJwk)
+      if (supportsJwk && !options.bindsToDid) return { method: 'jwk', keys: [publicJwk] }
+      if (supportsAllDidMethods || supportedDidMethods?.includes('did:key')) {
+        await agent.dids.create({ method: 'key', options: { keyId: key.keyId } })
+        const own = new DidKey(publicJwk)
+        return { method: 'did', didUrls: [`${own.did}#${own.publicJwk.fingerprint}`] }
+      }
+      await agent.dids.create({ method: 'jwk', options: { keyId: key.keyId } })
+      return { method: 'did', didUrls: [`${DidJwk.fromPublicJwk(publicJwk).did}#0`] }
+    },
+  })
+  const kinds: string[] = []
+  for (const { record } of credentials) {
+    kinds.push(record.type)
+    if (record instanceof W3cCredentialRecord) await agent.w3cCredentials.store({ record })
+    else if (record instanceof W3cV2CredentialRecord) await agent.w3cV2Credentials.store({ record })
+    else if (record instanceof MdocRecord) await agent.mdoc.store({ record })
+    else await agent.sdJwtVc.store({ record })
+  }
+  return kinds
+}
+
+/** Answers a request for credentials with the first ones that fit. */
+export async function present({ agent }: Peer, request: string) {
+  const { holder } = agent.openid4vc
+  const { authorizationRequestPayload, dcql, presentationExchange } = await holder.resolveOpenId4VpAuthorizationRequest(request)
+  const { serverResponse } = await holder.acceptOpenId4VpAuthorizationRequest({
+    authorizationRequestPayload,
+    dcql: dcql && { credentials: holder.selectCredentialsForDcqlRequest(dcql.queryResult) },
+    presentationExchange: presentationExchange && {
+      credentials: holder.selectCredentialsForPresentationExchangeRequest(presentationExchange.credentialsForRequest),
+    },
+  })
+  return { status: serverResponse?.status, body: serverResponse?.body }
+}

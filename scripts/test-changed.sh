@@ -14,7 +14,8 @@ declare -A packages=()
 compile=false
 for file in "$@" "${deleted[@]}"; do
     case "$file" in
-        *.md | */NOTICE) ;;
+        # `assay/peer` is TypeScript.
+        *.md | */NOTICE | demo/assay/peer/*) ;;
         package.lock | workspace.blood) compile=true ;;
         packages/* | demo/*)
             compile=true
