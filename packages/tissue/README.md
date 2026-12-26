@@ -41,6 +41,8 @@ if checked.is_valid { .. }
 - `W3cCredentialRecord.new`, `W3cV2CredentialRecord.new`, `use_instance`, which gives each new copy to one request only.
 - `describe(record, id)` and `VerifiablePresentation.describe(result, types)` make a `receptor.Credential`. `expanded_types`
   gives the types of an `ldp_vc` or `di_vc` that DCQL asks for.
+- For whoever promises a credential before signing it: `check_frame` refuses a disclosure frame that signing would refuse,
+  and `LinkedSuite.context` is the context that a suite adds to a document.
 
 **What a verifier must do.** Give each `challenge` to one request and accept it once. Set `domain`. Look at `is_bound` of each
 credential: a credential that names neither a subject nor a key can be shown by anybody, and is valid all the same.
