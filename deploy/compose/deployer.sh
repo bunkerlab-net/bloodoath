@@ -12,7 +12,8 @@ if ! bao operator init -status > /dev/null 2>&1; then
     echo 'setting OpenBao up'
     BAO_TOKEN="$(bao operator init -recovery-shares=1 -recovery-threshold=1 -format=json | sed -n 's/.*"root_token": "\(.*\)".*/\1/p')"
     export BAO_TOKEN
-    until bao token lookup > /dev/null 2>&1; do sleep 1; done
+    # The token works before OpenBao is active, and until then it can't write. This address says 200 only then.
+    until wget -q -O /dev/null "$BAO_ADDR/v1/sys/health" 2> /dev/null && bao token lookup > /dev/null 2>&1; do sleep 1; done
     # The setup that packages/spleen/README.md tells people to do.
     awk '/^```sh$/ { on = 1; next } /^```$/ { on = 0 } on' /spleen.md > /tmp/setup.sh
     sh -eu /tmp/setup.sh > /dev/null

@@ -40,8 +40,9 @@ root=$(k -n openbao exec openbao-0 -- bao operator init -recovery-shares=1 -reco
 # The setup that packages/spleen/README.md tells people to do. The root token is revoked at its end.
 {
   echo "export BAO_TOKEN='$root'"
+  # The token works before OpenBao is active, and until then it can't write. The address says 200 only then.
   # shellcheck disable=SC2016 # The shell in the container expands it.
-  echo 'n=0; until bao token lookup > /dev/null 2>&1; do n=$((n + 1)); [ "$n" -lt 60 ]; sleep 1; done'
+  echo 'n=0; until wget -q -O /dev/null "$BAO_ADDR/v1/sys/health" 2> /dev/null && bao token lookup > /dev/null 2>&1; do n=$((n + 1)); [ "$n" -lt 60 ]; sleep 1; done'
   awk '/^```sh$/ { on = 1; next } /^```$/ { on = 0 } on' packages/spleen/README.md
   echo 'bao write auth/kubernetes/config kubernetes_host=https://kubernetes.default.svc'
   echo 'bao token revoke -self'
