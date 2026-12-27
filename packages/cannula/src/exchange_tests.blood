@@ -1,0 +1,18 @@
+namespace cannula
+
+test "the header lines of an answer are read as they stand, and anything else is refused" {
+    let good = read_headers("Content-Type: \t text/plain; a=b:c \t\r\nSet-Cookie: a=1\r\nset-cookie: b=2\r\nX-Empty:\r\nX-Name: J\u{f6}rg\r\n")?
+    let names = good.entries().to_vec().map({ h => h.name.clone() })
+    assert names == ["Content-Type", "Set-Cookie", "set-cookie", "X-Empty", "X-Name"]
+    assert good.get("content-type") == .Some("text/plain; a=b:c") && good.get_all("Set-Cookie") == ["a=1", "b=2"]
+    assert good.get("X-Empty") == .Some("") && good.get("X-Name") == .Some("J\u{f6}rg")
+    assert read_headers("")?.is_empty()
+    let wrong = [
+        "X: 1", "X: 1\r", "X: 1\n", "X: 1\r\n\r\n", "\r\n", "X\r\n", ": 1\r\n", " X: 1\r\n", "X : 1\r\n", "X Y: 1\r\n", "J\u{f6}: 1\r\n",
+        "X: a\rb\r\n", "X: a\nY: b\r\n", "X: a\u{0}b\r\n", "X: \u{b}a\r\n", "X: a\u{7f}\r\n", "X: 1\r\r\n", "X: 1\r\n folded\r\n",
+    ]
+    for lines in wrong {
+        let got: Option<http.ClientHeaders> = try read_headers(lines)
+        if got.is_some() { std.test.fail_msg(std.json.encode(lines)) }
+    }
+}

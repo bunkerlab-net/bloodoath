@@ -57,7 +57,7 @@ priv fn Ground.exchange(g: Ground, request: Request, headers: http.ClientHeaders
     let rx = std.bytes.Bytes.new()
     defer rx.zeroize()
     let head = read_head(mut socket, mut rx, request.method is .Head, url.host, deadline)?
-    let answered = http.from_fetch_headers(head.headers) catch { _ => fail Fault.Garbled { why: "a header is not HTTP" } }
+    let answered = read_headers(head.headers)?
     if !(head.framing is .Empty) && is_packed(answered) && headers.get("Accept-Encoding") is .None {
         fail Fault.Garbled { why: "the answer is compressed, although nobody asked for that" }
     }
@@ -65,6 +65,26 @@ priv fn Ground.exchange(g: Ground, request: Request, headers: http.ClientHeaders
     let limit = request.max_bytes ?? g.config.max_response_bytes
     let body = read_body(mut socket, mut rx, head.framing, limit, url.host, deadline)?
     Response { status: head.status, headers: answered, body }
+}
+
+/// The header lines of an answer. Each is `Name: value` and ends in CRLF.
+priv fn read_headers(lines: str) -> http.ClientHeaders fails { Fault } {
+    let raw: [u8] = lines
+    let out = http.ClientHeaders.new()
+    let at: u64 = 0
+    while at < raw.len() {
+        let end = std.bytes.find_byte(raw, at, raw.len(), '\r')
+        let colon = std.bytes.find_byte(raw, at, end, ':')
+        if colon == end || end + 1 >= raw.len() || raw[end + 1] != '\n' { fail Fault.Garbled { why: "a header is not HTTP" } }
+        // Only spaces and tabs may surround a value. `append_bytes` refuses every other control character.
+        let from = colon + 1
+        let to = end
+        while from < to && (raw[from] == ' ' || raw[from] == '\t') { from += 1 }
+        while to > from && (raw[to - 1] == ' ' || raw[to - 1] == '\t') { to -= 1 }
+        out.append_bytes(lines[at..colon].clone(), raw[from..to]) catch { _ => fail Fault.Garbled { why: "a header is not HTTP" } }
+        at = end + 2
+    }
+    out
 }
 
 /// The bytes of the request.
