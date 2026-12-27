@@ -44,6 +44,23 @@ test "the tables go to a schema of their own, and those of the application do no
                 assert schema_of("oath_record")? == "s_$id"
                 run("CREATE TABLE app_$id (id BIGINT)")?
                 assert schema_of("app_$id")? == "public"
+                // Both change together, or neither does.
+                for is_kept in [false, true] {
+                    let is_undone = false
+                    try {
+                        sql.tx_write(|mut tx: sql.Tx| -> () {
+                            provide { sql.InTx(tx.id()) } {
+                                run("INSERT INTO app_$id (id) VALUES (1)")?
+                                assert marrow.once.put(plasma.Tenant.root(), "shared", "k", "v", 60_000)?
+                                if !is_kept { fail Done {} }
+                            }
+                        })?
+                    } catch { Done {} => { is_undone = true }, _ => ? }
+                    assert is_undone != is_kept
+                    let rows = sql.unsafe_raw("SELECT count(*) FROM app_$id").scalar<i64>()?
+                    assert rows == (if is_kept { 1 } else { 0 })
+                    assert marrow.once.peek(plasma.Tenant.root(), "shared", "k")?.is_some() == is_kept
+                }
                 run("DROP TABLE app_$id")?
                 // The transaction of a caller keeps its path.
                 sql.tx_write(|mut tx: sql.Tx| -> () {
