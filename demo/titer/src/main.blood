@@ -1,10 +1,11 @@
 /// Runs one operation again and again, and prints what it cost as JSON:
 ///
-///     titer sd-jwt-verify 2000 5000 inputs.json      warms up for 2 seconds, then measures for 5
-///     titer list                                     the names of all operations
+///     titer sd-jwt-verify 2000 5000 inputs.json           warms up for 2 seconds, then measures for 5
+///     titer did-key-create 2000 5000 inputs.json new.db   keeps the records in this SQLite file, not in memory
+///     titer list                                          the names of all operations
 ///
-/// `peer/src/titer.ts` does the same with Credo: the same names, algorithms and sizes, and the same file of inputs. Keys and
-/// records are in memory on both sides. Everything runs on one thread.
+/// `peer/src/titer.ts` does the same with Credo: the same names, algorithms and sizes, and the same file of inputs. Keys are in
+/// memory on both sides. Everything runs on one thread.
 namespace titer
 
 /// What the operations need.
@@ -80,10 +81,17 @@ fn measure(name: str, plan: Plan, work: || -> () fails E) -> str needs { std.sys
     })
 }
 
-priv fn run(name: str, plan: Plan, file: str) -> Result<str, Broken> needs { std.sys.Host } fails { sql.Error } {
+priv fn run(name: str, plan: Plan, file: str, place: Option<str>) -> Result<str, Broken> needs { std.sys.Host } fails { sql.Error } {
     let given = std.sys.Fs.read_text(file) catch { _ => return .Err(Broken { why: "$file can't be read" }) }
     let inputs = std.json.Value.parse(given) catch { _ => return .Err(Broken { why: "$file is no JSON" }) }
-    provide { sql.sqlite.Memory, vial.Keys.Memory(), cannula.Cannula.Canned([]) } {
+    match place {
+        .Some(path) => provide { sql.sqlite.Open(path, trusted: true) } { run_stored(name, plan, inputs, file) }
+        .None => provide { sql.sqlite.Memory } { run_stored(name, plan, inputs, file) }
+    }
+}
+
+priv fn run_stored(name: str, plan: Plan, inputs: std.json.Value, file: str) -> Result<str, Broken> needs { std.sys.Host, sql.Db } {
+    provide { vial.Keys.Memory(), cannula.Cannula.Canned([]) } {
         let _ = marrow.migrate() catch { _ => return .Err(Broken { why: "the tables could not be made" }) }
         provide { genome.Resolvers.Builtin(genome.Config {}), genome.Registrars.Builtin(), serum.TypeMetadata.Https(), tissue.Contexts.Bundled(), tissue.Grafts.Nothing() } {
             try perform(name, plan, inputs, file)
@@ -98,10 +106,11 @@ pub fn main() -> u8 {
             std.sys.Stdio.write_out("${std.text.join(OPERATIONS.to_vec(), "\n")}\n") ?? ()
             return 0
         }
-        if args.len() != 4 { std.sys.Stdio.eprintln("usage: titer OPERATION WARM_MS RUN_MS INPUTS, or titer list"); return 2 }
+        if args.len() != 4 && args.len() != 5 { std.sys.Stdio.eprintln("usage: titer OPERATION WARM_MS RUN_MS INPUTS [DATABASE], or titer list"); return 2 }
+        let place: Option<str> = if args.len() == 5 { .Some(args[4].clone()) } else { .None }
         let (warm, time) = (std.num.parse_u64(args[1]) ?? 0, std.num.parse_u64(args[2]) ?? 0)
         if time == 0 { std.sys.Stdio.eprintln("titer: the times must be numbers, and the second one above 0"); return 2 }
-        let made: Result<str, Broken> = run(args[0], Plan { warm_ns: warm * 1_000_000, run_ns: time * 1_000_000 }, args[3]) catch { _ => Result.Err(Broken { why: "the database could not be opened" }) }
+        let made: Result<str, Broken> = run(args[0], Plan { warm_ns: warm * 1_000_000, run_ns: time * 1_000_000 }, args[3], place) catch { _ => Result.Err(Broken { why: "the database could not be opened" }) }
         match made {
             .Ok(text) => { std.sys.Stdio.write_out("$text\n") ?? (); 0 }
             .Err(e) => { std.sys.Stdio.eprintln("titer: ${args[0]}: ${e.why}"); 1 }

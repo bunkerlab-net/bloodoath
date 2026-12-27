@@ -1,7 +1,9 @@
 // Runs one operation of Credo again and again, and prints what it cost as JSON. `demo/titer` does the same with Bloodoath: the
-// same names, algorithms and sizes, and the same file of inputs. Keys and records are in memory on both sides.
+// same names, algorithms and sizes, and the same file of inputs. Keys are in memory on both sides, and so are records without
+// the name of a SQLite file.
 //
 //     node src/titer.ts sd-jwt-verify 2000 5000 ../../titer/inputs.json
+//     node src/titer.ts did-key-create 2000 5000 ../../titer/inputs.json new.db
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import {
@@ -27,10 +29,11 @@ import {
 import { DidCommBasicMessage, DidCommEnvelopeService, DidCommModule } from '@credo-ts/didcomm'
 import { agentDependencies } from '@credo-ts/node'
 import { Presentation } from '@hyperledger/anoncreds-nodejs'
+import { openDatabase } from './database.ts'
 import { PeerKeys } from './keys.ts'
 import { MemoryStorageModule } from './storage.ts'
 
-const [name = '', warm = '', time = '', file = ''] = process.argv.slice(2)
+const [name = '', warm = '', time = '', file = '', place = ''] = process.argv.slice(2)
 const inputs = JSON.parse(readFileSync(file, 'utf8'))
 const DAY = 86_400_000
 const DOCTYPE = 'org.iso.18013.5.1.mDL'
@@ -42,7 +45,7 @@ const newAgent = async () => {
     config: { logger: new ConsoleLogger(LogLevel.Off) },
     dependencies: agentDependencies,
     modules: {
-      storage: new MemoryStorageModule(),
+      storage: place ? await openDatabase(place) : new MemoryStorageModule(),
       kms: new Kms.KeyManagementModule({ backends: [new PeerKeys()] }),
       dids: new DidsModule(),
       didcomm: new DidCommModule({ endpoints: [], transports: {} }),

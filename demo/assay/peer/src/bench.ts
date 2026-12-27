@@ -4,7 +4,9 @@
 //
 // The sides take turns, so that a warm or busy machine affects both. Every run is a process of its own on the same core.
 import { execFileSync } from 'node:child_process'
-import { writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { core } from './cores.ts'
 import { compare, machine, median, rateOf, show } from './stats.ts'
 
@@ -17,12 +19,28 @@ const INPUTS = '../../titer/inputs.json'
 
 type Run = { operation: string; count: number; elapsed_ns: number; cpu_ns: number; p50_ns: number; p95_ns: number; p99_ns: number; peak_kb: number }
 
-const run = (command: string[]): Run =>
-  JSON.parse(execFileSync('taskset', ['-c', `${core}`, ...command], { encoding: 'utf8', env: { ...process.env, NODE_ENV: 'production' } }))
+const measure = (program: string[], operation: string, place: string[]): Run =>
+  JSON.parse(
+    execFileSync('taskset', ['-c', `${core}`, ...program, operation, `${warm}`, `${time}`, INPUTS, ...place], {
+      encoding: 'utf8',
+      env: { ...process.env, NODE_ENV: 'production' },
+    })
+  )
+
+/** What creates something saves it, so both sides get a SQLite file, a new one for each run. */
+const run = (program: string[], operation: string): Run => {
+  if (!operation.endsWith('-create')) return measure(program, operation, [])
+  const folder = mkdtempSync(join(tmpdir(), 'titer-'))
+  try {
+    return measure(program, operation, [join(folder, 'titer.db')])
+  } finally {
+    rmSync(folder, { recursive: true })
+  }
+}
 
 const sides = {
-  oath: (operation: string) => run([titer, operation, `${warm}`, `${time}`, INPUTS]),
-  credo: (operation: string) => run([process.execPath, 'src/titer.ts', operation, `${warm}`, `${time}`, INPUTS]),
+  oath: (operation: string) => run([titer], operation),
+  credo: (operation: string) => run([process.execPath, 'src/titer.ts'], operation),
 }
 
 /** What the runs of one side say together. The spread is that of the rate between rounds. */
