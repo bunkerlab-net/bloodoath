@@ -131,38 +131,37 @@ pub fn verification_method_for(key: clot.Platelet, did: str) -> VerificationMeth
     }
 }
 
-priv fn add_signing_references(mut document: DidDocument, id: str) {
-    document.add_reference(.Authentication, id)
-    document.add_reference(.AssertionMethod, id)
-    document.add_reference(.CapabilityDelegation, id)
-    document.add_reference(.CapabilityInvocation, id)
+/// The document of one key. It is made at once, in the order of `document_rank`, because each member that is added to a
+/// document copies all the others.
+priv fn one_key_document(did: str, contexts: [str], method: VerificationMethod, can_sign: bool, agreement: Option<std.json.Value>) -> DidDocument {
+    let signing = texts_value([method.id.clone()])
+    let out = std.json.object()
+    out.push("@context", texts_value(contexts))
+    out.push("id", text_value(did))
+    out.push(Relationship.VerificationMethod.member(), list_value([method.to_value()]))
+    if can_sign {
+        out.push(Relationship.Authentication.member(), signing)
+        out.push(Relationship.AssertionMethod.member(), signing)
+    }
+    if agreement is .Some(key) { out.push(Relationship.KeyAgreement.member(), list_value([key.clone()])) }
+    if can_sign {
+        out.push(Relationship.CapabilityInvocation.member(), signing)
+        out.push(Relationship.CapabilityDelegation.member(), signing)
+    }
+    DidDocument { json: out.finish() }
 }
 
 priv fn jws_document(did: str, method: VerificationMethod, can_sign: bool, can_agree: bool) -> DidDocument {
-    let document = DidDocument.new(did)
-    document.add_context(JWS_2020_CONTEXT)
-    document.add_verification_method(method)
-    if can_sign {
-        document.add_reference(.Authentication, method.id)
-        document.add_reference(.AssertionMethod, method.id)
-        document.add_reference(.CapabilityDelegation, method.id)
-        document.add_reference(.CapabilityInvocation, method.id)
-    }
-    if can_agree { document.add_reference(.KeyAgreement, method.id) }
-    document
+    let agreement: Option<std.json.Value> = if can_agree { .Some(text_value(method.id)) } else { .None }
+    one_key_document(did, [DID_V1_CONTEXT, JWS_2020_CONTEXT], method, can_sign, agreement)
 }
 
 priv fn ed25519_document(did: str, key: clot.Platelet) -> DidDocument fails { Fault } {
     let id = "$did#${key.to_multikey()}"
     let method = VerificationMethod.ed25519_2018(id, did, key)?
     let agreement = key.to_x25519() catch { _ => fail bad_key("this Ed25519 key has no X25519 form") }
-    let document = DidDocument.new(did)
-    document.add_context(ED25519_2018_CONTEXT)
-    document.add_context(X25519_2019_CONTEXT)
-    document.add_verification_method(method)
-    add_signing_references(mut document, id)
-    document.add_embedded(.KeyAgreement, VerificationMethod.x25519_2019("$did#${agreement.to_multikey()}", did, agreement)?)
-    document
+    let own = VerificationMethod.x25519_2019("$did#${agreement.to_multikey()}", did, agreement)?
+    one_key_document(did, [DID_V1_CONTEXT, ED25519_2018_CONTEXT, X25519_2019_CONTEXT], method, true, .Some(own.to_value()))
 }
 
 /// The document that a key alone stands for, as Credo's `getDidDocumentForPublicJwk`. Credo has none for
@@ -240,9 +239,11 @@ pub fn did_jwk_document(did: str) -> DidDocument fails { Fault } {
     let .Some(parsed) = parse_did(did) else { fail Fault.Invalid { why: "Error parsing did '$did'" } }
     if parsed.method != "jwk" { fail Fault.Invalid { why: "this is no did:jwk" } }
     let bytes = std.enc.base64_decode_vec(parsed.id, .UrlNoPad) catch { std.Malformed { .. } => fail bad_key("the JWK is not base64url") }
-    let jwk = read_json(bytes, DOCUMENT_LIMITS)?
-    for name in PRIVATE_MEMBERS { if jwk.get_view(name).is_some() { fail bad_key("JWK contains private key material") } }
-    let read = clot.Jwk.from_json(bytes) catch { e => fail Fault.Invalid { why: "this is no public key: $e" } }
-    let method = VerificationMethod { id: "${parsed.did}#0", kind: JSON_WEB_KEY_2020, controller: parsed.did.clone(), public_key_jwk: .Some(jwk) }
+    check_limits(bytes, DOCUMENT_LIMITS)?
+    // Parsed once, for the key and for the JWK as it was written.
+    let doc = clot.strict_json(bytes) catch { e => fail Fault.Invalid { why: "the JWK can't be read: $e" } }
+    for name in PRIVATE_MEMBERS { if doc.root().get(name).is_some() { fail bad_key("JWK contains private key material") } }
+    let read = clot.Jwk.from_node(doc.root()) catch { e => fail Fault.Invalid { why: "this is no public key: $e" } }
+    let method = VerificationMethod { id: "${parsed.did}#0", kind: JSON_WEB_KEY_2020, controller: parsed.did.clone(), public_key_jwk: .Some(doc.to_value()) }
     jws_document(parsed.did, method, can_sign(read.key, read.usage), can_agree(read.key, read.usage))
 }

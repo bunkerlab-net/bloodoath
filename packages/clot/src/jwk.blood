@@ -151,7 +151,8 @@ fn read_key(n: std.json.DocNode) -> Platelet fails { Error } {
     fail Error.Unsupported { what: "this type of JWK" }
 }
 
-fn read_jwk(n: std.json.DocNode) -> Jwk fails { Error } {
+/// Reads one public key from a document that [[strict_json]] has read. Private members are ignored.
+pub fn Jwk.from_node(n: std.json.DocNode) -> Jwk fails { Error } {
     Jwk {
         key: read_key(n)?, kid: json_text(n, "kid")?, alg: json_text(n, "alg")?, usage: json_text(n, "use")?,
         x5c: json_texts(n, "x5c")?, x5t: json_text(n, "x5t")?, x5t_s256: json_text(n, "x5t#S256")?,
@@ -167,7 +168,7 @@ fn has_secret(n: std.json.DocNode) -> bool {
 /// Reads one public key. Private members are ignored.
 pub fn Jwk.from_json(text: [u8]) -> Jwk fails { Error } {
     let doc = strict_json(text)?
-    read_jwk(doc.root())?
+    Jwk.from_node(doc.root())?
 }
 
 /// The usable keys of a JWKS document. It skips keys that it cannot use, because one exotic key must not
@@ -179,7 +180,7 @@ pub fn jwks_from_json(text: [u8]) -> Vec<Jwk> fails { Error } {
     let keys: Vec<Jwk> = []
     let elems = list.elems()
     while elems.next(list) is .Some(elem) {
-        let read = try read_jwk(elem)
+        let read = try Jwk.from_node(elem)
         if read is .Ok(key) { keys.push(key.clone()) }
     }
     keys

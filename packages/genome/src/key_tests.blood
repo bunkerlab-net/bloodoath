@@ -106,10 +106,24 @@ test "the document of a did:jwk is the one that Credo makes" {
     }
 }
 
+test "the document of a key has its members in Credo's order, and the JWK as it was written" {
+    let jwk = r#"{"y":"zF-vLyHCwUNlVjf8xC4vgZzZ6mJFEACXe-A4jOU3YJI","kty":"EC","crv":"P-256","x":"Q18oHS1KK8Lu1qh7wkpOe6H39ydsm8H_3W4ntYY42b4","ext":[1,{"a":null}],"nbf":1700000000}"#
+    let did = "did:jwk:${std.enc.base64_str(jwk, .UrlNoPad)}"
+    let members = ["@context", "id", "verificationMethod", "authentication", "assertionMethod", "keyAgreement", "capabilityInvocation", "capabilityDelegation"]
+    let document = did_jwk_document(did)?
+    assert member_names(document.to_value()) == members
+    assert document.verification_methods()[0].public_key_jwk is .Some(own) && own.encode() == jwk
+    assert document.context() == [DID_V1_CONTEXT, JWS_2020_CONTEXT]
+
+    let key = did_key_document("did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH")?
+    assert member_names(key.to_value()) == members && key.context() == [DID_V1_CONTEXT, ED25519_2018_CONTEXT, X25519_2019_CONTEXT]
+}
+
 test "a damaged did:jwk is refused, and one with a private key" {
     // Not base64url, not JSON, no object, no key, and a private key.
     let private = r#"{"kty":"OKP","crv":"Ed25519","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo","d":"nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDus8AXyuYA"}"#
-    for json in ["x", "[]", "{}", r#"{"kty":"OKP","crv":"Ed25519"}"#, r#"{"kty":"oct","k":"AAAA"}"#, private] {
+    let twice = r#"{"kty":"OKP","crv":"Ed25519","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo","kid":"a","kid":"b"}"#
+    for json in ["x", "[]", "{}", twice, r#"{"kty":"OKP","crv":"Ed25519"}"#, r#"{"kty":"oct","k":"AAAA"}"#, private] {
         let did = "did:jwk:${std.enc.base64_str(json, .UrlNoPad)}"
         assert (try did_jwk_document(did)) is .Err(.Invalid { .. })
     }
