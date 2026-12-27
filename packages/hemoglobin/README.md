@@ -5,7 +5,7 @@ The wire formats follow `anoncreds-clsignatures` 0.3.2 and AMCL 0.2.0 (`bn254`).
 This package does not store keys, apply restrictions, or resolve identifiers.
 
 **Do not use this unaudited cryptography to protect real data.** Secret powers use fixed-width loops.
-Prime generation, conversion to decimal, and predicate decomposition take variable time.
+Prime generation, conversion to decimal, and predicate decomposition take variable time. So does verification, whose values are public.
 The package wipes private objects, but does not guarantee erasure of compiler temporaries.
 
 ## Issue a credential

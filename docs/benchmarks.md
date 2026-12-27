@@ -66,9 +66,9 @@ warm-up and 3 seconds of measuring.
 | `pex-1000` | 60.4 | 0.262 | Bloodoath 230.6x | 16945 / 3819296 | 27.8 / 397 |
 | `didcomm-v1-pack` | 9026 | 277 | Bloodoath 32.6x | 115 / 3864 | 13.8 / 283 |
 | `didcomm-v1-pack-anonymous` | 14532 | 451 | Bloodoath 32.2x | 72.0 / 2301 | 14.0 / 289 |
-| `anoncreds-prove` | 37.1 | 26.0 | Bloodoath 1.4x | 27240 / 38781 | 14.8 / 250 |
-| `anoncreds-verify` | 57.4 | 26.6 | Bloodoath 2.2x | 17588 / 38049 | 14.9 / 243 |
-| `anoncreds-verify-revocation` | 20.3 | 11.7 | Bloodoath 1.7x | 49678 / 86224 | 14.9 / 242 |
+| `anoncreds-prove` | 62.4 | 25.9 | Bloodoath 2.4x | 16258 / 38980 | 14.9 / 248 |
+| `anoncreds-verify` | 79.0 | 27.0 | Bloodoath 2.9x | 12818 / 37464 | 14.7 / 242 |
+| `anoncreds-verify-revocation` | 30.7 | 11.8 | Bloodoath 2.6x | 32930 / 85138 | 15.1 / 242 |
 
 What is behind the largest differences, from processor profiles:
 
@@ -85,8 +85,10 @@ What is behind the largest differences, from processor profiles:
   DIDComm v1 messages. Its users have Askar for that, which is native code. The test peer does it with `tweetnacl` in JavaScript
   instead, and that is half of the measured time.
 
-Blood 0.0.25 compiles the same AnonCreds code to slower programs than 0.0.23 did: `anoncreds-prove` had 41.6 per second and
-`anoncreds-verify` 61.1. Most other rows got faster, `jwt-vc-verify` from 5049 to 13294.
+Most rows got faster with Blood 0.0.25, `jwt-vc-verify` from 5049 to 13294. AnonCreds first got about 5 percent slower,
+because the innermost loop was no longer inlined. The three rows above were measured again after a change of `hemoglobin`,
+which had 37.1, 57.4 and 20.3 per second before: a proof no longer repeats a primality test, and needs fewer
+multiplications.
 
 In the rows that create keys, the memory of both sides grows with the number of keys, because they stay in memory.
 
