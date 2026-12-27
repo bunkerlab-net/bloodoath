@@ -20,6 +20,8 @@ priv fn setting(name: str, fallback: Option<str>, help: str) -> Setting { Settin
 pub fn settings() -> Vec<Setting> {
     [
         setting("OATH_DB_URL", .None, "postgres://.. or sqlite:<path>. SQLite supports one replica only"),
+        setting("OATH_DB_CONNECTIONS", .Some("10"), "postgres: how many connections this replica may open. The database limits all replicas together"),
+        setting("OATH_WORKERS", .Some("12"), "How many requests are answered at once. More only help with as many connections"),
         setting("OATH_PUBLIC_URL", .None, "The URL under which browsers and wallets reach this server"),
         setting("OATH_SELF_URL", .Some(""), "Where this server reaches itself instead of OATH_PUBLIC_URL"),
         setting("OATH_BAO_URL", .None, "Where OpenBao is"),
@@ -49,6 +51,9 @@ pub enum LogFormat { Json, Pretty }
 
 pub struct Config {
     pub database: Database,
+    /// Only PostgreSQL has more than one.
+    pub db_connections: u64,
+    pub workers: u64,
     pub outbound: cannula.Config,
     pub openbao: spleen.Config,
     pub site: Site,
@@ -83,19 +88,23 @@ priv fn text(name: str) -> Option<str> needs { std.sys.Env } {
 
 priv fn required(name: str) -> str needs { std.sys.Env } fails { Arrest } { text(name) ?? fail arrest("$name is required") }
 
-priv fn number(name: str, max: u64) -> u64 needs { std.sys.Env } fails { Arrest } {
+priv fn number(name: str, min: u64, max: u64) -> u64 needs { std.sys.Env } fails { Arrest } {
     let value = required(name)?
-    let n = std.num.parse_u64(value) catch { _ => fail arrest("$name must be a whole number up to $max") }
-    if n > max { fail arrest("$name must be a whole number up to $max") }
+    let range = if min == 0 { "up to $max" } else { "from $min to $max" }
+    let n = std.num.parse_u64(value) catch { _ => fail arrest("$name must be a whole number $range") }
+    if n < min || n > max { fail arrest("$name must be a whole number $range") }
     n
 }
 
-priv fn port(name: str) -> u16 needs { std.sys.Env } fails { Arrest } { number(name, 65_535)?.to_u16() }
+priv fn port(name: str) -> u16 needs { std.sys.Env } fails { Arrest } { number(name, 0, 65_535)?.to_u16() }
 
 priv fn read_database() -> Database needs { std.sys.Env } fails { Arrest } {
     let url = required("OATH_DB_URL")?
     if url.starts_with("postgres://") || url.starts_with("postgresql://") { return .Postgres(url) }
-    if url.starts_with("sqlite:") && url.len() > 7 { return .Sqlite(url[7..].clone()) }
+    if url.starts_with("sqlite:") && url.len() > 7 {
+        if std.sys.Env.var("OATH_DB_CONNECTIONS") is .Some(_) { fail arrest("OATH_DB_CONNECTIONS has no effect with SQLite") }
+        return .Sqlite(url[7..].clone())
+    }
     fail arrest("OATH_DB_URL must start with postgres:// or be sqlite:<path>")
 }
 
@@ -128,6 +137,8 @@ pub fn Config.from_env() -> Config needs { std.sys.Env } fails { Arrest } {
     let public_url = required("OATH_PUBLIC_URL")?
     let config = Config {
         database: read_database()?,
+        db_connections: number("OATH_DB_CONNECTIONS", 2, 1_000)?,
+        workers: number("OATH_WORKERS", MIN_WORKERS, 256)?,
         outbound: cannula.Config { private_hosts: read_hosts(), public_url: .Some(public_url.clone()), self_url: text("OATH_SELF_URL") },
         site: Site.new(public_url) ?? fail arrest("OATH_PUBLIC_URL must be an http or https URL"),
         agent: agent_at(public_url),
@@ -141,8 +152,8 @@ pub fn Config.from_env() -> Config needs { std.sys.Env } fails { Arrest } {
             _ => fail arrest("OATH_LOG_FORMAT must be json or pretty")
         },
         log_level: pulse.level_from_name(required("OATH_LOG_LEVEL")?) ?? fail arrest("OATH_LOG_LEVEL must be error, warn, info, debug or trace"),
-        shutdown_delay_ms: number("OATH_SHUTDOWN_DELAY_MS", 600_000)?,
-        shutdown_timeout_ms: number("OATH_SHUTDOWN_TIMEOUT_MS", 600_000)?,
+        shutdown_delay_ms: number("OATH_SHUTDOWN_DELAY_MS", 0, 600_000)?,
+        shutdown_timeout_ms: number("OATH_SHUTDOWN_TIMEOUT_MS", 0, 600_000)?,
     }
     if config.http_port == config.management_port && config.http_port != 0 { fail arrest("OATH_HTTP_PORT and OATH_MANAGEMENT_PORT must differ") }
     config

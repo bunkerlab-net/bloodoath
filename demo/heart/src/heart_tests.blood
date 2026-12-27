@@ -25,6 +25,7 @@ test "the settings have the values of the help page" {
         assert config.http_port == 8080 && config.management_port == 9000 && config.shutdown_timeout_ms == 10_000 && config.log_format == .Json
         assert config.outbound.private_hosts == ["issuer.internal", "10.0.0.7"] && config.outbound.self_url.is_none() && config.assets_dir.is_none()
         assert config.database is .Postgres(_) && config.log_level == .Debug
+        assert config.db_connections == 10 && config.workers == 12
         assert config.openbao.login is .Kubernetes { role, jwt_file, .. } && role == "oath" && jwt_file == "/var/run/secrets/openbao/token"
     }
 }
@@ -44,6 +45,11 @@ test "a mistake in the settings stops the server and says which one" {
     }
     for bad in ["x", "-1", "70000"] { assert refusal([("OATH_HTTP_PORT", bad.clone())]).contains("whole number up to 65535") }
     assert refusal([("OATH_HTTP_PORT", "9000")]).contains("must differ")
+    for bad in ["x", "5", "257"] { assert refusal([("OATH_WORKERS", bad.clone())]) == "OATH_WORKERS must be a whole number from 6 to 256" }
+    for bad in ["0", "1", "1001"] { assert refusal([("OATH_DB_CONNECTIONS", bad.clone())]) == "OATH_DB_CONNECTIONS must be a whole number from 2 to 1000" }
+    assert refusal([("OATH_WORKERS", "6"), ("OATH_DB_CONNECTIONS", "1000")]) == ""
+    assert refusal([("OATH_DB_URL", "sqlite:/tmp/a.db")]) == ""
+    assert refusal([("OATH_DB_URL", "sqlite:/tmp/a.db"), ("OATH_DB_CONNECTIONS", "10")]) == "OATH_DB_CONNECTIONS has no effect with SQLite"
     let database = refusal([("OATH_DB_URL", "mysql://oath:hunter2@db/oath")])
     assert database.starts_with("OATH_DB_URL must start with") && !database.contains("hunter2")
     assert refusal([("OATH_LOG_LEVEL", "loud")]).starts_with("OATH_LOG_LEVEL must be")

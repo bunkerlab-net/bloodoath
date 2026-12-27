@@ -36,16 +36,16 @@ requests get others. PostgreSQL and OpenBao get what is left. `CORE`, `SERVER_CO
 ## Operations
 
 Measured on 2026-12-26 with a 13th Gen Intel(R) Core(TM) i7-1355U, Linux 7.3.6-17-omarchy and Node 26.15.1: on core 2, 5 rounds with 2 seconds of
-warm-up and 3 seconds of measuring.
+warm-up and 3 seconds of measuring. The `did-*` rows were measured again on 2026-12-27.
 
 | Operation | Bloodoath, per second | Credo, per second | Faster | p95, Bloodoath / Credo (µs) | Peak memory, Bloodoath / Credo (MB) |
 | --- | --: | --: | --- | --: | --: |
-| `did-key-create` | 6735 | 2551 | Bloodoath 2.6x | 169 / 430 | 148 / 334 |
-| `did-key-resolve` | 23702 | 1890 | Bloodoath 12.5x | 43.7 / 537 | 14.1 / 245 |
-| `did-jwk-create` | 9049 | 10038 | Credo 1.1x | 127 / 102 | 204 / 445 |
-| `did-jwk-resolve` | 206052 | 210348 | Credo 1.02x | 5.00 / 4.61 | 22.5 / 480 |
-| `did-peer-create` | 6883 | 2626 | Bloodoath 2.6x | 164 / 412 | 152 / 337 |
-| `did-peer-resolve` | 24215 | 1908 | Bloodoath 12.7x | 42.8 / 532 | 14.2 / 243 |
+| `did-key-create` | 6844 | 2495 | Bloodoath 2.7x | 171 / 442 | 151 / 330 |
+| `did-key-resolve` | 25380 | 1858 | Bloodoath 13.7x | 40.9 / 546 | 14.2 / 240 |
+| `did-jwk-create` | 8980 | 9543 | Credo 1.1x | 132 / 113 | 203 / 446 |
+| `did-jwk-resolve` | 531955 | 200532 | Bloodoath 2.7x | 1.94 / 5.02 | 37.4 / 479 |
+| `did-peer-create` | 6831 | 2543 | Bloodoath 2.7x | 171 / 432 | 151 / 331 |
+| `did-peer-resolve` | 25963 | 1876 | Bloodoath 13.8x | 40.0 / 542 | 14.0 / 245 |
 | `sd-jwt-issue` | 4320 | 1012 | Bloodoath 4.3x | 249 / 1986 | 14.0 / 439 |
 | `sd-jwt-present` | 6071 | 1890 | Bloodoath 3.2x | 174 / 644 | 14.1 / 316 |
 | `sd-jwt-verify` | 6210 | 1347 | Bloodoath 4.6x | 166 / 836 | 14.1 / 352 |
@@ -76,7 +76,8 @@ What is behind the largest differences, from processor profiles:
 - `pex-1000`: 62 percent of Credo's time is `@astronautlabs/jsonpath`, which parses and follows the paths of the definition. One
   selection takes 3.6 seconds, so a round measured only one.
 - `did-key-resolve`: three quarters of Credo's time is Ed25519 arithmetic in JavaScript, from `@stablelib/ed25519`.
-- `did-jwk-create`: 88 percent of Bloodoath's time is storing the record in SQLite. Credo has a `Map` in memory here.
+- `did-*-create`: **the storage is not alike.** Both sides save a record of the new DID, Bloodoath in SQLite and Credo in a `Map` of
+  JavaScript. For `did-jwk-create`, that is 88 percent of Bloodoath's time. In the flows below, both have a real database.
 - `didcomm-v1-pack*`: **this is not a comparison with Credo as people use it.** Credo's own key service for Node can't encrypt
   DIDComm v1 messages. Its users have Askar for that, which is native code. The test peer does it with `tweetnacl` in JavaScript
   instead, and that is half of the measured time.
@@ -170,7 +171,8 @@ One process of Bloodoath against 4 of Credo, on 4 cores. The first process answe
 - PostgreSQL works about as much for one side as for the other. OpenBao works more for Credo, because Credo asks for the public
   key before each signature, to find the key service that has the key.
 - OpenBao runs in its development mode, which keeps everything in memory.
-- The demo has 12 workers and 10 connections, so it doesn't reach these numbers.
+- The demo has 12 workers and 10 connections for each replica, so it doesn't reach these numbers. `OATH_WORKERS` and
+  `OATH_DB_CONNECTIONS` change that.
 
 ## What is not measured yet
 

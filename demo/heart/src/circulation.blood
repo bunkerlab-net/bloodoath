@@ -119,17 +119,18 @@ priv fn work_regularly(halt: Halt, agent: oath.Config, lane: oath.Lane) needs { 
     }
 }
 
-/// Threads that answer requests, if this host allows so many.
-priv const WORKERS: u64 = 12
-/// How many of them are always left for the API of the page. A request for Bloodoath can wait long for a server that a stranger
+/// How many of the threads that answer requests are always left for the API of the page. A request for Bloodoath can wait long for a server that a stranger
 /// chose.
 priv const KEPT_FREE: u64 = 5
+/// So that at least one is there for Bloodoath.
+const MIN_WORKERS: u64 = KEPT_FREE + 1
 /// How many calls of the page may wait for other servers at once. It is less than `KEPT_FREE`, so that the page always opens.
 priv const OUTWARD: u64 = 3
 /// Requests that may wait for one of them. More get status 503.
 priv const QUEUED: u64 = 128
 
-priv fn worker_count() -> u64 needs { std.tasks.Tasks } { std.num.max(std.num.min(WORKERS, http.WorkerPool.max_workers()), 1) }
+/// As many as the settings want, if this host allows so many.
+priv fn worker_count(wanted: u64) -> u64 needs { std.tasks.Tasks } { std.num.max(std.num.min(wanted, http.WorkerPool.max_workers()), 1) }
 
 priv fn open_workers(workers: u64) -> http.WorkerPool needs { std.tasks.Tasks } fails { Arrest } {
     let offload = http.OffloadOptions { max_in_flight: workers + QUEUED, retry_after_secs: .Some(1) }
@@ -231,7 +232,7 @@ pub fn circulate(config: Config, assets: Vec<Asset>)
     defer public.close()
     let management = Listener.bind(config.management_port, 1_000)?
     defer management.close()
-    let workers = worker_count()
+    let workers = worker_count(config.workers)
     let pool = open_workers(workers)?
     defer pool.release()
     let turnstile = Turnstile.new(std.num.max(workers.saturating_sub(KEPT_FREE), 1))
@@ -251,7 +252,7 @@ pub fn circulate(config: Config, assets: Vec<Asset>)
         let working = fork { work_side_by_side(halt, config.agent) }
         let labouring = fork { work_regularly(halt, config.agent, .Long) }
         let serving = fork { serve_public(public, pool, turnstile, outward, config.site, config.agent, assets) }
-        std.Log.info("serving", [.Uint("server.port", public.handle.port().to_u64()), .Uint("oath.management.port", management.handle.port().to_u64())])
+        std.Log.info("serving", [.Uint("server.port", public.handle.port().to_u64()), .Uint("oath.management.port", management.handle.port().to_u64()), .Uint("oath.workers", workers)])
 
         while !management.handle.is_done() && !public.handle.is_done() && !doomed.is_requested() {
             if StopRequest.wait(WATCH_INTERVAL_NS) {
