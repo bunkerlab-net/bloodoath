@@ -1,0 +1,55 @@
+/// A college issues a degree, a student shows a part of it, and an employer checks that part.
+namespace hello
+
+/// Whom the student shows the degree to, and what that party asked it to sign. The second is new for each request, so
+/// nobody can show the same answer again.
+const EMPLOYER: str = "https://employer.example"
+const NONCE: str = "a-new-one-for-each-request"
+
+struct Problem { why: str }
+
+/// Creates a `did:key`, and returns the URL of its key.
+fn new_did(tenant: plasma.Tenant) -> str needs { genome.Registrars } fails { Problem } {
+    let key = genome.NewKey { shape: .P256 }
+    let made = genome.create(tenant, genome.CreateOptions { method: .Some("key"), create_key: .Some(key) })
+    let did = made.did_state.did ?? fail Problem { why: made.did_state.reason ?? "no DID" }
+    "$did#${did["did:key:".len()..]}"
+}
+
+fn hello() needs {
+    cannula.Cannula, genome.Registrars, genome.Resolvers, serum.TypeMetadata, spleen.Keys, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio
+} fails { Problem, sql.Error, serum.Error, std.json.Bad, std.os.Errno, std.sys.IoError } {
+    let (college, student) = (plasma.Tenant.random()?, plasma.Tenant.random()?)
+    let (issuer, holder) = (new_did(college)?, new_did(student)?)
+
+    // The college signs. The student can hold back each claim that is named in `_sd`.
+    let degree = serum.sign(college, serum.SignOptions {
+        payload: std.json.Value.parse(r#"{"vct": "https://college.example/degree", "name": "Ann", "degree": "Biology"}"#)?,
+        frame: .Some(std.json.Value.parse(r#"{"_sd": ["name", "degree"]}"#)?),
+        issuer: .Did { did_url: issuer }, holder: .Some(.Did { did_url: holder }), now_ms: plasma.now_ms(),
+    })?
+
+    // The student shows the degree, and not the name.
+    let shown = degree.present(student, serum.PresentOptions {
+        disclose: .Paths([[receptor.Step.Key("degree")]]),
+        verifier: .Some(serum.Audience { audience: EMPLOYER, nonce: NONCE, issued_at_ms: plasma.now_ms() }),
+    })?
+
+    // The employer checks the signatures of both, and who the degree is for.
+    let checked = serum.verify(plasma.Tenant.root(), shown, serum.VerifyOptions {
+        moment: capsid.Moment { now_ms: plasma.now_ms() },
+        key_binding: .Some(serum.Expected { audience: EMPLOYER, nonce: NONCE }),
+    })?
+    let seen = if checked.credential is .Some(credential) { credential.claims().encode() } else { "nothing" }
+    std.sys.Stdio.write_out("valid: ${checked.is_valid()}\nthe employer sees: $seen\n")?
+}
+
+pub fn main() needs { std.sys.Host } fails { Problem, sql.Error, serum.Error, marrow.NotOnPath, std.json.Bad, std.os.Errno, std.sys.IoError } {
+    // Records in SQLite and keys in memory. A real application has PostgreSQL and OpenBao here.
+    provide { sql.sqlite.Memory, vial.Keys.Memory(), cannula.Cannula.Canned([]) } {
+        provide { genome.Resolvers.Builtin(genome.Config {}), genome.Registrars.Builtin(), serum.TypeMetadata.Https() } {
+            let _ = oath.migrate()?
+            hello()?
+        }
+    }
+}

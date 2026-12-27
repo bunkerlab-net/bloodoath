@@ -74,6 +74,7 @@ A program that needs only a part, such as SD-JWT, can depend on that package alo
 | `iris` | WebAssembly frontend |
 | `pulse` | JSON logs, Prometheus metrics, probe state |
 | `assay` | Interop against real Credo, browser and cluster tests |
+| `hello` | The example of the README, in one file |
 | `titer` | Bloodoath's side of the benchmark against Credo. Credo's side is in the interop peer |
 
 Credo's packages for ledgers (`indy-vdr`, `cheqd`, `hedera`), Askar, React Native and Redis have no equivalent here. The DID resolver and the AnonCreds registry are services, so a ledger can be added as a layer.
