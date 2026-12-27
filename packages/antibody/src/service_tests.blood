@@ -39,7 +39,8 @@ priv fn issue(tenant: plasma.Tenant, cred_def_id: str, place: Option<RevocationP
     (store_credential(tenant, issued.credential, metadata)?, issued.credential_revocation_id ?? 0)
 }
 
-priv fn whole_life(cred_def_id: str, rev_reg_id: str) needs { Registries, cannula.Cannula, spleen.Keys, sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts }
+priv fn whole_life(cred_def_id: str, rev_reg_id: str)
+    needs { Registries, cannula.Cannula, spleen.Keys, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
     fails { sql.Error, std.os.Errno, Fault, std.json.Bad }
 {
     let tenant = stage_tenant()
@@ -71,6 +72,8 @@ priv fn whole_life(cred_def_id: str, rev_reg_id: str) needs { Registries, cannul
     invented.identifiers[0].timestamp = .Some(now + 1)
     assert proof_refusal(tenant, later, invented)?.contains("has no status list from")
 
+    // A registry gets one list for each second, so the clock moves on before each change.
+    std.sys.Clock.Test.advance(std.time.seconds(2))
     let gone = revoke(tenant, rev_reg_id, [index], [])?
     assert gone.is_published && gone.list.revocation_list[1] == 1
     let after = gone.list.timestamp ?? 0
@@ -95,6 +98,7 @@ priv fn whole_life(cred_def_id: str, rev_reg_id: str) needs { Registries, cannul
     assert w3c_refusal(tenant, request, early)? == "" && w3c_refusal(tenant, open_end, early)?.contains("does not contain attribute")
 
     // Taking it back.
+    std.sys.Clock.Test.advance(std.time.seconds(2))
     let back = revoke(tenant, rev_reg_id, [], [index])?
     assert back.is_published && back.list.revocation_list[1] == 0
     let again = request.clone()
@@ -116,7 +120,7 @@ priv fn whole_life(cred_def_id: str, rev_reg_id: str) needs { Registries, cannul
     assert delete_credential(tenant, first)? && !delete_credential(tenant, first)? && get_credentials(tenant, CredentialFilter {}, marrow.record.Page {})?.is_empty()
 }
 
-priv fn on_stage(life: bool) needs { sql.Db, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.test.Asserts }
+priv fn on_stage(life: bool) needs { sql.Db, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
     fails { sql.Error, std.os.Errno, genome.Fault, Fault, std.sys.IoError, std.Malformed, std.json.Bad }
 {
     let tenant = stage_tenant()
@@ -136,19 +140,40 @@ priv fn on_stage(life: bool) needs { sql.Db, std.sys.Fs, std.sys.Net, std.sys.Po
 @tag("slow")
 test "a credential from the offer to its revocation" {
     provide { std.sys.Host } {
+        // The database has the clock of the machine, so ours starts at the same time.
+        let today = std.sys.Clock.wall().ns.to_u64()
         let path = vial.sqlite([m.up.clone() for m in marrow.migrations()])?
-        provide { sql.sqlite.Open(path, trusted: true) } { on_stage(true)? }
+        provide { sql.sqlite.Open(path, trusted: true) } {
+            provide { std.sys.Clock.Test } {
+                std.sys.Clock.Test.advance(std.time.nanos(today))
+                on_stage(true)?
+            }
+        }
         if vial.postgres_url() is .Some(url) {
             let pool = vial.postgres(url)?
             defer pool.close()
-            provide { sql.pg.Pooled(pool) } { let _ = marrow.migrate()?; on_stage(true)? }
+            provide { sql.pg.Pooled(pool) } {
+                let _ = marrow.migrate()?
+                provide { std.sys.Clock.Test } {
+                    std.sys.Clock.Test.advance(std.time.nanos(today))
+                    on_stage(true)?
+                }
+            }
         }
     }
 }
 
-/// Two lists of a registry never have the same date, so the second change within a second is dated one second ahead.
-/// Whoever asks about now gets the list before it until then.
-priv fn change_twice_in_a_second() needs { sql.Db, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+/// How many lists the published registry links to.
+priv fn count_lists(tenant: plasma.Tenant, id: str) -> u64 needs { sql.Db } fails { sql.Error, Fault } {
+    let .Some(stored) = stored_resource(tenant, id)? else { fail missing("no registry") }
+    genome.elements(member(stored.body.resource, "links")).len()
+}
+
+priv fn count_errands() -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM oath_outbox WHERE kind = $STATUS_LIST_ERRAND".scalar<i64>()? }
+
+/// Two lists of a registry never have the same date. So the first change of a second is published at once, and all others
+/// share one list for the next second, however many they are.
+priv fn change_often_in_a_second() needs { sql.Db, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
     fails { sql.Error, std.os.Errno, genome.Fault, Fault, std.sys.IoError, std.Malformed }
 {
     let tenant = stage_tenant()
@@ -161,28 +186,45 @@ priv fn change_twice_in_a_second() needs { sql.Db, std.sys.Fs, std.sys.Net, std.
                 // The clock stands still from here on, some time after the first list.
                 std.sys.Clock.Test.advance(std.time.seconds(10))
                 let now = now_seconds()
-                assert (own_status_list(tenant, id)?.timestamp ?? now) < now
-                let (one, two) = (revoke(tenant, id, [1], [])?, revoke(tenant, id, [2], [])?)
-                assert one.is_published && two.is_published
-                std.test.assert_eq("dates", (one.list.timestamp, two.list.timestamp), (.Some(now), .Some(now + 1)))
-                std.test.assert_eq("now", fetch_revocation_status_list(tenant, id, registry, now_seconds())?.revocation_list, one.list.revocation_list)
-                assert one.list.revocation_list[1] == 1 && one.list.revocation_list[2] == 0
+                let (lists, errands) = (count_lists(tenant, id)?, count_errands()?)
+                let one = revoke(tenant, id, [1], [])?
+                assert one.is_published && one.list.timestamp == .Some(now) && one.list.revocation_list[1] == 1 && one.list.revocation_list[2] == 0
+                for _ in 0..10 {
+                    for change in [revoke(tenant, id, [2], [])?, revoke(tenant, id, [], [2])?] { assert !change.is_published && change.list.timestamp == .Some(now + 1) }
+                }
+                let last = revoke(tenant, id, [2], [])?
+                assert last.list.timestamp == .Some(now + 1) && last.list.revocation_list[1] == 1 && last.list.revocation_list[2] == 1
+                std.test.assert_eq("lists and errands of this second", (count_lists(tenant, id)? - lists, count_errands()? - errands), (1, 2))
+                std.test.assert_eq("now", fetch_revocation_status_list(tenant, id, registry, now)?.revocation_list, one.list.revocation_list)
+                // Nobody publishes the waiting list before its time.
+                let is_early = try { let _ = publish_status_list(tenant, id)?; false } catch {
+                    Fault.Unavailable { .. } => true
+                    _ => ?
+                }
+                assert is_early
+
                 std.sys.Clock.Test.advance(std.time.seconds(1))
-                std.test.assert_eq("a second later", fetch_revocation_status_list(tenant, id, registry, now_seconds())?.revocation_list, two.list.revocation_list)
-                assert two.list.revocation_list[1] == 1 && two.list.revocation_list[2] == 1
+                // The outbox has the clock of the database.
+                let _ = sql"UPDATE oath_outbox SET run_at = 0 WHERE kind = $STATUS_LIST_ERRAND".exec()?
+                while marrow.outbox.take([STATUS_LIST_ERRAND], 60_000)? is .Some(errand) { work(errand)? }
+                std.test.assert_eq("a second later", fetch_revocation_status_list(tenant, id, registry, now_seconds())?.revocation_list, last.list.revocation_list)
+                std.test.assert_eq("all lists and errands", (count_lists(tenant, id)? - lists, count_errands()?), (2, 0))
+                // This second has its list now, too.
+                let next = revoke(tenant, id, [3], [])?
+                assert !next.is_published && next.list.timestamp == .Some(now + 2)
             }
         }
     }
 }
 
-test "two changes of a registry within a second are dated a second apart" {
+test "changes of a registry within a second share one list, a second later" {
     provide { std.sys.Host } {
         // The database has the clock of the machine, so ours starts at the same time.
         let today = std.sys.Clock.wall().ns.to_u64()
         let path = vial.sqlite([m.up.clone() for m in marrow.migrations()])?
         provide { std.sys.Clock.Test } {
             std.sys.Clock.Test.advance(std.time.nanos(today))
-            provide { sql.sqlite.Open(path, trusted: true) } { change_twice_in_a_second()? }
+            provide { sql.sqlite.Open(path, trusted: true) } { change_often_in_a_second()? }
         }
         if vial.postgres_url() is .Some(url) {
             let pool = vial.postgres(url)?
@@ -191,7 +233,7 @@ test "two changes of a registry within a second are dated a second apart" {
                 let _ = marrow.migrate()?
                 provide { std.sys.Clock.Test } {
                     std.sys.Clock.Test.advance(std.time.nanos(today))
-                    change_twice_in_a_second()?
+                    change_often_in_a_second()?
                 }
             }
         }
@@ -263,12 +305,25 @@ priv fn wallet_rules(cred_def_id: str) needs { Registries, cannula.Cannula, sple
 @tag("slow")
 test "the rules of the wallet" {
     provide { std.sys.Host } {
+        // The database has the clock of the machine, so ours starts at the same time.
+        let today = std.sys.Clock.wall().ns.to_u64()
         let path = vial.sqlite([m.up.clone() for m in marrow.migrations()])?
-        provide { sql.sqlite.Open(path, trusted: true) } { on_stage(false)? }
+        provide { sql.sqlite.Open(path, trusted: true) } {
+            provide { std.sys.Clock.Test } {
+                std.sys.Clock.Test.advance(std.time.nanos(today))
+                on_stage(false)?
+            }
+        }
         if vial.postgres_url() is .Some(url) {
             let pool = vial.postgres(url)?
             defer pool.close()
-            provide { sql.pg.Pooled(pool) } { let _ = marrow.migrate()?; on_stage(false)? }
+            provide { sql.pg.Pooled(pool) } {
+                let _ = marrow.migrate()?
+                provide { std.sys.Clock.Test } {
+                    std.sys.Clock.Test.advance(std.time.nanos(today))
+                    on_stage(false)?
+                }
+            }
         }
     }
 }

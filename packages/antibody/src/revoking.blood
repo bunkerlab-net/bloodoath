@@ -227,14 +227,16 @@ fn claim_slot(tenant: plasma.Tenant, place: RevocationPlace, nonce: Nonce) -> Sl
 /// What came of a revocation.
 pub struct Revoked {
     pub list: RevocationStatusList,
-    /// Whether the registry has the list. If not, an errand goes on trying.
+    /// Whether the registry has the list. If not, an errand publishes it, usually in the next second.
     pub is_published: bool,
 }
 
 /// Revokes credentials by their indexes, and takes revocations back, as `updateRevocationStatusList`. An index that has
-/// the wanted state already is left out.
+/// the wanted state already is left out. To revoke many, give all indexes of a registry in one call: it makes one list.
 ///
-/// The change is stored first, together with the errand that publishes it, and then published at once.
+/// The change is stored first, together with the errand that publishes it, and then published at once. A registry gets at
+/// most one list for each second. If it has one for this second, the change waits for the next one, together with all others
+/// that come until then.
 pub fn revoke(tenant: plasma.Tenant, rev_reg_id: str, revoked: [u32], restored: [u32]) -> Revoked
     needs { Registries, spleen.Keys, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, Fault }
 {
@@ -250,11 +252,15 @@ pub fn revoke(tenant: plasma.Tenant, rev_reg_id: str, revoked: [u32], restored: 
         let stored = own_list(tenant, id)?
         let next = stored.body.list.change(registry, key, secret, restored, revoked)?
         if next.revocation_list == stored.body.list.revocation_list { return Revoked { list: next, is_published: publish_now(tenant, id)? } }
-        // Two lists never have the same time. Otherwise a proof about that second would fit one of them only.
-        next.timestamp = .Some(std.num.max(now_seconds(), (stored.body.list.timestamp ?? 0) + 1))
+        // Two lists that somebody can see never have the same time. Otherwise a proof about that second would fit one of
+        // them only. A list that nobody has begun to publish is replaced, and keeps its time.
+        let old = stored.body.list.timestamp ?? 0
+        let at = std.num.max(now_seconds(), if stored.body.is_claimed(old) { old + 1 } else { old })
+        next.timestamp = .Some(at)
         let changed = stored
         changed.body.list = next.clone()
-        let is_saved = try { save_list(tenant, changed)?; true } catch {
+        // The errand of a list that is replaced publishes the new one.
+        let is_saved = try { save_list(tenant, changed, at != old)?; true } catch {
             marrow.Conflict { .. } => false
             _ => ?
         }
@@ -263,22 +269,33 @@ pub fn revoke(tenant: plasma.Tenant, rev_reg_id: str, revoked: [u32], restored: 
     fail Fault.Busy { why: "the revocation registry $rev_reg_id is changed too often" }
 }
 
-priv fn save_list(tenant: plasma.Tenant, record: marrow.record.Record<AnonCredsRevocationStatusListRecord>)
-    needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, marrow.Conflict }
+/// Whether a list with this time may be in the registry already, or on its way there.
+priv fn AnonCredsRevocationStatusListRecord.is_claimed(r: AnonCredsRevocationStatusListRecord, at: u64) -> bool { std.num.max(r.claimed ?? 0, r.published) >= at }
+
+/// When the errand for a list starts. A list for a later second has to wait for it.
+priv fn publish_delay_ms(at: u64) -> i64 needs { std.sys.Clock } {
+    let left = at.to_i64() * 1_000 - plasma.now_ms()
+    if left > 0 { left } else { PUBLISH_DELAY_MS }
+}
+
+priv fn save_list(tenant: plasma.Tenant, record: marrow.record.Record<AnonCredsRevocationStatusListRecord>, needs_errand: bool)
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, marrow.Conflict }
 {
+    let delay = publish_delay_ms(record.body.list.timestamp ?? 0)
     sql.tx_write(|mut tx: sql.Tx| -> () {
         provide { sql.InTx(tx.id()) } {
             let own = record.clone()
             marrow.record.save<AnonCredsRevocationStatusListRecord>(tenant, mut own)?
-            let _ = marrow.outbox.put(tenant, STATUS_LIST_ERRAND, record.body.revocation_registry_definition_id, PUBLISH_DELAY_MS)?
+            if needs_errand { let _ = marrow.outbox.put(tenant, STATUS_LIST_ERRAND, record.body.revocation_registry_definition_id, delay)? }
         }
     })?
 }
 
 /// Publishes the current list of a registry of ours, unless the registry has it. Safe to repeat. A list that was
-/// replaced before anybody published it is left out, because the newer one says more.
-fn publish_status_list(tenant: plasma.Tenant, rev_reg_id: str) -> Registered needs { Registries, sql.Db } fails { sql.Error, Fault } {
-    let stored = own_list(tenant, rev_reg_id)?
+/// replaced before anybody published it is left out, because the newer one says more. A list for a later second fails with
+/// `Unavailable`, so that its errand comes back.
+fn publish_status_list(tenant: plasma.Tenant, rev_reg_id: str) -> Registered needs { Registries, sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+    let stored = claim_list(tenant, rev_reg_id)?
     let at = stored.body.list.timestamp ?? 0
     if stored.body.published >= at { return Registered.finished(rev_reg_id) }
     let result = Registries.register_revocation_status_list(tenant, stored.body.list, stored.body.options)?
@@ -289,8 +306,26 @@ fn publish_status_list(tenant: plasma.Tenant, rev_reg_id: str) -> Registered nee
     result
 }
 
+/// The current list, which nobody can replace under the same time any more.
+priv fn claim_list(tenant: plasma.Tenant, rev_reg_id: str) -> marrow.record.Record<AnonCredsRevocationStatusListRecord> needs { sql.Db, std.sys.Clock } fails { sql.Error, Fault } {
+    for _ in 0..TRIES {
+        let stored = own_list(tenant, rev_reg_id)?
+        let at = stored.body.list.timestamp ?? 0
+        if stored.body.is_claimed(at) { return stored }
+        if at > now_seconds() { fail Fault.Unavailable { why: "the revocation status list is for a second that has not come yet" } }
+        let mine = stored.clone()
+        mine.body.claimed = .Some(at)
+        let is_saved = try { marrow.record.save<AnonCredsRevocationStatusListRecord>(tenant, mut mine)?; true } catch {
+            marrow.Conflict { .. } => false
+            _ => ?
+        }
+        if is_saved { return mine }
+    }
+    fail Fault.Busy { why: "the revocation registry $rev_reg_id is changed too often" }
+}
+
 /// [[publish_status_list]] at once. `false` leaves it to the errand.
-priv fn publish_now(tenant: plasma.Tenant, rev_reg_id: str) -> bool needs { Registries, sql.Db } fails { sql.Error } {
+priv fn publish_now(tenant: plasma.Tenant, rev_reg_id: str) -> bool needs { Registries, sql.Db, std.sys.Clock } fails { sql.Error } {
     try { publish_status_list(tenant, rev_reg_id)?.state == .Finished } catch {
         Fault.Invalid { .. } | Fault.NotFound { .. } | Fault.Rejected { .. } | Fault.Full { .. } | Fault.Busy { .. } | Fault.Unavailable { .. } => false
         _ => ?

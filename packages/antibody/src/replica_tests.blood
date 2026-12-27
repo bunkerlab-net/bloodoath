@@ -115,6 +115,11 @@ priv fn judge_revocations() needs { Registries, spleen.Keys, sql.Db } fails { sq
     let own = own_status_list(tenant, id)?
     assert own.revocation_list == [0, 1, 1, 1, 1, 1, 1, 0]
     let registry = fetch_revocation_registry_definition(tenant, id)?
+    // The last list can be for a second that has not come yet, so it is published by a clock that is ahead.
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds((own.timestamp ?? 0).to_i64() + 1))
+        let _ = publish_status_list(tenant, id)?
+    }
     let shown = fetch_revocation_status_list(tenant, id, registry, own.timestamp ?? 0)?
     assert shown == own
     // Before the writers came, nobody was revoked. One change from there gives the same accumulator.
@@ -140,7 +145,7 @@ priv fn first_of(tenant: plasma.Tenant, id: str, registry: RevocationRegistryDef
 }
 
 /// The definition is ready, and its public key belongs to the one private key that is stored.
-priv fn judge_job() needs { Registries, spleen.Keys, sql.Db, std.sys.Random } fails { sql.Error, Fault } {
+priv fn judge_job() needs { Registries, spleen.Keys, sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Fault } {
     let tenant = stage_tenant()
     let all = get_created_credential_definitions(tenant, .Every, marrow.record.Page {})?
     assert all.len() == 1 && all[0].body.is(.Ready)

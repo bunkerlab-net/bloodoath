@@ -48,9 +48,26 @@ The record becomes `ready`, `failed` with a reason, or `waiting` if the registry
 | `create_credential_offer(tenant, cred_def_id)` | An unqualified identifier gives an offer with unqualified ones |
 | `create_credential(tenant, offer, request, values, place)` | Signs. `place` names the revocation registry, and an index if the caller chose or reserved one |
 | `reserve_revocation_index` | An index to name in an offer |
-| `revoke(tenant, rev_reg_id, revoked, restored)` | Changes the status list and publishes it |
+| `revoke(tenant, rev_reg_id, revoked, restored)` | Changes the status list and publishes it. Give it all indexes of a registry at once: see [Revoke many credentials](#revoke-many-credentials) |
 | `own_status_list` | The current list, published or not |
 | `errands`, `work` | The jobs of this package |
+
+### Revoke many credentials
+
+One call of `revoke` takes any number of indexes of one registry, and makes one status list with one signature. So group the
+credentials by registry, and call it once for each:
+
+```blood
+let gone = antibody.revoke(tenant, rev_reg_id, [17, 23, 4711], [])?
+```
+
+Each status list has the time from which it counts, in seconds, and no two lists of a registry have the same. So a registry gets
+at most one list for each second. The first change of a second is published at once. All others until the next second share one
+list, which an errand publishes then, and `is_published` is `false` until that. A single call for each credential therefore works
+too, and is at most about a second late, but each call reads and stores the whole list, which has a place for every credential of
+the registry.
+
+The errands need `oath.work` to run. Without it, a list that waits for its second is not published until the next change.
 
 ## Holder
 
@@ -100,6 +117,7 @@ These need no database, and `nerve` can use them for messages.
   repeated, and another request can't.
 - **Revocations.** The status list is one record, and a change needs its last version. The change and the errand that
   publishes it are one transaction, so a list that could not be published now is published later. Its times always grow.
+  Before a replica publishes a list, it marks its time as taken in the record, so two lists never go out with one time.
 - **Keys of definitions.** The record names the key before it exists. If two workers make one, the first that is stored
   counts for both. A job that fails or whose record is gone deletes its key.
 - **Unfinished registries.** If a replica dies while it makes a revocation registry, an errand removes the record in the
