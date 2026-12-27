@@ -335,23 +335,43 @@ pub fn save<T: Kept + std.Json>(tenant: plasma.Tenant, mut record: Record<T>) ne
     record.updated_at = made.updated_at
 }
 
-/// How often [[change]] starts again. Each time, somebody else got their change through.
-priv const ATTEMPTS: u64 = 50
+/// Rewrites a record as soon as nobody else is changing it, and gives the row as it is then. Whoever comes in the meantime
+/// waits, so this can't lose to anybody. If `rewrite` can't read the row, it stays as it was.
+priv fn change_in_turn(tenant: plasma.Tenant, kind: str, id: str, rewrite: (Row) -> Option<Draft>) -> Row needs { sql.Db } fails { sql.Error } {
+    // SQLite has one writer at a time, so its transaction is the lock.
+    sql.tx_write(|mut tx: sql.Tx| -> Row {
+        provide { sql.InTx(tx.id()) } {
+            let found = sql"""
+                SELECT ${columns()} FROM oath_record r WHERE r.tenant_id = ${tenant.id()} AND r.kind = $kind AND r.id = $id ${marrow.locking("FOR UPDATE")}
+                """.query_opt<Row>()?
+            let .Some(row) = found else { fail sql.Error.NotFound }
+            let .Some(next) = rewrite(row) else { return row }
+            let made = overwrite(tenant, next, row.version)? ?? fail sql.Error.Busy
+            Row { id: row.id.clone(), body: next.body.clone(), version: made.version, created_at: made.created_at, updated_at: made.updated_at }
+        }
+    })?
+}
 
 /// Changes a record, whatever its state is now, as Credo's `updateByIdWithLock` does. If somebody else is
 /// faster, `edit` runs again on the new state, so it must do nothing but edit. If the change depends on the
 /// state, use [[find]] and [[save]]. Fails with `NotFound` if there is no such record.
 pub fn change<T: Kept + std.Json>(tenant: plasma.Tenant, id: str, edit: (mut T) -> ()) -> Record<T> needs { sql.Db } fails { sql.Error } {
-    for _ in 0..ATTEMPTS {
-        let .Some(record) = find<T>(tenant, id)? else { fail sql.Error.NotFound }
-        edit(mut record.body)
-        if overwrite(tenant, draft(record.id, record.body), record.version)? is .Some(made) {
-            record.version = made.version
-            record.updated_at = made.updated_at
-            return record
-        }
+    // Usually nobody else changes it at this moment, and then no transaction is needed.
+    let .Some(record) = find<T>(tenant, id)? else { fail sql.Error.NotFound }
+    edit(mut record.body)
+    if overwrite(tenant, draft(record.id, record.body), record.version)? is .Some(made) {
+        record.version = made.version
+        record.updated_at = made.updated_at
+        return record
     }
-    fail sql.Error.Busy
+    let row = change_in_turn(tenant, kind_of<T>(), id, |row: Row| -> Option<Draft> {
+        let read: Option<Record<T>> = try thaw<T>(row)
+        let .Some(own) = read else { return .None }
+        edit(mut own.body)
+        .Some(draft(own.id, own.body))
+    })?
+    // This says why, if the row could not be read.
+    thaw<T>(row)?
 }
 
 /// Deletes a record, and returns whether it was there.
