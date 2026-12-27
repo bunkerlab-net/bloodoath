@@ -146,6 +146,58 @@ test "a credential from the offer to its revocation" {
     }
 }
 
+/// Two lists of a registry never have the same date, so the second change within a second is dated one second ahead.
+/// Whoever asks about now gets the list before it until then.
+priv fn change_twice_in_a_second() needs { sql.Db, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
+    fails { sql.Error, std.os.Errno, genome.Fault, Fault, std.sys.IoError, std.Malformed }
+{
+    let tenant = stage_tenant()
+    provide { vial.Keys.Memory(), cannula.Cannula.Canned([]) } {
+        seed_did(tenant)?
+        provide { genome.Resolvers.Builtin(stage_config()) } {
+            provide { Registries.WebVh() } {
+                let id = seed_registry(tenant, seed_definition(tenant, recorded()?, "person")?, 4)?
+                let registry = fetch_revocation_registry_definition(tenant, id)?
+                // The clock stands still from here on, some time after the first list.
+                std.sys.Clock.Test.advance(std.time.seconds(10))
+                let now = now_seconds()
+                assert (own_status_list(tenant, id)?.timestamp ?? now) < now
+                let (one, two) = (revoke(tenant, id, [1], [])?, revoke(tenant, id, [2], [])?)
+                assert one.is_published && two.is_published
+                std.test.assert_eq("dates", (one.list.timestamp, two.list.timestamp), (.Some(now), .Some(now + 1)))
+                std.test.assert_eq("now", fetch_revocation_status_list(tenant, id, registry, now_seconds())?.revocation_list, one.list.revocation_list)
+                assert one.list.revocation_list[1] == 1 && one.list.revocation_list[2] == 0
+                std.sys.Clock.Test.advance(std.time.seconds(1))
+                std.test.assert_eq("a second later", fetch_revocation_status_list(tenant, id, registry, now_seconds())?.revocation_list, two.list.revocation_list)
+                assert two.list.revocation_list[1] == 1 && two.list.revocation_list[2] == 1
+            }
+        }
+    }
+}
+
+test "two changes of a registry within a second are dated a second apart" {
+    provide { std.sys.Host } {
+        // The database has the clock of the machine, so ours starts at the same time.
+        let today = std.sys.Clock.wall().ns.to_u64()
+        let path = vial.sqlite([m.up.clone() for m in marrow.migrations()])?
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.Test.advance(std.time.nanos(today))
+            provide { sql.sqlite.Open(path, trusted: true) } { change_twice_in_a_second()? }
+        }
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } {
+                let _ = marrow.migrate()?
+                provide { std.sys.Clock.Test } {
+                    std.sys.Clock.Test.advance(std.time.nanos(today))
+                    change_twice_in_a_second()?
+                }
+            }
+        }
+    }
+}
+
 /// Without revocation: link secrets, filters, and what may not be mixed.
 priv fn wallet_rules(cred_def_id: str) needs { Registries, cannula.Cannula, spleen.Keys, sql.Db, std.sys.Random, std.test.Asserts } fails { sql.Error, Fault, std.json.Bad } {
     let tenant = stage_tenant()

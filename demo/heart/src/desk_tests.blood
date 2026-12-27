@@ -355,7 +355,7 @@ priv fn answer_acme(who: str, question: str, claims: str, says_yes: bool) -> std
     genome.elements(member_of(well(who, .AcmeRequests, "{}"), "requests"))[0].clone()
 }
 
-priv fn check_letters(who: str, version: str) needs { Marrow, std.test.Asserts } {
+priv fn check_letters(who: str, version: str) needs { Marrow, std.sys.Clock.TestControl, std.test.Asserts } {
     assert no_from(who, .FaberOffer, "{\"credential\":\"degree\",\"claims\":${form("degree")},\"way\":\"didcomm\"}") == "409 not_connected"
     assert no_from(who, .FaberOffer, "{\"credential\":\"library\",\"claims\":${form("library")},\"way\":\"didcomm\"}") == "400 bad_request"
     for office in ["faber", "acme"] { let _ = well(who, .OfficeConnect, "{\"office\":\"$office\",\"version\":\"$version\"}") }
@@ -377,7 +377,9 @@ priv fn check_letters(who: str, version: str) needs { Marrow, std.test.Asserts }
     let named = answer_acme(who, "student", "[\"family_name\"]", true)
     std.test.assert_eq_str("name $version", "${get(named, "state")} ${get(named, "claims.0.value")} ${named.encode().contains("2001") || named.encode().contains("Erika")}", "verified Mustermann false")
 
-    // Faber takes the card back and says so, and it proves nothing any more.
+    // Faber takes the card back and says so, and it proves nothing any more. A list that follows another one within the same
+    // second is dated a second ahead, so the clock moves on first.
+    std.sys.Clock.Test.advance(std.time.seconds(2))
     let _ = well(who, .FaberRevoke, "{\"id\":\"$card\"}")
     let told = newest(who).encode()
     assert told.contains("The issuer has revoked it. Faber took the card back.")
@@ -409,17 +411,23 @@ priv fn check_young() needs { Marrow, std.test.Asserts } {
 test "an office and a wallet exchange credentials and proofs over a connection" {
     provide { std.sys.Host, std.Log.Null, vial.Keys.Memory(), cannula.Cannula.Canned([]) } {
         let file = vial.sqlite([])?
-        provide { sql.sqlite.Open(file, trusted: true), Loop(file) } {
-            open_town()?
-            // Nobody can offer a student card before Faber has made what it needs.
-            assert !well("ann", .FaberCatalog, "{}").encode().contains("Student card") && !well("ann", .AcmeCatalog, "{}").encode().contains("over 18?\",\"about\":\"A student")
-            assert work_for_oath(agent_at(TOWN), .Long)
-            give_key()?
-            for _ in 0..20 { if !work_for_oath(agent_at(TOWN), .Long) { break } }
-            assert well("ann", .FaberCatalog, "{}").encode().contains("Student card")
-            check_letters("ann", "v1")
-            check_letters("bob", "v2")
-            check_young()
+        let today = std.sys.Clock.wall().ns.to_u64()
+        provide { std.sys.Clock.Test } {
+            // As in the test below: the time of the database, and a tick for each reading.
+            std.sys.Clock.Test.advance(std.time.nanos(today))
+            std.sys.Clock.Test.set_step(std.time.millis(1))
+            provide { sql.sqlite.Open(file, trusted: true), Loop(file) } {
+                open_town()?
+                // Nobody can offer a student card before Faber has made what it needs.
+                assert !well("ann", .FaberCatalog, "{}").encode().contains("Student card") && !well("ann", .AcmeCatalog, "{}").encode().contains("over 18?\",\"about\":\"A student")
+                assert work_for_oath(agent_at(TOWN), .Long)
+                give_key()?
+                for _ in 0..20 { if !work_for_oath(agent_at(TOWN), .Long) { break } }
+                assert well("ann", .FaberCatalog, "{}").encode().contains("Student card")
+                check_letters("ann", "v1")
+                check_letters("bob", "v2")
+                check_young()
+            }
         }
     }
 }
