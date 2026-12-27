@@ -106,7 +106,7 @@ Records are stored unencrypted, as in Credo's Drizzle storage. Encrypt the datab
 
 Blood's `std.crypto` and `tls` are pre-alpha and unaudited, and Bloodoath adds more of its own. All of it needs an independent audit before Bloodoath protects anything real.
 
-## Known problems of Blood 0.0.23
+## Known problems of Blood 0.0.25
 
 - Its TLS speaks version 1.3 only, so Bloodoath can't reach a server that offers nothing newer than 1.2.
 - The system's resolver can't be interrupted, so a slow name server can hold a call beyond its time limit. Limit it in the system's settings, for example with `options timeout:2 attempts:1` in `resolv.conf`.

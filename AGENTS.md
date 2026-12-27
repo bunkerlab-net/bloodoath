@@ -14,7 +14,7 @@ Bloodoath is Credo 0.7.5 reimplemented in Blood, with a few features from a late
 - Name Docker images in full, such as `docker.io/postgres:19-alpine`, and prefer Alpine images. In workflows and the Dockerfile, pin images to a digest and GitHub Actions to a commit SHA.
 - Text files are UTF-8 with `\n` line endings, no trailing whitespace, and a final newline. `hk check --all` verifies this.
 
-## Blood 0.0.23 in practice
+## Blood 0.0.25 in practice
 
 - `x.id()` that returns `view str` can't be passed on when the result may hold it. Return an owned `str`, or call `.to_owned()`.
 - A trait can't extend another one. Write both bounds, `T: Kept + std.Json`, and call the trait's functions as `Kept.tags(x)`.
