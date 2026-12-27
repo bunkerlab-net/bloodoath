@@ -72,10 +72,10 @@ fn Primary.parse(k: PrimaryKey) -> Primary fails { Error } {
 fn Primary.commitment(k: Primary, m: Int, m_bits: u64, v: Int, v_bits: u64) -> Int fails { Error } {
     k.ring.product(k.ring.exp(k.z, m, m_bits)?, k.ring.exp(k.s, v, v_bits)?)
 }
-fn Primary.rx(k: Primary, m2: Int, sv: Int, values: Values, u: Int) -> Int fails { Error } {
-    let r = k.ring
-    let powers = Powers.new(values.known.len() + values.hidden.len() + 1)
-    defer powers.wipe()
+// Each attribute to the power of its value, with room for two more terms.
+fn Primary.terms(k: Primary, values: Values) -> Powers fails { Error } {
+    let powers = Powers.new(values.known.len() + values.hidden.len() + 2)
+    errdefer powers.wipe()
     for name in values.known.keys_view() {
         let e = lookup(values.known, name)?
         if !e.fits(256) { fail .Invalid }
@@ -86,7 +86,13 @@ fn Primary.rx(k: Primary, m2: Int, sv: Int, values: Values, u: Int) -> Int fails
         if !e.fits(256) { fail .Invalid }
         powers.add(lookup(k.bases, name)?, e, 256)
     }
-    powers.apply_signs(r)?
+    powers.apply_signs(k.ring)?
+    move powers
+}
+fn Primary.rx(k: Primary, m2: Int, sv: Int, values: Values, u: Int) -> Int fails { Error } {
+    let r = k.ring
+    let powers = k.terms(values)?
+    defer powers.wipe()
     powers.add(k.context, m2, 256)
     r.product(r.product(sv, u), powers.product(r))
 }

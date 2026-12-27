@@ -51,6 +51,13 @@ fn Powers.apply_signs(mut p: Powers, r: Ring) fails { Error } {
 // Straus with four-bit windows. Skip only leading windows outside the
 // protocol width of a term, never a zero digit within that width.
 fn Powers.product(p: Powers, r: Ring) -> Int {
+    let none = Combs { z: Comb { entries: [] }, s: Comb { entries: [] } }
+    p.times(r, none, Int {}, 0, Int {}, 0)
+}
+
+// The product of all terms, z^a and s^b, for secret exponents. The two
+// combs need 64 squarings, which are the last ones of the terms.
+fn Powers.times(p: Powers, r: Ring, combs: Combs, a: Int, a_bits: u64, b: Int, b_bits: u64) -> Int {
     let t: [u64; 66] = [0; 66]
     defer std.mem.volatile_zero_slice(mut t)
     let table = Vec.with_capacity<Int>(16 * p.bases.len())
@@ -61,23 +68,92 @@ fn Powers.product(p: Powers, r: Ring) -> Int {
         let value = base
         defer value.wipe()
         for _: u64 in 2..16 {
-            value = r.times_into(value, base, mut t)
+            r.absorb(mut value, base, mut t)
             table.push(value)
         }
     }
     let acc = r.one
     let pick = Int {}
     defer pick.wipe()
-    let digit = p.digits
-    while digit > 0 {
-        digit -= 1
-        for _: u64 in 0..4 { acc = r.square_into(acc, mut t) }
-        for i in 0..p.terms.len() {
-            if digit >= p.terms[i].digits { continue }
-            let d = (p.terms[i].exponent.w[digit / 16] >> (4 * (digit % 16))) & 15
-            r.select_power(mut pick, table, i * 16, 16, d)
-            acc = r.times_into(acc, pick, mut t)
+    let row = std.num.max(4 * p.digits, std.num.min(std.num.max(a_bits, b_bits), 64))
+    while row > 0 {
+        row -= 1
+        r.advance(mut acc, mut t)
+        if row % 4 == 0 {
+            let at = row / 4
+            for i in 0..p.terms.len() {
+                if at >= p.terms[i].digits { continue }
+                let d = (p.terms[i].exponent.w[at / 16] >> (4 * (at % 16))) & 15
+                r.select_power(mut pick, table, i * 16, 16, d)
+                r.absorb(mut acc, pick, mut t)
+            }
+        }
+        if row < 64 {
+            combs.z.step(r, mut acc, a, a_bits, row, mut pick, mut t)
+            combs.s.step(r, mut acc, b, b_bits, row, mut pick, mut t)
         }
     }
-    acc
+    r.settle(acc, mut t)
+}
+
+// Odd digits of up to so many bits, each at its lowest bit. Between two
+// digits there are zeros, which cost no multiplication.
+priv fn sliding(e: Int, bits: u64, width: u64) -> Vec<u64> {
+    let digits = Vec.filled<u64>(bits, 0)
+    let i = bits
+    while i > 0 {
+        i -= 1
+        if (e.w[i / 64] >> (i % 64)) & 1 == 0 { continue }
+        let low = i + 1 - std.num.min(i + 1, width)
+        while (e.w[low / 64] >> (low % 64)) & 1 == 0 { low += 1 }
+        let d: u64 = 0
+        for j in low..i + 1 { d = d | (((e.w[j / 64] >> (j % 64)) & 1) << (j - low)) }
+        digits[low] = d
+        i = low
+    }
+    move digits
+}
+
+// Verification only: exponents, bases and the time that this takes are
+// public. Exponents of terms are positive, see Powers.apply_signs.
+fn Powers.reveal(p: Powers, r: Ring, combs: Combs, a: Int, b: Int) -> Int {
+    let t: [u64; 66] = [0; 66]
+    let odd = Vec.with_capacity<Vec<Int>>(p.terms.len())
+    let digits = Vec.with_capacity<Vec<u64>>(p.terms.len())
+    let row = if a.bits() == 0 && b.bits() == 0 { 0u64 } else { 64 }
+    for i in 0..p.terms.len() {
+        let bits = p.terms[i].exponent.bits()
+        if bits > row { row = bits }
+        let width: u64 = if bits > 1000 { 6 } else if bits > 256 { 5 } else { 4 }
+        digits.push(sliding(p.terms[i].exponent, bits, width))
+        let list = Vec.with_capacity<Int>(1u64 << (width - 1))
+        if bits > 0 {
+            let twice = p.bases[i]
+            r.advance(mut twice, mut t)
+            let value = p.bases[i]
+            list.push(value)
+            for _ in 1..1u64 << (width - 1) {
+                r.absorb(mut value, twice, mut t)
+                list.push(value)
+            }
+        }
+        odd.push(move list)
+    }
+    let a_groups = (a.bits() + 383) / 384
+    let b_groups = (b.bits() + 383) / 384
+    let acc = r.one
+    while row > 0 {
+        row -= 1
+        r.advance(mut acc, mut t)
+        for i in 0..digits.len() {
+            if row >= digits[i].len() { continue }
+            let d = digits[i][row]
+            if d != 0 { r.absorb(mut acc, odd[i][d / 2], mut t) }
+        }
+        if row < 64 {
+            combs.z.reveal(r, mut acc, a, a_groups, row, mut t)
+            combs.s.reveal(r, mut acc, b, b_groups, row, mut t)
+        }
+    }
+    r.settle(acc, mut t)
 }

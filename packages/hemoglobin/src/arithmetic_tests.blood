@@ -48,19 +48,70 @@ test "CL squares and products agree with interleaved reduction" {
     }
 }
 
+test "four-word products agree with the general routine at the limits" {
+    let last = P
+    last[0] -= 1
+    let low: [u64; 4] = [0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0x2523648240000000]
+    let top: [u64; 4] = [0, 0, 0, 0x2523648240000001]
+    for x in [last, low, top, [0; 4], [1, 0, 0, 0], ONE.w, RR.w] {
+        for y in [last, low, top, [0; 4], [1, 0, 0, 0], ONE.w, RR.w] {
+            let expected: [u64; 4] = [0; 4]
+            let t: [u64; 5] = [0; 5]
+            mont(mut expected, x, y, P, P_INV, mut t)
+            assert times_four(x, y, P, P_INV) == expected
+        }
+    }
+}
+
+test "inverses at the limits of the modulus, and none for its factors" {
+    // 2^2050 - 159 needs the bit that x + n carries out of 32 words, and 2^2048 - 1 has the factor 3.
+    for n in [bit_at(2050).minus(small(159)), bit_at(2048).minus(small(1)), bit_at(640).minus(small(1))] {
+        let r = Ring.new(n)?
+        for a in [small(1), small(2), n.minus(small(1)), n.minus(small(2)), bit_at(n.bits() - 1)] {
+            let x = r.enter(a)
+            assert r.product(x, r.inverse(x)?).eq(r.one)
+        }
+        assert (try r.inverse(Int {})).is_err()
+    }
+    let r = Ring.new(bit_at(2048).minus(small(1)))?
+    assert (try r.inverse(r.enter(small(3)))).is_err()
+    assert (try r.inverse(r.enter(small(3).times(bit_at(1000))))).is_err()
+}
+
+test "reading a table finds every entry in every width" {
+    for bits in [16u64, 640, 2048, 2100] {
+        let r = Ring.new(bit_at(bits).minus(small(1)))?
+        let table = Vec.new<Int>()
+        for j: u64 in 0..64 {
+            let entry = Int {}
+            for i in 0..r.k { entry.w[i] = (j + 1) * 1000003 + i }
+            table.push(entry)
+        }
+        for j: u64 in 0..64 {
+            let pick = Int { w: [7; 50] }
+            r.select_power(mut pick, table, 0, 64, j)
+            for i in 0..r.k { assert pick.w[i] == table[j].w[i] }
+        }
+    }
+}
+
 test "comb powers agree with signed exponentiation through the largest response" {
     let r = Ring.new(small(65537))?
     let largest = bit_at(3061).minus(small(1))
     for base in [r.one, r.enter(small(65536)), r.enter(small(7))] {
-        let table = Comb.new(r, base, 3061)
+        let other = r.enter(small(3))
+        let combs = Combs.new(r, other, 594, base, 3061)
         for e in [small(0), small(1), bit_at(256), largest] {
             let expected = r.exp(base, e, 3061)?
-            assert table.power(r, e, 3061).eq(expected)
-            assert table.response(r, e, 3061)?.eq(expected)
-            let negative = small(0).minus(e)
-            assert table.response(r, negative, 3061)?.eq(r.exp(base, negative, 3061)?)
+            assert combs.power(r, Int {}, 0, e, 3061).eq(expected)
+            assert Powers.new(0).reveal(r, combs, Int {}, e).eq(expected)
+            for a in [small(0), small(5), bit_at(593).plus(small(1))] {
+                let both = r.product(expected, r.exp(other, a, 594)?)
+                assert combs.power(r, a, 594, e, 3061).eq(both)
+                assert Powers.new(0).reveal(r, combs, a, e).eq(both)
+            }
         }
-        assert (try table.response(r, bit_at(3061), 3061)).is_err()
+        for word in [0u64, 11, 38, 47] { assert r.product(combs.s.far(word), r.one).eq(r.exp(base, bit_at(64 * word), 3061)?) }
     }
 }
 
@@ -77,6 +128,12 @@ test "joint powers include zero digits, unequal widths and hidden signs" {
     }
     terms.apply_signs(r)?
     assert terms.product(r).eq(expected)
+    let combs = Combs.new(r, r.enter(small(3)), 594, r.enter(small(5)), 3061)
+    let a = bit_at(500).plus(small(9))
+    let b = bit_at(3000).plus(small(11))
+    let joint = r.product(expected, r.product(r.exp(combs.z.far(0), a, 594)?, r.exp(combs.s.far(0), b, 3061)?))
+    assert terms.times(r, combs, a, 594, b, 3061).eq(joint)
+    assert terms.reveal(r, combs, a, b).eq(joint)
     assert (try r.inverses([r.one, Int {}])).is_err()
 }
 

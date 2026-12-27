@@ -79,6 +79,20 @@ priv fn check_primary(k: Primary, sig: PrimarySignature, values: Values, sv: Int
     (q, e)
 }
 
+// The same equation before a proof, for a credential that check_primary
+// accepted when it came. The exponent was prime then, so it still is.
+fn check_again(k: Primary, sig: PrimarySignature, values: Values, combs: Combs, v: Int) -> Int fails { Error } {
+    if values.known.len() + values.hidden.len() != k.bases.len() { fail .Invalid }
+    let r = k.ring
+    let e = signature_exponent(sig.e)?
+    let terms = k.terms(values)?
+    defer terms.wipe()
+    terms.add(r.residue(sig.a)?, e, 597)
+    terms.add(k.context, natural(sig.m_2, 256)?, 256)
+    if !terms.times(r, combs, Int {}, 0, v, 2725).eq(k.z) { fail .Rejected }
+    e
+}
+
 pub fn check_signature(key: PublicKey, sig: Signature, values: Values) needs { std.sys.Random } fails { Error } {
     let k = Primary.parse(key.p_key)?
     let sv = k.ring.power(k.s, natural(sig.p_credential.v, 2725)?, 2725)

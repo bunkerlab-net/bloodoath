@@ -47,11 +47,11 @@ pub fn verify(statements: [Statement], common: [str], proof: Proof, nonce: str) 
         if p.non_revoc_proof is .Some(nr) {
             verify_non_revocation(s, nr, reduce_scalar(natural(eq.m2, 2433)?), reduce_scalar(c), mut transcript)?
         } else if s.registry.is_some() { fail .Rejected }
-        let powers = Comb.new(k.ring, k.s, if s.request.predicates.is_empty() { 0 } else { 3061 })
-        verify_equality(k, powers, s.request, eq, c, mut transcript)?
+        let is_plain = s.request.predicates.is_empty()
+        let combs = Combs.new(k.ring, k.z, if is_plain { 0 } else { 594 }, k.s, if is_plain { 0 } else { 3061 })
+        verify_equality(k, combs, s.request, eq, c, mut transcript)?
         let ps = p.primary_proof.ge_proofs
         if ps.len() != s.request.predicates.len() { fail .Rejected }
-        let z = Comb.new(k.ring, k.z, if ps.is_empty() { 0 } else { 593 })
         let used = Vec.filled<bool>(ps.len(), false)
         for item in ps {
             let found = for j in 0..ps.len() {
@@ -59,7 +59,7 @@ pub fn verify(statements: [Statement], common: [str], proof: Proof, nonce: str) 
                 if !used[j] && expected.same(item.predicate) { used[j] = true; break true }
             } else { false }
             if !found || eq.response(item.predicate.attr_name)? != item.mj { fail .Rejected }
-            verify_predicate(k, powers, z, item, c, mut transcript)?
+            verify_predicate(k, combs, item, c, mut transcript)?
         }
     }
     let list = proof.aggregated_proof.c_list
@@ -70,7 +70,14 @@ pub fn verify(statements: [Statement], common: [str], proof: Proof, nonce: str) 
     if !transcript.challenge(nonce)?.eq(c) { fail .Rejected }
 }
 
-priv fn verify_equality(k: Primary, s: Comb, req: Request, eq: Equality, c: Int, mut t: Transcript) fails { Error } {
+// Honest responses are positive, and go into the combs. A negative one
+// still counts, by itself.
+priv fn positive(e: Int) -> Int { if e.neg { Int {} } else { e } }
+priv fn with_negative(r: Ring, tau: Int, base: Int, e: Int, bits: u64) -> Int fails { Error } {
+    if e.neg { r.product(tau, r.exp(base, e, bits)?) } else { tau }
+}
+
+priv fn verify_equality(k: Primary, combs: Combs, req: Request, eq: Equality, c: Int, mut t: Transcript) fails { Error } {
     let r = k.ring
     let a = r.residue(eq.a_prime)?
     let count = eq.m.len()
@@ -86,8 +93,11 @@ priv fn verify_equality(k: Primary, s: Comb, req: Request, eq: Equality, c: Int,
     if !v.fits(3061) { fail .Invalid }
     let terms = Powers.new(k.bases.len() + 4)
     defer terms.wipe()
-    // Without predicates s occurs just once, so use the joint product.
-    if req.predicates.is_empty() { terms.add(k.s, v, v.bits()) }
+    // Without predicates there are no combs, so s is a term like others.
+    // With them it only takes part in the check for units.
+    let is_plain = req.predicates.is_empty()
+    terms.add(k.s, if is_plain { v } else { Int {} }, 0)
+    terms.add(k.z, small(0).minus(c), 0)
     for name in k.bases.keys_view() {
         let base = lookup(k.bases, name)?
         if req.revealed_attrs.contains(name) {
@@ -104,10 +114,8 @@ priv fn verify_equality(k: Primary, s: Comb, req: Request, eq: Equality, c: Int,
     let m2 = natural(eq.m2, 2433)?
     terms.add(a, e, e.bits())
     terms.add(k.context, m2, m2.bits())
-    let inverse_z = r.product(k.s, r.inverse(r.product(k.z, k.s))?)
-    terms.add(inverse_z, c, c.bits())
-    let tau = terms.product(r)
-    if !req.predicates.is_empty() { tau = r.product(tau, s.response(r, v, 3061)?) }
+    let tau = terms.reveal(r, combs, Int {}, if is_plain { Int {} } else { positive(v) })
+    if !is_plain { tau = with_negative(r, tau, k.s, v, 3061)? }
     r.leave(tau).append(mut t.tau)
 }
 
@@ -123,16 +131,21 @@ fn Predicate.bound(p: Predicate) -> i64 fails { Error } {
     n
 }
 priv fn factor_name(i: u64) -> str { if i == 4 { "DELTA" } else { "$i" } }
-priv fn corrected(r: Ring, tau: Int, inverse: Int, c: Int) -> Int {
-    r.leave(r.product(tau, r.power(inverse, c, 256)))
+// base^c * z^a * s^b
+priv fn commitment(r: Ring, combs: Combs, base: Int, c: Int, a: Int, b: Int) -> Int {
+    let term = Powers.new(1)
+    term.add(base, c, 256)
+    term.reveal(r, combs, a, b)
 }
-priv fn verify_predicate(k: Primary, s: Comb, z: Comb, p: Inequality, c: Int, mut t: Transcript) fails { Error } {
+priv fn verify_predicate(k: Primary, combs: Combs, p: Inequality, c: Int, mut t: Transcript) fails { Error } {
     if p.u.len() != 4 || p.r.len() != 5 || p.t.len() != 5 { fail .Invalid }
     let r = k.ring
     let terms = Powers.new(5)
     defer terms.wipe()
-    let bases: [Int; 5] = [Int {}; 5]
+    // The last one is s^(2^2432), whose inverse gives negative powers of s.
+    let bases: [Int; 6] = [Int {}; 6]
     for i: u64 in 0..5 { bases[i] = r.residue(field(p.t, factor_name(i))?)? }
+    bases[5] = combs.s.far(38)
     let inverses = r.inverses(bases)?
     for i: u64 in 0..4 {
         let name = factor_name(i)
@@ -140,21 +153,25 @@ priv fn verify_predicate(k: Primary, s: Comb, z: Comb, p: Inequality, c: Int, mu
         let u = natural(field(p.u, name)?, 593)?
         let v = natural(field(p.r, name)?, 2385)?
         t.commit(r.leave(base))
-        let tau = r.product(z.response(r, u, 593)?, s.response(r, v, 2385)?)
-        corrected(r, tau, inverses[i], c).append(mut t.tau)
+        r.leave(commitment(r, combs, inverses[i], c, u, v)).append(mut t.tau)
         terms.add(base, u, u.bits())
     }
     let delta = bases[4]
     t.commit(r.leave(delta))
     let v = natural(field(p.r, "DELTA")?, 2385)?
-    v.neg = p.predicate.less()
-    let inverse = if v.neg { delta } else { inverses[4] }
+    let mj = decimal(p.mj)?
+    if !mj.fits(593) { fail .Invalid }
+    // The bound belongs to the base of c, so it changes the power of z.
     let bound = decimal("${p.predicate.bound()?}")?
-    let correction = z.response(r, small(0).minus(bound), 33)?
-    let tau = r.product(z.response(r, decimal(p.mj)?, 593)?, s.response(r, v, 2385)?)
-    corrected(r, tau, r.product(correction, inverse), c).append(mut t.tau)
+    let at_z = mj.minus(bound.times(c))
+    let tau = if p.predicate.less() {
+        r.product(commitment(r, combs, delta, c, positive(at_z), bit_at(2432).minus(v)), inverses[5])
+    } else { commitment(r, combs, inverses[4], c, positive(at_z), v) }
+    r.leave(with_negative(r, tau, k.z, at_z, 594)?).append(mut t.tau)
     terms.add(inverses[4], c, c.bits())
-    let q = r.product(s.response(r, decimal(p.alpha)?, 2788)?, terms.product(r))
+    let alpha = decimal(p.alpha)?
+    if !alpha.fits(2788) { fail .Invalid }
+    let q = with_negative(r, terms.reveal(r, combs, Int {}, positive(alpha)), k.s, alpha, 2788)?
     r.leave(q).append(mut t.tau)
 }
 

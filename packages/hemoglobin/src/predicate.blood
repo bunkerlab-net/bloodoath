@@ -64,7 +64,7 @@ fn PendingPredicate.wipe(mut p: PendingPredicate) {
     for i: u64 in 0..5 { p.r[i].wipe(); p.rt[i].wipe() }
     p.alpha.wipe()
 }
-priv fn prepare_predicate(ring: Ring, s: Comb, z: Comb, inverse_s: Int, spec: Predicate,
+priv fn prepare_predicate(ring: Ring, combs: Combs, far: Int, spec: Predicate,
     value: Int, mj: Int, mut transcript: Transcript) -> PendingPredicate
     needs { std.sys.Random } fails { Error } {
     let delta = distance(spec, value)?
@@ -83,21 +83,25 @@ priv fn prepare_predicate(ring: Ring, s: Comb, z: Comb, inverse_s: Int, spec: Pr
         p.r[i] = random_bits(2128)?
         p.rt[i] = random_bits(672)?
         let n = if i == 4 { delta } else { p.u[i] }
-        let base = ring.product(z.power(ring, small(n), 32), s.power(ring, p.r[i], 2128))
+        let base = combs.power(ring, small(n), 32, p.r[i], 2128)
         p.t[i] = ring.leave(base)
         transcript.commit(p.t[i])
         if i < 4 {
             p.ut[i] = random_bits(592)?
-            let tau = ring.product(z.power(ring, p.ut[i], 592), s.power(ring, p.rt[i], 672))
+            let tau = combs.power(ring, p.ut[i], 592, p.rt[i], 672)
             ring.leave(tau).append(mut transcript.tau)
             z_exp = z_exp.plus(small(n).times(p.ut[i]))
             s_exp = s_exp.plus(p.r[i].times(p.ut[i]))
         }
     }
-    // Only the public predicate direction chooses the inverse.
-    let sv = if spec.less() { ring.power(inverse_s, p.rt[4], 672) } else { s.power(ring, p.rt[4], 672) }
-    ring.leave(ring.product(z.power(ring, mj, 592), sv)).append(mut transcript.tau)
-    let q = ring.product(z.power(ring, z_exp, 610), s.power(ring, s_exp, 2788))
+    // Only the public predicate direction chooses the negative power, as
+    // s^(2^704 - rt) times the inverse of s^(2^704).
+    let rest = if spec.less() { bit_at(704).minus(p.rt[4]) } else { p.rt[4] }
+    defer rest.wipe()
+    let bounded = combs.power(ring, mj, 592, rest, 705)
+    if spec.less() { bounded = ring.product(bounded, far) }
+    ring.leave(bounded).append(mut transcript.tau)
+    let q = combs.power(ring, z_exp, 610, s_exp, 2788)
     ring.leave(q).append(mut transcript.tau)
     p
 }

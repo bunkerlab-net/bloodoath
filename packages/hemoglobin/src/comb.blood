@@ -10,19 +10,22 @@ fn Comb.new(r: Ring, base: Int, width: u64) -> Comb {
     let entries = Vec.filled<Int>(64 * ((words + 5) / 6), r.one)
     let x = base
     let t: [u64; 66] = [0; 66]
-    defer std.mem.volatile_zero_slice(mut t)
     for i in 0..words {
-        if i != 0 { for _: u64 in 0..64 { x = r.square_into(x, mut t) } }
+        if i != 0 { for _: u64 in 0..64 { r.advance(mut x, mut t) } }
         let offset = 64 * (i / 6)
         let bit = 1u64 << (i % 6)
         entries[offset + bit] = x
         for j in 1..bit {
-            let y = r.times_into(entries[offset + j], x, mut t)
+            let y = entries[offset + j]
+            r.absorb(mut y, x, mut t)
             entries[offset + bit + j] = y
         }
     }
     Comb { entries: move entries }
 }
+
+/// The base to the power of 2^(64 * word), up to a multiple of n.
+fn Comb.far(table: Comb, word: u64) -> Int { table.entries[64 * (word / 6) + (1u64 << (word % 6))] }
 
 priv fn digit(e: Int, word: u64, row: u64) -> u64 {
     let d: u64 = 0
@@ -32,34 +35,32 @@ priv fn digit(e: Int, word: u64, row: u64) -> u64 {
 
 // The bit width comes from the protocol. Neither the sign nor a digit
 // of the exponent controls an address or a branch.
-fn Comb.power(table: Comb, r: Ring, e: Int, width: u64) -> Int {
-    let t: [u64; 66] = [0; 66]
-    defer std.mem.volatile_zero_slice(mut t)
-    let pick = Int {}
-    defer pick.wipe()
-    let acc = r.one
-    for i: u64 in 0..64 {
-        acc = r.square_into(acc, mut t)
-        for j in 0..(width + 383) / 384 {
-            r.select_power(mut pick, table.entries, j * 64, 64, digit(e, j * 6, 63 - i))
-            acc = r.times_into(acc, pick, mut t)
-        }
+@inline
+fn Comb.step(table: Comb, r: Ring, mut acc: Int, e: Int, width: u64, row: u64, mut pick: Int, mut t: [u64; 66]) {
+    if row >= width { return }
+    for j in 0..(width + 383) / 384 {
+        r.select_power(mut pick, table.entries, j * 64, 64, digit(e, j * 6, row))
+        r.absorb(mut acc, pick, mut t)
     }
-    acc
 }
 
-// Verification only: both the sign and the digits are public.
-fn Comb.response(table: Comb, r: Ring, e: Int, width: u64) -> Int fails { Error } {
-    if !e.fits(width) { fail .Invalid }
-    let t: [u64; 66] = [0; 66]
-    let acc = r.one
-    let groups = (e.bits() + 383) / 384
-    for i: u64 in 0..64 {
-        acc = r.square_into(acc, mut t)
-        for j in 0..groups {
-            let d = digit(e, j * 6, 63 - i)
-            if d != 0 { acc = r.times_into(acc, table.entries[64 * j + d], mut t) }
-        }
+// Verification only: the digits are public.
+@inline
+fn Comb.reveal(table: Comb, r: Ring, mut acc: Int, e: Int, groups: u64, row: u64, mut t: [u64; 66]) {
+    for j in 0..groups {
+        let d = digit(e, j * 6, row)
+        if d != 0 { r.absorb(mut acc, table.entries[64 * j + d], mut t) }
     }
-    if e.neg { r.inverse(acc)? } else { acc }
+}
+
+// Both bases of the commitments, z and s.
+struct Combs { z: Comb, s: Comb }
+
+fn Combs.new(r: Ring, z: Int, z_bits: u64, s: Int, s_bits: u64) -> Combs {
+    Combs { z: Comb.new(r, z, z_bits), s: Comb.new(r, s, s_bits) }
+}
+
+// z^a * s^b for secret exponents of these widths.
+fn Combs.power(c: Combs, r: Ring, a: Int, a_bits: u64, b: Int, b_bits: u64) -> Int {
+    Powers.new(0).times(r, c, a, a_bits, b, b_bits)
 }

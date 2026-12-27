@@ -114,6 +114,53 @@ fn mont(mut dst: [u64], a: [u64], b: [u64], n: [u64], inv: u64, mut t: [u64]) {
     trim(mut dst, n, t[k] != 0)
 }
 
+/// One round of times_four: (t + x * b + n * m) / 2^64.
+@inline(always)
+@overflow(wrap)
+priv fn round_four(mut t: [u64; 4], x: [u64; 4], b: u64, n: [u64; 4], inv: u64) {
+    let p0 = x[0].mul_wide(b)
+    let p1 = x[1].mul_wide(b)
+    let p2 = x[2].mul_wide(b)
+    let p3 = x[3].mul_wide(b)
+    let (a0, c0) = std.u64.carrying_add(t[0], p0.lo, false)
+    let (a1, c1) = std.u64.carrying_add(t[1], p1.lo, c0)
+    let (a2, c2) = std.u64.carrying_add(t[2], p2.lo, c1)
+    let (a3, c3) = std.u64.carrying_add(t[3], p3.lo, c2)
+    let (a4, _) = std.u64.carrying_add(p3.hi, 0, c3)
+    let (b1, d1) = std.u64.carrying_add(a1, p0.hi, false)
+    let (b2, d2) = std.u64.carrying_add(a2, p1.hi, d1)
+    let (b3, d3) = std.u64.carrying_add(a3, p2.hi, d2)
+    let (b4, _) = std.u64.carrying_add(a4, 0, d3)
+    let m = a0 * inv
+    let q0 = n[0].mul_wide(m)
+    let q1 = n[1].mul_wide(m)
+    let q2 = n[2].mul_wide(m)
+    let q3 = n[3].mul_wide(m)
+    let (_, e0) = std.u64.carrying_add(a0, q0.lo, false)
+    let (s1, e1) = std.u64.carrying_add(b1, q1.lo, e0)
+    let (s2, e2) = std.u64.carrying_add(b2, q2.lo, e1)
+    let (s3, e3) = std.u64.carrying_add(b3, q3.lo, e2)
+    let (s4, _) = std.u64.carrying_add(b4, 0, e3)
+    let (t0, f0) = std.u64.carrying_add(s1, q0.hi, false)
+    let (t1, f1) = std.u64.carrying_add(s2, q1.hi, f0)
+    let (t2, f2) = std.u64.carrying_add(s3, q2.hi, f1)
+    let (t3, _) = std.u64.carrying_add(s4, q3.hi, f2)
+    t = [t0, t1, t2, t3]
+}
+
+/// The Montgomery product for four words. n is below 2^254, and x and y
+/// are below n. Then every sum stays below 2n, which fits four words.
+@inline
+fn times_four(x: [u64; 4], y: [u64; 4], n: [u64; 4], inv: u64) -> [u64; 4] {
+    let t: [u64; 4] = [0; 4]
+    round_four(mut t, x, y[0], n, inv)
+    round_four(mut t, x, y[1], n, inv)
+    round_four(mut t, x, y[2], n, inv)
+    round_four(mut t, x, y[3], n, inv)
+    trim(mut t, n, false)
+    t
+}
+
 // OpenSSL's LARGE_PRIME means a 1024-bit Sophie Germain prime.
 // The safe prime is one bit longer, so n can have 2050 bits.
 struct Ring { n: Int, k: u64, inv: u64, one: Int, rr: Int }
@@ -165,17 +212,22 @@ priv fn reduce_product(r: Ring, mut t: [u64; 66], k: u64) -> Int {
 }
 
 @inline(always)
-priv fn multiply(r: Ring, a: Int, b: Int, k: u64, mut t: [u64; 66]) -> Int {
+priv fn product_words(mut t: [u64; 66], a: Int, b: Int, k: u64) {
     for i in 0..k { t[i] = 0 }
     for i in 0..k {
         let high = mac(mut t[i..i + k], a.w, b.w[i])
         t[i + k] = high
     }
+}
+
+@inline(always)
+priv fn multiply(r: Ring, a: Int, b: Int, k: u64, mut t: [u64; 66]) -> Int {
+    product_words(mut t, a, b, k)
     reduce_product(r, mut t, k)
 }
 
 @inline(always)
-priv fn square_words(r: Ring, a: Int, k: u64, mut t: [u64; 66]) -> Int {
+priv fn double_words(mut t: [u64; 66], a: Int, k: u64) {
     // Accumulate the strict upper triangle, double it, then add the diagonal.
     for i in 0..k { t[i] = 0 }
     for i in 0..k {
@@ -195,6 +247,11 @@ priv fn square_words(r: Ring, a: Int, k: u64, mut t: [u64; 66]) -> Int {
         top = y >> 63
         carry = d
     }
+}
+
+@inline(always)
+priv fn square_words(r: Ring, a: Int, k: u64, mut t: [u64; 66]) -> Int {
+    double_words(mut t, a, k)
     reduce_product(r, mut t, k)
 }
 
@@ -209,6 +266,58 @@ fn Ring.square_into(r: Ring, a: Int, mut t: [u64; 66]) -> Int {
     if r.k == 10 { return square_words(r, a, 10, mut t) }
     square_words(r, a, r.k, mut t)
 }
+
+// Long chains stay below 2^(64k) but can exceed n. A product of two such
+// values is below 2^(64k) + n, so one masked subtraction is enough.
+@inline(always)
+@overflow(wrap)
+priv fn reduce_loosely(r: Ring, mut out: Int, mut t: [u64; 66], k: u64) {
+    let carry = false
+    for i in 0..k {
+        let m = t[i] * r.inv
+        let high = mac(mut t[i..i + k], r.n.w, m)
+        let (word, c) = std.u64.carrying_add(t[i + k], high, carry)
+        t[i + k] = word
+        carry = c
+    }
+    let (over, _) = std.u64.carrying_add(0, 0, carry)
+    let mask = std.crypto.ct_mask_u64(over)
+    let borrow = false
+    for i in 0..k {
+        let (v, c) = std.u64.borrowing_sub(t[k + i], r.n.w[i] & mask, borrow)
+        out.w[i] = v
+        borrow = c
+    }
+}
+
+@inline(always)
+priv fn multiply_loosely(r: Ring, mut acc: Int, b: Int, k: u64, mut t: [u64; 66]) {
+    product_words(mut t, acc, b, k)
+    reduce_loosely(r, mut acc, mut t, k)
+}
+
+@inline(always)
+priv fn square_loosely(r: Ring, mut acc: Int, k: u64, mut t: [u64; 66]) {
+    double_words(mut t, acc, k)
+    reduce_loosely(r, mut acc, mut t, k)
+}
+
+/// Multiplies in place. Only Ring.settle makes the result comparable.
+fn Ring.absorb(r: Ring, mut acc: Int, b: Int, mut t: [u64; 66]) {
+    if r.k == 32 { multiply_loosely(r, mut acc, b, 32, mut t) }
+    else if r.k == 10 { multiply_loosely(r, mut acc, b, 10, mut t) }
+    else { multiply_loosely(r, mut acc, b, r.k, mut t) }
+}
+
+/// Squares in place. Only Ring.settle makes the result comparable.
+fn Ring.advance(r: Ring, mut acc: Int, mut t: [u64; 66]) {
+    if r.k == 32 { square_loosely(r, mut acc, 32, mut t) }
+    else if r.k == 10 { square_loosely(r, mut acc, 10, mut t) }
+    else { square_loosely(r, mut acc, r.k, mut t) }
+}
+
+/// The residue below n of a value from Ring.absorb or Ring.advance.
+fn Ring.settle(r: Ring, acc: Int, mut t: [u64; 66]) -> Int { r.times_into(acc, r.one, mut t) }
 
 fn Ring.product(r: Ring, a: Int, b: Int) -> Int {
     let t: [u64; 66] = [0; 66]
@@ -228,10 +337,23 @@ fn Ring.leave(r: Ring, a: Int) -> Int { r.product(a, small(1)) }
 @inline(always)
 priv fn select_words(mut pick: [u64], table: [Int], digit: u64) {
     let d = digit.black_box()
-    for word in mut pick { word = 0 }
-    for j in 0..table.len {
-        let mask = std.crypto.ct_mask_u64(std.crypto.ct_is_zero_u64(d ^ j))
-        for i in 0..pick.len { pick[i] = pick[i] | (table[j].w[i] & mask) }
+    // Eight words at a time, whose sums stay in registers. Every entry is
+    // read for each of them, whatever the digit is.
+    let whole = pick.len / 8 * 8
+    for block in 0..whole / 8 {
+        let at = block * 8
+        let sum: [u64; 8] = [0; 8]
+        for j in 0..table.len {
+            let mask = std.crypto.ct_mask_u64(std.crypto.ct_is_zero_u64(d ^ j))
+            let entry = table[j].w[at..at + 8]
+            for i: u64 in 0..8 { sum[i] = sum[i] | (entry[i] & mask) }
+        }
+        for i: u64 in 0..8 { pick[at + i] = sum[i] }
+    }
+    for i in whole..pick.len {
+        let sum: u64 = 0
+        for j in 0..table.len { sum = sum | (table[j].w[i] & std.crypto.ct_mask_u64(std.crypto.ct_is_zero_u64(d ^ j))) }
+        pick[i] = sum
     }
 }
 
@@ -257,38 +379,88 @@ fn Ring.power(r: Ring, base: Int, e: Int, width: u64) -> Int {
     defer pick.wipe()
     while digit > 0 {
         digit -= 1
-        for _: u64 in 0..4 { acc = r.square_into(acc, mut t) }
+        for _: u64 in 0..4 { r.advance(mut acc, mut t) }
         let d = (e.w[digit / 16] >> (4 * (digit % 16))) & 15
         r.select_power(mut pick, table, 0, 16, d)
-        acc = r.times_into(acc, pick, mut t)
+        r.absorb(mut acc, pick, mut t)
     }
-    acc
+    r.settle(acc, mut t)
+}
+
+priv fn is_word(words: [u64], value: u64) -> bool {
+    if words[0] != value { return false }
+    for i in 1..words.len { if words[i] != 0 { return false } }
+    true
+}
+
+priv fn is_below(a: [u64], b: [u64]) -> bool {
+    let i = a.len
+    while i > 0 {
+        i -= 1
+        if a[i] != b[i] { return a[i] < b[i] }
+    }
+    false
+}
+
+/// Half of a number whose highest bit is `top`.
+@inline
+priv fn halve(mut words: [u64], top: bool) {
+    let last = words.len - 1
+    for i in 0..last { words[i] = (words[i] >> 1) | (words[i + 1] << 63) }
+    let (high, _) = std.u64.carrying_add(0, 0, top)
+    words[last] = (words[last] >> 1) | (high << 63)
+}
+
+/// a - b in place, plus n if that was negative.
+@inline
+priv fn take(mut a: [u64], b: [u64], n: [u64]) {
+    let borrow = false
+    for i in 0..a.len {
+        let (v, c) = std.u64.borrowing_sub(a[i], b[i], borrow)
+        a[i] = v
+        borrow = c
+    }
+    if borrow { let _ = grow(mut a, n) }
+}
+
+/// a + b in place. Returns the carry.
+@inline
+priv fn grow(mut a: [u64], b: [u64]) -> bool {
+    let carry = false
+    for i in 0..a.len {
+        let (v, c) = std.u64.carrying_add(a[i], b[i], carry)
+        a[i] = v
+        carry = c
+    }
+    carry
 }
 
 // Extended binary GCD for public residues only. Both coefficients stay
 // reduced, and non-units (including zero) are rejected.
 fn Ring.inverse(r: Ring, a: Int) -> Int fails { Error } {
+    let k = r.k
     let u = r.leave(a)
     let v = r.n
     let x = small(1)
     let y = small(0)
-    while !u.eq(small(1)) && !v.eq(small(1)) {
-        if u.bits() == 0 || v.bits() == 0 { fail .Invalid }
+    loop {
+        if is_word(u.w[0..k], 1) { return r.enter(x) }
+        if is_word(v.w[0..k], 1) { return r.enter(y) }
+        if is_word(u.w[0..k], 0) || is_word(v.w[0..k], 0) { fail .Invalid }
         if u.w[0] & 1 == 0 {
-            u.half()
-            if x.w[0] & 1 != 0 { x = x.plus(r.n) }
-            x.half()
+            halve(mut u.w[0..k], false)
+            let carry = if x.w[0] & 1 == 0 { false } else { grow(mut x.w[0..k], r.n.w[0..k]) }
+            halve(mut x.w[0..k], carry)
         } else if v.w[0] & 1 == 0 {
-            v.half()
-            if y.w[0] & 1 != 0 { y = y.plus(r.n) }
-            y.half()
-        } else if u.less(v) {
-            v = v.minus(u)
-            y = r.sub(y, x)
+            halve(mut v.w[0..k], false)
+            let carry = if y.w[0] & 1 == 0 { false } else { grow(mut y.w[0..k], r.n.w[0..k]) }
+            halve(mut y.w[0..k], carry)
+        } else if is_below(u.w[0..k], v.w[0..k]) {
+            take(mut v.w[0..k], u.w[0..k], r.n.w[0..k])
+            take(mut y.w[0..k], x.w[0..k], r.n.w[0..k])
         } else {
-            u = u.minus(v)
-            x = r.sub(x, y)
+            take(mut u.w[0..k], v.w[0..k], r.n.w[0..k])
+            take(mut x.w[0..k], y.w[0..k], r.n.w[0..k])
         }
     }
-    r.enter(if u.eq(small(1)) { x } else { y })
 }
