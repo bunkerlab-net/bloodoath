@@ -23,7 +23,7 @@ bundle Host = {
 /// connection for itself.
 priv shareable service Store {
     /// Makes the tables, the agent and its keys.
-    fn settle(url: str) -> Actor fails { sql.Error, Broken }
+    fn settle(url: str) -> Actor fails { sql.Error, marrow.NotOnPath, Broken }
     fn serve(a: Actor, call: vein.Call) -> http.Response
     /// Does one errand, and returns whether there was one.
     fn work(a: Actor) -> bool fails { sql.Error }
@@ -90,7 +90,7 @@ priv fn settle_stored(url: str) -> Actor needs { Marrow } fails { Broken } {
 }
 
 priv layer Store.File(ventricle: marrow.Ventricle): Store needs { cannula.Cannula, spleen.Keys, std.Log, std.sys.Clock, std.sys.Random } {
-    fn settle(url: str) -> Actor fails { sql.Error, Broken } {
+    fn settle(url: str) -> Actor fails { sql.Error, marrow.NotOnPath, Broken } {
         provide { marrow.Ventricle.Db(ventricle) } {
             let _ = oath.migrate()?
             settle_stored(url)?
@@ -100,11 +100,11 @@ priv layer Store.File(ventricle: marrow.Ventricle): Store needs { cannula.Cannul
     fn work(a: Actor) -> bool fails { sql.Error } { provide { marrow.Ventricle.Db(ventricle) } { work_stored(a)? } }
 }
 
-priv layer Store.Postgres(place: str, pool: sql.pg.Pool): Store
+priv layer Store.Postgres(settings: sql.pg.PoolConfig, pool: sql.pg.Pool): Store
     needs { cannula.Cannula, spleen.Keys, std.Log, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, marrow.SocketOptions }
 {
-    fn settle(url: str) -> Actor fails { sql.Error, Broken } {
-        let _ = marrow.migrate_postgres(place)?
+    fn settle(url: str) -> Actor fails { sql.Error, marrow.NotOnPath, Broken } {
+        let _ = marrow.migrate_postgres(settings, marrow.Schema.standard())?
         provide { sql.pg.Pooled(pool) } { settle_stored(url)? }
     }
     fn serve(a: Actor, call: vein.Call) -> http.Response {
@@ -145,7 +145,7 @@ priv layer Hands(a: Actor, wake: std.sync.Semaphore): http.WorkerHandler needs {
 priv fn setting(name: str) -> str needs { std.sys.Env } fails { Broken } { std.sys.Env.var(name) ?? fail Broken { why: "$name is missing" } }
 
 /// Serves with the keys that the environment chooses.
-priv fn run(port: u16, url: str, hosts: Vec<str>) needs { Host, std.Log } fails { sql.Error, Broken, cannula.BadConfig, spleen.BadConfig } {
+priv fn run(port: u16, url: str, hosts: Vec<str>) needs { Host, std.Log } fails { sql.Error, marrow.NotOnPath, Broken, cannula.BadConfig, spleen.BadConfig } {
     provide { cannula.Cannula.Live(cannula.Config { private_hosts: hosts.clone() }) } {
         if std.sys.Env.var("PEER_BAO") is .Some(bao) {
             let login = spleen.Login.app_role(setting("PEER_BAO_ROLE")?, setting("PEER_BAO_SECRET")?)
@@ -157,14 +157,15 @@ priv fn run(port: u16, url: str, hosts: Vec<str>) needs { Host, std.Log } fails 
 }
 
 /// Serves with the database that the environment chooses.
-priv fn open(port: u16, url: str) needs { Host, std.Log, cannula.Cannula, spleen.Keys } fails { sql.Error, Broken } {
+priv fn open(port: u16, url: str) needs { Host, std.Log, cannula.Cannula, spleen.Keys } fails { sql.Error, marrow.NotOnPath, Broken } {
     let place = std.sys.Env.var("PEER_DB") ?? "/tmp/assay-$port-${std.sys.Clock.now()}.db"
     if place.starts_with("postgres:") {
         let settings = sql.pg.PoolConfig.from_pg(pg.Config.from_url(place) catch { _ => fail Broken { why: "PEER_DB can't be used" } })
         settings.max_size = POSTGRES_WORKERS
+        marrow.Schema.standard().on_path(mut settings)
         let pool = sql.pg.Pool.open(settings)?
         defer pool.close()
-        provide { Store.Postgres(place, pool) } { listen(port, url, POSTGRES_WORKERS, std.sync.Semaphore.new(0))? }
+        provide { Store.Postgres(settings, pool) } { listen(port, url, POSTGRES_WORKERS, std.sync.Semaphore.new(0))? }
         return
     }
     let ventricle = marrow.Ventricle.new()
@@ -177,7 +178,7 @@ priv fn open(port: u16, url: str) needs { Host, std.Log, cannula.Cannula, spleen
 }
 
 /// A request releases `wake`, so that its errands are done at once.
-priv fn listen(port: u16, url: str, most: u64, wake: std.sync.Semaphore) needs { Host, std.Log, Store } fails { sql.Error, Broken } {
+priv fn listen(port: u16, url: str, most: u64, wake: std.sync.Semaphore) needs { Host, std.Log, Store } fails { sql.Error, marrow.NotOnPath, Broken } {
     let a = Store.settle(url)?
     let pool = http.WorkerPool.new(http.WorkerConfig { workers: std.num.min(most, http.WorkerPool.max_workers()) }) catch { _ => fail Broken { why: "no worker threads" } }
     defer pool.release()

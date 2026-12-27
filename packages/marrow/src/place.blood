@@ -1,0 +1,78 @@
+/// Where the tables are in a PostgreSQL database. A SQLite file has no schemas.
+namespace marrow
+
+/// A schema of PostgreSQL. Its name has only lowercase letters, digits and `_`, so it needs no quotes anywhere.
+@derive(Eq, Show)
+pub struct Schema { priv name: str }
+
+/// The schema that Bloodoath uses if the application names no other.
+pub const DEFAULT_SCHEMA: str = "oath"
+
+/// The connection would find the tables of Bloodoath somewhere else, or nowhere.
+pub struct NotOnPath {
+    pub schema: Schema,
+    /// The schema whose tables the connection finds, if there are some.
+    pub found: Option<str>,
+}
+
+pub fn NotOnPath.why(n: NotOnPath) -> str {
+    let hint = "add it with `marrow.Schema.on_path`"
+    if n.found is .Some(other) { "the connection finds the tables of Bloodoath in the schema $other, and not in ${n.schema.name}" }
+    else { "the search_path of the connection does not have the schema ${n.schema.name}: $hint" }
+}
+
+/// `.None` for a name that PostgreSQL keeps for itself, that is too long, or that would need quotes.
+pub fn Schema.new(name: str) -> Option<Schema> {
+    if name.is_empty() || name.len() > 63 || name.starts_with("pg_") || name == "information_schema" { return .None }
+    let is_first = true
+    for b in std.bytes.of_str(name) {
+        let is_letter = b == '_' || (b >= 'a' && b <= 'z')
+        if !is_letter && (is_first || b < '0' || b > '9') { return .None }
+        is_first = false
+    }
+    .Some(Schema { name: name.clone() })
+}
+
+pub fn Schema.standard() -> Schema { Schema { name: DEFAULT_SCHEMA } }
+
+pub fn Schema.name(s: Schema) -> str { s.name.clone() }
+
+/// Lets connections with these settings find the tables of Bloodoath. The schema comes last in their `search_path`, so tables
+/// that the application makes without naming a schema go where they went before. Settings that name a `search_path` already
+/// stay as they are.
+///
+/// PostgreSQL looks in a schema with the name of the user first. If that is this schema, the application's own tables would
+/// go there as well, so the path leaves it out.
+pub fn Schema.on_path(s: Schema, mut settings: sql.pg.PoolConfig) {
+    if settings.pg.options.contains("search_path") { return }
+    let first = if settings.pg.user == s.name { "public" } else { "\"$$user\",public" }
+    let path = if s.name == "public" { first } else { "$first,${s.name}" }
+    settings.pg.options = "${settings.pg.options} -c search_path=$path".trim()
+}
+
+/// [[migrate]] into this schema, which it makes if there is none. On SQLite, the same as [[migrate]].
+///
+/// The first time, the user needs the right to create schemas in the database, unless somebody has made the schema for it.
+/// Later, only a pending migration needs more than the rights to read and write.
+///
+/// If the connection would not find the tables there afterwards, it fails and changes nothing.
+pub fn migrate_in(schema: Schema) -> u64 needs { sql.Db } fails { sql.Error, NotOnPath } {
+    if sql.Db.dialect() is .Sqlite { return migrate()? }
+    let name = schema.name.clone()
+    sql.tx_write(|mut tx: sql.Tx| -> u64 {
+        provide { sql.InTx(tx.id()) } {
+            lock_migrations()?
+            // PostgreSQL refuses `IF NOT EXISTS` to a user who may not create schemas, also if there is one.
+            let is_there = sql"SELECT count(*) FROM pg_namespace WHERE nspname = $name".scalar<i64>()? > 0
+            if !is_there { let _ = sql.unsafe_raw("CREATE SCHEMA $name").exec()? }
+            // For this transaction only. The caller may go on with it, so the old path comes back.
+            let path = sql"SELECT current_setting('search_path')".scalar<str>()?
+            let _ = sql"SELECT set_config('search_path', $name, true)".scalar<str>()?
+            let applied = apply()?
+            let _ = sql"SELECT set_config('search_path', $path, true)".scalar<str>()?
+            let found = sql"SELECT n.nspname::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = to_regclass('oath_migration')".scalar_opt<str>()?
+            if found != .Some(name.clone()) { fail NotOnPath { schema: schema.clone(), found } }
+            applied
+        }
+    })?
+}

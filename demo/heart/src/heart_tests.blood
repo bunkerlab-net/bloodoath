@@ -25,7 +25,7 @@ test "the settings have the values of the help page" {
         assert config.http_port == 8080 && config.management_port == 9000 && config.shutdown_timeout_ms == 10_000 && config.log_format == .Json
         assert config.outbound.private_hosts == ["issuer.internal", "10.0.0.7"] && config.outbound.self_url.is_none() && config.assets_dir.is_none()
         assert config.database is .Postgres(_) && config.log_level == .Debug
-        assert config.db_connections == 10 && config.workers == 12
+        assert config.db_connections == 10 && config.workers == 12 && config.db_schema.name() == "oath"
         assert config.openbao.login is .Kubernetes { role, jwt_file, .. } && role == "oath" && jwt_file == "/var/run/secrets/openbao/token"
     }
 }
@@ -50,6 +50,9 @@ test "a mistake in the settings stops the server and says which one" {
     assert refusal([("OATH_WORKERS", "6"), ("OATH_DB_CONNECTIONS", "1000")]) == ""
     assert refusal([("OATH_DB_URL", "sqlite:/tmp/a.db")]) == ""
     assert refusal([("OATH_DB_URL", "sqlite:/tmp/a.db"), ("OATH_DB_CONNECTIONS", "10")]) == "OATH_DB_CONNECTIONS has no effect with SQLite"
+    assert refusal([("OATH_DB_URL", "sqlite:/tmp/a.db"), ("OATH_DB_SCHEMA", "own")]) == "OATH_DB_SCHEMA has no effect with SQLite"
+    assert refusal([("OATH_DB_SCHEMA", "own_1")]) == ""
+    for bad in ["Own", "a;b", "pg_own"] { assert refusal([("OATH_DB_SCHEMA", bad.clone())]).starts_with("OATH_DB_SCHEMA must have only") }
     let database = refusal([("OATH_DB_URL", "mysql://oath:hunter2@db/oath")])
     assert database.starts_with("OATH_DB_URL must start with") && !database.contains("hunter2")
     assert refusal([("OATH_LOG_LEVEL", "loud")]).starts_with("OATH_LOG_LEVEL must be")

@@ -7,7 +7,8 @@ namespace marrow
 /// The advisory lock that a migrating replica holds: `oath` in ASCII.
 const MIGRATION_LOCK: i64 = 0x6f_61_74_68
 
-/// Applies the pending migrations and returns how many there were.
+/// Applies the pending migrations and returns how many there were. On PostgreSQL, the tables go to the first schema on the
+/// `search_path` of the connection. An application calls [[migrate_in]], which names one.
 ///
 /// The application has migrations of its own in the same database, and `sql.migrate` can keep only one
 /// list. So the tables of Bloodoath start with `oath_`, and `oath_migration` remembers which of ours ran.
@@ -20,35 +21,49 @@ const MIGRATION_LOCK: i64 = 0x6f_61_74_68
 /// limit they were opened with, so use a pool that no request shares.
 pub fn migrate() -> u64 needs { sql.Db } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> u64 {
-        if sql.Db.dialect() is .Postgres { let _ = tx.exec(sql"SELECT pg_advisory_xact_lock($MIGRATION_LOCK)")? }
-        let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS oath_migration (version BIGINT PRIMARY KEY, checksum TEXT NOT NULL)")?
-        let applied: u64 = 0
-        for step in migrations() {
-            let print = sql.Migration.checksum(step.up)
-            if tx.scalar_opt<str>(sql"SELECT checksum FROM oath_migration WHERE version = ${step.version}")? is .Some(known) {
-                if known != print { fail sql.Error.MigrationMismatch { version: step.version } }
-                continue
-            }
-            for statement in statements(step.up) { let _ = tx.exec(sql.unsafe_raw(statement))? }
-            let _ = tx.exec(sql"INSERT INTO oath_migration (version, checksum) VALUES (${step.version}, $print)")?
-            applied += 1
+        provide { sql.InTx(tx.id()) } {
+            lock_migrations()?
+            apply()?
         }
-        applied
     })?
+}
+
+/// Waits until no other replica migrates, and holds the others back until the transaction ends.
+fn lock_migrations() needs { sql.Db } fails { sql.Error } {
+    if sql.Db.dialect() is .Postgres { let _ = sql"SELECT pg_advisory_xact_lock($MIGRATION_LOCK)".exec()? }
+}
+
+/// Runs what is pending, inside of the caller's transaction. It creates nothing if nothing is pending, so a user without the
+/// right to create tables can call it then.
+fn apply() -> u64 needs { sql.Db } fails { sql.Error } {
+    let is_new = match sql.Db.dialect() { .Postgres => sql"SELECT to_regclass('oath_migration') IS NULL".scalar<bool>()?, _ => true }
+    if is_new { let _ = sql"CREATE TABLE IF NOT EXISTS oath_migration (version BIGINT PRIMARY KEY, checksum TEXT NOT NULL)".exec()? }
+    let applied: u64 = 0
+    for step in migrations() {
+        let print = sql.Migration.checksum(step.up)
+        if sql"SELECT checksum FROM oath_migration WHERE version = ${step.version}".scalar_opt<str>()? is .Some(known) {
+            if known != print { fail sql.Error.MigrationMismatch { version: step.version } }
+            continue
+        }
+        for statement in statements(step.up) { let _ = sql.unsafe_raw(statement).exec()? }
+        let _ = sql"INSERT INTO oath_migration (version, checksum) VALUES (${step.version}, $print)".exec()?
+        applied += 1
+    }
+    applied
 }
 
 /// The statements of a migration. Ours have a semicolon only at the end of each.
 priv fn statements(script: str) -> Vec<str> { [part.clone() for part in script.split(";\n") if !part.trim().is_empty()] }
 
-/// [[migrate]] on a connection of its own that no socket limit applies to, as long as the caller
+/// [[migrate_in]] on a connection of its own that no socket limit applies to, as long as the caller
 /// provides no tourniquet. Use this at startup, before the pool that serves requests exists.
-pub fn migrate_postgres(url: str) -> u64
+pub fn migrate_postgres(settings: sql.pg.PoolConfig, schema: Schema) -> u64
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
-    fails { sql.Error }
+    fails { sql.Error, NotOnPath }
 {
-    let pool = sql.pg.Pool.open_url(url)?
+    let pool = sql.pg.Pool.open(settings)?
     defer pool.close()
-    provide { sql.pg.Pooled(pool) } { migrate()? }
+    provide { sql.pg.Pooled(pool) } { migrate_in(schema)? }
 }
 
 /// The database's clock in milliseconds since 1970. Replicas compare times against it, because

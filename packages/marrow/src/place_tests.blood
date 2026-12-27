@@ -1,0 +1,159 @@
+/// The schema of PostgreSQL that holds the tables, and the rights that the README lists.
+namespace marrow
+
+test "a schema has a name that needs no quotes" {
+    for good in ["oath", "public", "_own", "a1_b"] { assert Schema.new(good) is .Some(_) }
+    for bad in ["", "Oath", "1a", "a-b", "a b", "a\"b", "a;b", "ö", "pg_own", "information_schema", "a".repeat(64)] { assert Schema.new(bad) is .None }
+    assert Schema.standard().name() == "oath"
+}
+
+@derive(Copy)
+priv struct Done {}
+
+test "the application's tables stay out of the schema, also if the user has the same name" {
+    for (user, name, path) in [("app", "oath", "\"$$user\",public,oath"), ("oath", "oath", "public,oath"), ("app", "public", "\"$$user\",public")] {
+        let settings = sql.pg.PoolConfig.from_pg(pg.Config.from_url("postgres://$user@localhost/app")?)
+        let .Some(schema) = Schema.new(name) else { fail sql.Error.NotFound }
+        schema.on_path(mut settings)
+        assert settings.pg.options == "-c search_path=$path"
+    }
+}
+
+priv fn unique() -> str needs { std.sys.Random } fails { std.os.Errno } { plasma.new_id()?.replace("-", "") }
+
+priv fn run(statement: str) needs { sql.Db } fails { sql.Error } { let _ = sql.unsafe_raw(statement).exec()? }
+
+priv fn count_schemas(name: str) -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM pg_namespace WHERE nspname = $name".scalar<i64>()? }
+
+priv fn schema_of(table: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT n.nspname::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = to_regclass($table)".scalar_opt<str>()? ?? ""
+}
+
+test "the tables go to a schema of their own, and those of the application do not" {
+    provide { std.sys.Host } {
+        if vial.postgres_url() is .Some(url) {
+            let id = unique()?
+            let .Some(schema) = Schema.new("s_$id") else { fail sql.Error.NotFound }
+            let settings = sql.pg.PoolConfig.from_pg(pg.Config.from_url(url)?)
+            schema.on_path(mut settings)
+            assert migrate_postgres(settings, schema)? == migrations().len()
+            assert migrate_postgres(settings, schema)? == 0
+            let pool = sql.pg.Pool.open(settings)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } {
+                assert schema_of("oath_record")? == "s_$id"
+                run("CREATE TABLE app_$id (id BIGINT)")?
+                assert schema_of("app_$id")? == "public"
+                run("DROP TABLE app_$id")?
+                // The transaction of a caller keeps its path.
+                sql.tx_write(|mut tx: sql.Tx| -> () {
+                    provide { sql.InTx(tx.id()) } {
+                        let path = sql"SELECT current_setting('search_path')".scalar<str>()?
+                        assert migrate_in(schema)? == 0
+                        assert sql"SELECT current_setting('search_path')".scalar<str>()? == path
+                    }
+                })?
+            }
+            // Whoever names a path has decided.
+            let own = settings.pg.options.clone()
+            Schema.standard().on_path(mut settings)
+            assert settings.pg.options == own
+        } else { assert std.sys.Env.var("OATH_TEST_PG_URL").is_none() }
+    }
+}
+
+test "a connection that finds the tables elsewhere stops the migration, and nothing stays behind" {
+    provide { std.sys.Host } {
+        if vial.postgres_url() is .Some(url) {
+            let name = "s_${unique()?}"
+            let .Some(schema) = Schema.new(name) else { fail sql.Error.NotFound }
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } {
+                let found: Option<str> = .Some("nothing failed")
+                try { let _ = migrate_in(schema)? } catch { NotOnPath { found: other, .. } => { found = other }, _ => ? }
+                assert found is .None && count_schemas(name)? == 0
+                // An older installation, in another schema.
+                let _ = migrate()?
+                try { let _ = migrate_in(schema)? } catch { NotOnPath { found: other, .. } => { found = other }, _ => ? }
+                assert found == .Some(sql"SELECT current_schema()::text".scalar<str>()?) && count_schemas(name)? == 0
+            }
+        } else { assert std.sys.Env.var("OATH_TEST_PG_URL").is_none() }
+    }
+}
+
+/// Whatever a running replica does with the tables.
+priv fn use_everything() needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let own = marrow.tenant.create("rights")?
+    marrow.tenant.add_route(own, "key")?
+    assert marrow.tenant.find_by_key("key")? is .Some(_)
+    assert marrow.once.put(own, "s", "k", "v", 60_000)? && marrow.once.take(own, "s", "k")? == .Some("v")
+    marrow.cache.set(own, "s", "k", "v", 60_000)?
+    assert marrow.cache.get(own, "s", "k")? == .Some("v")
+    let _ = marrow.outbox.put(own, "rights", "{}", 0, .Some("somebody"))?
+    let .Some(errand) = marrow.outbox.take(["rights"], 60_000)? else { fail sql.Error.NotFound }
+    assert marrow.outbox.finish(errand)?
+    let .Some(lease) = marrow.lease.acquire("rights", "me", 60_000)? else { fail sql.Error.NotFound }
+    marrow.lease.release(lease)?
+    let _ = marrow.pickup.add(own, "c", ["r"], "{}")?
+    let waiting = marrow.pickup.take(own, "c", .None, 10)?
+    assert waiting.len() == 1
+    marrow.pickup.remove(own, "c", [waiting[0].id.clone()])?
+    let _ = marrow.sweep.run(100)?
+    marrow.tenant.delete(own)?
+}
+
+priv fn check_rights(id: str) needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, NotOnPath, Done } {
+    let .Some(schema) = Schema.new("s_$id") else { fail sql.Error.NotFound }
+    let .Some(ready) = Schema.new("z_$id") else { fail sql.Error.NotFound }
+    let database = sql"SELECT quote_ident(current_database())".scalar<str>()?
+    for role in ["migrator", "runner", "nobody"] { run("CREATE ROLE ${role}_$id NOLOGIN")? }
+    let _ = sql"SELECT set_config('search_path', ${"s_$id,z_$id"}, true)".scalar<str>()?
+
+    // The right to create schemas in the database is needed once.
+    run("SET LOCAL ROLE nobody_$id")?
+    let refused: Option<u64> = try migrate_in(schema)
+    assert refused.is_none()
+    run("SET LOCAL ROLE NONE")?
+    run("GRANT CREATE ON DATABASE $database TO migrator_$id")?
+    run("SET LOCAL ROLE migrator_$id")?
+    assert migrate_in(schema)? == migrations().len()
+
+    // A role that only runs the application. The README has these statements.
+    run("GRANT USAGE ON SCHEMA s_$id TO runner_$id")?
+    run("GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA s_$id TO runner_$id")?
+    run("ALTER DEFAULT PRIVILEGES IN SCHEMA s_$id GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO runner_$id")?
+    run("CREATE TABLE s_$id.oath_later (id BIGINT)")?
+    run("SET LOCAL ROLE runner_$id")?
+    assert migrate_in(schema)? == 0
+    use_everything()?
+    assert sql"SELECT count(*) FROM oath_later".scalar<i64>()? == 0
+    let made: Option<()> = try sql.tx_write(|mut tx: sql.Tx| -> () { provide { sql.InTx(tx.id()) } { run("CREATE TABLE s_$id.oath_x (id BIGINT)")? } })
+    assert made.is_none()
+
+    // Somebody else made the schema, so no right in the database is needed.
+    run("SET LOCAL ROLE NONE")?
+    let _ = sql"SELECT set_config('search_path', ${"z_$id"}, true)".scalar<str>()?
+    run("CREATE SCHEMA z_$id AUTHORIZATION nobody_$id")?
+    run("SET LOCAL ROLE nobody_$id")?
+    assert migrate_in(ready)? == migrations().len()
+    use_everything()?
+    run("SET LOCAL ROLE NONE")?
+    fail Done {}
+}
+
+test "the rights in the README are enough, and no superuser or CREATEDB is among them" {
+    provide { std.sys.Host } {
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            let id = unique()?
+            let is_done = false
+            // Roles belong to the whole server, so the transaction never commits.
+            provide { sql.pg.Pooled(pool) } {
+                try { sql.tx_write(|mut tx: sql.Tx| -> () { provide { sql.InTx(tx.id()) } { check_rights(id)? } })? } catch { Done {} => { is_done = true }, _ => ? }
+                assert is_done && sql"SELECT count(*) FROM pg_roles WHERE rolname LIKE ${"%_$id"}".scalar<i64>()? == 0
+            }
+        } else { assert std.sys.Env.var("OATH_TEST_PG_URL").is_none() }
+    }
+}

@@ -53,9 +53,10 @@ priv fn serve_stored(config: Config, assets: Vec<Asset>) needs { Host, cannula.C
         .Postgres(url) => {
             let settings = sql.pg.PoolConfig.from_pg(pg.Config.from_url(url) catch { _ => fail arrest("OATH_DB_URL is not a valid PostgreSQL URL") })
             settings.max_size = config.db_connections
+            config.db_schema.on_path(mut settings)
             let pool = sql.pg.Pool.open(settings) catch { _ => fail arrest("the connections to PostgreSQL can't be set up") }
             defer pool.close()
-            provide { Store.Postgres(url, pool) } { circulate(config, assets)? }
+            provide { Store.Postgres(settings, config.db_schema, pool) } { circulate(config, assets)? }
         }
     }
 }

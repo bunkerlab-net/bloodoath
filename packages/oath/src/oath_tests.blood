@@ -140,10 +140,12 @@ priv fn check_limits(config: Config) needs { Body, cannula.Recorded } fails { sq
 }
 
 priv fn check_all(is_slow: bool) needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.test.Asserts }
-    fails { sql.Error, std.os.Errno, antibody.Fault, spleen.Fault, synapse.Fault, capsid.Error }
+    fails { sql.Error, std.os.Errno, antibody.Fault, spleen.Fault, synapse.Fault, capsid.Error, marrow.NotOnPath }
 {
     let config = Config.at("https://agent.example/")
-    let _ = migrate()?
+    // Each test has a PostgreSQL schema of its own.
+    let schema: Option<marrow.Schema> = if sql.Db.dialect() is .Postgres { marrow.Schema.new(sql"SELECT current_schema()::text".scalar<str>()?) } else { .None }
+    let _ = migrate(schema)?
     provide { std.Log.Null, vial.Keys.Memory(), cannula.Cannula.Canned([]), Swamp(), cannula.Cannula.Budgeted() } {
         provide { genome.Resolvers.Builtin(genome.Config { public_url: .Some(config.public_url.clone()) }), genome.Registrars.Builtin() } {
             provide {

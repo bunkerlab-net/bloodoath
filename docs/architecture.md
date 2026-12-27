@@ -82,7 +82,7 @@ Credo's packages for ledgers (`indy-vdr`, `cheqd`, `hedera`), Askar, React Nativ
 
 PostgreSQL 18 or 19 is for production, and high availability requires it. **SQLite supports exactly one replica**, because it is one local file.
 
-Bloodoath lives in the application's database. Its tables start with `oath_`, and it tracks its own migrations, so the two never meet. The application provides the connection, and can put its own changes and Bloodoath's into one transaction.
+Bloodoath lives in the application's database. On PostgreSQL its tables are in a schema of their own, `oath` unless the application names another, which the first migration creates. Their names start with `oath_`, and it tracks its own migrations, so the two never meet. It needs the right to create that schema, and never to create a database. [The page of `marrow`](../packages/marrow/README.md#rights-in-postgresql) lists all rights. The application provides the connection, and can put its own changes and Bloodoath's into one transaction.
 
 Replicas may start, stop and fail in any order. One at a time migrates, under a PostgreSQL advisory lock, and the others wait. Work that must happen once takes a lease or a row of the outbox, which another replica takes over when its time ends. Time limits use the database's clock.
 

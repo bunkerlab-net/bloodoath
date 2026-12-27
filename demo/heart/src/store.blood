@@ -5,7 +5,7 @@ namespace heart
 pub shareable service Store {
     /// Applies the pending migrations of Bloodoath and then those of the demo, and returns how many there were.
     /// While another replica migrates, it waits.
-    fn migrate() -> u64 fails { sql.Error }
+    fn migrate() -> u64 fails { sql.Error, marrow.NotOnPath }
     /// How many errands failed for good. It also shows that the database answers and has its tables.
     fn count_lost() -> i64 fails { sql.Error }
     /// Removes some of what has expired, and returns how many rows went.
@@ -49,12 +49,12 @@ pub layer Store.Sqlite(ventricle: marrow.Ventricle): Store needs { cannula.Cannu
     fn serve(agent: oath.Config, call: vein.Call) -> http.Response { provide { marrow.Ventricle.Db(ventricle) } { ask_oath(agent, call) } }
 }
 
-/// `url` is for the migrations of Bloodoath, which take a connection of their own without a time limit.
-pub layer Store.Postgres(url: str, pool: sql.pg.Pool): Store
+/// `settings` are those of `pool`. The migrations of Bloodoath take a connection of their own without a time limit.
+pub layer Store.Postgres(settings: sql.pg.PoolConfig, schema: marrow.Schema, pool: sql.pg.Pool): Store
     needs { cannula.Cannula, spleen.Keys, std.Log, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, marrow.SocketOptions }
 {
-    fn migrate() -> u64 fails { sql.Error } {
-        let applied = marrow.migrate_postgres(url)?
+    fn migrate() -> u64 fails { sql.Error, marrow.NotOnPath } {
+        let applied = marrow.migrate_postgres(settings, schema)?
         applied + provide { sql.pg.Pooled(pool) } { migrate_visitors()? }
     }
     fn count_lost() -> i64 fails { sql.Error } {

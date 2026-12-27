@@ -86,10 +86,68 @@ waits for a receiver.
 A tenant with many slow receivers could still keep every worker busy. `take` with `most` passes over a tenant that has so many
 errands at work. One that waits for its next attempt does not count.
 
+## The schema in PostgreSQL
+
+The tables are in the schema `oath`, unless the application names another one. The migration creates it if there is none.
+`Schema.on_path` lets a connection find the tables, so call it for the settings of the pool:
+
+```blood
+let schema = marrow.Schema.standard()   // or marrow.Schema.new("credentials"), which is .None for a name that can't be used
+let settings = sql.pg.PoolConfig.from_pg(pg.Config.from_url(url)?)
+schema.on_path(mut settings)
+let _ = marrow.migrate_postgres(settings, schema)?
+let pool = sql.pg.Pool.open(settings)?
+```
+
+- The schema comes last in the `search_path`. So tables that the application creates without naming a schema go where they
+  went before, usually to `public`.
+- Settings that name a `search_path` already stay as they are, and then the schema must be on it.
+- PgBouncer refuses the `options` that `on_path` sets. Set the path for the role instead:
+  `ALTER ROLE app SET search_path = "$user", public, oath`. Leave out `"$user"` if the role is called like the schema, or
+  the application's own tables go there too. `on_path` does the same.
+- If the connection would find the tables elsewhere or nowhere, the migration fails with `marrow.NotOnPath` and changes
+  nothing. An older installation has them in `public`. Name that schema, or move each table with
+  `ALTER TABLE oath_record SET SCHEMA oath`.
+
+SQLite has no schemas, and ignores the name.
+
+## Rights in PostgreSQL
+
+Bloodoath never needs a superuser, `CREATEDB`, `CREATEROLE` or an extension. Somebody else creates the database.
+
+| Who | Needs |
+| --- | --- |
+| The role that migrates, the first time | `CONNECT` and `CREATE` on the database, to create the schema. It then owns the schema and the tables |
+| The same role later | Nothing more. Keep using it, because only the owner of a table can change it |
+| A role that only runs the application | `CONNECT` on the database, `USAGE` on the schema, and `SELECT`, `INSERT`, `UPDATE` and `DELETE` on its tables |
+
+One role for everything is the simplest:
+
+```sql
+GRANT CONNECT, CREATE ON DATABASE app TO app;
+```
+
+Without `CREATE` on the database, let an administrator create the schema:
+
+```sql
+CREATE SCHEMA oath AUTHORIZATION app;
+```
+
+With two roles, the one that migrates runs this once after its first migration. The last line is for tables of later releases:
+
+```sql
+GRANT USAGE ON SCHEMA oath TO runner;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA oath TO runner;
+ALTER DEFAULT PRIVILEGES IN SCHEMA oath GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO runner;
+```
+
+`runner` can call the migration too. It does nothing if none is pending, and fails otherwise. A test runs all of this with
+roles that have only these rights.
+
 ## Migrations
 
-`marrow.migrate_postgres(url)` applies them on PostgreSQL, and `marrow.migrate()` on the database that is provided. One
-replica migrates and the others wait, however long that takes. So don't call them under `Tourniquet`, which limits how
+`marrow.migrate_postgres(settings, schema)` applies them on PostgreSQL, and `marrow.migrate()` on the SQLite file that is
+provided. One replica migrates and the others wait, however long that takes. So don't call them under `Tourniquet`, which limits how
 long a database may take to answer.
 
 The application has migrations of its own in the same database. So all tables here start with `oath_`, and

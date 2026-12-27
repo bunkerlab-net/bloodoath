@@ -20,6 +20,7 @@ priv fn setting(name: str, fallback: Option<str>, help: str) -> Setting { Settin
 pub fn settings() -> Vec<Setting> {
     [
         setting("OATH_DB_URL", .None, "postgres://.. or sqlite:<path>. SQLite supports one replica only"),
+        setting("OATH_DB_SCHEMA", .Some(marrow.DEFAULT_SCHEMA), "postgres: the schema for the tables of Bloodoath. It is created if there is none"),
         setting("OATH_DB_CONNECTIONS", .Some("10"), "postgres: how many connections this replica may open. The database limits all replicas together"),
         setting("OATH_WORKERS", .Some("12"), "How many requests are answered at once. More only help with as many connections"),
         setting("OATH_PUBLIC_URL", .None, "The URL under which browsers and wallets reach this server"),
@@ -51,6 +52,7 @@ pub enum LogFormat { Json, Pretty }
 
 pub struct Config {
     pub database: Database,
+    pub db_schema: marrow.Schema,
     /// Only PostgreSQL has more than one.
     pub db_connections: u64,
     pub workers: u64,
@@ -102,7 +104,7 @@ priv fn read_database() -> Database needs { std.sys.Env } fails { Arrest } {
     let url = required("OATH_DB_URL")?
     if url.starts_with("postgres://") || url.starts_with("postgresql://") { return .Postgres(url) }
     if url.starts_with("sqlite:") && url.len() > 7 {
-        if std.sys.Env.var("OATH_DB_CONNECTIONS") is .Some(_) { fail arrest("OATH_DB_CONNECTIONS has no effect with SQLite") }
+        for name in ["OATH_DB_CONNECTIONS", "OATH_DB_SCHEMA"] { if std.sys.Env.var(name) is .Some(_) { fail arrest("$name has no effect with SQLite") } }
         return .Sqlite(url[7..].clone())
     }
     fail arrest("OATH_DB_URL must start with postgres:// or be sqlite:<path>")
@@ -137,6 +139,8 @@ pub fn Config.from_env() -> Config needs { std.sys.Env } fails { Arrest } {
     let public_url = required("OATH_PUBLIC_URL")?
     let config = Config {
         database: read_database()?,
+        db_schema: marrow.Schema.new(required("OATH_DB_SCHEMA")?)
+            ?? fail arrest("OATH_DB_SCHEMA must have only lowercase letters, digits and _, and can't be a name that PostgreSQL keeps for itself"),
         db_connections: number("OATH_DB_CONNECTIONS", 2, 1_000)?,
         workers: number("OATH_WORKERS", MIN_WORKERS, 256)?,
         outbound: cannula.Config { private_hosts: read_hosts(), public_url: .Some(public_url.clone()), self_url: text("OATH_SELF_URL") },
