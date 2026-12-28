@@ -25,7 +25,7 @@ priv const READ_TIMEOUT_MS: u64 = 10_000
 
 /// Makes sure that the SQLite file is there and can be opened. A problem here can't go away by itself.
 fn prepare_file(path: str) needs { std.sys.Fs, std.sys.Clock } fails { Arrest } {
-    marrow.create_private_file(path) catch { std.sys.IoError { kind, .. } => fail arrest("could not create the SQLite file $path: ${kind.message()}") }
+    ventricle.create_private_file(path) catch { std.sys.IoError { kind, .. } => fail arrest("could not create the SQLite file $path: ${kind.message()}") }
     try {
         provide { sql.sqlite.Open(path, trusted: true) } { let _ = sql"SELECT count(*) FROM sqlite_master".scalar<i64>()? }
     } catch { e => fail arrest("could not open the SQLite file $path: $e") }
@@ -40,13 +40,13 @@ priv fn work_one(agent: oath.Config, lane: oath.Lane) -> bool needs { Marrow } f
     (lane is .Quick && delete_wallet(agent)?) || work_for_oath(agent, lane)
 }
 
-pub layer Store.Sqlite(ventricle: marrow.Ventricle): Store needs { cannula.Cannula, spleen.Keys, std.Log, std.sys.Clock, std.sys.Random } {
-    fn migrate() -> u64 fails { sql.Error } { provide { marrow.Ventricle.Db(ventricle) } { marrow.migrate()? + migrate_visitors()? } }
-    fn count_lost() -> i64 fails { sql.Error } { provide { marrow.Ventricle.Db(ventricle) } { marrow.outbox.count_lost()? } }
-    fn sweep() -> i64 fails { sql.Error } { provide { marrow.Ventricle.Db(ventricle) } { sweep_all()? } }
-    fn work(agent: oath.Config, lane: oath.Lane) -> bool fails { sql.Error } { provide { marrow.Ventricle.Db(ventricle) } { work_one(agent, lane)? } }
-    fn attend(site: Site, agent: oath.Config, call: Call) -> http.Response { provide { marrow.Ventricle.Db(ventricle) } { answer(site, agent, call) } }
-    fn serve(agent: oath.Config, call: vein.Call) -> http.Response { provide { marrow.Ventricle.Db(ventricle) } { ask_oath(agent, call) } }
+pub layer Store.Sqlite(v: ventricle.Ventricle): Store needs { cannula.Cannula, spleen.Keys, std.Log, std.sys.Clock, std.sys.Random } {
+    fn migrate() -> u64 fails { sql.Error } { provide { ventricle.Ventricle.Db(v) } { marrow.migrate()? + migrate_visitors()? } }
+    fn count_lost() -> i64 fails { sql.Error } { provide { ventricle.Ventricle.Db(v) } { marrow.outbox.count_lost()? } }
+    fn sweep() -> i64 fails { sql.Error } { provide { ventricle.Ventricle.Db(v) } { sweep_all()? } }
+    fn work(agent: oath.Config, lane: oath.Lane) -> bool fails { sql.Error } { provide { ventricle.Ventricle.Db(v) } { work_one(agent, lane)? } }
+    fn attend(site: Site, agent: oath.Config, call: Call) -> http.Response { provide { ventricle.Ventricle.Db(v) } { answer(site, agent, call) } }
+    fn serve(agent: oath.Config, call: vein.Call) -> http.Response { provide { ventricle.Ventricle.Db(v) } { ask_oath(agent, call) } }
 }
 
 /// `settings` are those of `pool`. The migrations of Bloodoath take a connection of their own without a time limit.

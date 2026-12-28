@@ -168,18 +168,7 @@ During a rolling update the old replicas still run on the new schema, so add fir
 for each request reads one table by its key there, as `record.find_unique` does. PostgreSQL has no such problem once it has
 statistics, which it collects by itself.
 
-Opening a SQLite file reads the whole log of recent changes, and so does the first statement after a change by another
-connection. So a server keeps one connection open in a `marrow.Ventricle`, and gives each request `marrow.Ventricle.Db`:
-
-```blood
-let ventricle = marrow.Ventricle.new()
-defer ventricle.release()
-scope {
-    let running = fork { ventricle.run(path) }
-    defer { ventricle.close(); running.join_ok() }
-    // In each worker: provide { marrow.Ventricle.Db(ventricle) } { .. }
-}
-```
+A server on SQLite keeps one connection open, with the package [`ventricle`](../ventricle/README.md).
 
 Blood's SQLite supports a correlated subquery only on one column of the outer table, and no `WITH RECURSIVE`. Use
 `IN (SELECT ...)`.

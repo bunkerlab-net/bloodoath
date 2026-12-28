@@ -75,7 +75,7 @@ These functions need `oath.Body`. From the outside to the inside:
 
 | Service | Layer |
 | --- | --- |
-| `sql.Db` | `sql.pg.Pooled(pool)`, or `marrow.Ventricle.Db(ventricle)` for one replica with SQLite |
+| `sql.Db` | `sql.pg.Pooled(pool)`, or [`ventricle.Ventricle.Db(store)`](../ventricle/README.md) for one replica with SQLite |
 | `std.Log` | The application's |
 | `cannula.Cannula` | `Cannula.Live(config)`. It reaches no private address unless told to |
 | `spleen.Keys`, `spleen.Access` | `Keys.Bao(config)` |

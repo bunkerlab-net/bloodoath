@@ -89,15 +89,15 @@ priv fn settle_stored(url: str) -> Actor needs { Marrow } fails { Broken } {
     }
 }
 
-priv layer Store.File(ventricle: marrow.Ventricle): Store needs { cannula.Cannula, spleen.Keys, std.Log, std.sys.Clock, std.sys.Random } {
+priv layer Store.File(v: ventricle.Ventricle): Store needs { cannula.Cannula, spleen.Keys, std.Log, std.sys.Clock, std.sys.Random } {
     fn settle(url: str) -> Actor fails { sql.Error, marrow.NotOnPath, Broken } {
-        provide { marrow.Ventricle.Db(ventricle) } {
+        provide { ventricle.Ventricle.Db(v) } {
             let _ = oath.migrate()?
             settle_stored(url)?
         }
     }
-    fn serve(a: Actor, call: vein.Call) -> http.Response { provide { marrow.Ventricle.Db(ventricle) } { serve_stored(a, call) } }
-    fn work(a: Actor) -> bool fails { sql.Error } { provide { marrow.Ventricle.Db(ventricle) } { work_stored(a)? } }
+    fn serve(a: Actor, call: vein.Call) -> http.Response { provide { ventricle.Ventricle.Db(v) } { serve_stored(a, call) } }
+    fn work(a: Actor) -> bool fails { sql.Error } { provide { ventricle.Ventricle.Db(v) } { work_stored(a)? } }
 }
 
 priv layer Store.Postgres(settings: sql.pg.PoolConfig, pool: sql.pg.Pool): Store
@@ -168,12 +168,12 @@ priv fn open(port: u16, url: str) needs { Host, std.Log, cannula.Cannula, spleen
         provide { Store.Postgres(settings, pool) } { listen(port, url, POSTGRES_WORKERS, std.sync.Semaphore.new(0))? }
         return
     }
-    let ventricle = marrow.Ventricle.new()
-    defer ventricle.release()
+    let v = ventricle.Ventricle.new()
+    defer v.release()
     scope {
-        let beating = fork { ventricle.run(place) }
-        defer { ventricle.close(); beating.join_ok() }
-        provide { Store.File(ventricle) } { listen(port, url, WORKERS, std.sync.Semaphore.new(0))? }
+        let beating = fork { v.run(place) }
+        defer { v.close(); beating.join_ok() }
+        provide { Store.File(v) } { listen(port, url, WORKERS, std.sync.Semaphore.new(0))? }
     }
 }
 
