@@ -12,7 +12,7 @@ Bloodoath is a library for applications that issue, hold and verify digital cred
 ## Hello World
 
 A college issues a degree, a student shows a part of it, and an employer checks that part. You need
-[mise](https://mise.jdx.dev), activated in your shell, which installs Blood, and Clang.
+[mise](https://mise.jdx.dev), activated in your shell. It installs Blood and Clang.
 
 ```sh
 git clone https://github.com/bunkerlab-net/bloodoath
@@ -59,7 +59,7 @@ Blood fetches Bloodoath from GitHub. Start with the example:
 
 ```sh
 mkdir -p my-agent/src && cd my-agent
-mise use github:anomalyco/blood@0.0.26
+mise use github:anomalyco/blood@0.0.26 clang@23.1.7
 curl -fsSL https://raw.githubusercontent.com/bunkerlab-net/bloodoath/master/demo/hello/src/main.blood -o src/main.blood
 ```
 

@@ -110,6 +110,6 @@ Blood's `std.crypto` and `tls` are pre-alpha and unaudited, and Bloodoath adds m
 
 ## Known problems of Blood 0.0.26
 
-- Clang 23.1.0 to 23.1.6 can translate loops wrongly when it optimizes. Blood warns about it and builds all the same. Use a newer one, or name another one in `BLOOD_CC`. The image has Clang 21.
+- Clang 23.1.0 to 23.1.6 can translate loops wrongly when it optimizes. Blood warns about it and builds all the same. `mise.toml` pins 23.1.7, which is fixed. The image has Clang 21.
 - Its TLS speaks version 1.3 only, so Bloodoath can't reach a server that offers nothing newer than 1.2.
 - The system's resolver can't be interrupted, so a slow name server can hold a call beyond its time limit. Limit it in the system's settings, for example with `options timeout:2 attempts:1` in `resolv.conf`.
