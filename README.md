@@ -55,25 +55,54 @@ database and no OpenBao.
 
 ### In your own project
 
-Clone Bloodoath into your workspace, and start with a copy of the example:
+Blood fetches Bloodoath from GitHub. Start with the example:
 
 ```sh
-mkdir my-agent && cd my-agent
-mise use github:anomalyco/blood@0.0.25
-git clone https://github.com/bunkerlab-net/bloodoath
-cp -R bloodoath/demo/hello app
+mkdir -p my-agent/src && cd my-agent
+mise use github:anomalyco/blood@0.0.26
+curl -fsSL https://raw.githubusercontent.com/bunkerlab-net/bloodoath/master/demo/hello/src/main.blood -o src/main.blood
 ```
 
-Add a file `workspace.blood`:
+Add a file `package.blood`. Blood wants to know what each package may do, also of those that you don't use yourself:
 
 ```blood
-Workspace {
-    members: ["app", "bloodoath/packages/*"]
-    toolchain: "0.0.25"
+Package {
+    name: "hello"
+    version: "0.1.0"
+    src: "src"
+    entry: "hello.main"
+    toolchain: "0.0.26"
+    deps: [
+        Dep { name: "cannula", source: .Git { url: "https://github.com/bunkerlab-net/bloodoath", branch: "master", path: "packages/cannula" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "capsid", source: .Git { url: "https://github.com/bunkerlab-net/bloodoath", branch: "master", path: "packages/capsid" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "genome", source: .Git { url: "https://github.com/bunkerlab-net/bloodoath", branch: "master", path: "packages/genome" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "marrow", source: .Git { url: "https://github.com/bunkerlab-net/bloodoath", branch: "master", path: "packages/marrow" }, caps: [.Clock, .Fs, .Net, .Random], allow_ffi: true }
+        Dep { name: "oath", source: .Git { url: "https://github.com/bunkerlab-net/bloodoath", branch: "master", path: "packages/oath" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "plasma", source: .Git { url: "https://github.com/bunkerlab-net/bloodoath", branch: "master", path: "packages/plasma" }, caps: [.Clock, .Random] }
+        Dep { name: "receptor", source: .Git { url: "https://github.com/bunkerlab-net/bloodoath", branch: "master", path: "packages/receptor" }, caps: [] }
+        Dep { name: "serum", source: .Git { url: "https://github.com/bunkerlab-net/bloodoath", branch: "master", path: "packages/serum" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "spleen", source: .Git { url: "https://github.com/bunkerlab-net/bloodoath", branch: "master", path: "packages/spleen" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "vial", source: .Git { url: "https://github.com/bunkerlab-net/bloodoath", branch: "master", path: "packages/vial" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+    ]
+    // What the packages behind these may use.
     grants: [
-        Grant { via: ["sql.pg", "pg"], caps: [.Clock, .Fs, .Net, .Random] }
+        Grant { via: ["oath", "antibody"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["capsid", "clot"], caps: [.Clock, .Fs, .Random] }
+        Grant { via: ["oath", "tissue", "helix"], caps: [.Clock, .Random] }
+        Grant { via: ["oath", "antibody", "hemoglobin"], caps: [.Random] }
+        Grant { via: ["cannula", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["oath", "nerve"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["vial", "pg"], caps: [.Clock, .Fs, .Net, .Random] }
+        Grant { via: ["cannula", "http", "schedule"], caps: [.Clock] }
+        Grant { via: ["marrow", "sql.pg"], caps: [.Clock, .Fs, .Net, .Random] }
+        Grant { via: ["oath", "synapse"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["oath", "tissue"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["cannula", "tls"], caps: [.Fs] }
+        Grant { via: ["cannula", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["oath", "vein"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }
 ```
@@ -83,7 +112,7 @@ blood pkg lock
 blood run hello.main
 ```
 
-`blood pkg add` can't fetch Bloodoath: this repository names its commits with SHA-256, and Blood 0.0.25 only knows SHA-1.
+`package.lock` keeps the commit and the hash of each package. `blood pkg update` takes the newest ones. If you use another package of Bloodoath, add a `Dep` for it. When a permission is missing, `blood pkg lock` prints the line to add.
 
 ### Next
 
