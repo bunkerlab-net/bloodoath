@@ -19,9 +19,12 @@ const INPUTS = '../../titer/inputs.json'
 
 type Run = { operation: string; count: number; elapsed_ns: number; cpu_ns: number; p50_ns: number; p95_ns: number; p99_ns: number; peak_kb: number }
 
+/** A key takes seconds, and how many depends on luck. So these rounds are longer, and need no warm-up. */
+const timesOf = (operation: string) => (operation === 'anoncreds-keys' ? [0, 20 * time] : [warm, time])
+
 const measure = (program: string[], operation: string, place: string[]): Run =>
   JSON.parse(
-    execFileSync('taskset', ['-c', `${core}`, ...program, operation, `${warm}`, `${time}`, INPUTS, ...place], {
+    execFileSync('taskset', ['-c', `${core}`, ...program, operation, ...timesOf(operation).map(String), INPUTS, ...place], {
       encoding: 'utf8',
       env: { ...process.env, NODE_ENV: 'production' },
     })

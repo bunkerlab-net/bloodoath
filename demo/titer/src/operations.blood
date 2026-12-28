@@ -1,10 +1,10 @@
 /// The operations. Each makes what it needs, checks one result, and then hands the repeated part to [[measure]].
 namespace titer
 
-const OPERATIONS: [str; 26] = [
+const OPERATIONS: [str; 28] = [
     "did-key-create", "did-key-resolve", "did-jwk-create", "did-jwk-resolve", "did-peer-create", "did-peer-resolve", "sd-jwt-issue", "sd-jwt-present", "sd-jwt-verify", "mdoc-issue", "mdoc-verify",
     "jwt-vc-issue", "jwt-vc-verify", "ldp-vc-issue", "ldp-vc-verify", "dcql-10", "dcql-100", "dcql-1000", "pex-10", "pex-100", "pex-1000", "didcomm-v1-pack", "didcomm-v1-pack-anonymous",
-    "anoncreds-prove", "anoncreds-verify", "anoncreds-verify-revocation",
+    "anoncreds-issue", "anoncreds-prove", "anoncreds-verify", "anoncreds-verify-revocation", "anoncreds-keys",
 ]
 
 priv fn broken(why: str) -> Broken { Broken { why: why.clone() } }
@@ -230,6 +230,17 @@ priv fn time_anoncreds(name: str, plan: Plan, inputs: std.json.Value, file: str)
     let given = std.sys.Fs.read_text("$folder${text(inputs, "anoncreds")?}") catch { _ => fail broken("the AnonCreds objects can't be read") }
     let r = std.json.Value.parse(given) catch { _ => fail broken("the AnonCreds objects are no JSON") }
     let (schemas, definitions) = (part(r, "schemas")?.encode(), part(r, "definitions")?.encode())
+    if name == "anoncreds-keys" {
+        let id = text(part(part(r, "job")?, "offer")?, "schema_id")?
+        let recorded = part(part(r, "schemas")?, id)?
+        let schema = antibody.read_value<antibody.Schema>(recorded) catch { e => fail Broken { why: e.why() } }
+        return measure(name, plan) { make_anoncreds_keys(schema)? }?
+    }
+    if name == "anoncreds-issue" {
+        let own = issuing(r)?
+        check_issued(issue_anoncreds(own)?, r, definitions)?
+        return measure(name, plan) { let _ = issue_anoncreds(own)? }?
+    }
     if name == "anoncreds-prove" {
         let own = (part(r, "asked_small")?.encode(), part(part(r, "job")?, "stored")?.encode(), text(r, "link_secret")?)
         check_anoncreds(prove_anoncreds(own, schemas, definitions)?, own.0, schemas, definitions, .None)?
@@ -241,6 +252,57 @@ priv fn time_anoncreds(name: str, plan: Plan, inputs: std.json.Value, file: str)
     let registry: Option<(str, str)> = if is_small { .None } else { .Some((part(r, "registries")?.encode(), part(r, "lists")?.encode())) }
     check_anoncreds(antibody.read<antibody.Presentation>(shown) catch { e => fail Broken { why: e.why() } }, asked, schemas, definitions, registry)?
     measure(name, plan) { check_anoncreds(antibody.read<antibody.Presentation>(shown) catch { e => fail Broken { why: e.why() } }, asked, schemas, definitions, registry)? }?
+}
+
+/// The key of a credential definition, which needs two safe primes of 1024 bits.
+priv fn make_anoncreds_keys(schema: antibody.Schema) needs { std.sys.Random } fails { Broken } {
+    let made = antibody.KeySet.make(schema, false) catch { e => fail Broken { why: e.why() } }
+    made.wipe()
+}
+
+/// What the issuer of the recorded credential had, as JSON.
+struct Issuing { definition: str, key: str, offer: str, request: str }
+
+priv fn issuing(r: std.json.Value) -> Issuing fails { Broken } {
+    let job = part(r, "job")?
+    let offer = part(job, "offer")?
+    let id = text(offer, "cred_def_id")?
+    Issuing {
+        definition: part(part(r, "definitions")?, id)?.encode(), key: part(part(part(part(r, "keys")?, id)?, "private")?, "value")?.encode(),
+        offer: offer.encode(), request: part(job, "request")?.encode(),
+    }
+}
+
+priv fn issue_anoncreds(own: Issuing) -> str needs { std.sys.Random } fails { Broken } {
+    try {
+        let sealed = std.crypto.Secret.new(std.bytes.of_str(own.key))
+        defer sealed.wipe()
+        let key = hemoglobin.PrivateKey.decode(sealed) catch { _ => fail broken("the recorded key can't be read") }
+        defer key.wipe()
+        let values = antibody.credential_values([("employer", "Sanguinius"), ("salary", "-40")])
+        let definition = antibody.read<antibody.CredentialDefinition>(own.definition)?
+        let made = antibody.sign_credential(definition, key, antibody.read<antibody.CredentialOffer>(own.offer)?, antibody.read<antibody.CredentialRequest>(own.request)?, values)?
+        antibody.write_value(made).encode()
+    } catch {
+        Broken { why } => fail Broken { why }
+        e => fail Broken { why: "$e" }
+    }
+}
+
+/// As the holder checks it before storing it.
+priv fn check_issued(issued: str, r: std.json.Value, definitions: str) needs { std.sys.Random } fails { Broken } {
+    try {
+        let credential = antibody.read<antibody.Credential>(issued)?
+        let all_definitions = antibody.read<Map<str, antibody.CredentialDefinition>>(definitions)?
+        let .Some(definition) = all_definitions.get_view(credential.cred_def_id) else { fail Broken { why: "no definition" } }
+        let metadata = antibody.read_value<antibody.CredentialRequestMetadata>(part(part(r, "job")?, "metadata")?)?
+        let link = antibody.link_secret_of(text(r, "link_secret")?)?
+        defer link.wipe()
+        let _ = antibody.process_credential(credential, metadata, link, definition.to_owned(), .None)?
+    } catch {
+        Broken { why } => fail Broken { why }
+        e => fail Broken { why: "$e" }
+    }
 }
 
 /// Answers the small request, which wants one attribute and one predicate, with `own`: the request, the credential and the link secret.
@@ -292,7 +354,7 @@ fn perform(name: str, plan: Plan, inputs: std.json.Value, file: str) -> str need
         "jwt-vc-issue" | "jwt-vc-verify" => time_w3c(name, plan, inputs, .JwtVc)?
         "ldp-vc-issue" | "ldp-vc-verify" => time_w3c(name, plan, inputs, .LdpVc)?
         "didcomm-v1-pack" | "didcomm-v1-pack-anonymous" => time_packing(name, plan, inputs)?
-        "anoncreds-prove" | "anoncreds-verify" | "anoncreds-verify-revocation" => time_anoncreds(name, plan, inputs, file)?
+        "anoncreds-issue" | "anoncreds-prove" | "anoncreds-verify" | "anoncreds-verify-revocation" | "anoncreds-keys" => time_anoncreds(name, plan, inputs, file)?
         _ => if OPERATIONS.to_vec().contains(name) { time_query(name, plan, inputs)? } else { fail Broken { why: "there is no such operation" } }
     }
 }

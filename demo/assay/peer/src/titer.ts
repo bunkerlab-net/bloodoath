@@ -28,7 +28,7 @@ import {
 } from '@credo-ts/core'
 import { DidCommBasicMessage, DidCommEnvelopeService, DidCommModule } from '@credo-ts/didcomm'
 import { agentDependencies } from '@credo-ts/node'
-import { Presentation } from '@hyperledger/anoncreds-nodejs'
+import { Credential, CredentialDefinition, Presentation } from '@hyperledger/anoncreds-nodejs'
 import { openDatabase } from './database.ts'
 import { PeerKeys } from './keys.ts'
 import { MemoryStorageModule } from './storage.ts'
@@ -232,6 +232,33 @@ const anoncreds = async (): Promise<Work> => {
     const isValid = shown.verify({ presentationRequest: isSmall ? r.asked_small : r.asked, ...published, ...registry })
     shown.handle.clear()
     must(isValid, 'the proof is not valid')
+  }
+  if (name === 'anoncreds-keys') {
+    const schemaId = r.job.offer.schema_id
+    return async () => {
+      const made = CredentialDefinition.create({ schemaId, schema: r.schemas[schemaId], signatureType: 'CL', tag: 'titer', issuerId: r.schemas[schemaId].issuerId, supportRevocation: false })
+      for (const one of Object.values(made)) one.handle.clear()
+    }
+  }
+  if (name === 'anoncreds-issue') {
+    const id = r.job.offer.cred_def_id
+    const issue = () =>
+      Credential.create({
+        credentialDefinition: r.definitions[id],
+        credentialDefinitionPrivate: r.keys[id].private,
+        credentialOffer: r.job.offer,
+        credentialRequest: r.job.request,
+        attributeRawValues: { employer: 'Sanguinius', salary: '-40' },
+      })
+    const first = issue()
+    // As the holder checks it before storing it.
+    first.process({ credentialDefinition: r.definitions[id], credentialRequestMetadata: r.job.metadata, linkSecret: r.link_secret })
+    first.handle.clear()
+    return async () => {
+      const made = issue()
+      made.toJson()
+      made.handle.clear()
+    }
   }
   if (name === 'anoncreds-prove') {
     const prove = () =>

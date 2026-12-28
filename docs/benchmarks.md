@@ -184,5 +184,4 @@ One process of Bloodoath against 4 of Credo, on 4 cores. The first process answe
 
 ## What is not measured yet
 
-- Issuing AnonCreds credentials, and making their keys.
 - DIDComm v2.
