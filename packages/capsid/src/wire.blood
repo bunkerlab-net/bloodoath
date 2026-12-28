@@ -177,46 +177,18 @@ fn read_base64url(text: str, what: str) -> Vec<u8> fails { Error } {
 
 fn write_base64url(data: [u8]) -> str { std.enc.base64_str(data, .UrlNoPad) }
 
-priv const DAY_MS: i64 = 86_400_000
-
-/// Milliseconds since 1970 from a date and time of RFC 3339. `std.time` stops in the year 2262, and
-/// documents without an end are valid until 9999.
-fn parse_time(text: str) -> Option<i64> {
-    if text.len() < 20 || !std.bytes.is_ascii(text) { return .None }
-    try {
-        let date = std.time.parse_date(text[..10])?
-        let time = std.time.parse_rfc3339("1970-01-01${text[10..]}")?
-        .Some(std.time.days_from_civil(date) * DAY_MS + std.i64.div_floor(time.ns, 1_000_000))
-    } catch { std.Malformed { .. } => .None }
-}
-
-/// The first and last millisecond that a text of RFC 3339 can name.
-priv const FIRST_MS: i64 = -62_167_219_200_000
-priv const LAST_MS: i64 = 253_402_300_799_999
-
 /// `2026-01-02T03:04:05Z`, with milliseconds if `is_exact`, as JavaScript's `toISOString` writes them. A time
 /// that no text can name becomes the nearest one that can.
 fn time_text(ms: i64, is_exact: bool) -> str {
-    let at = std.num.clamp(ms, FIRST_MS, LAST_MS)
-    let day = std.i64.div_floor(at, DAY_MS)
-    let rest = at - day * DAY_MS
-    let clock = std.time.format_rfc3339(std.time.Timestamp { ns: rest / 1_000 * 1_000_000_000 })
-    let out = std.time.format_date(std.time.civil_from_days(day))
-    out.push(clock[10..19])
-    if is_exact {
-        let digits = "${1_000 + rest % 1_000}"
-        out.push(".")
-        out.push(digits[1..])
-    }
-    out.push("Z")
-    out
+    let exact = plasma.iso_time(ms)
+    if is_exact { exact } else { "${exact[0..19]}Z" }
 }
 
 /// Reads a `tdate`, which is a text in tag 0. The library also takes the seconds of tag 1.
 fn read_time(data: [u8], what: str) -> i64 fails { Error } {
     let .Some((tag, part)) = read_tag(data) else { fail malformed(what) }
     let inner = cut(data, part)
-    if tag == cbor.TAG_DATE_TIME_STR { return parse_time(read_text(inner, what)?) ?? fail malformed(what) }
+    if tag == cbor.TAG_DATE_TIME_STR { return plasma.parse_time(read_text(inner, what)?) ?? fail malformed(what) }
     if tag != cbor.TAG_EPOCH_TIME { fail malformed(what) }
     epoch_ms(inner) ?? fail malformed(what)
 }
@@ -226,7 +198,7 @@ fn epoch_ms(data: [u8]) -> Option<i64> {
     let made = try { let d = walker(data)?; match d.peek_kind(data)? { .Unsigned | .Negative => d.i64(data)?.to_f64(), _ => d.f64(data)? } }
     let .Ok(seconds) = made else { return .None }
     let ms = seconds * 1_000.0
-    if ms >= FIRST_MS.to_f64() && ms <= LAST_MS.to_f64() { .Some(ms.to_i64()) } else { .None }
+    if ms >= plasma.FIRST_MS.to_f64() && ms <= plasma.LAST_MS.to_f64() { .Some(ms.to_i64()) } else { .None }
 }
 
 /// Without a fraction of seconds, which ISO 18013-5 forbids.

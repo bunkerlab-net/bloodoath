@@ -463,3 +463,10 @@ test "names and dates of strangers are cut between characters" {
     let long = "did:web:${"a".repeat(23)}é${"b".repeat(40)}"
     std.test.assert_eq_str("stranger", stranger(long, .None), "did:web:${"a".repeat(23)}...")
 }
+
+test "a date in a credential can be any number" {
+    let own = std.json.decode<std.json.Value>(r#"{"exp":9223372036854775807,"iat":-9223372036854775808,"nbf":1767323045,"validUntil":"9999-12-31T23:59:59Z","validFrom":"soon"}"#)?
+    assert seconds_in(own, "exp") == .Some(253_402_300_799_000) && seconds_in(own, "iat") == .Some(plasma.FIRST_MS)
+    assert seconds_in(own, "nbf") == .Some(1_767_323_045_000) && seconds_in(own, "validFrom").is_none()
+    assert date_in(own, ["validUntil", "expirationDate"]) == .Some(253_402_300_799_000) && date_in(own, ["validFrom"]).is_none()
+}

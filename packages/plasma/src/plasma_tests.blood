@@ -22,6 +22,14 @@ test "tenants and keys read back, and nothing else reads" {
 test "times look like JavaScript's" {
     assert iso_time(0) == "1970-01-01T00:00:00.000Z"
     assert iso_time(1_767_323_045_007) == "2026-01-02T03:04:05.007Z"
+    // `std.time` counts nanoseconds and ends in 2262, but others may send any date.
+    assert iso_time(253_402_300_799_000) == "9999-12-31T23:59:59.000Z" && iso_time(std.i64.MAX) == "9999-12-31T23:59:59.999Z"
+    assert iso_time(-1) == "1969-12-31T23:59:59.999Z" && iso_time(std.i64.MIN) == "0000-01-01T00:00:00.000Z"
+    for text in ["1970-01-01T00:00:00.000Z", "9999-12-31T23:59:59.999Z", "0000-01-01T00:00:00.000Z", "1969-12-31T23:59:59.999Z"] {
+        assert parse_time(text) is .Some(ms) && iso_time(ms) == text
+    }
+    assert parse_time("9999-12-31T23:59:59+01:00") == .Some(253_402_297_199_000)
+    for text in ["", "9999-12-31", "9999-13-31T00:00:00Z", "9999-12-31 00:00", "9999-12-31T00:00:00", "éééééééééééé"] { assert parse_time(text).is_none() }
 }
 
 // The vectors of draft-msporny-base58-03, and leading zeros.

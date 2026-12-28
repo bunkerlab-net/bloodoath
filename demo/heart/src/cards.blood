@@ -132,17 +132,18 @@ fn format_text(format: receptor.ClaimFormat) -> str {
 }
 
 /// Milliseconds of a member with an ISO date.
-priv fn date_in(own: std.json.Value, names: [str]) -> Option<i64> {
+fn date_in(own: std.json.Value, names: [str]) -> Option<i64> {
     for name in names {
-        if genome.member_text(own, name) is .Some(text) {
-            let made = try std.time.parse_rfc3339(text)
-            if made is .Ok(at) { return .Some(at.ns / 1_000_000) }
-        }
+        if genome.member_text(own, name) is .Some(text) && plasma.parse_time(text) is .Some(at) { return .Some(at) }
     }
     .None
 }
 
-priv fn seconds_in(own: std.json.Value, name: str) -> Option<i64> { if own.get_view(name) is .Some(found) && found.as_i64() is .Some(s) { .Some(s * 1_000) } else { .None } }
+/// Whoever issued the credential chose the number, so it may be no time at all.
+fn seconds_in(own: std.json.Value, name: str) -> Option<i64> {
+    let seconds = own.get_view(name)?.as_i64()?
+    .Some(std.num.clamp(seconds, plasma.FIRST_MS / 1_000, plasma.LAST_MS / 1_000) * 1_000)
+}
 
 /// The card of a credential. It asks nobody whether the credential was revoked.
 fn card_of(tenant: plasma.Tenant, shelf: str, id: str, now_ms: i64) -> Option<Card> needs { sql.Db } fails { sql.Error } {

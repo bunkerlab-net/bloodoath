@@ -211,6 +211,13 @@ test "the formats of a credential or a proof are in the attachments of version 2
     assert present(other, "attachments").is_none() && present(present(other, "body") ?? .Null, "filters~attach").is_some()
 }
 
+test "a time of version 2 can be in any year that a date can name" {
+    let own = Message.from_v2(json(r#"{"id":"m","type":"https://didcomm.org/empty/1.0/empty","created_time":0,"expires_time":253402300799,"body":{}}"#)?)?
+    assert own.get("~timing") == .Some(json(r#"{"out_time":"1970-01-01T00:00:00.000Z","expires_time":"9999-12-31T23:59:59.000Z"}"#)?)
+    let later: Option<Message> = try Message.from_v2(json(r#"{"id":"m","type":"https://didcomm.org/empty/1.0/empty","expires_time":253402300800,"body":{}}"#)?)
+    assert later.is_none()
+}
+
 test "problem reports of both versions" {
     provide { std.sys.Random.Live } {
         let report = ProblemReport { code: "message-parse-failure", comment: "it is broken", details: [("who_retries", "YOU")] }
