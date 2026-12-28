@@ -3,7 +3,8 @@
 # did not really use PostgreSQL. Needs Docker.
 #
 # POSTGRES_CONTAINER names a running container to use, as CI does. Without it, the script starts
-# one from POSTGRES_IMAGE and removes it again. Arguments go to `blood test`, for example: scripts/test-marrow.sh -k lease
+# one from POSTGRES_IMAGE and removes it again. With POSTGRES_VERSION, such as 18, it fails on a server of another version.
+# Arguments go to `blood test`, for example: scripts/test-marrow.sh -k lease
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -31,7 +32,12 @@ done
 
 # A container of CI also listens on IPv6, which is a second line.
 port="$(docker port "$container" 5432/tcp | sed -n '1s/.*://p')"
-echo "Testing on $(docker exec "$container" postgres --version), port $port"
+version="$(docker exec "$container" postgres --version)"
+echo "Testing on $version, port $port"
+if [ -n "${POSTGRES_VERSION:-}" ] && [[ "$version" != *" $POSTGRES_VERSION."* ]]; then
+    echo "This is not PostgreSQL $POSTGRES_VERSION" >&2
+    exit 1
+fi
 
 # How a test takes a PostgreSQL schema of its own.
 uses='let pool = vial\.postgres(url)?'
