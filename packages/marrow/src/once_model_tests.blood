@@ -1,0 +1,188 @@
+/// A model of how `synapse` handles a message once: three calls get the same message. Each claims it with `put`, marks it
+/// as done with `change`, or lets it go with `remove`. A call can be slow or die.
+///
+/// `verify` visits every state that they can reach. Then the real functions do each step from each of these states, on a
+/// real database.
+namespace marrow.once_model
+
+priv const CALLS: u8 = 3
+priv const SCOPE: str = "model"
+priv const KEY: str = "message"
+priv const TTL_MS: i64 = 3_600_000
+
+/// The value in the table.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum Row { Empty, Claimed { call: u8, is_live: bool }, Done { call: u8 } }
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum Call {
+    New,
+    /// It believes that the message is its own. `in_time` says whether its time is not over.
+    Working { in_time: bool },
+    /// It handled the message, and what it changed is stored.
+    Settled,
+    /// It lost the message, let it go or died.
+    Gone,
+}
+
+@derive(Copy, Eq, Ord, Hash)
+priv struct State { priv row: Row, priv a: Call, priv b: Call, priv c: Call }
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum Act { Claim { call: u8 }, Settle { call: u8 }, Release { call: u8 }, Die { call: u8 }, TimeOver }
+
+/// What somebody could break in the one-time values.
+@derive(Copy, Eq)
+priv enum Bug { None, SettleAnyones, ReleaseAnyones }
+
+@derive(Copy)
+priv struct Once { priv bug: Bug }
+
+priv fn call_of(s: State, call: u8) -> Call { match call { 0 => s.a, 1 => s.b, _ => s.c } }
+priv fn with_call(s: State, call: u8, c: Call) -> State { match call { 0 => State { a: c, ..s }, 1 => State { b: c, ..s }, _ => State { c, ..s } } }
+
+priv fn is_free(r: Row) -> bool { r is .Empty | .Claimed { is_live: false, .. } }
+
+impl verify.Named<Act> for Once {
+    fn action_name(_m: Self, a: Act) -> str {
+        match a { .Claim { call } => "call $call claims", .Settle { call } => "call $call settles", .Release { call } => "call $call lets go", .Die { call } => "call $call dies", .TimeOver => "the time is over" }
+    }
+}
+
+impl verify.Model<State, Act> for Once {
+    fn init(_m: Self, mut out: Vec<State>) { out.push(State { row: .Empty, a: .New, b: .New, c: .New }) }
+
+    fn actions(_m: Self, s: State, mut out: Vec<Act>) {
+        for call: u8 in 0..CALLS {
+            if call_of(s, call) is .New { out.push(.Claim { call }) }
+            if call_of(s, call) is .Working { .. } { for a in [Act.Settle { call }, .Release { call }, .Die { call }] { out.push(a) } }
+        }
+        if s.row is .Claimed { is_live: true, .. } { out.push(.TimeOver) }
+    }
+
+    fn step(m: Self, s: State, a: Act) -> Option<State> {
+        match a {
+            .Claim { call } => {
+                if !is_free(s.row) { return .Some(with_call(s, call, .Gone)) }
+                .Some(with_call(State { row: .Claimed { call, is_live: true }, ..s }, call, .Working { in_time: true }))
+            }
+            .Settle { call } => {
+                let is_mine = if s.row is .Claimed { call: owner, is_live: true } { owner == call || m.bug == .SettleAnyones } else { false }
+                .Some(if is_mine { with_call(State { row: .Done { call }, ..s }, call, .Settled) } else { with_call(s, call, .Gone) })
+            }
+            .Release { call } => {
+                let is_mine = match s.row { .Claimed { call: owner, .. } => owner == call || m.bug == .ReleaseAnyones, .Done { .. } => m.bug == .ReleaseAnyones, .Empty => false }
+                .Some(with_call(if is_mine { State { row: .Empty, ..s } } else { s }, call, .Gone))
+            }
+            .Die { call } => .Some(with_call(s, call, .Gone))
+            .TimeOver => {
+                let .Claimed { call, .. } = s.row else { return .None }
+                let late = if call_of(s, call) is .Working { .. } { with_call(s, call, .Working { in_time: false }) } else { s }
+                .Some(State { row: .Claimed { call, is_live: false }, ..late })
+            }
+        }
+    }
+
+    fn check(_m: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        let settled: u64 = 0
+        for call: u8 in 0..CALLS {
+            if call_of(s, call) is .Settled { settled += 1 }
+            let own = Row.Claimed { call, is_live: true }
+            if call_of(s, call) is .Working { in_time: true } && s.row != own { broken.push(verify.FailureId.invariant("call", .Custom("lost the message in time"))) }
+        }
+        if settled > 1 { broken.push(verify.FailureId.invariant("message", .Custom("handled twice"))) }
+        if settled == 1 && !(s.row is .Done { .. }) { broken.push(verify.FailureId.invariant("message", .Custom("forgotten"))) }
+    }
+}
+
+test "of several calls with one message, at most one handles it" {
+    let _ = verify.spec<Once, State, Act>(Once { bug: .None }).explore(.{ name: "once" })
+}
+
+test "the model of one-time values notices what is broken" {
+    let settle = verify.spec<Once, State, Act>(Once { bug: .SettleAnyones }).try_explore(.{ name: "once" }).verdict
+    let release = verify.spec<Once, State, Act>(Once { bug: .ReleaseAnyones }).try_explore(.{ name: "once" }).verdict
+    verify.assert_all_break([
+        verify.breaks("a late call settles the message of another", settle, .{}),
+        verify.breaks("a late call lets the message of another go", release, .{}),
+    ])
+}
+
+priv fn ticket(call: u8) -> str { "ticket-$call" }
+
+/// Puts the table into this state.
+priv fn load(s: State) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM oath_once".exec()?
+    let root = plasma.Tenant.root()
+    match s.row {
+        .Empty => {}
+        .Claimed { call, is_live } => assert marrow.once.put(root, SCOPE, KEY, ticket(call), if is_live { TTL_MS } else { -1 })?
+        .Done { call } => assert marrow.once.put(root, SCOPE, KEY, "done:${ticket(call)}", TTL_MS)?
+    }
+}
+
+@derive(sql.Row)
+priv struct Found { body: str, expires_at: i64 }
+
+priv fn found() -> Row needs { sql.Db } fails { sql.Error } {
+    let now = marrow.database_time()?
+    let .Some(r) = sql"SELECT body, expires_at FROM oath_once".query_opt<Found>()? else { return .Empty }
+    for call: u8 in 0..CALLS {
+        if r.body == ticket(call) { return .Claimed { call, is_live: r.expires_at > now } }
+        if r.body == "done:${ticket(call)}" && r.expires_at > now { return .Done { call } }
+    }
+    fail sql.Error.NotFound
+}
+
+/// Lets the real functions do this step, and looks at what they answer.
+priv fn act(s: State, a: Act, next: State) needs { sql.Db } fails { sql.Error } {
+    let root = plasma.Tenant.root()
+    match a {
+        .Claim { call } => assert marrow.once.put(root, SCOPE, KEY, ticket(call), TTL_MS)? == is_free(s.row)
+        .Settle { call } => {
+            let done = "done:${ticket(call)}"
+            assert marrow.once.change(root, SCOPE, KEY, [ticket(call), done.clone()], done, TTL_MS)? == (call_of(next, call) is .Settled)
+        }
+        .Release { call } => { let _ = marrow.once.remove(root, SCOPE, KEY, ticket(call))? }
+        _ => {}
+    }
+}
+
+priv fn check_steps() -> u64 needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let m = Once { bug: .None }
+    let space = verify.spec<Once, State, Act>(m).try_explore(.{ name: "once" }).space
+    let steps: u64 = 0
+    for i in 0..space.states_len() {
+        let .Some(s) = space.get_cloned(i) else { continue }
+        let all: Vec<Act> = []
+        verify.Model.actions(m, s, mut all)
+        for a in all {
+            if a is .Die { .. } | .TimeOver { continue }
+            let .Some(next) = verify.Model.step(m, s, a) else { continue }
+            load(s)?
+            act(s, a, next)?
+            std.test.assert_eq("state $i: ${verify.Named.action_name(m, a)}", "${found()?}", "${next.row}")
+            steps += 1
+        }
+    }
+    let _ = sql"DELETE FROM oath_once".exec()?
+    steps
+}
+
+priv fn check() needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let _ = marrow.migrate()?
+    // One transaction, because nobody else is there and PostgreSQL would write each statement to the disk.
+    let steps = sql.tx_write(|mut tx: sql.Tx| -> u64 { provide { sql.InTx(tx.id()) } { check_steps()? } })?
+    assert steps > 50
+}
+
+test "one-time values do each step as their model" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } { check()? }
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check()? }
+        }
+    }
+}

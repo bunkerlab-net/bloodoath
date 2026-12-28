@@ -184,6 +184,9 @@ These have another shape:
 `blood test packages/antibody`, and `GITHUB_ACTIONS=1 scripts/test-marrow.sh packages/antibody` for PostgreSQL. The tests
 with the tag `slow` include one that looks for safe primes, which takes a minute on average.
 
+`revoking_model_tests.blood` has models of how replicas publish status lists and give out indexes. They check the rules, but
+unlike the models in `marrow`, nobody compares them with the code step by step.
+
 **Compared with the real library.** `testdata/rust.json` and `testdata/tails.bin` were made by anoncreds-rs 0.2.3 with
 `testdata/record.rs.txt`: credentials with and without revocation, a presentation of two credentials with predicates, the W3C
 form, and a revoked one. All secrets in there were made for the tests. To repeat it, outside of this repository:

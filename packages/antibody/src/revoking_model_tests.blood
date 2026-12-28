@@ -1,0 +1,237 @@
+/// Models of what several replicas do with one revocation registry. `verify` visits every state that they can reach.
+///
+/// Unlike the models in `marrow`, these are not compared with the code step by step. They show that the rules in
+/// `revoking.blood` are right, and the tests of the service show that the code follows them.
+namespace antibody.revoking_model
+
+// Status lists
+
+/// Seconds that pass, and credentials that somebody revokes one after the other.
+priv const SECONDS: u8 = 4
+priv const REVOCATIONS: u8 = 3
+
+/// A list: its time, and how many revocations it has.
+@derive(Copy, Eq, Ord, Hash)
+priv struct List { priv at: u8, priv content: u8 }
+
+/// What somebody does who publishes a list.
+@derive(Copy, Eq, Ord, Hash)
+priv enum Publisher { Idle, Claimed { list: List }, Sent { at: u8 } }
+
+@derive(Copy, Eq, Ord, Hash)
+priv struct Lists {
+    priv now: u8,
+    priv list: List,
+    priv claimed: u8,
+    priv published: u8,
+    /// Whether an errand waits that will publish the current list.
+    priv has_errand: bool,
+    /// The caller of `revoke`, which can die, and the errand, which comes back until it succeeds.
+    priv caller: Publisher,
+    priv errand: Publisher,
+    /// The content that the registry has for each second. 0 is none.
+    priv seen: [u8; 8],
+    /// The registry got two lists for one second.
+    priv is_torn: bool,
+}
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum ListAct { Tick, Revoke, Claim { by_errand: bool }, Send { by_errand: bool }, Note { by_errand: bool }, Die }
+
+@derive(Copy, Eq)
+priv enum ListBug {
+    None,
+    /// The time of a list that somebody publishes is used again.
+    NoClaim,
+    /// A new list gets no errand of its own.
+    NoErrand,
+}
+
+@derive(Copy)
+priv struct Publishing { priv bug: ListBug }
+
+priv fn publisher(s: Lists, by_errand: bool) -> Publisher { if by_errand { s.errand } else { s.caller } }
+priv fn with_publisher(s: Lists, by_errand: bool, p: Publisher) -> Lists { if by_errand { Lists { errand: p, ..s } } else { Lists { caller: p, ..s } } }
+
+/// `is_claimed`: a list with this time may be in the registry, or on its way there.
+priv fn is_claimed(s: Lists) -> bool { std.num.max(s.claimed, s.published) >= s.list.at }
+
+impl verify.Named<ListAct> for Publishing {
+    fn action_name(_m: Self, a: ListAct) -> str {
+        match a {
+            .Tick => "a second passes"
+            .Revoke => "somebody revokes"
+            .Claim { by_errand } => if by_errand { "the errand claims the list" } else { "the caller claims the list" }
+            .Send { by_errand } => if by_errand { "the errand sends the list" } else { "the caller sends the list" }
+            .Note { by_errand } => if by_errand { "the errand notes that it is published" } else { "the caller notes that it is published" }
+            .Die => "the caller dies"
+        }
+    }
+}
+
+impl verify.Model<Lists, ListAct> for Publishing {
+    fn init(_m: Self, mut out: Vec<Lists>) {
+        // The registry is new: its first list is stored, and its errand waits.
+        out.push(Lists { now: 1, list: List { at: 1, content: 1 }, claimed: 0, published: 0, has_errand: true, caller: .Idle, errand: .Idle, seen: [0; 8], is_torn: false })
+    }
+
+    fn actions(_m: Self, s: Lists, mut out: Vec<ListAct>) {
+        if s.now < SECONDS + REVOCATIONS { out.push(.Tick) }
+        if s.list.content <= REVOCATIONS && s.now <= SECONDS { out.push(.Revoke) }
+        for by_errand in [false, true] {
+            match publisher(s, by_errand) {
+                // A list for a later second has to wait.
+                .Idle => if (s.has_errand || !by_errand) && s.published < s.list.at && (is_claimed(s) || s.list.at <= s.now) { out.push(.Claim { by_errand }) }
+                .Claimed { .. } => out.push(.Send { by_errand })
+                .Sent { .. } => out.push(.Note { by_errand })
+            }
+        }
+        if !(s.caller is .Idle) { out.push(.Die) }
+    }
+
+    fn step(m: Self, s: Lists, a: ListAct) -> Option<Lists> {
+        match a {
+            .Tick => .Some(Lists { now: s.now + 1, ..s })
+            .Revoke => {
+                let at = std.num.max(s.now, if is_claimed(s) && m.bug != .NoClaim { s.list.at + 1 } else { s.list.at })
+                .Some(Lists { list: List { at, content: s.list.content + 1 }, has_errand: s.has_errand || (at != s.list.at && m.bug != .NoErrand), ..s })
+            }
+            .Claim { by_errand } => .Some(with_publisher(Lists { claimed: std.num.max(s.claimed, s.list.at), ..s }, by_errand, .Claimed { list: s.list }))
+            .Send { by_errand } => {
+                let .Claimed { list } = publisher(s, by_errand) else { return .None }
+                let seen = s.seen
+                let old = seen[list.at.to_u64()]
+                seen[list.at.to_u64()] = list.content
+                .Some(with_publisher(Lists { seen, is_torn: s.is_torn || (old != 0 && old != list.content), ..s }, by_errand, .Sent { at: list.at }))
+            }
+            .Note { by_errand } => {
+                let .Sent { at } = publisher(s, by_errand) else { return .None }
+                let published = std.num.max(s.published, at)
+                // Each new time has an errand of its own, so the errand of an older list leaves the newer one's waiting.
+                let has_errand = if by_errand && published >= s.list.at { false } else { s.has_errand }
+                .Some(with_publisher(Lists { published, has_errand, ..s }, by_errand, .Idle))
+            }
+            .Die => .Some(Lists { caller: .Idle, ..s })
+        }
+    }
+
+    fn check(_m: Self, s: Lists, mut broken: Vec<verify.FailureId>) {
+        if s.is_torn { broken.push(verify.FailureId.invariant("registry", .Custom("two lists for one second"))) }
+        for at in s.now.to_u64() + 1..8 { if s.seen[at] != 0 { broken.push(verify.FailureId.invariant("registry", .Custom("a list from the future"))) } }
+    }
+}
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum ListWish { AllVisible }
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum ListLaw { Tick, Errand }
+
+impl verify.Temporal<Lists, ListAct, ListWish, ListLaw> for Publishing {
+    fn law(_m: Self, a: ListAct) -> Option<ListLaw> {
+        match a { .Tick => .Some(.Tick), .Claim { by_errand: true } | .Send { by_errand: true } | .Note { by_errand: true } => .Some(.Errand), _ => .None }
+    }
+    fn law_bit(_m: Self, law: ListLaw) -> u8 { match law { .Tick => 0, .Errand => 1 } }
+    fn holds(_m: Self, _wish: ListWish, s: Lists) -> bool { s.seen[s.list.at.to_u64()] == s.list.content }
+    fn properties(_m: Self, mut props: Vec<verify.Property<ListWish>>, mut fair: Vec<verify.Fairness<ListLaw>>) {
+        props.push(.EventuallyAlways { pred: .AllVisible })
+        fair.push(.Weak { law: .Tick })
+        fair.push(.Weak { law: .Errand })
+    }
+}
+
+test "a registry never gets two lists for one second, and gets every revocation in the end" {
+    let spec = verify.spec<Publishing, Lists, ListAct>(Publishing { bug: .None })
+    let space = spec.explore(.{ name: "lists" })
+    spec.liveness(space, .{ name: "lists" })
+}
+
+test "the model of the lists notices what is broken" {
+    let torn = verify.spec<Publishing, Lists, ListAct>(Publishing { bug: .NoClaim }).try_explore(.{ name: "lists" }).verdict
+    let spec = verify.spec<Publishing, Lists, ListAct>(Publishing { bug: .NoErrand })
+    let space = spec.explore(.{ name: "lists" })
+    verify.assert_all_break([
+        verify.breaks("a time is used again", torn, .{ op: .Some("registry") }),
+        verify.breaks("a list has no errand", spec.try_liveness(space, .{ name: "lists" }), .{}),
+    ])
+}
+
+// Indexes
+
+/// A registry with the indexes 1 to 3. Two requests take the next free one, and a third wants index 2, and may ask twice.
+priv const PLACES: u8 = 3
+priv const CHOSEN: u8 = 2
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum Request { New, Counted { index: u8 }, Got { index: u8 }, Refused }
+
+@derive(Copy, Eq, Ord, Hash)
+priv struct Places { priv next: u8, priv owner: [u8; 4], priv a: Request, priv b: Request, priv c: Request, priv has_died: bool }
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum PlaceAct { Count { request: u8 }, Mark { request: u8 }, Choose, Die { request: u8 } }
+
+@derive(Copy)
+priv struct Indexes { priv has_marks: bool }
+
+priv fn request(s: Places, n: u8) -> Request { match n { 1 => s.a, 2 => s.b, _ => s.c } }
+priv fn with_request(s: Places, n: u8, r: Request) -> Places { match n { 1 => Places { a: r, ..s }, 2 => Places { b: r, ..s }, _ => Places { c: r, ..s } } }
+
+/// `mark_index`, which the unique index of the table decides.
+priv fn marked(m: Indexes, s: Places, n: u8, index: u8) -> Option<Places> {
+    if s.owner[index.to_u64()] != 0 && m.has_marks { return .None }
+    let owner = s.owner
+    owner[index.to_u64()] = n
+    .Some(with_request(Places { owner, ..s }, n, .Got { index }))
+}
+
+impl verify.Named<PlaceAct> for Indexes {
+    fn action_name(_m: Self, a: PlaceAct) -> str {
+        match a { .Count { request: n } => "request $n takes a number", .Mark { request: n } => "request $n marks it", .Choose => "request 3 marks index $CHOSEN", .Die { request: n } => "request $n dies" }
+    }
+}
+
+impl verify.Model<Places, PlaceAct> for Indexes {
+    fn init(_m: Self, mut out: Vec<Places>) { out.push(Places { next: 1, owner: [0; 4], a: .New, b: .New, c: .New, has_died: false }) }
+
+    fn actions(_m: Self, s: Places, mut out: Vec<PlaceAct>) {
+        for n: u8 in 1..3 {
+            if request(s, n) is .New { out.push(.Count { request: n }) }
+            if request(s, n) is .Counted { .. } { out.push(.Mark { request: n }); out.push(.Die { request: n }) }
+        }
+        if s.c is .New | .Got { .. } { out.push(.Choose) }
+    }
+
+    fn step(m: Self, s: Places, a: PlaceAct) -> Option<Places> {
+        match a {
+            .Count { request: n } => .Some(if s.next > PLACES { with_request(s, n, .Refused) } else { with_request(Places { next: s.next + 1, ..s }, n, .Counted { index: s.next }) })
+            .Mark { request: n } => {
+                let .Counted { index } = request(s, n) else { return .None }
+                // Somebody chose this one, so it takes the next number.
+                .Some(marked(m, s, n, index) ?? with_request(s, n, .New))
+            }
+            .Choose => {
+                if s.owner[CHOSEN.to_u64()] == 3 { return .Some(s) }
+                .Some(marked(m, s, 3, CHOSEN) ?? with_request(s, 3, .Refused))
+            }
+            .Die { request: n } => .Some(Places { has_died: true, ..with_request(s, n, .Refused) })
+        }
+    }
+
+    fn check(_m: Self, s: Places, mut broken: Vec<verify.FailureId>) {
+        for n: u8 in 1..4 { for other: u8 in n + 1..4 {
+            if request(s, n) is .Got { index } && request(s, other) is .Got { index: same } && index == same { broken.push(verify.FailureId.invariant("index", .Custom("given twice"))) }
+        } }
+        // Three places are enough for three requests, unless one died with a number.
+        if !s.has_died && (s.a is .Refused || s.b is .Refused) { broken.push(verify.FailureId.invariant("index", .Custom("refused too early"))) }
+    }
+}
+
+test "no two credentials get one index of a registry, and nobody is refused while there is one" {
+    let _ = verify.spec<Indexes, Places, PlaceAct>(Indexes { has_marks: true }).explore(.{ name: "indexes" })
+}
+
+test "the model of the indexes notices a missing mark" {
+    let twice = verify.spec<Indexes, Places, PlaceAct>(Indexes { has_marks: false }).try_explore(.{ name: "indexes" }).verdict
+    verify.assert_all_break([verify.breaks("nobody checks the mark", twice, .{ op: .Some("index") })])
+}

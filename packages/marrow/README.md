@@ -83,6 +83,9 @@ which they became due. The next one waits until it is done or lost, also between
 can take errands, and a slow receiver delays only itself. A unique index on `holds` makes sure of it. `outbox.load` says how much
 waits for a receiver.
 
+One message can still arrive late. When its last attempt takes longer than its time, `sweep` gives it up and the next one goes
+out. The slow attempt may reach the receiver after that.
+
 A tenant with many slow receivers could still keep every worker busy. `take` with `most` passes over a tenant that has so many
 errands at work. One that waits for its next attempt does not count.
 
@@ -191,3 +194,8 @@ Blood's SQLite supports a correlated subquery only on one column of the outer ta
 
 `blood test packages/marrow` uses SQLite only and says so. `scripts/test-marrow.sh` runs every test on both, and fails if
 PostgreSQL was not used. `POSTGRES_IMAGE` chooses the version.
+
+**Models.** `outbox_model_tests.blood`, `lease_model_tests.blood` and `once_model_tests.blood` describe what several workers,
+jobs or calls can do at the same time. `verify` visits every state that they can reach. Then the real functions do each step
+from each of these states, on both databases, and must arrive where the model does. Whoever changes one of these functions
+changes its model first. Each model also has mistakes built in, and a test that it notices them.

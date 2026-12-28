@@ -1,0 +1,332 @@
+/// A model of the outbox: two errands for the same receiver, and two workers that can be slow, fail or die at any moment.
+///
+/// `verify` visits every state that they can reach. Then the real functions do each step from each of these states, on a
+/// real database, and must arrive where the model does.
+namespace marrow.outbox_model
+
+/// An errand is taken at most `RETRIES + 1` times here. The outbox allows more, so real rows start with [[HEAD_START]]
+/// attempts, and both come to the last attempt together.
+priv const RETRIES: u8 = 1
+priv const HEAD_START: i64 = 4
+
+priv const KIND: str = "model"
+priv const TTL_MS: i64 = 3_600_000
+
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum Phase {
+    /// `run_at` has come.
+    Due,
+    /// Somebody took it, and the time for that is not over.
+    Busy,
+    /// It failed and waits for its next attempt.
+    Later,
+    Done,
+    /// Nobody will take it again.
+    Lost,
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+priv struct Row { priv phase: Phase, priv attempts: u8, priv holds: bool }
+
+/// The errand that a worker believes to have, and whether its time is not over.
+@derive(Copy, Eq, Ord, Hash)
+priv enum Hand { Empty, Has { errand: u8, attempt: u8, in_time: bool } }
+
+@derive(Copy, Eq, Ord, Hash)
+priv struct State {
+    priv first: Row,
+    priv second: Row,
+    priv left: Hand,
+    priv right: Hand,
+    /// The first errand was finished after the second, although nobody had given it up.
+    priv is_swapped: bool,
+}
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum Act {
+    Take { worker: u8 },
+    Finish { worker: u8 },
+    Fail { worker: u8 },
+    Abandon { worker: u8 },
+    Die { worker: u8 },
+    TimeOver { errand: u8 },
+    RetryDue { errand: u8 },
+    Sweep,
+}
+
+/// What somebody could break in the outbox.
+@derive(Copy, Eq)
+priv enum Bug {
+    None,
+    /// The end of an attempt doesn't check whose attempt it is.
+    AnyAttempt,
+    /// `take` doesn't look at what is started for the receiver.
+    NoHolds,
+    /// Nobody buries an errand whose worker died in the last attempt.
+    NoSweep,
+}
+
+@derive(Copy)
+priv struct Outbox { priv bug: Bug }
+
+priv fn row(s: State, errand: u8) -> Row { if errand == 0 { s.first } else { s.second } }
+priv fn with_row(s: State, errand: u8, r: Row) -> State { if errand == 0 { State { first: r, ..s } } else { State { second: r, ..s } } }
+priv fn hand(s: State, worker: u8) -> Hand { if worker == 0 { s.left } else { s.right } }
+priv fn with_hand(s: State, worker: u8, h: Hand) -> State { if worker == 0 { State { left: h, ..s } } else { State { right: h, ..s } } }
+
+/// Somebody took it, and it is neither done nor given up.
+priv fn is_started(r: Row) -> bool { r.phase is .Busy || r.phase is .Later || (r.phase is .Due && r.attempts > 0) }
+
+priv fn is_over(r: Row) -> bool { r.phase is .Done || r.phase is .Lost }
+
+/// The worker of the last attempt died, or takes too long.
+priv fn is_stuck(r: Row) -> bool { r.phase is .Due && r.attempts > RETRIES }
+
+priv fn buried(r: Row) -> Row { if is_stuck(r) { Row { phase: .Lost, attempts: r.attempts, holds: false } } else { r } }
+
+/// The errand that `take` gives.
+priv fn next_errand(m: Outbox, s: State) -> Option<u8> {
+    let is_held = s.first.holds || s.second.holds
+    for errand: u8 in 0..2 {
+        let r = row(s, errand)
+        if r.phase is .Due && r.attempts <= RETRIES && (r.holds || !is_held || m.bug == .NoHolds) { return .Some(errand) }
+    }
+    .None
+}
+
+priv fn out_of_time(h: Hand, over: u8) -> Hand {
+    match h {
+        .Has { errand, attempt, .. } if errand == over => .Has { errand, attempt, in_time: false }
+        _ => h
+    }
+}
+
+impl verify.Named<Act> for Outbox {
+    fn action_name(_m: Self, a: Act) -> str {
+        match a {
+            .Take { worker } => "worker $worker takes"
+            .Finish { worker } => "worker $worker finishes"
+            .Fail { worker } => "worker $worker fails"
+            .Abandon { worker } => "worker $worker gives up"
+            .Die { worker } => "worker $worker dies"
+            .TimeOver { errand } => "the time for errand $errand is over"
+            .RetryDue { errand } => "errand $errand is due again"
+            .Sweep => "sweep"
+        }
+    }
+}
+
+impl verify.Model<State, Act> for Outbox {
+    fn init(_m: Self, mut out: Vec<State>) {
+        let new = Row { phase: .Due, attempts: 0, holds: false }
+        out.push(State { first: new, second: new, left: .Empty, right: .Empty, is_swapped: false })
+    }
+
+    fn actions(m: Self, s: State, mut out: Vec<Act>) {
+        for worker: u8 in 0..2 {
+            if hand(s, worker) is .Empty {
+                if next_errand(m, s).is_some() { out.push(.Take { worker }) }
+            } else {
+                for a in [Act.Finish { worker }, .Fail { worker }, .Abandon { worker }, .Die { worker }] { out.push(a) }
+            }
+        }
+        for errand: u8 in 0..2 {
+            if row(s, errand).phase is .Busy { out.push(.TimeOver { errand }) }
+            if row(s, errand).phase is .Later { out.push(.RetryDue { errand }) }
+        }
+        if (is_stuck(s.first) || is_stuck(s.second)) && m.bug != .NoSweep { out.push(.Sweep) }
+    }
+
+    fn step(m: Self, s: State, a: Act) -> Option<State> {
+        match a {
+            .Take { worker } => {
+                let errand = next_errand(m, s)?
+                let attempt = row(s, errand).attempts + 1
+                let taken = with_row(s, errand, Row { phase: .Busy, attempts: attempt, holds: true })
+                .Some(with_hand(taken, worker, .Has { errand, attempt, in_time: true }))
+            }
+            .Finish { worker } | .Fail { worker } | .Abandon { worker } => {
+                let .Has { errand, attempt, .. } = hand(s, worker) else { return .None }
+                let free = with_hand(s, worker, .Empty)
+                let r = row(s, errand)
+                if r.phase is .Done || (r.attempts != attempt && m.bug != .AnyAttempt) { return .Some(free) }
+                if a is .Finish { .. } {
+                    let done = with_row(free, errand, Row { phase: .Done, attempts: r.attempts, holds: false })
+                    return .Some(State { is_swapped: s.is_swapped || (errand == 0 && s.second.phase is .Done && !(r.phase is .Lost)), ..done })
+                }
+                let is_lost = a is .Abandon { .. } || attempt > RETRIES || r.phase is .Lost
+                .Some(with_row(free, errand, Row { phase: if is_lost { Phase.Lost } else { Phase.Later }, attempts: r.attempts, holds: !is_lost }))
+            }
+            .Die { worker } => .Some(with_hand(s, worker, .Empty))
+            .TimeOver { errand } => {
+                let over = with_row(s, errand, Row { phase: .Due, ..row(s, errand) })
+                .Some(State { left: out_of_time(s.left, errand), right: out_of_time(s.right, errand), ..over })
+            }
+            .RetryDue { errand } => .Some(with_row(s, errand, Row { phase: .Due, ..row(s, errand) }))
+            .Sweep => .Some(State { first: buried(s.first), second: buried(s.second), ..s })
+        }
+    }
+
+    fn check(_m: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        if is_started(s.first) && is_started(s.second) { broken.push(verify.FailureId.invariant("receiver", .Custom("two at once"))) }
+        if s.is_swapped { broken.push(verify.FailureId.invariant("receiver", .Custom("wrong order"))) }
+        for worker: u8 in 0..2 {
+            if hand(s, worker) is .Has { errand, attempt, in_time: true } {
+                let r = row(s, errand)
+                if !(r.phase is .Busy) || r.attempts != attempt { broken.push(verify.FailureId.invariant("worker", .Custom("lost its errand in time"))) }
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum Wish { AllOver }
+
+/// What happens sooner or later, if it can.
+@derive(Copy, Eq, Ord, Hash)
+priv enum Law { Take, Report { worker: u8 }, TimeOver { errand: u8 }, RetryDue { errand: u8 }, Sweep }
+
+impl verify.Temporal<State, Act, Wish, Law> for Outbox {
+    fn law(_m: Self, a: Act) -> Option<Law> {
+        .Some(match a {
+            .Take { .. } => Law.Take
+            .Finish { worker } | .Fail { worker } | .Abandon { worker } | .Die { worker } => Law.Report { worker }
+            .TimeOver { errand } => Law.TimeOver { errand }
+            .RetryDue { errand } => Law.RetryDue { errand }
+            .Sweep => Law.Sweep
+        })
+    }
+    fn law_bit(_m: Self, law: Law) -> u8 {
+        match law { .Take => 0, .Sweep => 1, .Report { worker } => 2 + worker, .TimeOver { errand } => 4 + errand, .RetryDue { errand } => 6 + errand }
+    }
+    fn holds(_m: Self, _wish: Wish, s: State) -> bool { is_over(s.first) && is_over(s.second) }
+    fn properties(_m: Self, mut props: Vec<verify.Property<Wish>>, mut fair: Vec<verify.Fairness<Law>>) {
+        props.push(.Eventually { pred: .AllOver })
+        fair.push(.Weak { law: .Take })
+        fair.push(.Weak { law: .Sweep })
+        for n: u8 in 0..2 { for law in [Law.Report { worker: n }, .TimeOver { errand: n }, .RetryDue { errand: n }] { fair.push(.Weak { law }) } }
+    }
+}
+
+test "a receiver has one errand at a time and in order, no worker loses its errand in time, and every errand ends" {
+    let spec = verify.spec<Outbox, State, Act>(Outbox { bug: .None })
+    let space = spec.explore(.{ name: "outbox" })
+    spec.liveness(space, .{ name: "outbox" })
+}
+
+test "the model of the outbox notices what is broken" {
+    let any = verify.spec<Outbox, State, Act>(Outbox { bug: .AnyAttempt }).try_explore(.{ name: "outbox" }).verdict
+    let two = verify.spec<Outbox, State, Act>(Outbox { bug: .NoHolds }).try_explore(.{ name: "outbox" }).verdict
+    let spec = verify.spec<Outbox, State, Act>(Outbox { bug: .NoSweep })
+    let space = spec.explore(.{ name: "outbox" })
+    verify.assert_all_break([
+        verify.breaks("a late worker ends the attempt of another", any, .{ op: .Some("worker") }),
+        verify.breaks("take ignores what is started", two, .{ op: .Some("receiver") }),
+        verify.breaks("nobody sweeps", spec.try_liveness(space, .{ name: "outbox" }), .{}),
+    ])
+}
+
+priv fn name_of(errand: u8) -> str { "errand-$errand" }
+
+/// Puts the table into this state.
+priv fn load(s: State) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM oath_outbox".exec()?
+    let now = marrow.database_time()?
+    for errand: u8 in 0..2 {
+        let r = row(s, errand)
+        if r.phase is .Done { continue }
+        let run_at = match r.phase { .Due => 1i64, .Lost => std.i64.MAX, _ => now + TTL_MS }
+        let busy_until: Option<i64> = if r.phase is .Busy { .Some(run_at) } else { .None }
+        let lost_at: Option<i64> = if r.phase is .Lost { .Some(now) } else { .None }
+        let holds: Option<str> = if r.holds { .Some("receiver") } else { .None }
+        let _ = sql"""
+            INSERT INTO oath_outbox (id, tenant_id, kind, body, attempts, run_at, queue, place, holds, busy_until, lost_at)
+            VALUES (${name_of(errand)}, ${plasma.Tenant.root().id()}, $KIND, '', ${r.attempts.to_i64() + HEAD_START}, $run_at, 'receiver', ${errand.to_i64()}, $holds, $busy_until, $lost_at)
+            """.exec()?
+    }
+}
+
+@derive(sql.Row)
+priv struct Found { attempts: i64, run_at: i64, holds: Option<str>, busy_until: Option<i64> }
+
+/// What the table says about an errand.
+priv fn found(errand: u8) -> Row needs { sql.Db } fails { sql.Error } {
+    let now = marrow.database_time()?
+    let .Some(r) = sql"SELECT attempts, run_at, holds, busy_until FROM oath_outbox WHERE id = ${name_of(errand)}".query_opt<Found>()? else {
+        return Row { phase: .Done, attempts: 0, holds: false }
+    }
+    let phase = if r.run_at == std.i64.MAX { Phase.Lost } else if r.run_at <= now { Phase.Due } else if (r.busy_until ?? 0) > now { Phase.Busy } else { Phase.Later }
+    Row { phase, attempts: (r.attempts - HEAD_START).to_u8(), holds: r.holds.is_some() }
+}
+
+priv fn errand_of(h: Hand) -> Option<marrow.outbox.Errand> {
+    let .Has { errand, attempt, .. } = h else { return .None }
+    .Some(marrow.outbox.Errand { id: name_of(errand), tenant_id: "", kind: KIND, body: "", attempts: attempt.to_i64() + HEAD_START })
+}
+
+/// Lets the real outbox do this step. Time passes only in the model.
+priv fn act(s: State, a: Act) needs { sql.Db } fails { sql.Error } {
+    match a {
+        .Take { .. } => {
+            let taken = marrow.outbox.take([KIND], TTL_MS)?
+            let wanted = next_errand(Outbox { bug: .None }, s)
+            assert taken is .Some(own) && wanted is .Some(errand) && own.id == name_of(errand) && own.attempts == row(s, errand).attempts.to_i64() + 1 + HEAD_START
+        }
+        .Finish { worker } => if errand_of(hand(s, worker)) is .Some(own) { let _ = marrow.outbox.finish(own)? }
+        .Fail { worker } => if errand_of(hand(s, worker)) is .Some(own) { marrow.outbox.fail_errand(own)? }
+        .Abandon { worker } => if errand_of(hand(s, worker)) is .Some(own) { marrow.outbox.abandon(own)? }
+        .Sweep => { let _ = marrow.outbox.sweep_lost(10)? }
+        _ => {}
+    }
+}
+
+/// `Done` has no row, so nobody can compare its attempts.
+priv fn agrees(errand: u8, wanted: Row) -> bool needs { sql.Db } fails { sql.Error } {
+    let real = found(errand)?
+    if wanted.phase is .Done { real.phase is .Done } else { real == wanted }
+}
+
+priv fn check_steps() -> u64 needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let _ = marrow.migrate()?
+    let m = Outbox { bug: .None }
+    let space = verify.spec<Outbox, State, Act>(m).try_explore(.{ name: "outbox" }).space
+    let steps: u64 = 0
+    // One transaction, because nobody else is there and PostgreSQL would write each statement to the disk.
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            for i in 0..space.states_len() {
+                let .Some(s) = space.get_cloned(i) else { continue }
+                let all: Vec<Act> = []
+                verify.Model.actions(m, s, mut all)
+                // The sweep comes at any moment, and changes nothing if nobody is stuck.
+                if !all.contains(.Sweep) { all.push(.Sweep) }
+                for a in all {
+                    if a is .Die { .. } | .TimeOver { .. } | .RetryDue { .. } { continue }
+                    let .Some(next) = verify.Model.step(m, s, a) else { continue }
+                    load(s)?
+                    act(s, a)?
+                    let is_same = agrees(0, next.first)? && agrees(1, next.second)?
+                    if !is_same { std.test.assert_eq("state $i: ${verify.Named.action_name(m, a)}", "${found(0)?} ${found(1)?}", "${next.first} ${next.second}") }
+                    steps += 1
+                }
+                if next_errand(m, s).is_none() {
+                    load(s)?
+                    assert marrow.outbox.take([KIND], TTL_MS)?.is_none()
+                }
+            }
+            let _ = sql"DELETE FROM oath_outbox".exec()?
+        }
+    })?
+    steps
+}
+
+test "the outbox does each step as its model" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } { assert check_steps()? > 500 }
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { assert check_steps()? > 500 }
+        }
+    }
+}

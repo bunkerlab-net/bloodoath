@@ -1,0 +1,180 @@
+/// A model of a lease: three jobs want it, and the first two run in the same replica, so they have the same name as holder.
+///
+/// `verify` visits every state that they can reach, for as many acquisitions as [[MAX_FENCE]] allows. Then the real
+/// functions do each step from each of these states, on a real database.
+namespace marrow.lease_model
+
+priv const JOBS: u8 = 3
+priv const MAX_FENCE: u8 = 4
+priv const NAME: str = "model"
+priv const TTL_MS: i64 = 3_600_000
+
+/// The row of the lease. `holder` 0 is nobody, which is before the first acquisition.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv struct Row { priv holder: u8, priv fence: u8, priv is_live: bool }
+
+/// The row, and the fence that each job believes in. 0 is none.
+@derive(Copy, Eq, Ord, Hash)
+priv struct State { priv row: Row, priv a: u8, priv b: u8, priv c: u8 }
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum Act { Acquire { job: u8 }, Renew { job: u8 }, Release { job: u8 }, TimeOver }
+
+/// What somebody could break in the lease.
+@derive(Copy, Eq)
+priv enum Bug { None, NoFence, NoTime }
+
+@derive(Copy)
+priv struct Lease { priv bug: Bug }
+
+/// The name that a job gives. Jobs 0 and 1 are in the same replica.
+priv fn holder_of(job: u8) -> u8 { if job < 2 { 1 } else { 2 } }
+
+priv fn belief(s: State, job: u8) -> u8 { match job { 0 => s.a, 1 => s.b, _ => s.c } }
+priv fn with_belief(s: State, job: u8, fence: u8) -> State { match job { 0 => State { a: fence, ..s }, 1 => State { b: fence, ..s }, _ => State { c: fence, ..s } } }
+
+/// `is_held`: whether the lease still is what the job believes.
+priv fn is_held(m: Lease, s: State, job: u8) -> bool {
+    belief(s, job) > 0 && s.row.holder == holder_of(job) && (s.row.is_live || m.bug == .NoTime) && (s.row.fence == belief(s, job) || m.bug == .NoFence)
+}
+
+priv fn can_acquire(s: State, job: u8) -> bool { !s.row.is_live || s.row.holder == holder_of(job) }
+
+impl verify.Named<Act> for Lease {
+    fn action_name(_m: Self, a: Act) -> str {
+        match a { .Acquire { job } => "job $job acquires", .Renew { job } => "job $job renews", .Release { job } => "job $job releases", .TimeOver => "the time is over" }
+    }
+}
+
+impl verify.Model<State, Act> for Lease {
+    fn init(_m: Self, mut out: Vec<State>) { out.push(State { row: Row { holder: 0, fence: 0, is_live: false }, a: 0, b: 0, c: 0 }) }
+
+    fn actions(_m: Self, s: State, mut out: Vec<Act>) {
+        for job: u8 in 0..JOBS {
+            if s.row.fence < MAX_FENCE { out.push(.Acquire { job }) }
+            if belief(s, job) > 0 {
+                out.push(.Renew { job })
+                out.push(.Release { job })
+            }
+        }
+        if s.row.is_live { out.push(.TimeOver) }
+    }
+
+    fn step(m: Self, s: State, a: Act) -> Option<State> {
+        match a {
+            .Acquire { job } => {
+                if !can_acquire(s, job) { return .Some(s) }
+                let row = Row { holder: holder_of(job), fence: s.row.fence + 1, is_live: true }
+                .Some(with_belief(State { row, ..s }, job, row.fence))
+            }
+            .Renew { job } => .Some(if is_held(m, s, job) { State { row: Row { is_live: true, ..s.row }, ..s } } else { s })
+            .Release { job } => {
+                let row = if is_held(m, s, job) { Row { is_live: false, ..s.row } } else { s.row }
+                .Some(with_belief(State { row, ..s }, job, 0))
+            }
+            .TimeOver => .Some(State { row: Row { is_live: false, ..s.row }, ..s })
+        }
+    }
+
+    /// What [[marrow.lease.guard]] promises: work that it lets through is the only work.
+    fn check(m: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        let holding: u64 = 0
+        for job: u8 in 0..JOBS { if is_held(m, s, job) { holding += 1 } }
+        if holding > 1 { broken.push(verify.FailureId.invariant("lease", .Custom("two jobs"))) }
+        if holding == 1 && !s.row.is_live { broken.push(verify.FailureId.invariant("lease", .Custom("after its time"))) }
+    }
+}
+
+test "only one job at a time has a lease, also within a replica" {
+    let _ = verify.spec<Lease, State, Act>(Lease { bug: .None }).explore(.{ name: "lease" })
+}
+
+test "the model of the lease notices what is broken" {
+    let fence = verify.spec<Lease, State, Act>(Lease { bug: .NoFence }).try_explore(.{ name: "lease" }).verdict
+    let time = verify.spec<Lease, State, Act>(Lease { bug: .NoTime }).try_explore(.{ name: "lease" }).verdict
+    verify.assert_all_break([
+        verify.breaks("nobody looks at the fence", fence, .{ op: .Some("lease") }),
+        verify.breaks("nobody looks at the time", time, .{ op: .Some("lease") }),
+    ])
+}
+
+/// Puts the table into this state.
+priv fn load(s: State) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM oath_job_lease".exec()?
+    if s.row.holder == 0 { return }
+    let ends = if s.row.is_live { marrow.database_time()? + TTL_MS } else { 0 }
+    let _ = sql"INSERT INTO oath_job_lease (name, holder, fence, expires_at) VALUES ($NAME, ${"${s.row.holder}"}, ${s.row.fence.to_i64()}, $ends)".exec()?
+}
+
+@derive(sql.Row)
+priv struct Found { holder: str, fence: i64, expires_at: i64 }
+
+priv fn found() -> Row needs { sql.Db } fails { sql.Error } {
+    let now = marrow.database_time()?
+    let .Some(r) = sql"SELECT holder, fence, expires_at FROM oath_job_lease".query_opt<Found>()? else { return Row { holder: 0, fence: 0, is_live: false } }
+    Row { holder: if r.holder == "1" { 1 } else { 2 }, fence: r.fence.to_u8(), is_live: r.expires_at > now }
+}
+
+priv fn lease_of(s: State, job: u8) -> marrow.lease.Lease { marrow.lease.Lease { name: NAME, holder: "${holder_of(job)}", fence: belief(s, job).to_i64() } }
+
+/// Lets the real lease do this step, and looks at what it answers.
+priv fn act(s: State, a: Act) needs { sql.Db } fails { sql.Error } {
+    let m = Lease { bug: .None }
+    match a {
+        .Acquire { job } => {
+            let made = marrow.lease.acquire(NAME, "${holder_of(job)}", TTL_MS)?
+            assert made.is_some() == can_acquire(s, job)
+            if made is .Some(own) { assert own.fence == s.row.fence.to_i64() + 1 }
+        }
+        .Renew { job } => {
+            let done = try { marrow.lease.renew(lease_of(s, job), TTL_MS)?; true } catch { marrow.lease.Lost {} => false, _ => ? }
+            assert done == is_held(m, s, job)
+        }
+        .Release { job } => marrow.lease.release(lease_of(s, job))?
+        .TimeOver => {}
+    }
+}
+
+priv fn check_steps(mut tx: sql.Tx) -> u64 needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let m = Lease { bug: .None }
+    let space = verify.spec<Lease, State, Act>(m).try_explore(.{ name: "lease" }).space
+    let steps: u64 = 0
+    for i in 0..space.states_len() {
+        let .Some(s) = space.get_cloned(i) else { continue }
+        let all: Vec<Act> = []
+        verify.Model.actions(m, s, mut all)
+        for a in all {
+            if a is .TimeOver { continue }
+            let .Some(next) = verify.Model.step(m, s, a) else { continue }
+            load(s)?
+            act(s, a)?
+            std.test.assert_eq("state $i: ${verify.Named.action_name(m, a)}", "${found()?}", "${next.row}")
+            steps += 1
+        }
+        load(s)?
+        for job: u8 in 0..JOBS {
+            let is_let_through = try { marrow.lease.guard(tx, lease_of(s, job))?; true } catch { marrow.lease.Lost {} => false, _ => ? }
+            assert is_let_through == is_held(m, s, job)
+        }
+    }
+    let _ = sql"DELETE FROM oath_job_lease".exec()?
+    steps
+}
+
+priv fn check() needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let _ = marrow.migrate()?
+    // One transaction, because nobody else is there and PostgreSQL would write each statement to the disk.
+    let steps = sql.tx_write(|mut tx: sql.Tx| -> u64 { provide { sql.InTx(tx.id()) } { check_steps(mut tx)? } })?
+    assert steps > 100
+}
+
+test "the lease does each step as its model" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } { check()? }
+        if vial.postgres_url() is .Some(url) {
+            let pool = vial.postgres(url)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } { check()? }
+        }
+    }
+}
