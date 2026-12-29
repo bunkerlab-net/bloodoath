@@ -1,56 +1,72 @@
 namespace hemoglobin
 
 // Predicate values on the wire are signed 32-bit integers. Compute
-// strict bounds and differences at twice that width.
+// strict bounds and differences at twice that width. The value is a
+// secret, so only a refusal takes another path.
+priv const OFFSET: u64 = 1 << 32
 priv fn distance(p: Predicate, value: Int) -> u64 fails { Error } {
-    if value.bits() > 32 { fail .Invalid }
-    let n = if value.neg { -value.w[0].to_i64() } else { value.w[0].to_i64() }
-    if n < -2147483648 || n > 2147483647 { fail .Invalid }
-    let bound = p.bound()?
-    let delta = if p.less() { bound - n } else { n - bound }
-    if delta < 0 { fail .Rejected }
-    delta.to_u64()
+    if !value.fits(32) { fail .Invalid }
+    let sign = bit_of(value.neg)
+    let n = (value.w[0] ^ std.crypto.ct_mask_u64(sign)).wrapping_add(sign).wrapping_add(OFFSET)
+    if n.wrapping_sub(OFFSET / 2) >> 32 != 0 { fail .Invalid }
+    let bound = (p.bound()? + OFFSET.to_i64()).to_u64()
+    let delta = if p.less() { bound.wrapping_sub(n) } else { n.wrapping_sub(bound) }
+    if delta >> 63 != 0 { fail .Rejected }
+    delta
 }
+// The square root of n, rounded down, for n below 2^32.
 priv fn root(n: u64) -> u64 {
-    let lo: u64 = 0
-    let hi: u64 = 65536
-    while lo + 1 < hi {
-        let mid = (lo + hi) / 2
-        if mid * mid > n { hi = mid } else { lo = mid }
+    let r: u64 = 0
+    for i: u64 in 0..16 {
+        let next = r | (32768u64 >> i)
+        r = std.crypto.ct_select_u64(n.wrapping_sub(next.wrapping_mul(next)) >> 63, r, next)
     }
-    lo
+    r
 }
-// Legendre's theorem leaves a sum of three squares unless the number
-// is 4^a(8b+7). Strip powers of four first. This bounds both searches
-// by the square root of a 32-bit value, even at the endpoints.
-priv fn squares(n: u64) -> [u64; 4] fails { Error } {
-    if n == 0 { return [0; 4] }
+// The search below tries TRIES values of b, and pairs up to REACH for
+// each. A test checks that this is enough for every number.
+priv const TRIES: u64 = 31
+priv const REACH: u64 = 175
+
+// Four numbers whose squares add up to n, for n below 2^32. How long it
+// takes must not depend on n, so it always goes through all steps.
+priv fn squares(n: u64) -> [u64; 4] {
     let m = n
     let scale: u64 = 1
-    while m % 4 == 0 { m /= 4; scale *= 2 }
+    for _: u64 in 0..15 {
+        let four = std.crypto.ct_is_zero_u64(m & 3)
+        m = std.crypto.ct_select_u64(four, m >> 2, m)
+        scale = std.crypto.ct_select_u64(four, scale << 1, scale)
+    }
+    // With a as odd as the second bit of m, the rest is 1, 2, 5 or 6
+    // modulo 8. By Legendre's theorem it is then a sum of three squares.
     let a = root(m)
-    while a > 0 {
-        let rest = m - a * a
-        if rest == 0 { return [a * scale, 0, 0, 0] }
-        let reduced = rest
-        while reduced % 4 == 0 { reduced /= 4 }
-        if reduced % 8 != 7 { break }
-        a -= 1
-    }
-    let rest = m - a * a
-    let b = root(rest)
-    loop {
-        let left = rest - b * b
-        let c = root(left)
-        let d: u64 = 0
-        while d <= c {
-            let sum = c * c + d * d
-            if sum == left { return [a * scale, b * scale, c * scale, d * scale] }
-            if sum < left { d += 1 } else { c -= 1 }
+    a = a.wrapping_sub((a ^ (m >> 1)) & 1)
+    let rest = m.wrapping_sub(a.wrapping_mul(a))
+    let top = root(rest)
+    let b: u64 = 0
+    let c: u64 = 0
+    let d: u64 = 0
+    for i: u64 in 0..TRIES {
+        let next = top.wrapping_sub(i)
+        next = std.crypto.ct_select_u64(next >> 63, 0, next)
+        let left = rest.wrapping_sub(next.wrapping_mul(next))
+        // Lower x while the sum is too large, and raise y while it is
+        // too small. Both stay where they are once it fits.
+        let x = REACH
+        let y: u64 = 0
+        for _: u64 in 0..REACH {
+            let over = left.wrapping_sub(x.wrapping_mul(x)).wrapping_sub(y.wrapping_mul(y))
+            let high = over >> 63
+            x = x.wrapping_sub(high)
+            y = y.wrapping_add((high | std.crypto.ct_is_zero_u64(over)) ^ 1)
         }
-        if b == 0 { fail .Invalid }
-        b -= 1
+        let fits = std.crypto.ct_is_zero_u64(left ^ x.wrapping_mul(x).wrapping_add(y.wrapping_mul(y)))
+        b = std.crypto.ct_select_u64(fits, next, b)
+        c = std.crypto.ct_select_u64(fits, x, c)
+        d = std.crypto.ct_select_u64(fits, y, d)
     }
+    [a.wrapping_mul(scale), b.wrapping_mul(scale), c.wrapping_mul(scale), d.wrapping_mul(scale)]
 }
 
 struct PendingPredicate {
@@ -70,7 +86,7 @@ priv fn prepare_predicate(ring: Ring, combs: Combs, far: Int, spec: Predicate,
     let delta = distance(spec, value)?
     let p = PendingPredicate {
         predicate: Predicate { attr_name: spec.attr_name.clone(), p_type: spec.p_type.clone(), value: spec.value },
-        u: squares(delta)?, alpha: random_bits(2787)?,
+        u: squares(delta), alpha: random_bits(2787)?,
     }
     errdefer p.wipe()
     // Collect the exponents of the four commitments before raising

@@ -63,14 +63,39 @@ test "common link secret spans two credentials and both directions of inequality
 test "four squares at strict predicate endpoints" {
     let p = Predicate { attr_name: "height", p_type: "GT", value: -2147483648 }
     assert distance(p, small(2147483647))? == 4294967294
-    for n in [0u64, 1, 7, 28, 65536, 2147483647, 4294967294, 4294967295] {
-        let roots = squares(n)?
+    assert distance(p, decimal("-2147483647")?)? == 0
+    assert (try distance(p, decimal("-2147483648")?)) is .Err(.Rejected)
+    assert (try distance(p, decimal("-2147483649")?)) is .Err(.Invalid)
+    assert (try distance(p, small(2147483648))) is .Err(.Invalid)
+    assert (try distance(p, small(1 << 32))) is .Err(.Invalid)
+    p.p_type = "LT"
+    assert (try distance(p, decimal("-2147483648")?)) is .Err(.Rejected)
+    // The first of these needs all 31 tries.
+    let numbers: Vec<u64> = [2500270999, 65536, 1 << 30, 3 << 30, 2147483647, 4294967294, 4294967295]
+    for n: u64 in 0..256 { numbers.push(n) }
+    for n in numbers {
         let sum: u64 = 0
-        for x in roots { sum += x * x }
+        for x in squares(n) { sum += x * x }
         assert sum == n
     }
-    p.p_type = "LT"
-    assert (try distance(p, decimal("-2147483648")?)).is_err()
+}
+
+test "the search for four squares is long enough for every number" {
+    let edge = REACH + 1
+    let pairs: Vec<bool> = Vec.filled(edge * edge, false)
+    for x: u64 in 0..edge {
+        for y: u64 in 0..x + 1 {
+            if x * x + y * y < edge * edge { pairs[x * x + y * y] = true }
+        }
+    }
+    // What is left of a number below 2^32 after the first square.
+    for rest: u64 in 1..4 * 65536 {
+        if rest % 4 == 0 || rest % 4 == 3 { continue }
+        let b = root(rest)
+        let tries: u64 = 1
+        while !pairs[rest - b * b] { b -= 1; tries += 1 }
+        assert tries <= TRIES
+    }
 }
 
 @tag("slow")

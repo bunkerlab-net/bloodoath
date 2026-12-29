@@ -41,7 +41,7 @@ Both comparisons noticed answers that we falsified on purpose.
 
 ### Carries and reductions, proved
 
-The solver Z3 5.5.0 proved 84 statements about the 64-bit arithmetic, for every possible input: the rows of a product, both Montgomery reductions, squares, the arithmetic modulo the primes of secp256k1, curve 25519 and P-256, and signed addition. They say that no carry is lost, that the result has the right residue, and that one last subtraction is enough. 11 variants with a mistake built in were refuted, as they should be.
+The solver Z3 5.5.0 proved 84 statements about the 64-bit arithmetic, for every possible input: the rows of a product, both Montgomery reductions, squares, the arithmetic modulo the primes of secp256k1, curve 25519 and P-256, and signed addition. They say that no carry is lost, that the result has the right residue, and that one last subtraction is enough. 12 variants with a mistake built in were refuted, as they should be.
 
 The proofs are about a translation of the code into formulas, made by hand. They treat a product of two words as an unknown number within its bounds. The final subtraction is proved for up to 10 words, and wider numbers repeat the same step. Not covered: modular inverses, the arithmetic of Ed448, P-521 and ML-DSA, and everything above single field operations.
 
@@ -49,19 +49,19 @@ Blood's own `requires` and `ensures` are checked while the program runs, and are
 
 ### Time that depends on a secret
 
-We marked every secret as undefined in Valgrind, which then reported each branch and each memory address that depends on one, in a release build. A function that leaks on purpose was reported both ways. After the fixes, no power, curve operation or Montgomery reduction in `hemoglobin` depends on a secret.
+We marked every secret as undefined in Valgrind, which then reported each branch and each memory address that depends on one, in a release build. A function that leaks on purpose was reported both ways. After the fixes, no power, curve operation, Montgomery reduction, or addition or multiplication of signed numbers in `hemoglobin` depends on a secret.
+
+A proof such as "older than 18" writes the distance between the value and the limit as four squares. The search for them took between 30 ns and 10 µs, depending on the distance, and the verifier chooses the limit. We estimate that a few hundred measured proofs could have shown the worst distances. The search now goes through the same steps for each number, and takes about 14 µs of a proof of 13 ms. Two runs over 800 distances did not agree on which ones are slower, and Valgrind reports nothing in the search. A test checks that its fixed length is enough for every number.
 
 This is left:
 
 | Where | What the time tells |
 | --- | --- |
-| `hemoglobin`, holder: a proof such as "older than 18" searches for four squares | Something about the distance between the value and the limit. The Rust library searches in the same way |
-| `hemoglobin`, holder: reading and writing numbers as decimal text | How many digits a stored secret has |
+| `hemoglobin`, holder: a proof such as "older than 18" that is refused | That the claim is false, or that the value has more than 32 bits. The verifier gets no proof then |
+| `hemoglobin`, holder: reading and writing numbers as decimal text | How many digits a stored secret or a hidden value has, such as an age of 9 or 10 |
 | `hemoglobin`, issuer: searching for primes | How many candidates were thrown away |
 | `clot`: decryption, unwrapping, loading a key | Whether the message or key is valid, and how long the message is |
 | `clot`: ECDSA and ML-DSA signatures, making a key | How many random candidates were thrown away |
-
-The first one matters most. Whoever can measure a holder's proofs precisely and often may learn something about a hidden number. We have not tried how much.
 
 This says nothing about generating RSA keys, about arm64 or other builds, or about instructions that take a variable time by themselves.
 
@@ -74,7 +74,7 @@ A language model (GPT 6.3 Astra) read all of `clot` against the standards above,
 | | Finding | Severity | State |
 | --- | --- | --- | --- |
 | 1 | `hemoglobin` accepted a revocable credential with index 0, which no registry has | Low | Fixed |
-| 2 | `hemoglobin` added and multiplied signed numbers with branches on the sign and size of secrets | Medium | Fixed |
+| 2 | `hemoglobin` added and multiplied signed numbers with branches on the sign and size of secrets | Medium | Fixed, in two steps: the first one left the branches on signs and on zero |
 | 3 | `hemoglobin` took the width of the issuer's secret group order from its value | Low | Fixed |
 | 4 | `clot` signed and checked HS256, HS384 and HS512 tokens with secrets shorter than RFC 7518 allows | Medium | Fixed |
 | 5 | `clot` took longer to load an elliptic curve key without leading zero bytes than one with them | Low | Fixed |
@@ -83,6 +83,7 @@ A language model (GPT 6.3 Astra) read all of `clot` against the standards above,
 | 8 | `clot` counts a CA at the start of a chain for the path length, and RFC 5280 does not | Low | Kept. Credo does the same, and it is the stricter rule |
 | 9 | `clot` compares names of issuers as exact text, and RFC 5280 ignores upper and lower case | Low | Kept. Credo does the same, and it is the stricter rule |
 | 10 | A generated RSA key can have a private exponent above the limit in FIPS 186-5 | Low | Kept. RFC 8017 allows it, and Bloodoath does not claim to follow FIPS |
+| 11 | `hemoglobin` took longer to prove "older than 18" for some values than for others. The Rust library searches in the same way | Medium | Fixed |
 
 ## Quantum computers
 
@@ -102,5 +103,4 @@ What was recorded today can be read later, so agreeing on keys comes first. We h
 ## Still to do
 
 - A cryptographer reads `hemoglobin`, then `clot`.
-- Decide whether a holder's proof should take the same time for each value.
 - Repeat the timing check on arm64, and with each new version of Blood, since the compiler decides what becomes a branch.

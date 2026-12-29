@@ -56,23 +56,33 @@ fn Int.less(x: Int, y: Int) -> bool {
     borrow
 }
 
-// Which number is larger can be a secret, so a negative difference is negated under a mask.
+// 1 for true, without a branch.
+fn bit_of(flag: bool) -> u64 {
+    let (bit, _) = std.u64.carrying_add(0, 0, flag)
+    bit
+}
+
+// The signs and which number is larger can be secrets. So y is added or
+// subtracted under a mask, and a difference below zero is negated under another.
 fn Int.plus(x: Int, y: Int) -> Int {
-    let z = Int { neg: x.neg }
-    if x.neg != y.neg {
-        let carry = difference(mut z.w, x.w, y.w)
-        z.neg = x.neg != carry
-        if z.is_zero() { z.neg = false }
-        let (b, _) = std.u64.carrying_add(0, 0, carry)
-        let mask = std.crypto.ct_mask_u64(b)
-        for i: u64 in 0..50 {
-            let (v, next) = std.u64.carrying_add(z.w[i] ^ mask, 0, carry)
-            z.w[i] = v
-            carry = next
-        }
-    } else {
-        let _ = sum_words(mut z.w, x.w, y.w)
+    let z = Int {}
+    let apart = bit_of(x.neg != y.neg)
+    let mask = std.crypto.ct_mask_u64(apart)
+    let carry = apart != 0
+    for i: u64 in 0..50 {
+        let (v, next) = std.u64.carrying_add(x.w[i], y.w[i] ^ mask, carry)
+        z.w[i] = v
+        carry = next
     }
+    let below = apart & (bit_of(carry) ^ 1)
+    let flip = std.crypto.ct_mask_u64(below)
+    carry = below != 0
+    for i: u64 in 0..50 {
+        let (v, next) = std.u64.carrying_add(z.w[i] ^ flip, 0, carry)
+        z.w[i] = v
+        carry = next
+    }
+    z.neg = ((bit_of(x.neg) ^ below) & bit_of(!z.is_zero())) != 0
     z
 }
 
@@ -86,8 +96,7 @@ fn Int.minus(x: Int, y: Int) -> Int {
 fn Int.times(x: Int, y: Int) -> Int {
     let z = Int {}
     for i: u64 in 0..50 { let _ = mac(mut z.w[i..50], x.w, y.w[i]) }
-    z.neg = x.neg != y.neg
-    if z.is_zero() { z.neg = false }
+    z.neg = (bit_of(x.neg != y.neg) & bit_of(!z.is_zero())) != 0
     z
 }
 
