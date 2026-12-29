@@ -159,6 +159,7 @@ load, freezes the database and OpenBao, and checks what a stranger's pod can rea
 ## Read
 
 - [Architecture](docs/architecture.md): the rules, and what each package owns
+- [Review of the cryptography](docs/crypto-review.md): what we checked, and why it is not an audit
 - [Credo's functions in Bloodoath](docs/parity.md): which function takes the place of which
 - [Storage](packages/marrow/README.md)
 - [Cryptography](packages/clot/README.md)

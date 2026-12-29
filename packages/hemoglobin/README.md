@@ -6,6 +6,7 @@ This package does not store keys, apply restrictions, or resolve identifiers.
 
 **Do not use this unaudited cryptography to protect real data.** Secret powers use fixed-width loops.
 Prime generation, conversion to decimal, and predicate decomposition take variable time. So does verification, whose values are public.
+[What we checked](../../docs/crypto-review.md) and what nobody has reviewed yet is in the documentation.
 The package wipes private objects, but does not guarantee erasure of compiler temporaries.
 
 ## Issue a credential

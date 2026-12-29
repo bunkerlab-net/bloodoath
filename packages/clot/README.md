@@ -4,7 +4,7 @@ The cryptography of Bloodoath: keys, signatures, encryption, tokens and certific
 
 It started as a copy of the package of the same name in [Hemlock](https://github.com/bunkerlab-net/hemlock).
 
-Nobody has audited this package. Do not protect anything real with it until an independent audit has passed.
+Nobody has audited this package. Do not protect anything real with it until an independent audit has passed. [What we checked ourselves](../../docs/crypto-review.md) is a start.
 
 ## Names
 
@@ -109,7 +109,7 @@ We wrote a part only where `std` and `tls` have none or keep it private.
 
 ## Known weaknesses
 
-- Constant time is a design goal, and the compiler does not promise it. In one release build for x86-64, no jump in the Ed448 arithmetic or in ML-DSA signing depended on a secret, except where FIPS 204 throws away an attempt or a random number. Which memory is read was only checked by reading the source. Nobody has looked at the other algorithms in this way, and secp256k1 is one of them.
+- Constant time is a design goal, and the compiler does not promise it. In one release build for x86-64, Valgrind found no branch and no memory address that depends on a secret, except where a random candidate is thrown away and where a message or key turns out to be invalid. This covers signatures, decryption, key agreement and key wrap, but not the generation of RSA keys.
 - An ML-DSA signature takes several attempts, so its time varies. The number depends on the key, the message and fresh random bytes, and FIPS 204 allows it to show. The time also depends on how many hints the finished signature has, which anyone can read in it.
 - A key that was imported without its seed is stored in the expanded form, which is 2.5 to 4.9 KB.
 - `std.crypto` and `tls` are pre-alpha, and their authors advise against production use.

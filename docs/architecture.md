@@ -106,7 +106,7 @@ Records are stored unencrypted, as in Credo's Drizzle storage. Encrypt the datab
 
 ## Cryptography
 
-Blood's `std.crypto` and `tls` are pre-alpha and unaudited, and Bloodoath adds more of its own. All of it needs an independent audit before Bloodoath protects anything real.
+Blood's `std.crypto` and `tls` are pre-alpha and unaudited, and Bloodoath adds more of its own. All of it needs an independent audit before Bloodoath protects anything real. [Our own review](crypto-review.md) says what we checked, what we found, and what a quantum computer would break.
 
 ## Known problems of Blood 0.0.26
 
