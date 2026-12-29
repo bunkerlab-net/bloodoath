@@ -1,0 +1,25 @@
+namespace hemoglobin
+
+test "sieving both halves agrees with trial division across a limb carry" {
+    provide { std.sys.Random.Live } {
+        let primes = odd_primes(256)
+        for start in [bit_at(1023).plus(small(1)), bit_at(1024).minus(small(511)), random_bits(1023)?.plus(bit_at(1023))] {
+            let odd = start
+            odd.w[0] = odd.w[0] | 1
+            let marked: [u8; 256] = [0; 256]
+            sieve(odd, primes, mut marked)
+            for i: u64 in 0..256 {
+                let x = odd.plus(small(2 * i))
+                let y = full_prime(x)
+                let composite = false
+                for d: u64 in 1..128 {
+                    if remainder(x, 17, 2 * d + 1) == 0 || remainder(y, 17, 2 * d + 1) == 0 { composite = true; break }
+                }
+                assert (marked[i] != 0) == composite
+            }
+        }
+        for e in [bit_at(596).plus(small(1)), bit_at(596).plus(random_bits(119)?)] {
+            for d in primes { assert remainder(e, 10, d) == remainder(e, 16, d) }
+        }
+    }
+}

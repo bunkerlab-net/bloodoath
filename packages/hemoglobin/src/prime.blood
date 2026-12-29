@@ -7,21 +7,40 @@ fn Ring.wipe(mut r: Ring) {
     r.inv = 0u64.black_box()
 }
 
-// Trial division by odd primes, with the second residue test sieving
-// 2x+1 at the same time as x in safe-prime generation.
-fn sieve(x: Int, safe: bool) -> bool {
-    let d: u64 = 3
-    while d < 4096 {
-        let rem: u64 = 0
-        for j: u64 in 0..16 {
-            let limb = x.w[15 - j]
-            rem = ((rem << 32) | (limb >> 32)) % d
-            rem = ((rem << 32) | (limb & 0xffffffff)) % d
-        }
-        if rem == 0 || (safe && 2 * rem + 1 == d) { return false }
-        d += 2
+fn odd_primes(limit: u64) -> Vec<u64> {
+    let composite = Vec.filled<u8>(limit / 2, 0)
+    let primes = Vec.new<u64>()
+    for i in 1..limit / 2 {
+        if composite[i] != 0 { continue }
+        let d = 2 * i + 1
+        primes.push(d)
+        let j = d * d / 2
+        while j < limit / 2 { composite[j] = 1; j += d }
     }
-    true
+    move primes
+}
+
+fn remainder(x: Int, words: u64, d: u64) -> u64 {
+    let rem: u64 = 0
+    for j in 0..words {
+        let limb = x.w[words - 1 - j]
+        rem = ((rem << 32) | (limb >> 32)) % d
+        rem = ((rem << 32) | (limb & 0xffffffff)) % d
+    }
+    rem
+}
+
+// Mark start + 2i congruent to 0 (composite half) or (d-1)/2
+// (composite safe prime). Division by two is modulo the odd prime d.
+fn sieve(start: Int, primes: [u64], mut marked: [u8]) {
+    for d in primes {
+        let rem = remainder(start, 16, d)
+        for target in [0u64, d / 2] {
+            let delta = (target + d - rem) % d
+            let i = (delta + (delta & 1) * d) / 2
+            while i < marked.len { marked[i] = 1; i += d }
+        }
+    }
 }
 
 fn probable(x: Int, rounds: u64) -> bool needs { std.sys.Random } fails { Error } {
@@ -48,26 +67,43 @@ fn probable(x: Int, rounds: u64) -> bool needs { std.sys.Random } fails { Error 
     true
 }
 
-// Return the prime half; that is what CredentialPrimaryPrivateKey stores.
-fn prime_half() -> Int needs { std.sys.Random } fails { Error } {
-    for _: u64 in 0..4194304 {
+// Like OpenSSL's incremental search, choose a uniform odd start and
+// take the first success. Longer gaps give the next pair more weight,
+// here capped at one window. Restart rather than cross 2^1024.
+fn prime_half(primes: [u64]) -> Int needs { std.sys.Random } fails { Error } {
+    let width: u64 = 262144
+    for _ in 0..4194304 / width {
         let x = random_bits(1024)?
         defer x.wipe()
         x.w[0] = x.w[0] | 1
         x.w[15] = x.w[15] | (1u64 << 63)
-        if !sieve(x, true) || !probable(x, 1)? { continue }
-        let safe = x.plus(x).plus(small(1))
-        defer safe.wipe()
-        if probable(safe, 64)? && probable(x, 63)? { return x }
+        let marked = Vec.filled<u8>(width, 0)
+        defer std.mem.volatile_zero_slice(mut marked)
+        sieve(x, primes, mut marked)
+        for i in 0..width {
+            if marked[i] != 0 { continue }
+            let half = x.plus(small(2 * i))
+            defer half.wipe()
+            if half.w[16] != 0 { break }
+            if !probable(half, 1)? { continue }
+            let safe = full_prime(half)
+            defer safe.wipe()
+            if probable(safe, 64)? && probable(half, 63)? { return half }
+        }
     }
     fail .Random
 }
 
 fn signature_prime() -> Int needs { std.sys.Random } fails { Error } {
+    let primes = odd_primes(4096)
     for _: u64 in 0..16384 {
         let e = random_bits(119)?.plus(bit_at(596))
         e.w[0] = e.w[0] | 1
-        if sieve(e, false) && probable(e, 64)? { return e }
+        let composite = false
+        for d in primes {
+            if remainder(e, 10, d) == 0 { composite = true; break }
+        }
+        if !composite && probable(e, 64)? { return e }
     }
     fail .Random
 }

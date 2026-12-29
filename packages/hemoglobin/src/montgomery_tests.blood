@@ -1,0 +1,34 @@
+namespace hemoglobin
+
+priv fn interleaved(r: Ring, a: Int, b: Int) -> Int {
+    let t: [u64; 34] = [0; 34]
+    let out = Int {}
+    mont(mut out.w[0..r.k], a.w, b.w, r.n.w[0..r.k], r.inv, mut t)
+    out
+}
+
+test "CL power chains agree with interleaved multiplication at each width" {
+    provide { std.sys.Random.Live } {
+        for bits in [597u64, 1023, 1024, 1025, 1088, 2048, 2050, 2112] {
+            let n = bit_at(bits).minus(small(159))
+            let r = Ring.new(n)?
+            let one = small(1)
+            for _ in 0..64 * r.k { one = r.add(one, one) }
+            assert r.one.eq(one)
+            let t: [u64; 66] = [0; 66]
+            let y = below(n)?
+            for x in [Int {}, small(1), n.minus(small(1)), below(n)?] {
+                assert r.product(x, y).eq(interleaved(r, x, y))
+                assert r.square(x).eq(interleaved(r, x, x))
+                let acc = x
+                let expected = x
+                for _: u64 in 0..8 {
+                    r.advance(mut acc, mut t)
+                    r.absorb(mut acc, y, mut t)
+                    expected = interleaved(r, interleaved(r, expected, expected), y)
+                }
+                assert r.settle(acc, mut t).eq(expected)
+            }
+        }
+    }
+}

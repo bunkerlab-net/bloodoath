@@ -166,11 +166,17 @@ fn times_four(x: [u64; 4], y: [u64; 4], n: [u64; 4], inv: u64) -> [u64; 4] {
 struct Ring { n: Int, k: u64, inv: u64, one: Int, rr: Int }
 
 fn Ring.new(n: Int) -> Ring fails { Error } {
-    if n.neg || n.bits() > 2112 || n.bits() < 2 || n.w[0] & 1 == 0 { fail .Invalid }
-    let k = (n.bits() + 63) / 64
+    let bits = n.bits()
+    if n.neg || bits > 2112 || bits < 2 || n.w[0] & 1 == 0 { fail .Invalid }
+    Ring.fixed(n, (bits + 63) / 64)
+}
+
+// CRT also uses this with one extra word to keep the widths fixed.
+fn Ring.fixed(n: Int, k: u64) -> Ring {
     let r = Ring { n, k, inv: coefficient(n.w[0]), one: small(1), rr: Int {} }
-    let a = small(1)
-    for _: u64 in 0..64 * k { a = r.add(a, a) }
+    let start = if k == 1 { 0u64 } else { (k - 2) * 64 }
+    let a = bit_at(start)
+    for _ in start..64 * k { a = r.add(a, a) }
     r.one = a
     for _: u64 in 0..k { a = r.add(a, a) }
     for _: u64 in 0..6 { a = r.product(a, a) }
@@ -257,12 +263,18 @@ priv fn square_words(r: Ring, a: Int, k: u64, mut t: [u64; 66]) -> Int {
 
 fn Ring.times_into(r: Ring, a: Int, b: Int, mut t: [u64; 66]) -> Int {
     if r.k == 32 { return multiply(r, a, b, 32, mut t) }
+    if r.k == 33 { return multiply(r, a, b, 33, mut t) }
+    if r.k == 16 { return multiply(r, a, b, 16, mut t) }
+    if r.k == 17 { return multiply(r, a, b, 17, mut t) }
     if r.k == 10 { return multiply(r, a, b, 10, mut t) }
     multiply(r, a, b, r.k, mut t)
 }
 
 fn Ring.square_into(r: Ring, a: Int, mut t: [u64; 66]) -> Int {
     if r.k == 32 { return square_words(r, a, 32, mut t) }
+    if r.k == 33 { return square_words(r, a, 33, mut t) }
+    if r.k == 16 { return square_words(r, a, 16, mut t) }
+    if r.k == 17 { return square_words(r, a, 17, mut t) }
     if r.k == 10 { return square_words(r, a, 10, mut t) }
     square_words(r, a, r.k, mut t)
 }
@@ -306,6 +318,9 @@ priv fn square_loosely(r: Ring, mut acc: Int, k: u64, mut t: [u64; 66]) {
 fn Ring.absorb(r: Ring, mut acc: Int, b: Int, mut t: [u64; 66]) {
     if r.k == 32 { multiply_loosely(r, mut acc, b, 32, mut t) }
     else if r.k == 10 { multiply_loosely(r, mut acc, b, 10, mut t) }
+    else if r.k == 33 { multiply_loosely(r, mut acc, b, 33, mut t) }
+    else if r.k == 16 { multiply_loosely(r, mut acc, b, 16, mut t) }
+    else if r.k == 17 { multiply_loosely(r, mut acc, b, 17, mut t) }
     else { multiply_loosely(r, mut acc, b, r.k, mut t) }
 }
 
@@ -313,6 +328,9 @@ fn Ring.absorb(r: Ring, mut acc: Int, b: Int, mut t: [u64; 66]) {
 fn Ring.advance(r: Ring, mut acc: Int, mut t: [u64; 66]) {
     if r.k == 32 { square_loosely(r, mut acc, 32, mut t) }
     else if r.k == 10 { square_loosely(r, mut acc, 10, mut t) }
+    else if r.k == 33 { square_loosely(r, mut acc, 33, mut t) }
+    else if r.k == 16 { square_loosely(r, mut acc, 16, mut t) }
+    else if r.k == 17 { square_loosely(r, mut acc, 17, mut t) }
     else { square_loosely(r, mut acc, r.k, mut t) }
 }
 
