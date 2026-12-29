@@ -17,13 +17,26 @@ priv fn signature_challenge(r: Ring, q: Int, a: Int, t: Int, issuance: str) -> I
     natural(issuance, 80)?.append(mut b)
     digest(b)
 }
+// A fault in just one prime would disclose that factor. Check the
+// recombined value with the public modulus before using or returning it.
+fn checked_root(r: Ring, root: Int, e: Int, q: Int) -> Int fails { Error } {
+    let a = r.enter(root)
+    defer a.wipe()
+    if !root.less(r.n) || !r.power(a, e, 597).eq(q) { fail .Rejected }
+    a
+}
+
 
 priv fn sign_primary(key: PublicKey, secret: PrivateKey, holder: str, index: i64, b: Blinded, bp: BlindProof,
     offer: str, issuance: str, values: Values) -> Issued needs { std.sys.Random } fails { Error } {
     let k = Primary.parse(key.p_key)?
     let r = k.ring
-    if !full_prime(secret.p).times(full_prime(secret.q)).eq(r.n) { fail .Invalid }
-    let u = check_blind(k, b, bp, offer)?
+    let p = full_prime(secret.p)
+    defer p.wipe()
+    let other = full_prime(secret.q)
+    defer other.wipe()
+    if !p.times(other).eq(r.n) { fail .Invalid }
+    let (u, combs) = check_blind(k, b, bp, offer)?
     if !values.hidden.is_empty() || values.known.len() + b.hidden_attributes.len() != k.bases.len() { fail .Invalid }
     for attr in b.hidden_attributes { if values.known.contains(attr) { fail .Invalid } }
     let m2 = context(holder, index)
@@ -33,24 +46,42 @@ priv fn sign_primary(key: PublicKey, secret: PrivateKey, holder: str, index: i64
     defer order.wipe()
     let subgroup = Ring.new(order)?
     defer subgroup.wipe()
-    // Invert in the two secret rings with fixed-width powers. Euler's
-    // totients are known to the issuer and never leave this operation.
-    let phi = secret.p.minus(small(1)).times(secret.q.minus(small(1)))
-    defer phi.wipe()
-    let d = subgroup.power(subgroup.enter(e), phi.minus(small(1)), 2048)
+    let halves = Crt.new(secret.p, secret.q, 16)?
+    defer halves.wipe()
+    let primes = Crt.new(p, other, 17)?
+    defer primes.wipe()
+    let d = halves.reciprocal(e)?
     defer d.wipe()
-    if !subgroup.product(subgroup.enter(e), d).eq(subgroup.one) { fail .Invalid }
-    let rx = k.rx(m2, r.power(k.s, v, 2725), values, u)?
-    let inv = r.power(rx, order.times(small(4)).minus(small(1)), 2050)
+    let inverse = subgroup.enter(d)
+    defer inverse.wipe()
+    if !subgroup.product(subgroup.enter(e), inverse).eq(subgroup.one) { fail .Invalid }
+    let rx = k.rx(m2, combs.power(r, Int {}, 0, v, 2725), values, u)?
+    defer rx.wipe()
+    let product = r.leave(rx)
+    defer product.wipe()
+    let reciprocal = primes.reciprocal(product)?
+    defer reciprocal.wipe()
+    let inv = r.enter(reciprocal)
+    defer inv.wipe()
     if !r.product(rx, inv).eq(r.one) { fail .Invalid }
     let q = r.product(k.z, inv)
-    let a = r.power(q, subgroup.leave(d), 2048)
-    if !r.power(a, e, 597).eq(q) { fail .Rejected }
+    defer q.wipe()
+    let base = r.leave(q)
+    defer base.wipe()
+    let root = primes.positive_power(halves, base, d)
+    defer root.wipe()
+    let a = checked_root(r, root, e, q)?
+    defer a.wipe()
     let mask = below(order)?
     defer mask.wipe()
-    let c = signature_challenge(r, q, a, r.power(q, mask, 2048), issuance)?
-    let se = subgroup.sub(mask, subgroup.product(c, d))
-    let sig = PrimarySignature { m_2: m2.text(), a: r.leave(a).text(), e: e.text(), v: v.text() }
+    let commitment = primes.positive_power(halves, base, mask)
+    defer commitment.wipe()
+    let c = signature_challenge(r, q, a, r.enter(commitment), issuance)?
+    let response = subgroup.product(c, inverse)
+    defer response.wipe()
+    let se = subgroup.sub(mask, response)
+    defer se.wipe()
+    let sig = PrimarySignature { m_2: m2.text(), a: root.text(), e: e.text(), v: v.text() }
     Issued { signature: Signature { p_credential: move sig, r_credential: .None }, proof: SignatureProof { c: c.text(), se: se.text() } }
 }
 

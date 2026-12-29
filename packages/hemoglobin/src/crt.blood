@@ -1,0 +1,112 @@
+namespace hemoglobin
+
+// Both factors use the same public width, including for imported keys
+// with 1023-bit halves. Residues stay in Montgomery form until join.
+struct Crt { p: Ring, q: Ring, inverse: Int }
+
+fn Crt.wipe(mut pair: Crt) {
+    pair.p.wipe(); pair.q.wipe(); pair.inverse.wipe()
+}
+
+// The issuer knows these moduli are prime. Never use the variable-time
+// inverse on them. Check the result before using it in a signature.
+priv fn Ring.reciprocal(r: Ring, x: Int) -> Int fails { Error } {
+    let power = Int {}
+    let _ = difference(mut power.w, r.n.w, small(2).w)
+    defer power.wipe()
+    let inverse = r.power(x, power, 64 * r.k)
+    defer inverse.wipe()
+    if !r.product(x, inverse).eq(r.one) { fail .Invalid }
+    inverse
+}
+
+fn Crt.new(p: Int, q: Int, words: u64) -> Crt fails { Error } {
+    let first = Ring.fixed(p, words)
+    errdefer first.wipe()
+    let other = first.enter(q)
+    defer other.wipe()
+    let inverse = first.reciprocal(other)?
+    defer inverse.wipe()
+    Crt { p: move first, q: Ring.fixed(q, words), inverse }
+}
+
+// x is at most two radix digits. Each digit is below R, so multiplying
+// by R^2 mod n before reduction needs at most one final subtraction.
+priv fn Ring.split(r: Ring, x: Int) -> Int {
+    let hi = Int {}
+    defer hi.wipe()
+    for i in 0..r.k { hi.w[i] = x.w[r.k + i] }
+    let high = r.enter(hi)
+    defer high.wipe()
+    let shifted = r.product(high, r.rr)
+    defer shifted.wipe()
+    let low = r.enter(x)
+    defer low.wipe()
+    r.add(shifted, low)
+}
+
+// b + q * ((a - b) / q mod p) is already below pq.
+fn Crt.join(pair: Crt, a: Int, b: Int) -> Int {
+    let plain = pair.q.leave(b)
+    defer plain.wipe()
+    let other = pair.p.enter(plain)
+    defer other.wipe()
+    let delta = pair.p.sub(a, other)
+    defer delta.wipe()
+    let scaled = pair.p.product(delta, pair.inverse)
+    defer scaled.wipe()
+    let factor = pair.p.leave(scaled)
+    defer factor.wipe()
+    let multiple = pair.q.n.times(factor)
+    defer multiple.wipe()
+    multiple.plus(plain)
+}
+
+fn Crt.reciprocal(pair: Crt, x: Int) -> Int fails { Error } {
+    let left = pair.p.split(x)
+    defer left.wipe()
+    let right = pair.q.split(x)
+    defer right.wipe()
+    let a = pair.p.reciprocal(left)?
+    defer a.wipe()
+    let b = pair.q.reciprocal(right)?
+    defer b.wipe()
+    pair.join(a, b)
+}
+
+// Reduce modulo 2p', not just p': the holder supplies a base and its
+// membership in the quadratic residues must not be assumed. Add p' if
+// necessary to restore the parity of the original exponent.
+priv fn Ring.degree(half: Ring, e: Int) -> Int {
+    let value = half.split(e)
+    defer value.wipe()
+    let reduced = half.leave(value)
+    defer reduced.wipe()
+    let mask = std.crypto.ct_mask_u64((reduced.w[0] ^ e.w[0]) & 1)
+    let extra = Int {}
+    defer extra.wipe()
+    for i: u64 in 0..16 { extra.w[i] = half.n.w[i] & mask }
+    reduced.plus(extra)
+}
+
+priv fn Ring.raise(r: Ring, half: Ring, x: Int, e: Int) -> Int {
+    let base = r.split(x)
+    defer base.wipe()
+    let reduced = half.degree(e)
+    defer reduced.wipe()
+    let degree = reduced.plus(small(1))
+    defer degree.wipe()
+    r.power(base, degree, 1025)
+}
+
+// Reduce e-1 and add one back so positive powers of zero stay zero.
+fn Crt.positive_power(pair: Crt, halves: Crt, x: Int, e: Int) -> Int {
+    let less = Int {}
+    defer less.wipe()
+    let _ = difference(mut less.w, e.w, small(1).w)
+    let a = pair.p.raise(halves.p, x, less)
+    defer a.wipe()
+    let b = pair.q.raise(halves.q, x, less)
+    defer b.wipe()
+    pair.join(a, b)
+}

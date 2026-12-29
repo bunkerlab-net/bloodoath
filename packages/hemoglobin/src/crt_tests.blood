@@ -1,0 +1,70 @@
+namespace hemoglobin
+
+@tag("slow")
+test "issuer powers and inverses agree with the full rings" {
+    provide { std.sys.Host } {
+        let data = recorded("sk")?
+        defer data.wipe()
+        let key = PrivateKey.decode(data)?
+        defer key.wipe()
+        let halves = Crt.new(key.p, key.q, 16)?
+        defer halves.wipe()
+        let p = full_prime(key.p)
+        let q = full_prime(key.q)
+        let primes = Crt.new(p, q, 17)?
+        defer primes.wipe()
+        let r = Ring.new(p.times(q))?
+        let order = key.p.times(key.q)
+        let group = Ring.new(order)?
+        let phi = key.p.minus(small(1)).times(key.q.minus(small(1)))
+        let e = random_bits(119)?.plus(bit_at(596))
+        let d = halves.reciprocal(e)?
+        assert d.eq(group.leave(group.power(group.enter(e), phi.minus(small(1)), 2048)))
+        assert (try halves.reciprocal(key.p)).is_err()
+        assert (try primes.reciprocal(q)).is_err()
+        let rx = below(key.p)?
+        let inverse = primes.reciprocal(rx)?
+        assert inverse.eq(r.leave(r.power(r.enter(rx), order.times(small(4)).minus(small(1)), 2050)))
+        for item in [(rx, d), (below(r.n)?, below(order)?), (p, key.p.plus(key.p)), (r.n.minus(small(1)), order), (small(0), small(1))] {
+            let (x, degree) = item
+            let expected = r.leave(r.power(r.enter(x), degree, 2048))
+            assert primes.positive_power(halves, x, degree).eq(expected)
+        }
+    }
+}
+
+test "the issuer refuses a signature with one damaged CRT half" {
+    let primes = Crt.new(small(23), small(47), 1)?
+    defer primes.wipe()
+    let r = Ring.new(small(23 * 47))?
+    let q = r.enter(small(64))
+    let left = primes.p.enter(small(4))
+    let right = primes.q.enter(small(4))
+    let root = primes.join(left, right)
+    assert checked_root(r, root, small(3), q)?.eq(r.enter(small(4)))
+    let damaged = primes.join(primes.p.add(left, primes.p.one), right)
+    assert (try checked_root(r, damaged, small(3), q)).is_err()
+}
+
+test "the blind proof and signature can share powers of S" {
+    provide { std.sys.Random.Live } {
+        let r = Ring.new(small(65537))?
+        let s = r.enter(small(7))
+        let combs = Combs.new(r, r.one, 0, s, 2725)
+        let u = r.enter(small(11))
+        let base = r.enter(small(13))
+        for response in [Int {}, bit_at(594).minus(small(1)), small(0).minus(random_bits(594)?)] {
+            let v = random_bits(2385)?
+            let c = small(0).minus(random_bits(256)?)
+            let terms = Powers.new(2)
+            defer terms.wipe()
+            terms.add(u, c, 256)
+            terms.add(base, response, 594)
+            terms.apply_signs(r)?
+            let t = r.product(r.exp(u, c, 256)?, r.exp(base, response, 594)?)
+            assert terms.reveal(r, combs, Int {}, v).eq(r.product(t, r.power(s, v, 2385)))
+            let mask = random_bits(2723)?.plus(bit_at(2723))
+            assert combs.power(r, Int {}, 0, mask, 2725).eq(r.power(s, mask, 2725))
+        }
+    }
+}

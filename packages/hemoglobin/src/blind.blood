@@ -66,22 +66,29 @@ pub fn blind(key: PublicKey, proof: KeyProof, values: Values, offer: str) -> (Bl
     (move blinded, Factors { v, vr, revocable: key.r_key.is_some() }, move answer)
 }
 
-priv fn check_blind(k: Primary, b: Blinded, proof: BlindProof, offer: str) -> Int fails { Error } {
+priv fn check_blind(k: Primary, b: Blinded, proof: BlindProof, offer: str) -> (Int, Combs) fails { Error } {
     let c = natural(proof.c, 256)?
     let r = k.ring
     let u = r.residue(b.u)?
     let v = natural(proof.v_dash_cap, 2385)?
-    let t = r.product(r.power(r.inverse(u)?, c, 256), r.power(k.s, v, 2385))
     let count = b.committed_attributes.len()
     if count > k.bases.len() || b.hidden_attributes.len() > k.bases.len() || proof.r_caps.len() != count ||
         proof.m_caps.len() != b.hidden_attributes.len() + count { fail .Invalid }
+    let terms = Powers.new(b.hidden_attributes.len() + 1)
+    defer terms.wipe()
+    terms.add(u, small(0).minus(c), 256)
     let used = Set.new<str>()
     for name in b.hidden_attributes {
         if !used.insert(name.clone()) { fail .Invalid }
         let base = lookup(k.bases, name)?
         let response = decimal(field(proof.m_caps, name)?)?
-        t = r.product(t, r.exp(base, response, 594)?)
+        if !response.fits(594) { fail .Invalid }
+        terms.add(base, response, 594)
     }
+    terms.apply_signs(r)?
+    // The blind proof and the signature share the public powers of S.
+    let combs = Combs.new(r, k.z, 0, k.s, 2725)
+    let t = terms.reveal(r, combs, Int {}, v)
     let transcript = std.bytes.Bytes.new()
     let names = b.committed_attributes.keys()
     names.sort()
@@ -95,5 +102,5 @@ priv fn check_blind(k: Primary, b: Blinded, proof: BlindProof, offer: str) -> In
     r.leave(u).append(mut transcript); r.leave(t).append(mut transcript)
     natural(offer, 80)?.append(mut transcript)
     verify_challenge(transcript, c)?
-    u
+    (u, move combs)
 }
