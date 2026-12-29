@@ -89,15 +89,53 @@ priv fn settle_stored(url: str) -> Actor needs { Marrow } fails { Broken } {
     }
 }
 
-priv layer Store.File(v: ventricle.Ventricle): Store needs { cannula.Cannula, spleen.Keys, std.Log, std.sys.Clock, std.sys.Random } {
-    fn settle(url: str) -> Actor fails { sql.Error, marrow.NotOnPath, Broken } {
-        provide { ventricle.Ventricle.Db(v) } {
-            let _ = oath.migrate()?
-            settle_stored(url)?
+/// An operation of [[Store]] for a task that has the SQLite file.
+priv enum Request { Settle { url: str }, Serve { a: Actor, call: vein.Call }, Work { a: Actor } }
+
+priv enum Reply { Settled { a: Option<Actor> }, Served { response: http.Response }, Worked { did_one: Option<bool> } }
+
+priv fn settle_file(url: str) -> Actor needs { Marrow } fails { sql.Error, marrow.NotOnPath, Broken } {
+    let _ = oath.migrate()?
+    settle_stored(url)?
+}
+
+priv fn Request.fulfil(r: Request) -> Reply needs { Marrow } {
+    match r {
+        .Settle { url } => {
+            let a: Option<Actor> = try settle_file(url)
+            .Settled { a }
         }
+        .Serve { a, call } => .Served { response: serve_stored(a, call) }
+        .Work { a } => .Worked { did_one: try work_stored(a) }
     }
-    fn serve(a: Actor, call: vein.Call) -> http.Response { provide { ventricle.Ventricle.Db(v) } { serve_stored(a, call) } }
-    fn work(a: Actor) -> bool fails { sql.Error } { provide { ventricle.Ventricle.Db(v) } { work_stored(a)? } }
+}
+
+/// Blood refuses a function that calls itself inside of its own `fork`.
+priv fn fulfil_in_fork(v: ventricle.Ventricle<Request, Reply>, tasks: u64) needs { Marrow, std.tasks.Tasks } { fulfil_requests(v, tasks) }
+
+/// Starts `tasks` tasks that share `sql.Db`, and returns when the ventricle is closed.
+priv fn fulfil_requests(v: ventricle.Ventricle<Request, Reply>, tasks: u64) needs { Marrow, std.tasks.Tasks } {
+    if tasks > 1 {
+        scope {
+            let other = fork { fulfil_in_fork(v, tasks - 1) }
+            defer other.join_ok()
+            while v.next() is .Some(job) { v.answer(job.place, job.what.fulfil()) }
+        }
+    } else {
+        while v.next() is .Some(job) { v.answer(job.place, job.what.fulfil()) }
+    }
+}
+
+priv layer Store.File(v: ventricle.Ventricle<Request, Reply>): Store {
+    fn settle(url: str) -> Actor fails { sql.Error, marrow.NotOnPath, Broken } {
+        if v.ask(.Settle { url: url.clone() }) is .Some(.Settled { a: .Some(own) }) { own } else { fail Broken { why: "the agent could not be made" } }
+    }
+    fn serve(a: Actor, call: vein.Call) -> http.Response {
+        if v.ask(.Serve { a: a.clone(), call: call.clone() }) is .Some(.Served { response }) { response } else { failed(503) }
+    }
+    fn work(a: Actor) -> bool fails { sql.Error } {
+        if v.ask(.Work { a: a.clone() }) is .Some(.Worked { did_one: .Some(did) }) { did } else { fail sql.Error.Connection }
+    }
 }
 
 priv layer Store.Postgres(settings: sql.pg.PoolConfig, pool: sql.pg.Pool): Store
@@ -168,12 +206,16 @@ priv fn open(port: u16, url: str) needs { Host, std.Log, cannula.Cannula, spleen
         provide { Store.Postgres(settings, pool) } { listen(port, url, POSTGRES_WORKERS, std.sync.Semaphore.new(0))? }
         return
     }
-    let v = ventricle.Ventricle.new()
+    ventricle.create_private_files(place) catch { std.sys.IoError { kind, .. } => fail Broken { why: kind.message() } }
+    // The background loop uses the store too.
+    let v = ventricle.Ventricle.new<Request, Reply>(WORKERS + 1)
     defer v.release()
-    scope {
-        let beating = fork { v.run(place) }
-        defer { v.close(); beating.join_ok() }
-        provide { Store.File(v) } { listen(port, url, WORKERS, std.sync.Semaphore.new(0))? }
+    provide { sql.sqlite.Open(place, trusted: true) } {
+        scope {
+            let serving = fork { fulfil_requests(v, WORKERS + 1) }
+            defer { v.close(); serving.join_ok() }
+            provide { Store.File(v) } { listen(port, url, WORKERS, std.sync.Semaphore.new(0))? }
+        }
     }
 }
 

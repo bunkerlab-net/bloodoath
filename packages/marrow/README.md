@@ -168,7 +168,8 @@ During a rolling update the old replicas still run on the new schema, so add fir
 for each request reads one table by its key there, as `record.find_unique` does. PostgreSQL has no such problem once it has
 statistics, which it collects by itself.
 
-A server on SQLite keeps one connection open, with the package [`ventricle`](../ventricle/README.md).
+A server on SQLite opens its file once, and tasks that share it do the requests, with the package
+[`ventricle`](../ventricle/README.md).
 
 Blood's SQLite supports a correlated subquery only on one column of the outer table, and no `WITH RECURSIVE`. Use
 `IN (SELECT ...)`.

@@ -1,5 +1,5 @@
 /// The database for the background tasks and the workers. Blood does not let threads share `sql.Db`, so each use takes a
-/// connection from the pool of PostgreSQL, or has the one of SQLite for a moment.
+/// connection from the pool of PostgreSQL, or asks a task that has the SQLite file.
 namespace heart
 
 pub shareable service Store {
@@ -23,12 +23,9 @@ priv const SWEEP_BATCH: i64 = 500
 /// A query that waits longer than this fails, so that a frozen database can't hold a task.
 priv const READ_TIMEOUT_MS: u64 = 10_000
 
-/// Makes sure that the SQLite file is there and can be opened. A problem here can't go away by itself.
-fn prepare_file(path: str) needs { std.sys.Fs, std.sys.Clock } fails { Arrest } {
-    ventricle.create_private_file(path) catch { std.sys.IoError { kind, .. } => fail arrest("could not create the SQLite file $path: ${kind.message()}") }
-    try {
-        provide { sql.sqlite.Open(path, trusted: true) } { let _ = sql"SELECT count(*) FROM sqlite_master".scalar<i64>()? }
-    } catch { e => fail arrest("could not open the SQLite file $path: $e") }
+/// Makes sure that the SQLite file is there. A problem here can't go away by itself.
+fn prepare_file(path: str) needs { std.sys.Fs } fails { Arrest } {
+    ventricle.create_private_files(path) catch { std.sys.IoError { kind, .. } => fail arrest("could not create the SQLite file $path: ${kind.message()}") }
 }
 
 /// Without random numbers from the system, the visits end at a later sweep.
@@ -40,13 +37,68 @@ priv fn work_one(agent: oath.Config, lane: oath.Lane) -> bool needs { Marrow } f
     (lane is .Quick && delete_wallet(agent)?) || work_for_oath(agent, lane)
 }
 
-pub layer Store.Sqlite(v: ventricle.Ventricle): Store needs { cannula.Cannula, spleen.Keys, std.Log, std.sys.Clock, std.sys.Random } {
-    fn migrate() -> u64 fails { sql.Error } { provide { ventricle.Ventricle.Db(v) } { marrow.migrate()? + migrate_visitors()? } }
-    fn count_lost() -> i64 fails { sql.Error } { provide { ventricle.Ventricle.Db(v) } { marrow.outbox.count_lost()? } }
-    fn sweep() -> i64 fails { sql.Error } { provide { ventricle.Ventricle.Db(v) } { sweep_all()? } }
-    fn work(agent: oath.Config, lane: oath.Lane) -> bool fails { sql.Error } { provide { ventricle.Ventricle.Db(v) } { work_one(agent, lane)? } }
-    fn attend(site: Site, agent: oath.Config, call: Call) -> http.Response { provide { ventricle.Ventricle.Db(v) } { answer(site, agent, call) } }
-    fn serve(agent: oath.Config, call: vein.Call) -> http.Response { provide { ventricle.Ventricle.Db(v) } { ask_oath(agent, call) } }
+/// An operation of [[Store]] for a task that has the SQLite file.
+enum Request {
+    Migrate,
+    CountLost,
+    Sweep,
+    Work { agent: oath.Config, lane: oath.Lane },
+    Attend { site: Site, agent: oath.Config, call: Call },
+    Serve { agent: oath.Config, call: vein.Call },
+}
+
+enum Reply {
+    Rows { count: Result<i64, sql.Error> },
+    Did { one: Result<bool, sql.Error> },
+    Answer { response: http.Response },
+}
+
+priv fn migrate_file() -> i64 needs { sql.Db } fails { sql.Error } { (marrow.migrate()? + migrate_visitors()?).to_i64() }
+
+priv fn Request.fulfil(r: Request) -> Reply needs { Marrow } {
+    match r {
+        .Migrate => .Rows { count: try migrate_file() }
+        .CountLost => .Rows { count: try marrow.outbox.count_lost() }
+        .Sweep => .Rows { count: try sweep_all() }
+        .Work { agent, lane } => .Did { one: try work_one(agent, lane) }
+        .Attend { site, agent, call } => .Answer { response: answer(site, agent, call) }
+        .Serve { agent, call } => .Answer { response: ask_oath(agent, call) }
+    }
+}
+
+/// Blood refuses a function that calls itself inside of its own `fork`.
+priv fn fulfil_in_fork(v: ventricle.Ventricle<Request, Reply>, tasks: u64) needs { Marrow, std.tasks.Tasks } { fulfil_requests(v, tasks) }
+
+/// Starts `tasks` tasks that share `sql.Db`, and returns when the ventricle is closed.
+fn fulfil_requests(v: ventricle.Ventricle<Request, Reply>, tasks: u64) needs { Marrow, std.tasks.Tasks } {
+    if tasks > 1 {
+        scope {
+            let other = fork { fulfil_in_fork(v, tasks - 1) }
+            defer other.join_ok()
+            while v.next() is .Some(job) { v.answer(job.place, job.what.fulfil()) }
+        }
+    } else {
+        while v.next() is .Some(job) { v.answer(job.place, job.what.fulfil()) }
+    }
+}
+
+priv fn ask_rows(v: ventricle.Ventricle<Request, Reply>, move request: Request) -> i64 fails { sql.Error } {
+    if v.ask(move request) is .Some(.Rows { count }) { count? } else { fail sql.Error.Connection }
+}
+
+priv fn ask_answer(v: ventricle.Ventricle<Request, Reply>, move request: Request) -> http.Response {
+    match v.ask(move request) { .Some(.Answer { response }) => response, _ => http.Response.empty(503) }
+}
+
+pub layer Store.Sqlite(v: ventricle.Ventricle<Request, Reply>): Store {
+    fn migrate() -> u64 fails { sql.Error } { ask_rows(v, .Migrate)?.to_u64() }
+    fn count_lost() -> i64 fails { sql.Error } { ask_rows(v, .CountLost)? }
+    fn sweep() -> i64 fails { sql.Error } { ask_rows(v, .Sweep)? }
+    fn work(agent: oath.Config, lane: oath.Lane) -> bool fails { sql.Error } {
+        if v.ask(.Work { agent: agent.clone(), lane }) is .Some(.Did { one }) { one? } else { fail sql.Error.Connection }
+    }
+    fn attend(site: Site, agent: oath.Config, call: Call) -> http.Response { ask_answer(v, .Attend { site: site.clone(), agent: agent.clone(), call: call.clone() }) }
+    fn serve(agent: oath.Config, call: vein.Call) -> http.Response { ask_answer(v, .Serve { agent: agent.clone(), call: call.clone() }) }
 }
 
 /// `settings` are those of `pool`. The migrations of Bloodoath take a connection of their own without a time limit.

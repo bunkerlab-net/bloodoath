@@ -42,12 +42,21 @@ priv fn serve_stored(config: Config, assets: Vec<Asset>) needs { Host, cannula.C
         .Sqlite(path) => {
             std.Log.warn("SQLite supports one replica only, use PostgreSQL for high availability")
             prepare_file(path)?
-            let v = ventricle.Ventricle.new()
+            let tasks = store_users(config)
+            let v = ventricle.Ventricle.new<Request, Reply>(tasks)
             defer v.release()
-            scope {
-                let running = fork { v.run(path) }
-                defer { v.close(); running.join_ok() }
-                provide { Store.Sqlite(v) } { circulate(config, assets)? }
+            // It is our own file, so the check of every page is not needed.
+            try {
+                provide { sql.sqlite.Open(path, trusted: true) } {
+                    scope {
+                        let serving = fork { fulfil_requests(v, tasks) }
+                        defer { v.close(); serving.join_ok() }
+                        provide { Store.Sqlite(v) } { circulate(config, assets)? }
+                    }
+                }
+            } catch {
+                Arrest { message } => fail Arrest { message }
+                e => fail arrest("could not open the SQLite file $path: $e")
             }
         }
         .Postgres(url) => {

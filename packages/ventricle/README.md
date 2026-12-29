@@ -1,27 +1,34 @@
 # ventricle
 
-One SQLite connection that stays open, for a server with one replica.
+One SQLite file that stays open, for a server with one replica.
 
-Opening a SQLite file reads the whole log of recent changes, and so does the first statement after a change by another
-connection. So a server keeps one connection open in a `Ventricle`, and gives each request `Ventricle.Db`, which is an
-`sql.Db`:
+Opening a SQLite file reads the whole log of recent changes. Blood lets the tasks of a `fork` share `sql.sqlite.Open`, but not
+the workers of an HTTP server. So a server opens its file once and starts tasks that share it, and its workers hand them
+whole requests:
 
 ```blood
-let store = ventricle.Ventricle.new()
-defer store.release()
-scope {
-    let running = fork { store.run(path) }
-    defer { store.close(); running.join_ok() }
-    // In each worker: provide { ventricle.Ventricle.Db(store) } { .. }
+ventricle.create_private_files(path)?
+let v = ventricle.Ventricle.new<Request, Reply>(users)
+defer v.release()
+provide { sql.sqlite.Open(path) } {
+    scope {
+        let serving = fork { while v.next() is .Some(job) { v.answer(job.place, fulfil(job.what)) } }
+        defer { v.close(); serving.join_ok() }
+        // In each worker: v.ask(request)
+    }
 }
 ```
 
+Start one task for each user of the store. With fewer, a request that waits for another one can wait forever.
+`demo/heart/src/store.blood` shows how to start any number of them.
+
 | Function | Does |
 | --- | --- |
-| `Ventricle.new()`, `release()` | Makes it, and frees it |
-| `run(path)` | Serves the file until `close()`. It opens the file when it is first needed, and again after it failed |
-| `close()` | Lets `run` return |
-| `Ventricle.Db(store)` | The layer of `sql.Db` for one request or task. A transaction that is left open is rolled back |
-| `create_private_file(path)` | Creates a file that only its owner can read |
+| `Ventricle.new(most)`, `release()` | Makes it for so many jobs at a time, and frees it |
+| `ask(what)` | Has a task do this and waits for the result. `None` after `close()` |
+| `next()` | The next job for a task. `None` after `close()` |
+| `answer(place, result)` | Gives back the result of a job. A task must answer each job that it takes |
+| `close()` | Lets the tasks end after the jobs that they have |
+| `create_private_files(path)` | Creates the files of the database so that only their owner can read them |
 
 With PostgreSQL nobody needs this package: use `sql.pg.Pooled(pool)`.

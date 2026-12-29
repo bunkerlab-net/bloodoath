@@ -138,6 +138,12 @@ priv fn open_workers(workers: u64) -> http.WorkerPool needs { std.tasks.Tasks } 
     http.WorkerPool.new(http.WorkerConfig { offload, workers }) catch { http.WorkerLimitExceeded { .. } => fail arrest("this host allows no worker threads") }
 }
 
+/// Who uses the store next to the workers: the loops for errands, the check of the database, and the sweep.
+priv const BACKGROUND_USERS: u64 = 7
+
+/// How many can use the store at the same time.
+fn store_users(config: Config) -> u64 needs { std.tasks.Tasks } { worker_count(config.workers) + BACKGROUND_USERS }
+
 /// Four loops for quick errands, so that receivers that don't answer hold up only their own messages.
 priv fn work_side_by_side(halt: Halt, agent: oath.Config) needs { Store, pulse.Vitals, std.tasks.Tasks } {
     scope {

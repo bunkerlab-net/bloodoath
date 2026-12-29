@@ -63,7 +63,7 @@ A program that needs only a part, such as SD-JWT, can depend on that package alo
 | `clot` | Cryptographic primitives, JOSE, X.509 |
 | `cannula` | Every outbound HTTP and WebSocket call |
 | `marrow` | Schema, records, leases, outbox, events, cache, one-time values |
-| `ventricle` | One open SQLite connection for a server with a single replica |
+| `ventricle` | One open SQLite file for all requests of a server with a single replica |
 | `plasma` | Shared types and encodings |
 | `vial` | Prepared databases for tests, used in `test_deps` only |
 

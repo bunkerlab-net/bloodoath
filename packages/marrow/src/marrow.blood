@@ -84,10 +84,18 @@ pub fn clock() -> sql.Query needs { sql.Db } {
 /// time, so it needs no such clause and has none.
 pub fn locking(clause: str) -> sql.Query needs { sql.Db } { sql.frag(if sql.Db.dialect() is .Postgres { clause } else { "" }) }
 
+/// Up to so many texts, SQLite gets each as a value of its own, which costs it less than half as much as `json_each`.
+priv const SHORT_LIST: u64 = 16
+
 /// A condition that `column` is one of any number of texts. No text matches nothing.
 fn among(column: sql.Query, texts: [str]) -> sql.Query needs { sql.Db } {
     if texts.len == 0 { return sql.frag("1 = 0") }
     if texts.len == 1 { return sql"$column = ${texts[0]}" }
+    if sql.Db.dialect() is .Sqlite && texts.len <= SHORT_LIST {
+        let list = sql"${texts[0]}"
+        for text in texts[1..texts.len] { list = sql"$list, $text" }
+        return sql"$column IN ($list)"
+    }
     // One bound value for the whole list, so any number fits.
     let list = std.json.encode(texts.to_vec())
     if sql.Db.dialect() is .Postgres { sql"$column IN (SELECT value FROM json_array_elements_text(CAST($list AS json)) AS t(value))" } else { sql"$column IN (SELECT value FROM json_each($list))" }

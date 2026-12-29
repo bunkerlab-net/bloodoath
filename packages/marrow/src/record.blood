@@ -107,6 +107,12 @@ priv fn Draft.marks(d: Draft) -> Vec<Mark> {
 }
 
 priv fn marks_of(tenant: plasma.Tenant, d: Draft) -> Vec<Mark> needs { sql.Db } fails { sql.Error } {
+    // In one process, two queries cost Blood's SQLite less than one with UNION.
+    if sql.Db.dialect() is .Sqlite {
+        let marks = sql"SELECT 0 AS is_unique, name, value FROM oath_record_tag WHERE tenant_id = ${tenant.id()} AND kind = ${d.kind} AND record_id = ${d.id}".query_as<Mark>()?
+        marks.append_move(sql"SELECT 1 AS is_unique, name, value FROM oath_record_unique WHERE tenant_id = ${tenant.id()} AND kind = ${d.kind} AND record_id = ${d.id}".query_as<Mark>()?)
+        return marks
+    }
     sql"""
         SELECT 0 AS is_unique, name, value FROM oath_record_tag WHERE tenant_id = ${tenant.id()} AND kind = ${d.kind} AND record_id = ${d.id}
         UNION ALL
