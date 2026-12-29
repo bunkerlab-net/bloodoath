@@ -291,18 +291,24 @@ fn store_session(tenant: plasma.Tenant, record: OpenId4VcIssuanceSessionRecord) 
 /// How often to start again if somebody else changes the session at the same time.
 priv const ATTEMPTS: u64 = 50
 
-/// Changes a session. `edit` gets the session as it is now, and returns whether it allows the change. It can run several
-/// times, so it must do nothing else. `.None` if it said no.
+/// Changes a session that the caller has read. `edit` gets the session, and returns whether it allows the change. It can
+/// run several times, so it must do nothing else. `.None` if it said no.
+///
+/// The version tells whether `known` is still right, so a change usually needs no second read. But a no always comes from
+/// the session as it is now.
 ///
 /// Of any number of requests that need the same state, on any replica, one gets its change through. A new state, or a
 /// newly issued credential, writes one event in the same transaction, and `through` one more for a state in between.
-fn change_session(tenant: plasma.Tenant, id: str, through: Option<IssuanceState>, edit: |mut OpenId4VcIssuanceSessionRecord| -> bool) -> Option<marrow.record.Record<OpenId4VcIssuanceSessionRecord>>
+fn change_session(tenant: plasma.Tenant, known: marrow.record.Record<OpenId4VcIssuanceSessionRecord>, through: Option<IssuanceState>, edit: |mut OpenId4VcIssuanceSessionRecord| -> bool) -> Option<marrow.record.Record<OpenId4VcIssuanceSessionRecord>>
     needs { sql.Db, std.sys.Random } fails { vein.Error }
 {
-    for _ in 0..ATTEMPTS {
-        let found = stored(try marrow.record.find<OpenId4VcIssuanceSessionRecord>(tenant, id))? ?? return .None
+    for attempt in 0..ATTEMPTS {
+        let found = if attempt == 0 { known.clone() } else { stored(try marrow.record.find<OpenId4VcIssuanceSessionRecord>(tenant, known.id))? ?? return .None }
         let (previous, issued) = (found.body.state, found.body.issuedCredentials.len())
-        if !edit(mut found.body) { return .None }
+        if !edit(mut found.body) {
+            if attempt == 0 { continue }
+            return .None
+        }
         let is_news = found.body.state != previous || found.body.issuedCredentials.len() != issued
         let made: Option<marrow.record.Record<OpenId4VcIssuanceSessionRecord>> = try {
             .Some(save_session(tenant, found, previous, through, is_news)?)
@@ -333,8 +339,8 @@ priv fn save_session(tenant: plasma.Tenant, record: marrow.record.Record<OpenId4
 }
 
 /// Ends a session with an error, unless it has ended already.
-fn end_session(tenant: plasma.Tenant, id: str, why: str) needs { sql.Db, std.sys.Random } fails { vein.Error } {
-    let _ = change_session(tenant, id, .None, |mut own: OpenId4VcIssuanceSessionRecord| -> bool {
+fn end_session(tenant: plasma.Tenant, session: marrow.record.Record<OpenId4VcIssuanceSessionRecord>, why: str) needs { sql.Db, std.sys.Random } fails { vein.Error } {
+    let _ = change_session(tenant, session, .None, |mut own: OpenId4VcIssuanceSessionRecord| -> bool {
         if own.state.is_finished() { return false }
         own.state = .Error
         own.errorMessage = .Some(why.clone())

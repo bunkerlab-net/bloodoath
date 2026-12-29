@@ -9,7 +9,7 @@ fn waiting_for(ids: [str], version: Version) -> OfferDraft {
 
 /// Lets the time of every transaction pass.
 fn wait_over(c: vein.vp.Cast, made: CreatedOffer, still: bool) needs { sql.Db, std.sys.Random } fails { vein.Error } {
-    let _ = change_session(c.issuing, made.session.id, .None, |mut own: OpenId4VcIssuanceSessionRecord| -> bool {
+    let _ = change_session(c.issuing, made.session, .None, |mut own: OpenId4VcIssuanceSessionRecord| -> bool {
         for at in 0..own.transactions.len() { own.transactions[at].deferredUntil = "2020-01-01T00:00:00.000Z" }
         if still { let _ = own.issuanceMetadata.insert("still", .Null) } else { let _ = own.issuanceMetadata.remove("still") }
         true
@@ -45,7 +45,7 @@ fn deferral_cases(c: vein.vp.Cast) needs { Stage } fails { vein.Error, std.json.
     // The transaction of another session, and the same credential asked for again.
     let (one, two) = (offer(c, waiting_for(["degree"], .V1))?, offer(c, waiting_for(["degree"], .V1))?)
     let (first, second) = (take(c, read(c, one)?, .None)?, take(c, read(c, two)?, .None)?)
-    let _ = change_session(c.issuing, two.session.id, .None, |mut own: OpenId4VcIssuanceSessionRecord| -> bool { own.transactions[0].transactionId = "tx-two"; true })?
+    let _ = change_session(c.issuing, find_session(c.issuing, two.session.id)? ?? two.session, .None, |mut own: OpenId4VcIssuanceSessionRecord| -> bool { own.transactions[0].transactionId = "tx-two"; true })?
     let body = vein.object_of([("transaction_id", vein.text_value("tx-two"))])
     assert_fault("the transaction of somebody else", post_json(config, "$ISSUER/deferred-credential", first.tokens.access_token, body), "400 invalid_transaction_id")
     assert_fault("no transaction", post_json(config, "$ISSUER/deferred-credential", first.tokens.access_token, json("{}")?), "400 invalid_credential_request")
@@ -54,6 +54,18 @@ fn deferral_cases(c: vein.vp.Cast) needs { Stage } fails { vein.Error, std.json.
     let again = post_json(config, "$ISSUER/credential", first.tokens.access_token, request_for("degree", [proof_by(c, c.holder, ISSUER, nonce_of(config))?]))
     assert_fault("a deferred credential again", again, "400 credential_request_denied")
     assert stands(c, one)? == "CredentialRequestReceived"
+
+    // What an outdated copy says does not count, neither its no nor its yes.
+    let late = change_session(c.issuing, one.session, .None, |mut own: OpenId4VcIssuanceSessionRecord| -> bool {
+        let _ = own.issuanceMetadata.insert("late", .Null)
+        own.state is .CredentialRequestReceived
+    })?
+    assert late is .Some(own) && own.version > one.session.version + 1 && own.body.transactions.len() == 1
+    let too_late = change_session(c.issuing, one.session, .None, |mut own: OpenId4VcIssuanceSessionRecord| -> bool {
+        own.errorMessage = .Some("taken back")
+        own.state is .OfferCreated
+    })?
+    assert too_late.is_none() && state_of(c, one)?.errorMessage.is_none()
 }
 
 test "credentials that are ready later" { provide { std.sys.Host } { on_sqlite("deferral")? } }

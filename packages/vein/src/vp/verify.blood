@@ -111,7 +111,7 @@ fn verify_at(tenant: plasma.Tenant, config: Config, session: marrow.record.Recor
     if !session.body.state.is_pending() { fail vein.Error.Finished }
     // Both texts have the same form, so their order is the order of the times.
     if plasma.iso_time(now_ms) > session.body.expiresAt {
-        let _ = move_session(tenant, session.id, Change { state: .Error, error_message: .Some("session expired") })?
+        let _ = move_session(tenant, session, Change { state: .Error, error_message: .Some("session expired") })?
         fail vein.invalid_request("session expired")
     }
     let seen: Option<std.json.Value> = .None
@@ -120,17 +120,17 @@ fn verify_at(tenant: plasma.Tenant, config: Config, session: marrow.record.Recor
         .Ok(good) => good
         .Err(e) => {
             if e.is_ours() { fail e }
-            let _ = move_session(tenant, session.id, Change { state: .Error, error_message: .Some(e.why()), raw_invalid: .Some(seen ?? response.clone()) })?
+            let _ = move_session(tenant, session, Change { state: .Error, error_message: .Some(e.why()), raw_invalid: .Some(seen ?? response.clone()) })?
             fail e
         }
     }
     let payload = seen ?? response.clone()
     let vetted = try Vetting.vet(tenant, own)
     if vetted is .Err(no) {
-        let _ = move_session(tenant, session.id, Change { state: .Error, error_message: .Some(no.why.clone()), raw_invalid: .Some(payload) })?
+        let _ = move_session(tenant, session, Change { state: .Error, error_message: .Some(no.why.clone()), raw_invalid: .Some(payload) })?
         fail vein.Error.OAuth(no.answer.clone() ?? vein.OAuthFault { error: "server_error", status: 500, detail: .Some(no.why.clone()) })
     }
-    own.session = move_session(tenant, session.id, Change {
+    own.session = move_session(tenant, session, Change {
         state: .ResponseVerified, response: .Some(payload), bound: own.bindings(), verified: .Some(own.to_value()),
     })?
     own

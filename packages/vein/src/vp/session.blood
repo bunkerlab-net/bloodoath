@@ -243,10 +243,14 @@ priv const ATTEMPTS: u64 = 50
 
 /// Moves a session on, if it still waits for an answer, and otherwise fails with `Finished`. Of any number of requests
 /// that end one session at the same time, on any replica, one succeeds.
-fn move_session(tenant: plasma.Tenant, id: str, change: Change) -> marrow.record.Record<OpenId4VcVerificationSessionRecord> needs { sql.Db, std.sys.Random } fails { vein.Error } {
-    for _ in 0..ATTEMPTS {
-        let found = stored(try marrow.record.find<OpenId4VcVerificationSessionRecord>(tenant, id))? ?? fail vein.Error.NotFound { what: "the session" }
+///
+/// The version tells whether `known` is still right, so a change usually needs no second read. Everything else is decided
+/// with the session as it is now.
+fn move_session(tenant: plasma.Tenant, known: marrow.record.Record<OpenId4VcVerificationSessionRecord>, change: Change) -> marrow.record.Record<OpenId4VcVerificationSessionRecord> needs { sql.Db, std.sys.Random } fails { vein.Error } {
+    for attempt in 0..ATTEMPTS {
+        let found = if attempt == 0 { known.clone() } else { stored(try marrow.record.find<OpenId4VcVerificationSessionRecord>(tenant, known.id))? ?? fail vein.Error.NotFound { what: "the session" } }
         let previous = found.body.state
+        if attempt == 0 && (!previous.is_pending() || previous == change.state) { continue }
         if !previous.is_pending() { fail vein.Error.Finished }
         if previous == change.state { return found }
         found.body.state = change.state

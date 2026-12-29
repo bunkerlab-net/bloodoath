@@ -204,7 +204,7 @@ priv fn Desk.push_with(d: Desk, checked: Checked, parameters: std.json.Value, re
         redirectUri: .Some(redirect.clone()), pkceCodeVerifier: verifier, externalAuthorizationRequestUrl: .Some(url), externalState: .Some(state),
         externalDpop: if dpop is .Some(it) { .Some(ExternalDpop { keyId: it.keyId.clone(), nonce, keyGeneratedForSession: it.keyGeneratedForSession }) } else { .None },
     }
-    let made = change_session(d.tenant, checked.session.id, .None, |mut one: OpenId4VcIssuanceSessionRecord| -> bool {
+    let made = change_session(d.tenant, checked.session, .None, |mut one: OpenId4VcIssuanceSessionRecord| -> bool {
         if !can_start(one, d.now_ms) { return false }
         checked.write(mut one)
         let authorization = one.authorization.clone() ?? SessionAuthorization {}
@@ -307,7 +307,7 @@ priv fn Desk.finish_chain(d: Desk, session: marrow.record.Record<OpenId4VcIssuan
         fail with_status("server_error", "Missing 'id_token' in access token response", 400)
     }
     let own_code = vein.random_text(32)?
-    let changed = change_session(d.tenant, session.id, .None, |mut one: OpenId4VcIssuanceSessionRecord| -> bool {
+    let changed = change_session(d.tenant, session, .None, |mut one: OpenId4VcIssuanceSessionRecord| -> bool {
         if !(one.state is .AuthorizationInitiated) { return false }
         d.grant_code(mut one, own_code)
         if one.chainedIdentity.clone() is .Some(own) {
@@ -356,7 +356,7 @@ fn Desk.take_challenge(d: Desk, call: vein.Call) -> vein.Reply needs { Serving }
         let _ = stored(try marrow.record.change<vein.vp.OpenId4VcVerificationSessionRecord>(d.tenant, own.request.session.id, |mut one: vein.vp.OpenId4VcVerificationSessionRecord| -> () { one.presentationDuringIssuanceSession = .Some(secret.clone()) }))?
     }
     let auth_session = vein.random_text(32)?
-    let made = change_session(d.tenant, session.id, .None, |mut one: OpenId4VcIssuanceSessionRecord| -> bool {
+    let made = change_session(d.tenant, session, .None, |mut one: OpenId4VcIssuanceSessionRecord| -> bool {
         if !can_start(one, d.now_ms) { return false }
         checked.write(mut one)
         let authorization = one.authorization.clone() ?? SessionAuthorization {}
@@ -387,10 +387,10 @@ priv fn Desk.finish_presentation(d: Desk, call: vein.Call, parameters: std.json.
     d.check_challenge(client)?
 
     let .Some(asked) = vein.vp.find_session(d.tenant, id)? else {
-        end_session(d.tenant, session.id, "the verification session of the issuance session does not exist")?
+        end_session(d.tenant, session, "the verification session of the issuance session does not exist")?
         fail bad
     }
-    if asked.body.state is .Error { end_session(d.tenant, session.id, "the presentation during issuance was refused")? }
+    if asked.body.state is .Error { end_session(d.tenant, session, "the presentation during issuance was refused")? }
     let secret = asked.body.presentationDuringIssuanceSession ?? fail bad
     let given = vein.optional_text(parameters, "presentation_during_issuance_session")? ?? ""
     if !(asked.body.state is .ResponseVerified) || !vein.is_same_secret(secret, given) { fail vein.oauth("invalid_session", "Invalid presentation for 'auth_session'") }
@@ -400,7 +400,7 @@ priv fn Desk.finish_presentation(d: Desk, call: vein.Call, parameters: std.json.
         dpop_thumbprint: if dpop is .Some(it) { .Some(it.thumbprint.clone()) } else { .None }, configuration_id: .None, binding: .None,
     })?
     let code = vein.random_text(32)?
-    let made = change_session(d.tenant, session.id, .None, |mut one: OpenId4VcIssuanceSessionRecord| -> bool {
+    let made = change_session(d.tenant, session, .None, |mut one: OpenId4VcIssuanceSessionRecord| -> bool {
         if !(one.state is .AuthorizationInitiated) { return false }
         d.grant_code(mut one, code)
         true

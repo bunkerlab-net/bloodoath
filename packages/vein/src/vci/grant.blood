@@ -155,7 +155,7 @@ fn Desk.take_token_request(d: Desk, call: vein.Call) -> vein.Reply needs { Servi
     }
 
     let most = d.config.tx_code_max_attempts
-    let changed = change_session(d.tenant, session.id, if grant.is_refresh() { .None } else { .Some(.AccessTokenRequested) }, |mut one: OpenId4VcIssuanceSessionRecord| -> bool {
+    let changed = change_session(d.tenant, session, if grant.is_refresh() { .None } else { .Some(.AccessTokenRequested) }, |mut one: OpenId4VcIssuanceSessionRecord| -> bool {
         if !grant.allows(one.state) || one.failedTxCodeAttempts >= most { return false }
         let next = one.authorization.clone() ?? SessionAuthorization {}
         match grant {
@@ -191,7 +191,7 @@ priv fn Desk.check_tx_code(d: Desk, session: marrow.record.Record<OpenId4VcIssua
     let code = given ?? fail vein.invalid_request("Missing required 'tx_code' in request")
     if vein.is_same_secret(pin, code) { return }
     let most = d.config.tx_code_max_attempts
-    let changed = change_session(d.tenant, session.id, .None, |mut one: OpenId4VcIssuanceSessionRecord| -> bool {
+    let changed = change_session(d.tenant, session, .None, |mut one: OpenId4VcIssuanceSessionRecord| -> bool {
         if !one.state.is_offer() { return false }
         one.failedTxCodeAttempts = std.num.min(one.failedTxCodeAttempts, 1_000_000) + 1
         if one.failedTxCodeAttempts >= most {

@@ -58,7 +58,7 @@ fn library_cases(c: vein.vp.Cast) needs { Stage } fails { vein.Error, std.json.B
         let _ = sessions.insert(label.clone(), made.session.id.clone())
         let at = told.find_index({ one => vein.says(one, "label", label) }) ?? fail vein.refused("nobody recorded '$label'")
         let tx_code = genome.member_text(told[at], "tx_code")
-        let _ = change_session(c.issuing, made.session.id, .None, |mut own: OpenId4VcIssuanceSessionRecord| -> bool { own.userPin = tx_code.clone(); true })?
+        let _ = change_session(c.issuing, made.session, .None, |mut own: OpenId4VcIssuanceSessionRecord| -> bool { own.userPin = tx_code.clone(); true })?
     }
     let (count, credentials) = (0u64, 0u64)
     for step in genome.elements(member(recorded, ["steps"])) {
@@ -72,7 +72,7 @@ fn library_cases(c: vein.vp.Cast) needs { Stage } fails { vein.Error, std.json.B
         let token = claims_in((genome.member_text(given, "authorization") ?? "").replace("DPoP ", ""))
         let refresh = if body.contains("refresh_token=") { claims_in(value_in(vein.read_form(body)?, "refresh_token") ?? "") } else { std.json.Value.Null }
         let note: Option<str> = if url.ends_with("/notification") { genome.member_text(json(body)?, "notification_id") } else { .None }
-        let _ = change_session(c.issuing, id, .None, |mut own: OpenId4VcIssuanceSessionRecord| -> bool {
+        let _ = change_session(c.issuing, find_session(c.issuing, id)? ?? fail vein.Error.NotFound { what: "the session" }, .None, |mut own: OpenId4VcIssuanceSessionRecord| -> bool {
             let authorization = own.authorization.clone() ?? SessionAuthorization {}
             if genome.member_text(token, "sub") is .Some(sub) { authorization.subject = .Some(sub) }
             if genome.member_text(refresh, "jti") is .Some(jti) { authorization.refreshTokenId = .Some(jti) }
