@@ -233,12 +233,30 @@ priv fn multiply(r: Ring, a: Int, b: Int, k: u64, mut t: [u64; 66]) -> Int {
 }
 
 @inline(always)
+priv fn triangle_row(mut t: [u64; 66], a: Int, i: u64, k: u64) {
+    let high = mac(mut t[2 * i + 1..i + k], a.w[i + 1..k], a.w[i])
+    t[i + k] = high
+}
+
+@inline(always)
 priv fn double_words(mut t: [u64; 66], a: Int, k: u64) {
     // Accumulate the strict upper triangle, double it, then add the diagonal.
     for i in 0..k { t[i] = 0 }
-    for i in 0..k {
-        let high = mac(mut t[2 * i + 1..i + k], a.w[i + 1..k], a.w[i])
-        t[i + k] = high
+    if k == 10 {
+        // Constant row lengths remove the partial-block loops from
+        // the squares in the Miller-Rabin test of a signature exponent.
+        triangle_row(mut t, a, 0, 10)
+        triangle_row(mut t, a, 1, 10)
+        triangle_row(mut t, a, 2, 10)
+        triangle_row(mut t, a, 3, 10)
+        triangle_row(mut t, a, 4, 10)
+        triangle_row(mut t, a, 5, 10)
+        triangle_row(mut t, a, 6, 10)
+        triangle_row(mut t, a, 7, 10)
+        triangle_row(mut t, a, 8, 10)
+        t[19] = 0
+    } else {
+        for i in 0..k { triangle_row(mut t, a, i, k) }
     }
     let top: u64 = 0
     let carry = false
@@ -315,6 +333,7 @@ priv fn square_loosely(r: Ring, mut acc: Int, k: u64, mut t: [u64; 66]) {
 }
 
 /// Multiplies in place. Only Ring.settle makes the result comparable.
+@inline(never)
 fn Ring.absorb(r: Ring, mut acc: Int, b: Int, mut t: [u64; 66]) {
     if r.k == 32 { multiply_loosely(r, mut acc, b, 32, mut t) }
     else if r.k == 10 { multiply_loosely(r, mut acc, b, 10, mut t) }
@@ -325,6 +344,7 @@ fn Ring.absorb(r: Ring, mut acc: Int, b: Int, mut t: [u64; 66]) {
 }
 
 /// Squares in place. Only Ring.settle makes the result comparable.
+@inline(never)
 fn Ring.advance(r: Ring, mut acc: Int, mut t: [u64; 66]) {
     if r.k == 32 { square_loosely(r, mut acc, 32, mut t) }
     else if r.k == 10 { square_loosely(r, mut acc, 10, mut t) }
