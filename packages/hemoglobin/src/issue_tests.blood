@@ -61,3 +61,22 @@ test "tails omit n+1, recreate Rust witness, and update after revocation" {
         assert (try update_witness(other, 1, 4, d, file.view_of()[0..128])).is_err()
     }
 }
+
+// No credential has the index 0, and the Rust library refuses it too.
+@tag("slow")
+test "an issued credential with the index 0 is refused" {
+    provide { std.sys.Host } {
+        let data = recorded("factors")?
+        defer data.wipe()
+        let factors = Factors.decode(data)?
+        defer factors.wipe()
+        let v = recorded_values()?
+        defer v.wipe()
+        let j = fixture()?
+        let .Some(own) = std.mem.take(mut j.issued.r_credential) else { fail Error.Invalid }
+        own.i = 0
+        j.issued.r_credential = .Some(move own)
+        let issued = Issued { signature: move j.issued, proof: move j.sp, witness: .Some(move j.witness) }
+        assert (try process(j.pk, move issued, factors, j.issuance, v, .Some(move j.registry), .Some(move j.z))) is .Err(.Rejected)
+    }
+}

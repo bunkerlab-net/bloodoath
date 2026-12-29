@@ -16,6 +16,29 @@ test "public inverse rejects non-units" {
     assert decimal("-18446744073709551617")?.times(small(2)).text() == "-36893488147419103234"
 }
 
+test "sums and differences have the right sign in every combination" {
+    let big = bit_at(3000)
+    let near = big.minus(small(1))
+    let numbers = [small(0), small(1), small(5), small(7), near, big]
+    for x in numbers { for y in numbers {
+        for (a_neg, b_neg) in [(false, false), (false, true), (true, false), (true, true)] {
+            let a = x
+            let b = y
+            a.neg = a_neg && !x.is_zero()
+            b.neg = b_neg && !y.is_zero()
+            let sum = a.plus(b)
+            // Taking b away again must give a, and zero has no sign.
+            assert sum.minus(b).eq(a)
+            assert a.minus(a).eq(small(0))
+            if a.neg == b.neg { assert sum.neg == (a.neg || b.neg) || sum.is_zero() }
+            else { assert sum.neg == (if x.less(y) { b.neg } else { a.neg && !x.eq(y) }) }
+        }
+    } }
+    assert decimal("-7")?.plus(small(5)).text() == "-2"
+    assert decimal("-5")?.plus(small(7)).text() == "2"
+    assert big.minus(near).text() == "1" && near.minus(big).text() == "-1"
+}
+
 test "AMCL generator x is minus one" {
     let x = ONE.neg()
     assert x.sq().mul(x).add(fp(2)).eq(ONE)

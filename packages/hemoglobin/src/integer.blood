@@ -19,6 +19,13 @@ fn bit_at(bit: u64) -> Int {
     a
 }
 
+// Looks at every word, because x can be a secret.
+fn Int.is_zero(x: Int) -> bool {
+    let d: u64 = 0
+    for i: u64 in 0..50 { d = d | x.w[i] }
+    d == 0
+}
+
 fn Int.bits(x: Int) -> u64 {
     let i: u64 = 50
     while i > 0 {
@@ -49,12 +56,20 @@ fn Int.less(x: Int, y: Int) -> bool {
     borrow
 }
 
+// Which number is larger can be a secret, so a negative difference is negated under a mask.
 fn Int.plus(x: Int, y: Int) -> Int {
     let z = Int { neg: x.neg }
     if x.neg != y.neg {
-        let borrow = difference(mut z.w, x.w, y.w)
-        if borrow { let _ = difference(mut z.w, y.w, x.w); z.neg = y.neg }
-        if z.bits() == 0 { z.neg = false }
+        let carry = difference(mut z.w, x.w, y.w)
+        z.neg = x.neg != carry
+        if z.is_zero() { z.neg = false }
+        let (b, _) = std.u64.carrying_add(0, 0, carry)
+        let mask = std.crypto.ct_mask_u64(b)
+        for i: u64 in 0..50 {
+            let (v, next) = std.u64.carrying_add(z.w[i] ^ mask, 0, carry)
+            z.w[i] = v
+            carry = next
+        }
     } else {
         let _ = sum_words(mut z.w, x.w, y.w)
     }
@@ -71,7 +86,8 @@ fn Int.minus(x: Int, y: Int) -> Int {
 fn Int.times(x: Int, y: Int) -> Int {
     let z = Int {}
     for i: u64 in 0..50 { let _ = mac(mut z.w[i..50], x.w, y.w[i]) }
-    z.neg = x.neg != y.neg && z.bits() != 0
+    z.neg = x.neg != y.neg
+    if z.is_zero() { z.neg = false }
     z
 }
 
