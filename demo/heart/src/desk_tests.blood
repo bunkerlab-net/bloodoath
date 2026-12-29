@@ -344,6 +344,11 @@ priv fn receive(who: str, course: str, claims: str) -> str needs { Marrow, std.t
 }
 
 /// Acme asks, and the wallet answers with the first credential that it is offered, or says no.
+/// What Acme learns from an answer. Its id and time are left out, because they can contain any four digits by chance.
+priv fn learned(answer: std.json.Value) -> str {
+    "${get(answer, "title")} ${get(answer, "checks")} ${get(answer, "claims")} ${get(answer, "message")}"
+}
+
 priv fn answer_acme(who: str, question: str, claims: str, says_yes: bool) -> std.json.Value needs { Marrow, std.test.Asserts } {
     let _ = well(who, .AcmeAsk, "{\"question\":\"$question\",\"claims\":$claims,\"way\":\"didcomm\"}")
     let box = newest(who)
@@ -373,9 +378,9 @@ priv fn check_letters(who: str, version: str) needs { Marrow, std.sys.Clock.Test
     let place = "{\"shelf\":\"anoncreds\",\"id\":\"${get(mine, "id")}\"}"
     std.test.assert_eq_str("card $version", "${get(mine, "title")}, ${get(mine, "issuer")}, ${get(mine, "claims.2.value")}, ${get(well(who, .CardCheck, place), "status")}", "Student card, Faber College, 2001-02-03, valid")
     let proof = answer_acme(who, "student", "[]", true)
-    std.test.assert_eq_str("age $version", "${get(proof, "state")} ${get(proof, "claims.0.name")} ${proof.encode().contains("2001")}", "verified age_over_18 false")
+    std.test.assert_eq_str("age $version", "${get(proof, "state")} ${get(proof, "claims.0.name")} ${learned(proof).contains("2001")}", "verified age_over_18 false")
     let named = answer_acme(who, "student", "[\"family_name\"]", true)
-    std.test.assert_eq_str("name $version", "${get(named, "state")} ${get(named, "claims.0.value")} ${named.encode().contains("2001") || named.encode().contains("Erika")}", "verified Mustermann false")
+    std.test.assert_eq_str("name $version", "${get(named, "state")} ${get(named, "claims.0.value")} ${learned(named).contains("2001") || learned(named).contains("Erika")}", "verified Mustermann false")
 
     // Faber takes the card back and says so, and it proves nothing any more. A registry gets one list for each second, and
     // this one may have its list already, so the clock moves on first.
