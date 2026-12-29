@@ -11,7 +11,7 @@ power.
 
 ```sh
 mise trust && mise install            # Blood, Bun and Node in the right versions
-mise x -- scripts/bench.sh --all      # everything, about 70 minutes. The report is in target/benchmarks.md
+mise x -- scripts/bench.sh --all      # everything, about 80 minutes. The report is in target/benchmarks.md
 ```
 
 | Command | Measures |
@@ -31,6 +31,7 @@ requests get others. PostgreSQL and OpenBao get what is left. `CORE`, `SERVER_CO
   difference" means that the rounds of the two sides overlap.
 - Both read the same inputs from `demo/titer/inputs.json`. Each result is checked once outside of the measured time.
 - Both keep their keys in memory, except in the part with OpenBao.
+- `anoncreds-keys` has no warm-up and 60 seconds for each round, because one key takes about a second.
 - An operation that creates a DID also saves its record. Both sides get a new SQLite file for each run, with the same journal and
   sync mode, Credo through its own `drizzle-storage`. The other operations have their records in memory: Bloodoath in SQLite,
   Credo in a `Map` of JavaScript.
@@ -38,43 +39,49 @@ requests get others. PostgreSQL and OpenBao get what is left. `CORE`, `SERVER_CO
 
 ## Operations
 
-Measured on 2026-12-27 with a 13th Gen Intel(R) Core(TM) i7-1355U, Linux 7.3.6-17-omarchy, Blood 0.0.25 and Node 26.15.1: on core 2, 5 rounds with 2 seconds of
+Measured on 2026-12-29 with a 13th Gen Intel(R) Core(TM) i7-1355U, Linux 7.3.6-17-omarchy, Blood 0.0.26, Clang 23.1.7 and Node 26.15.1: on core 2, 5 rounds with 2 seconds of
 warm-up and 3 seconds of measuring.
 
 | Operation | Bloodoath, per second | Credo, per second | Faster | p95, Bloodoath / Credo (µs) | Peak memory, Bloodoath / Credo (MB) |
 | --- | --: | --: | --- | --: | --: |
-| `did-key-create` | 5928 | 1874 | Bloodoath 3.2x | 196 / 629 | 41.5 / 325 |
-| `did-key-resolve` | 25797 | 1859 | Bloodoath 13.9x | 40.4 / 548 | 14.7 / 261 |
-| `did-jwk-create` | 7509 | 4419 | Bloodoath 1.7x | 156 / 267 | 43.0 / 363 |
-| `did-jwk-resolve` | 574274 | 201875 | Bloodoath 2.8x | 1.80 / 4.92 | 39.9 / 477 |
-| `did-peer-create` | 5980 | 1900 | Bloodoath 3.1x | 194 / 610 | 41.5 / 327 |
-| `did-peer-resolve` | 26350 | 1875 | Bloodoath 14.1x | 39.7 / 545 | 14.7 / 256 |
-| `sd-jwt-issue` | 4508 | 949 | Bloodoath 4.8x | 245 / 2198 | 14.2 / 421 |
-| `sd-jwt-present` | 6231 | 1775 | Bloodoath 3.5x | 175 / 774 | 14.3 / 332 |
-| `sd-jwt-verify` | 6443 | 1278 | Bloodoath 5.0x | 163 / 966 | 14.3 / 367 |
-| `mdoc-issue` | 9413 | 1461 | Bloodoath 6.4x | 112 / 1149 | 14.2 / 513 |
-| `mdoc-verify` | 6054 | 92.1 | Bloodoath 65.7x | 172 / 14901 | 14.0 / 356 |
-| `jwt-vc-issue` | 6482 | 1130 | Bloodoath 5.7x | 172 / 1002 | 14.1 / 327 |
-| `jwt-vc-verify` | 13294 | 1242 | Bloodoath 10.7x | 79.0 / 904 | 14.5 / 304 |
-| `ldp-vc-issue` | 1354 | 403 | Bloodoath 3.4x | 796 / 4030 | 14.2 / 282 |
-| `ldp-vc-verify` | 1809 | 258 | Bloodoath 7.0x | 595 / 6021 | 14.2 / 341 |
-| `dcql-10` | 22596 | 2540 | Bloodoath 8.9x | 48.1 / 419 | 15.1 / 394 |
-| `dcql-100` | 3838 | 258 | Bloodoath 14.9x | 284 / 6479 | 14.9 / 399 |
-| `dcql-1000` | 363 | 25.5 | Bloodoath 14.2x | 3014 / 49329 | 21.6 / 486 |
-| `pex-10` | 5918 | 421 | Bloodoath 14.1x | 181 / 2990 | 14.4 / 273 |
-| `pex-100` | 621 | 19.8 | Bloodoath 31.4x | 1682 / 59508 | 15.7 / 390 |
-| `pex-1000` | 60.4 | 0.262 | Bloodoath 230.6x | 16945 / 3819296 | 27.8 / 397 |
-| `didcomm-v1-pack` | 9026 | 277 | Bloodoath 32.6x | 115 / 3864 | 13.8 / 283 |
-| `didcomm-v1-pack-anonymous` | 14532 | 451 | Bloodoath 32.2x | 72.0 / 2301 | 14.0 / 289 |
-| `anoncreds-prove` | 62.4 | 25.9 | Bloodoath 2.4x | 16258 / 38980 | 14.9 / 248 |
-| `anoncreds-verify` | 79.0 | 27.0 | Bloodoath 2.9x | 12818 / 37464 | 14.7 / 242 |
-| `anoncreds-verify-revocation` | 30.7 | 11.8 | Bloodoath 2.6x | 32930 / 85138 | 15.1 / 242 |
+| `did-key-create` | 7488 | 1976 | Bloodoath 3.8x | 149 / 566 | 43.9 / 330 |
+| `did-key-resolve` | 57563 | 1897 | Bloodoath 30.3x | 18.0 / 535 | 17.0 / 256 |
+| `did-jwk-create` | 8348 | 4699 | Bloodoath 1.8x | 135 / 242 | 45.0 / 363 |
+| `did-jwk-resolve` | 591878 | 210382 | Bloodoath 2.8x | 1.90 / 4.56 | 41.6 / 489 |
+| `did-peer-create` | 7520 | 1994 | Bloodoath 3.8x | 149 / 549 | 44.1 / 329 |
+| `did-peer-resolve` | 58342 | 1908 | Bloodoath 30.6x | 17.7 / 532 | 17.2 / 260 |
+| `sd-jwt-issue` | 5544 | 1030 | Bloodoath 5.4x | 193 / 1922 | 15.3 / 440 |
+| `sd-jwt-present` | 7130 | 1870 | Bloodoath 3.8x | 147 / 669 | 15.4 / 334 |
+| `sd-jwt-verify` | 7655 | 1340 | Bloodoath 5.7x | 135 / 848 | 15.4 / 373 |
+| `mdoc-issue` | 9478 | 1491 | Bloodoath 6.4x | 109 / 1151 | 15.3 / 522 |
+| `mdoc-verify` | 5996 | 100 | Bloodoath 59.8x | 171 / 13220 | 15.2 / 358 |
+| `jwt-vc-issue` | 8155 | 1167 | Bloodoath 7.0x | 133 / 915 | 15.5 / 329 |
+| `jwt-vc-verify` | 18930 | 1287 | Bloodoath 14.7x | 54.4 / 830 | 15.7 / 304 |
+| `ldp-vc-issue` | 5531 | 426 | Bloodoath 13.0x | 201 / 3707 | 15.2 / 284 |
+| `ldp-vc-verify` | 11011 | 276 | Bloodoath 39.9x | 94.0 / 5418 | 15.4 / 344 |
+| `dcql-10` | 24495 | 2620 | Bloodoath 9.3x | 42.6 / 391 | 16.2 / 393 |
+| `dcql-100` | 4306 | 269 | Bloodoath 16.0x | 249 / 6105 | 15.9 / 397 |
+| `dcql-1000` | 414 | 27.2 | Bloodoath 15.3x | 2477 / 45964 | 22.7 / 499 |
+| `pex-10` | 7206 | 444 | Bloodoath 16.2x | 145 / 2728 | 15.6 / 273 |
+| `pex-100` | 718 | 20.6 | Bloodoath 34.9x | 1434 / 52686 | 16.8 / 390 |
+| `pex-1000` | 70.4 | 0.276 | Bloodoath 255.5x | 14430 / 3628312 | 28.9 / 400 |
+| `didcomm-v1-pack` | 11280 | 285 | Bloodoath 39.6x | 91.6 / 3713 | 14.9 / 284 |
+| `didcomm-v1-pack-anonymous` | 20999 | 462 | Bloodoath 45.5x | 49.3 / 2203 | 15.3 / 287 |
+| `anoncreds-issue` | 80.5 | 50.3 | Bloodoath 1.6x | 16303 / 24834 | 15.9 / 241 |
+| `anoncreds-prove` | 78.1 | 26.3 | Bloodoath 3.0x | 12941 / 38246 | 15.8 / 250 |
+| `anoncreds-verify` | 91.9 | 27.0 | Bloodoath 3.4x | 11026 / 37417 | 15.9 / 243 |
+| `anoncreds-verify-revocation` | 34.9 | 11.9 | Bloodoath 2.9x | 28814 / 84871 | 16.0 / 246 |
+| `anoncreds-keys` | 1.65 | 0.487 | Bloodoath 3.4x | 1398403 / 4779745 | 16.6 / 240 |
 
 What is behind the largest differences, from processor profiles:
 
 - `anoncreds-*`: Credo calls `anoncreds-rs`, a native Rust library. `hemoglobin` does the same arithmetic in Blood. Both sides
-  work on the same request, credential and proofs, which that library made. The proof shows one attribute and compares another
-  one. With revocation, it covers two credentials, and shows that one of them is not revoked.
+  work on the same key, request, credential and proofs, which that library made. The proof shows one attribute and compares
+  another one. With revocation, it covers two credentials, and shows that one of them is not revoked.
+- `anoncreds-keys`: finds two safe primes, so the time of a single key is a matter of luck. Half of the keys took less than 0.55
+  seconds in Bloodoath and 1.9 in Credo. Each round made at least 90 and 28 keys.
+- `ldp-vc-*`: Bloodoath contains the usual JSON-LD contexts as finished definitions, made by the compiler. Credentials with other
+  contexts gain less.
 - `mdoc-verify`: a third of Credo's time is `asn1js`, which parses the certificates.
 - `pex-1000`: 62 percent of Credo's time is `@astronautlabs/jsonpath`, which parses and follows the paths of the definition. One
   selection takes 3.8 seconds, so a round measured only one.
@@ -85,10 +92,16 @@ What is behind the largest differences, from processor profiles:
   DIDComm v1 messages. Its users have Askar for that, which is native code. The test peer does it with `tweetnacl` in JavaScript
   instead, and that is half of the measured time.
 
-Most rows got faster with Blood 0.0.25, `jwt-vc-verify` from 5049 to 13294. AnonCreds first got about 5 percent slower,
-because the innermost loop was no longer inlined. The three rows above were measured again after a change of `hemoglobin`,
-which had 37.1, 57.4 and 20.3 per second before: a proof no longer repeats a primality test, and needs fewer
-multiplications.
+A few hours earlier, the same machine measured the version without the last improvements. Credo's numbers were the same within
+2 percent. These rows of Bloodoath changed most:
+
+| Operation | Before, per second | Now, per second | Why |
+| --- | --: | --: | --- |
+| `ldp-vc-verify` | 1888 | 11011 | JSON-LD contexts prepared by the compiler |
+| `anoncreds-keys` | 0.410 | 1.65 | A sieve leaves fewer candidates for the 64 rounds of the primality test |
+| `ldp-vc-issue` | 1394 | 5531 | As `ldp-vc-verify` |
+| `anoncreds-issue` | 35.6 | 80.5 | Powers are calculated for each of the two primes |
+| `did-key-resolve` | 26509 | 57563 | Faster check of points on the curve |
 
 In the rows that create keys, the memory of both sides grows with the number of keys, because they stay in memory.
 
@@ -102,19 +115,19 @@ The servers are those of the interop test, and the same small wallet drives both
 The times are from the first request of a flow to its last answer. Both sides keep their records in one SQLite file, Credo with
 its own `drizzle-storage` and `libsql`. The keys are in memory.
 
-Measured on 2026-12-27 with a 13th Gen Intel(R) Core(TM) i7-1355U, Linux 7.3.6-17-omarchy, Blood 0.0.25 and Node 26.15.1: servers on core 4, 5, 6, 7, wallets on core 8, 9, 10, 11, 5 rounds with
+Measured on 2026-12-29 with a 13th Gen Intel(R) Core(TM) i7-1355U, Linux 7.3.6-17-omarchy, Blood 0.0.26, Clang 23.1.7 and Node 26.15.1: servers on core 4, 5, 6, 7, wallets on core 8, 9, 10, 11, 5 rounds with
 5 seconds of warm-up and 10 seconds of measuring, 16 flows open at a time.
 
 | Flow | Cores | Bloodoath, per second | Credo, per second | Faster | p95, Bloodoath / Credo (ms) | CPU time per flow, Bloodoath / Credo (ms) |
 | --- | --: | --: | --: | --- | --: | --: |
-| `issue` | 1 | 154 | 71.7 | Bloodoath 2.1x | 117 / 247 | 6.38 / 13.7 |
-| `issue` | 4 | 222 | 156 | Bloodoath 1.4x | 80.1 / 120 | 7.29 / 24.7 |
-| `present` | 1 | 233 | 88.1 | Bloodoath 2.6x | 79.4 / 200 | 4.23 / 11.2 |
-| `present` | 4 | 332 | 182 | Bloodoath 1.8x | 54.2 / 108 | 4.82 / 21.4 |
+| `issue` | 1 | 226 | 76.4 | Bloodoath 3.0x | 86.2 / 232 | 4.36 / 12.9 |
+| `issue` | 4 | 295 | 164 | Bloodoath 1.8x | 58.1 / 114 | 5.26 / 23.5 |
+| `present` | 1 | 332 | 92.6 | Bloodoath 3.6x | 61.5 / 190 | 2.96 / 10.6 |
+| `present` | 4 | 446 | 189 | Bloodoath 2.4x | 38.3 / 103 | 3.38 / 20.7 |
 
 - On four cores, Credo is four processes that share the file, because Node runs JavaScript on one thread.
-- Bloodoath is one process, and used 1.6 of the four cores, because its requests wait for the single SQLite connection. A server
-  with several replicas uses PostgreSQL. [Below](#with-postgresql-and-openbao) are the numbers for that.
+- Bloodoath is one process, and used 1.5 of the four cores, because SQLite lets only one request write at a time. A server with
+  several replicas uses PostgreSQL. [Below](#with-postgresql-and-openbao) are the numbers for that.
 - With its records in the memory of each process, which no server could do in production, Credo issued 306 and presented 415 per
   second on four cores in an earlier measurement.
 - Credo's SQLite storage has no column for the version of an offer. So it sends the credential in the form of an older draft, which
@@ -125,15 +138,15 @@ Measured on 2026-12-27 with a 13th Gen Intel(R) Core(TM) i7-1355U, Linux 7.3.6-1
 The same servers and flows, first without a request, then with the same number of flows per second on both sides, then with as many as
 they can take. The common rate is half of what the slower side can do.
 
-One process of Bloodoath against 4 of Credo, on 4 cores. The first process answers after 10.6 / 1769 ms.
+One process of Bloodoath against 4 of Credo, on 4 cores. The first process answers after 9.82 / 1689 ms.
 
 | Load | Processor cores in use, Bloodoath / Credo | Memory, Bloodoath / Credo (MB) | Peak memory, Bloodoath / Credo (MB) | p95, Bloodoath / Credo (ms) |
 | --- | --: | --: | --: | --: |
-| Idle | 0.004 / 0.000 | 18.7 / 771 | 18.7 / 771 |  |
-| `issue`, 77 per second | 0.489 / 1.85 | 40.0 / 914 | 40.1 / 971 | 19.7 / 36.9 |
-| `issue`, as many as possible | 1.61 / 3.84 | 40.2 / 1015 | 40.3 / 1127 | 80.1 / 120 |
-| `present`, 90 per second | 0.385 / 1.60 | 40.4 / 863 | 40.6 / 905 | 13.9 / 27.9 |
-| `present`, as many as possible | 1.60 / 3.89 | 41.2 / 940 | 41.4 / 1000 | 54.2 / 108 |
+| Idle | 0.003 / 0.000 | 21.2 / 773 | 21.3 / 773 |  |
+| `issue`, 82 per second | 0.434 / 1.84 | 43.0 / 925 | 43.4 / 984 | 15.8 / 34.6 |
+| `issue`, as many as possible | 1.55 / 3.85 | 43.8 / 1028 | 44.0 / 1143 | 58.1 / 114 |
+| `present`, 94 per second | 0.337 / 1.58 | 43.2 / 869 | 43.4 / 908 | 11.8 / 26.6 |
+| `present`, as many as possible | 1.51 / 3.89 | 43.8 / 944 | 44.0 / 1011 | 38.3 / 103 |
 
 - At the same rate, Bloodoath needs about a quarter of the processor time that Credo needs, and less than 5 percent of its memory.
 - The processor column is the average number of busy cores while measuring. The memory column is the average of the time, and
@@ -153,29 +166,29 @@ PostgreSQL 19 with its defaults, which waits for the disk at each commit, and Op
   by itself a minute later. Without them it takes a wrong index for some searches.
 - 64 flows are open at a time, because waiting for the disk leaves the servers idle with fewer.
 
-Measured on 2026-12-27 with a 13th Gen Intel(R) Core(TM) i7-1355U, Linux 7.3.6-17-omarchy, Blood 0.0.25 and Node 26.15.1: servers on core 4, 5, 6, 7, wallets on core 8, 9, 10, 11, 5 rounds with
+Measured on 2026-12-29 with a 13th Gen Intel(R) Core(TM) i7-1355U, Linux 7.3.6-17-omarchy, Blood 0.0.26, Clang 23.1.7 and Node 26.15.1: servers on core 4, 5, 6, 7, wallets on core 8, 9, 10, 11, 5 rounds with
 5 seconds of warm-up and 10 seconds of measuring, 64 flows open at a time. PostgreSQL 19.0 and OpenBao 2.7.4 ran on core 0, 1, 2, 3.
 
 | Flow | Cores | Bloodoath, per second | Credo, per second | Faster | p95, Bloodoath / Credo (ms) | CPU time per flow, Bloodoath / Credo (ms) | CPU time of PostgreSQL (ms) | CPU time of OpenBao (ms) |
 | --- | --: | --: | --: | --- | --: | --: | --: | --: |
-| `issue` | 1 | 219 | 52.8 | Bloodoath 4.2x | 332 / 1303 | 3.99 / 18.4 | 4.73 / 4.61 | 2.18 / 4.50 |
-| `issue` | 4 | 364 | 119 | Bloodoath 3.1x | 207 / 602 | 4.95 / 32.5 | 5.77 / 6.42 | 2.65 / 5.75 |
-| `present` | 1 | 361 | 97.1 | Bloodoath 3.7x | 207 / 763 | 2.46 / 9.96 | 2.84 / 2.84 | 0.635 / 1.13 |
-| `present` | 4 | 639 | 252 | Bloodoath 2.5x | 128 / 299 | 3.24 / 15.4 | 3.97 / 4.56 | 0.827 / 1.35 |
+| `issue` | 1 | 269 | 56.4 | Bloodoath 4.8x | 267 / 1216 | 3.22 / 17.2 | 4.18 / 4.24 | 2.04 / 4.31 |
+| `issue` | 4 | 430 | 129 | Bloodoath 3.3x | 180 / 554 | 3.95 / 30.1 | 5.17 / 5.98 | 2.43 / 5.41 |
+| `present` | 1 | 448 | 104 | Bloodoath 4.3x | 168 / 728 | 2.01 / 9.39 | 2.61 / 2.64 | 0.610 / 1.07 |
+| `present` | 4 | 726 | 266 | Bloodoath 2.7x | 110 / 284 | 2.59 / 14.5 | 3.48 / 4.49 | 0.765 / 1.28 |
 
-One process of Bloodoath against 4 of Credo, on 4 cores. The first process answers after 58.6 / 2016 ms.
+One process of Bloodoath against 4 of Credo, on 4 cores. The first process answers after 58.8 / 1930 ms.
 
 | Load | Processor cores in use, Bloodoath / Credo | Memory, Bloodoath / Credo (MB) | Peak memory, Bloodoath / Credo (MB) | p95, Bloodoath / Credo (ms) |
 | --- | --: | --: | --: | --: |
-| Idle | 0.004 / 0.001 | 15.1 / 773 | 15.1 / 773 |  |
-| `issue`, 59 per second | 0.248 / 1.86 | 33.1 / 1040 | 34.4 / 1164 | 84.0 / 105 |
-| `issue`, as many as possible | 1.82 / 3.87 | 36.4 / 1231 | 36.8 / 1375 | 207 / 602 |
-| `present`, 126 per second | 0.321 / 2.03 | 34.0 / 965 | 34.9 / 1040 | 50.7 / 59.7 |
-| `present`, as many as possible | 2.08 / 3.86 | 37.5 / 1072 | 37.9 / 1230 | 128 / 299 |
+| Idle | 0.003 / 0.001 | 16.0 / 774 | 16.0 / 774 |  |
+| `issue`, 64 per second | 0.208 / 1.90 | 34.3 / 1060 | 35.8 / 1202 | 59.4 / 134 |
+| `issue`, as many as possible | 1.70 / 3.87 | 38.1 / 1253 | 38.5 / 1384 | 180 / 554 |
+| `present`, 133 per second | 0.265 / 2.00 | 34.6 / 977 | 35.2 / 1052 | 49.4 / 59.0 |
+| `present`, as many as possible | 1.88 / 3.88 | 38.7 / 1093 | 39.0 / 1250 | 110 / 284 |
 
-- Credo uses all of its cores. Bloodoath used 1.8 to 2.1 of the four, because it waited for the disk.
-- At the same rate of `issue`, the disk decides the time of the slowest flows on both sides. The median was 56 ms for Bloodoath
-  and 85 ms for Credo.
+- Credo uses all of its cores. Bloodoath used 1.7 to 1.9 of the four, because it waited for the disk.
+- At the same rate of `issue`, the disk decides the time of the slowest flows on both sides. The median was 55 ms for Bloodoath
+  and 84 ms for Credo.
 - PostgreSQL works about as much for one side as for the other. OpenBao works more for Credo, because Credo asks for the public
   key before each signature, to find the key service that has the key.
 - OpenBao runs in its development mode, which keeps everything in memory.
