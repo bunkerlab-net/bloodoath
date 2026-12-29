@@ -82,17 +82,30 @@ priv fn fold_reduce(w0: u64, w1: u64, w2: u64, w3: u64, high: [u64; 4], c: u64) 
     [r0, r1 + one_if(k), r2, r3]
 }
 
-fn fold_mul(a: [u64; 4], b: [u64; 4], c: u64) -> [u64; 4] {
+/// `a * b` in eight limbs.
+@inline(always)
+fn wide_mul(a: [u64; 4], b: [u64; 4]) -> [u64; 8] {
     let (w0, r1, r2, r3, r4) = fold_row(0, 0, 0, 0, a, b[0])
     let (w1, r2, r3, r4, r5) = fold_row(r1, r2, r3, r4, a, b[1])
     let (w2, r3, r4, r5, r6) = fold_row(r2, r3, r4, r5, a, b[2])
     let (w3, r4, r5, r6, r7) = fold_row(r3, r4, r5, r6, a, b[3])
-    fold_reduce(w0, w1, w2, w3, [r4, r5, r6, r7], c)
+    [w0, w1, w2, w3, r4, r5, r6, r7]
 }
 
-/// The six products of different limbs count twice, so this takes ten products and not sixteen.
-@overflow(wrap)
+fn fold_mul(a: [u64; 4], b: [u64; 4], c: u64) -> [u64; 4] {
+    let w = wide_mul(a, b)
+    fold_reduce(w[0], w[1], w[2], w[3], [w[4], w[5], w[6], w[7]], c)
+}
+
 fn fold_square(a: [u64; 4], c: u64) -> [u64; 4] {
+    let w = wide_square(a)
+    fold_reduce(w[0], w[1], w[2], w[3], [w[4], w[5], w[6], w[7]], c)
+}
+
+/// `a * a` in eight limbs. The six products of different limbs count twice, so this takes ten products and not sixteen.
+@inline(always)
+@overflow(wrap)
+fn wide_square(a: [u64; 4]) -> [u64; 8] {
     let p01 = a[0].mul_wide(a[1])
     let p02 = a[0].mul_wide(a[2])
     let p03 = a[0].mul_wide(a[3])
@@ -119,7 +132,7 @@ fn fold_square(a: [u64; 4], c: u64) -> [u64; 4] {
     let (r5, k) = std.u64.carrying_add((w5 << 1) | (w4 >> 63), s2.hi, k)
     let (r6, k) = std.u64.carrying_add((w6 << 1) | (w5 >> 63), s3.lo, k)
     let (r7, _) = std.u64.carrying_add(s3.hi, w6 >> 63, k)
-    fold_reduce(s0.lo, r1, r2, r3, [r4, r5, r6, r7], c)
+    [s0.lo, r1, r2, r3, r4, r5, r6, r7]
 }
 
 /// `a` to a power that is public. The time depends on the power and not on `a`.

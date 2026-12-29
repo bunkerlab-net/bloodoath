@@ -63,6 +63,22 @@ priv fn check_both() {
 
 test "arithmetic modulo both primes agrees with long division" { check_both() }
 
+priv fn e_invert(a: [u64; 4]) -> [u64; 4] { fold_pow(a, [0xffff_ffff_ffff_ffeb, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, 0x7fff_ffff_ffff_ffff], FOLD_25519) }
+
+/// The sum of two points `(x, y, z)`, which stand for `(x/z, y/z)`. The formula of Bernstein and others
+/// (2008) has no special cases on this curve.
+priv fn e_sum(p: [[u64; 4]; 3], q: [[u64; 4]; 3]) -> [[u64; 4]; 3] {
+    let a = e_mul(p[2], q[2])
+    let b = e_squares(a, 1)
+    let c = e_mul(p[0], q[0])
+    let d = e_mul(p[1], q[1])
+    let e = e_mul(ED_D, e_mul(c, d))
+    let f = e_sub(b, e)
+    let g = e_add(b, e)
+    let cross = e_sub(e_mul(e_add(p[0], p[1]), e_add(q[0], q[1])), e_add(c, d))
+    [e_mul(a, e_mul(f, cross)), e_mul(a, e_mul(g, e_add(d, c))), e_mul(f, g)]
+}
+
 /// The bytes of a point. The sign of x stays 0, because the conversion does not look at it.
 priv fn e_bytes(p: [[u64; 4]; 3]) -> [u8; 32] {
     let y = e_mul(p[1], e_invert(p[2]))
@@ -77,7 +93,9 @@ priv fn e_point(key: [u8; 32]) -> [[u64; 4]; 3] {
     for i: u64 in 0..4 { y[i] = std.bytes.load_u64_le(key, 8 * i) }
     y[3] = y[3] & 0x7fff_ffff_ffff_ffff
     let yy = e_mul(y, y)
-    [e_root_of_ratio(e_sub(yy, FOLD_ONE), e_add(e_mul(ED_D, yy), FOLD_ONE)) ?? FOLD_ZERO, y, FOLD_ONE]
+    let (above, below) = (e_sub(yy, FOLD_ONE), e_add(e_mul(ED_D, yy), FOLD_ONE))
+    let .Some((roots, _)) = e_roots([above, above], [below, below]) else { return [FOLD_ZERO, y, FOLD_ONE] }
+    [roots[0], y, FOLD_ONE]
 }
 
 test "only keys in the group of the base point convert" {
@@ -86,7 +104,7 @@ test "only keys in the group of the base point convert" {
     let small: [u8; 32] = [0; 32]
     for i: u64 in 0..32 { small[i] = bytes[i] }
     let step = e_point(small)
-    for i: u64 in 0..10 {
+    for i: u64 in 0..40 {
         let seed = std.crypto.sha256("seed $i")
         let key = std.crypto.ed25519_public_slice(seed)
         assert ed25519_public_to_x25519(key) == .Some(std.crypto.x25519_public(ed25519_seed_to_x25519(seed)))

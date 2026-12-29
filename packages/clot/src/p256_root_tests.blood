@@ -1,0 +1,20 @@
+namespace clot
+
+test "a P-256 x gives the same y as with the general arithmetic" {
+    let found: u64 = 0
+    for i: u64 in 0..200 {
+        let digest = std.crypto.sha256("x $i")
+        let x: [u64; 9] = [0; 9]
+        limbs_from_be(mut x, digest)
+        // The largest and the smallest numbers below the prime, too.
+        if i < 20 { x = [i, 0, 0, 0, 0, 0, 0, 0, 0] }
+        if i >= 20 && i < 40 { x = [0xffff_ffff_ffff_ffff - i, 0xffff_ffff, 0, 0xffff_ffff_0000_0001, 0, 0, 0, 0, 0] }
+        match (p256_y([x[0], x[1], x[2], x[3]]), Curve.general_y(.P256, x)) {
+            (.Some(fast), .Some(plain)) => { assert fast.to_vec() == plain; found += 1 }
+            (.None, .None) => {}
+            _ => assert false
+        }
+    }
+    // About half of all numbers are the x of a point.
+    assert found > 60 && found < 140
+}

@@ -1,0 +1,78 @@
+/// The y of a P-256 point from its x. Everything here is public, and the general [[Ring]] does the same more slowly.
+///
+/// Numbers are in Montgomery form, with `R = 2^256`. The prime is `2^256 - 2^224 + 2^192 + 2^96 - 1`, so the factor that clears the
+/// lowest limb is that limb itself, and adding its multiple of the prime takes one product and two shifts.
+namespace clot
+
+priv const P256_P: [u64; 4] = [0xffff_ffff_ffff_ffff, 0x0000_0000_ffff_ffff, 0, 0xffff_ffff_0000_0001]
+/// `R^2`, and the b of the curve in Montgomery form.
+priv const P256_RR: [u64; 4] = [0x0000_0000_0000_0003, 0xffff_fffb_ffff_ffff, 0xffff_ffff_ffff_fffe, 0x0000_0004_ffff_fffd]
+priv const P256_B: [u64; 4] = [0xd89c_df62_29c4_bddf, 0xacf0_05cd_7884_3090, 0xe5a2_20ab_f721_2ed6, 0xdc30_061d_0487_4834]
+
+/// `(r + r[0] * p) / 2^64`, whose lowest limb is 0 before the division.
+@inline(always)
+@overflow(wrap)
+priv fn p256_step(r: [u64; 4]) -> [u64; 4] {
+    let top = r[0].mul_wide(P256_P[3])
+    let (r1, k) = std.u64.carrying_add(r[1], r[0] << 32, false)
+    let (r2, k) = std.u64.carrying_add(r[2], r[0] >> 32, k)
+    let (r3, k) = std.u64.carrying_add(r[3], top.lo, k)
+    let (r4, _) = std.u64.carrying_add(top.hi, 0, k)
+    [r1, r2, r3, r4]
+}
+
+/// Eight limbs below `p * R`, divided by R, below p.
+@inline(always)
+@overflow(wrap)
+priv fn p256_reduce(w: [u64; 8]) -> [u64; 4] {
+    let r = p256_step(p256_step(p256_step(p256_step([w[0], w[1], w[2], w[3]]))))
+    let (r0, k) = std.u64.carrying_add(r[0], w[4], false)
+    let (r1, k) = std.u64.carrying_add(r[1], w[5], k)
+    let (r2, k) = std.u64.carrying_add(r[2], w[6], k)
+    let (r3, over) = std.u64.carrying_add(r[3], w[7], k)
+    let (s0, k) = std.u64.borrowing_sub(r0, P256_P[0], false)
+    let (s1, k) = std.u64.borrowing_sub(r1, P256_P[1], k)
+    let (s2, k) = std.u64.borrowing_sub(r2, P256_P[2], k)
+    let (s3, k) = std.u64.borrowing_sub(r3, P256_P[3], k)
+    if over || !k { [s0, s1, s2, s3] } else { [r0, r1, r2, r3] }
+}
+
+fn p256_mul(a: [u64; 4], b: [u64; 4]) -> [u64; 4] { p256_reduce(wide_mul(a, b)) }
+
+fn p256_square(a: [u64; 4]) -> [u64; 4] { p256_reduce(wide_square(a)) }
+
+priv fn p256_squares(a: [u64; 4], n: u64) -> [u64; 4] {
+    let out = a
+    for _ in 0..n { out = p256_square(out) }
+    out
+}
+
+/// The y that belongs to an x below p, or `None` if no point has this x. The other one is `p - y`.
+fn p256_y(x: [u64; 4]) -> Option<[u64; 4]> {
+    let x = p256_mul(x, P256_RR)
+    // y^2 = x^3 - 3x + b
+    let want = p256_mul(p256_square(x), x)
+    for _: u64 in 0..3 { want = p256_minus(want, x) }
+    want = p256_plus(want, P256_B)
+    // The prime is 3 modulo 4, so the root of a square is its power `(p + 1) / 4`, which is `2^94 * ((2^32 - 1) * 2^128 + 2^96 + 1)`.
+    let ones = want
+    for n: u64 in [1u64, 2, 4, 8, 16] { ones = p256_mul(p256_squares(ones, n), ones) }
+    let y = p256_mul(p256_squares(ones, 32), want)
+    y = p256_mul(p256_squares(y, 96), want)
+    y = p256_squares(y, 94)
+    if limbs_eq(p256_square(y), want, 4) == 0 { return .None }
+    .Some(p256_mul(y, FOLD_ONE))
+}
+
+priv fn p256_plus(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let out = a
+    let over = limbs_add(mut out, b, 4)
+    if over == 1 || limbs_less(out, P256_P, 4) == 0 { let _ = limbs_sub(mut out, P256_P, 4) }
+    out
+}
+
+priv fn p256_minus(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let out = a
+    if limbs_sub(mut out, b, 4) == 1 { let _ = limbs_add(mut out, P256_P, 4) }
+    out
+}

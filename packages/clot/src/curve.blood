@@ -54,12 +54,35 @@ fn Curve.decompress(c: Curve, short: [u8]) -> Option<Vec<u8>> {
     let len = c.len()
     if short.len != 1 + len || (short[0] != 2 && short[0] != 3) { return .None }
     let k = (len + 7) / 8
-    let (prime, b) = c.numbers()
-    let field = Ring.new(prime[0..k])
-    let w = field.scratch()
+    let (prime, _) = c.numbers()
     let x: [u64; 9] = [0; 9]
     limbs_from_be(mut x, short[1..short.len])
     if limbs_less(x, prime, k) == 0 { return .None }
+    let y: Vec<u64> = if c == .P256 {
+        let .Some(y) = p256_y([x[0], x[1], x[2], x[3]]) else { return .None }
+        y.to_vec()
+    } else {
+        c.general_y(x) ?? return .None
+    }
+    if y[0] & 1 != (short[0] & 1).to_u64() {
+        let other = std.slice.to_vec(prime[0..k])
+        let _ = limbs_sub(mut other, y, k)
+        y = move other
+    }
+    let out: Vec<u8> = Vec.zeroed_u8(1 + 2 * len)
+    out[0] = 4
+    for i in 0..len { out[1 + i] = short[1 + i] }
+    limbs_to_be(y, mut out[1 + len..1 + 2 * len])
+    .Some(move out)
+}
+
+/// The y that belongs to an x below the prime, on any curve, or `None` if no point has this x.
+fn Curve.general_y(c: Curve, given: [u64; 9]) -> Option<Vec<u64>> {
+    let k = (c.len() + 7) / 8
+    let (prime, b) = c.numbers()
+    let field = Ring.new(prime[0..k])
+    let w = field.scratch()
+    let x = given
     field.enter(mut x, mut w)
     field.enter(mut b, mut w)
     // y^2 = x^3 + ax + b, where `a` is -3, and 0 on secp256k1.
@@ -78,16 +101,7 @@ fn Curve.decompress(c: Curve, short: [u8]) -> Option<Vec<u8>> {
     field.square(mut check, mut w)
     if limbs_eq(check, want, k) == 0 { return .None }
     field.leave(mut y, mut w)
-    if y[0] & 1 != (short[0] & 1).to_u64() {
-        let other = std.slice.to_vec(prime[0..k])
-        let _ = limbs_sub(mut other, y, k)
-        y = move other
-    }
-    let out: Vec<u8> = Vec.zeroed_u8(1 + 2 * len)
-    out[0] = 4
-    for i in 0..len { out[1 + i] = short[1 + i] }
-    limbs_to_be(y, mut out[1 + len..1 + 2 * len])
-    .Some(move out)
+    .Some(move y)
 }
 
 priv fn load_32(d: [u8]) -> [u8; 32] requires d.len == 32 {
