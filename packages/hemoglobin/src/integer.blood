@@ -124,18 +124,28 @@ fn Int.append(x: Int, mut b: std.bytes.Bytes) {
 // Nine decimal digits fit beside a 32-bit half-word during division.
 priv const RADIX: u64 = 1000000000
 
-fn decimal(text: str) -> Int fails { Error } {
-    let x = Int { neg: text.starts_with("-") }
-    let first: u64 = if x.neg { 1 } else { 0 }
-    if text.len() <= first || text.len() > 965 { fail .Invalid }
-    let start = first
-    let end = first + 1 + (text.len() - first - 1) % 9
-    while start < text.len() {
+// Reads as many digits as a number of `bits` bits can have, and takes the
+// missing ones as zeros. So how long a secret is, and whether it is
+// negative, does not show in the time. Only a longer text takes longer.
+fn decimal(text: str, bits: u64 = 0) -> Int fails { Error } {
+    if text.is_empty() || text.len() > 965 { fail .Invalid }
+    let sign = std.crypto.ct_is_zero_u64(text.byte(0).to_u64() ^ 45)
+    let digits = text.len() - sign
+    if digits == 0 { fail .Invalid }
+    let groups = (std.num.max(bits * 30103 / 100000 + 1, text.len()) + 8) / 9
+    let x = Int {}
+    let bad: u64 = 0
+    for group: u64 in 0..groups {
         let carry: u64 = 0
-        for j in start..end {
-            let d = text.byte(j)
-            if d < 48 || d > 57 { fail .Invalid }
-            carry = carry * 10 + (d.to_u64() - 48)
+        for j: u64 in 0..9 {
+            // The place of this digit, counted from the last one.
+            let place = (groups - group) * 9 - 1 - j
+            let inside = place.wrapping_sub(digits) >> 63
+            let at = std.crypto.ct_select_u64(inside, text.len().wrapping_sub(place + 1), 0)
+            let d = std.crypto.ct_select_u64(inside, text.byte(at).to_u64().wrapping_sub(48), 0)
+            // A character before 0 wraps around, and one after 9 makes the difference wrap.
+            bad = bad | ((d | 9u64.wrapping_sub(d)) >> 63)
+            carry = carry.wrapping_mul(10).wrapping_add(d)
         }
         for i: u64 in 0..50 {
             let p = x.w[i].mul_wide(RADIX)
@@ -144,11 +154,10 @@ fn decimal(text: str) -> Int fails { Error } {
             x.w[i] = lo
             carry = hi
         }
-        if carry != 0 { fail .Invalid }
-        start = end
-        end += 9
+        bad = bad | carry
     }
-    if x.bits() == 0 { x.neg = false }
+    if bad != 0 { fail .Invalid }
+    x.neg = (sign & bit_of(!x.is_zero())) != 0
     x
 }
 

@@ -53,12 +53,15 @@ We marked every secret as undefined in Valgrind, which then reported each branch
 
 A proof such as "older than 18" writes the distance between the value and the limit as four squares. The search for them took between 30 ns and 10 µs, depending on the distance, and the verifier chooses the limit. We estimate that a few hundred measured proofs could have shown the worst distances. The search now goes through the same steps for each number, and takes about 14 µs of a proof of 13 ms. Two runs over 800 distances did not agree on which ones are slower, and Valgrind reports nothing in the search. A test checks that its fixed length is enough for every number.
 
+Reading a hidden value from its decimal text took 36 ns for one digit and 247 ns for 77. It now reads as many digits as the largest value has, and takes about 270 ns for each, with differences below 0.2 ns. Keys, link secrets and signatures are read in the same way. Which bytes of the text it reads still depends on the length.
+
 This is left:
 
 | Where | What the time tells |
 | --- | --- |
 | `hemoglobin`, holder: a proof such as "older than 18" that is refused | That the claim is false, or that the value has more than 32 bits. The verifier gets no proof then |
-| `hemoglobin`, holder: reading and writing numbers as decimal text | How many digits a stored secret or a hidden value has, such as an age of 9 or 10 |
+| Holder: reading a stored credential, which is JSON | How long its text is. Decoding one value takes about 1 ns longer for 10 digits than for 1, and 20 ns longer for a text, which is stored as a hash of 77 digits |
+| `hemoglobin`: writing a new secret as decimal text | Whether the random number happens to be short |
 | `hemoglobin`, issuer: searching for primes | How many candidates were thrown away |
 | `clot`: decryption, unwrapping, loading a key | Whether the message or key is valid, and how long the message is |
 | `clot`: ECDSA and ML-DSA signatures, making a key | How many random candidates were thrown away |
@@ -84,6 +87,7 @@ A language model (GPT 6.3 Astra) read all of `clot` against the standards above,
 | 9 | `clot` compares names of issuers as exact text, and RFC 5280 ignores upper and lower case | Low | Kept. Credo does the same, and it is the stricter rule |
 | 10 | A generated RSA key can have a private exponent above the limit in FIPS 186-5 | Low | Kept. RFC 8017 allows it, and Bloodoath does not claim to follow FIPS |
 | 11 | `hemoglobin` took longer to prove "older than 18" for some values than for others. The Rust library searches in the same way | Medium | Fixed |
+| 12 | `hemoglobin` took longer to read a hidden value with more digits | Low | Fixed. The stored text itself still has a length |
 
 ## Quantum computers
 

@@ -170,6 +170,27 @@ test "decimal chunks keep internal zeros and reject overflow" {
     assert (try decimal("${max.text()}0")).is_err()
 }
 
+test "a secret is read as many digits as its size allows" {
+    for text in ["0", "9", "10", "123456789", "1234567890", "-1", "-1234567890"] {
+        assert attribute(text)?.text() == text
+        assert attribute(text)?.eq(decimal(text)?)
+    }
+    let max = bit_at(256).minus(small(1))
+    assert attribute(max.text())?.eq(max)
+    assert attribute("-${max.text()}")?.eq(small(0).minus(max))
+    assert (try attribute(bit_at(256).text())) is .Err(.Invalid)
+    assert (try natural("-1", 256)) is .Err(.Invalid)
+    // Zeros in front may exceed the size, and the number may not.
+    let zeros = "0".repeat(100)
+    assert attribute("${zeros}26")?.eq(small(26))
+    assert (try attribute("1$zeros")) is .Err(.Invalid)
+    // The characters next to the digits, and signs in the wrong place.
+    for text in ["", "-", "/", ":", "1/", "/1", "1:2", "12 ", "+1", "--1", "1-", "-/1", "é"] {
+        assert (try attribute(text)) is .Err(.Invalid)
+        assert (try decimal(text)) is .Err(.Invalid)
+    }
+}
+
 test "both carry chains cross a block boundary and a partial block" {
     let max: u64 = 0xffffffffffffffff
     let words: [u64; 9] = [max; 9]
