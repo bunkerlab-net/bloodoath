@@ -52,10 +52,14 @@ fn probable(x: Int, rounds: u64) -> bool needs { std.sys.Random } fails { Error 
     defer odd.wipe()
     let twos: u64 = 0
     while odd.w[0] & 1 == 0 { odd.half(); twos += 1 }
+    // For e = 2^596 + a with a < 2^119, the odd part of e-1 has
+    // zeros from bit 119 through 477, even when a is one.
+    let sparse = ring.k == 10 && x.w[9] == 1u64 << 20 && x.w[1] >> 55 == 0 &&
+        (x.w[2] | x.w[3] | x.w[4] | x.w[5] | x.w[6] | x.w[7] | x.w[8]) == 0
     for _ in 0..rounds {
         let a = below(x.minus(small(2)))?.plus(small(1))
         defer a.wipe()
-        let y = ring.power(ring.enter(a), odd, ring.k * 64)
+        let y = ring.window_power(ring.enter(a), odd, if sparse { 596 } else { ring.k * 64 }, sparse)
         defer y.wipe()
         let passed = y.eq(ring.one) || y.eq(minus_one)
         for _ in 1..twos {

@@ -1,0 +1,34 @@
+namespace hemoglobin
+
+// A CL signature exponent is 2^596 plus at most 119 bits. During the
+// primality test, each Montgomery step adds m times the low two words
+// and m shifted by 596. Carry each addition into its own next step.
+@overflow(wrap)
+fn reduce_exponent(r: Ring, mut acc: Int, mut t: [u64; 66]) {
+    let carry = false
+    let overflow = false
+    let top: u64 = 0
+    for i: u64 in 0..10 {
+        let m = t[i] * r.inv
+        let high = mac(mut t[i..i + 2], r.n.w, m)
+        let (x, next) = std.u64.carrying_add(t[i + 2], high, carry)
+        t[i + 2] = x
+        carry = next
+        let (y, c) = std.u64.carrying_add(t[i + 9], (m << 20) | top, overflow)
+        t[i + 9] = y
+        top = m >> 44
+        overflow = c
+    }
+    // Both operands stay below 2n. Since 4n < R, the next result is
+    // below 4n^2/R + n < 2n and fits without a final subtraction.
+    acc.w[0] = t[10]
+    acc.w[1] = t[11]
+    for i: u64 in 12..19 {
+        let (x, next) = std.u64.carrying_add(t[i], 0, carry)
+        acc.w[i - 10] = x
+        carry = next
+    }
+    let (high, _) = std.u64.carrying_add(top, 0, overflow)
+    let (last, _) = std.u64.carrying_add(t[19], high, carry)
+    acc.w[9] = last
+}

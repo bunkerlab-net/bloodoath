@@ -384,6 +384,10 @@ fn Ring.select_power(r: Ring, mut pick: Int, table: [Int], offset: u64, count: u
 
 // The window count is a protocol constant, not an exponent bit length.
 fn Ring.power(r: Ring, base: Int, e: Int, width: u64) -> Int {
+    r.window_power(base, e, width, false)
+}
+
+fn Ring.window_power(r: Ring, base: Int, e: Int, width: u64, sparse: bool) -> Int {
     let t: [u64; 66] = [0; 66]
     defer std.mem.volatile_zero_slice(mut t)
     let table: [Int; 16] = [Int {}; 16]
@@ -398,10 +402,21 @@ fn Ring.power(r: Ring, base: Int, e: Int, width: u64) -> Int {
     defer pick.wipe()
     while digit > 0 {
         digit -= 1
-        for _: u64 in 0..4 { r.advance(mut acc, mut t) }
+        if sparse {
+            for _: u64 in 0..4 {
+                double_words(mut t, acc, 10)
+                reduce_exponent(r, mut acc, mut t)
+            }
+            if digit >= 30 && digit < 119 { continue }
+        } else {
+            for _: u64 in 0..4 { r.advance(mut acc, mut t) }
+        }
         let d = (e.w[digit / 16] >> (4 * (digit % 16))) & 15
         r.select_power(mut pick, table, 0, 16, d)
-        r.absorb(mut acc, pick, mut t)
+        if sparse {
+            product_words(mut t, acc, pick, 10)
+            reduce_exponent(r, mut acc, mut t)
+        } else { r.absorb(mut acc, pick, mut t) }
     }
     r.settle(acc, mut t)
 }
