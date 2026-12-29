@@ -145,7 +145,13 @@ export async function play(wallet: string, issuer: string): Promise<number> {
       })
       assert.equal(seen.isVerified, true, seen.errorMessage)
 
-      await ask(issuer, 'expel', { registryId: school.registryId, index: 1, exchangeId })
+      // A registry gets one list each second, so a revocation can take until the next one.
+      let asked = 0
+      await until('the new status list', async () => {
+        asked++
+        return (await ask(issuer, 'expel', { registryId: school.registryId, index: 1, exchangeId })).isPublished
+      })
+      if (asked > 1) console.log('  the revocation waited for the next second')
       const second = await inspect()
       await assert.rejects(ask(wallet, 'prove', { exchangeId: second.got }))
       assert.notEqual((await ask(issuer, 'inspected', { exchangeId: second.asked })).isVerified, true)

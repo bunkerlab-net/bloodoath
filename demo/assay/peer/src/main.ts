@@ -136,10 +136,10 @@ const actions = {
     const { state, errorMessage } = await peer.agent.didcomm.credentials.getById(own.exchangeId)
     return { state, errorMessage }
   },
-  /** Revokes a card. `index` is its place, which only Credo leaves to the application. */
+  /** Revokes a card, and says whether others can see it yet. `index` is its place, which only Credo leaves to the application. */
   expel: async (peer: Peer, own: { registryId: string; index: number; exchangeId: string }) => {
     await revoke(peer, own.registryId, own.index)
-    return {}
+    return { isPublished: true }
   },
   /** Asks over a connection for the name on a student card, and for a proof that its holder is an adult. */
   inspect: async (peer: Peer, own: { connectionId: string; credentialDefinitionId: string }) => {

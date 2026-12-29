@@ -46,7 +46,7 @@ uses='let pool = vial\.postgres(url)?'
 if [ -n "${GITHUB_ACTIONS:-}" ]; then
     mapfile -t packages < <(printf '%s\n' packages/*/package.blood demo/*/package.blood | cut -d / -f 1,2 | grep -vx demo/iris)
 else
-    mapfile -t packages < <(grep -l "$uses" packages/*/src/*_tests.blood demo/*/src/*_tests.blood | cut -d / -f 1,2 | sort -u)
+    mapfile -t packages < <(grep -rl --include='*_tests.blood' "$uses" packages/*/src demo/*/src | cut -d / -f 1,2 | sort -u)
 fi
 
 # One test looks for random safe primes, which sometimes takes minutes. Blood refuses a limit for a test that is not in
@@ -67,7 +67,7 @@ used="$(docker exec "$container" psql --username postgres --tuples-only --no-ali
     --command "SELECT count(*) FROM pg_namespace WHERE nspname LIKE 't\_%'")"
 expected=1
 if [ "$#" -eq 0 ]; then
-    expected="$(cat packages/*/src/*_tests.blood demo/*/src/*_tests.blood | grep -c "$uses")"
+    expected="$(grep -rh --include='*_tests.blood' "$uses" packages/*/src demo/*/src | wc -l)"
 fi
 if [ "$used" -lt "$expected" ]; then
     echo "PostgreSQL WAS NOT TESTED: $used of $expected tests used it" >&2
