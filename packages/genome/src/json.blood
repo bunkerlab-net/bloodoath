@@ -19,13 +19,12 @@ pub fn check_limits(bytes: [u8], limits: Limits) fails { Fault } {
     if bytes.len > limits.bytes { fail Fault.Invalid { why: "the JSON is too long" } }
     let values: u64 = 1
     let depth: u64 = 0
-    let is_text = false
-    let is_escape = false
-    for b in bytes {
-        if is_text {
-            if is_escape { is_escape = false } else if b == '\\' { is_escape = true } else if b == '"' { is_text = false }
-        } else if b == '"' {
-            is_text = true
+    let i: u64 = 0
+    while i < bytes.len {
+        let b = bytes[i]
+        i += 1
+        if b == '"' {
+            i = text_end(bytes, i)
         } else if b == '{' || b == '[' {
             depth += 1
             values += 1
@@ -39,6 +38,29 @@ pub fn check_limits(bytes: [u8], limits: Limits) fails { Fault } {
     }
 }
 
+/// Where the string that begins at `start` is over, after its closing quote. Most bytes of our JSON are in strings, so this looks at
+/// eight at a time.
+@overflow(wrap)
+priv fn text_end(bytes: [u8], start: u64) -> u64 {
+    let i = start
+    while i < bytes.len {
+        if bytes.len - i >= 8 {
+            let word = std.bytes.load_u64_le(bytes, i)
+            let found = zero_bytes(word ^ 0x2222_2222_2222_2222) | zero_bytes(word ^ 0x5c5c_5c5c_5c5c_5c5c)
+            if found == 0 { i += 8; continue }
+            i += found.trailing_zeros() / 8
+        }
+        if bytes[i] == '"' { return i + 1 }
+        i += if bytes[i] == '\\' { 2 } else { 1 }
+    }
+    bytes.len
+}
+
+/// The top bit of each byte that is 0. Above the lowest one there can be others that are not.
+@inline
+@overflow(wrap)
+priv fn zero_bytes(word: u64) -> u64 { (word - 0x0101_0101_0101_0101) & ~word & 0x8080_8080_8080_8080 }
+
 /// Reads one JSON value within `limits`. An object with a name twice is refused, because two readers
 /// could take different values from it.
 pub fn read_json(bytes: [u8], limits: Limits) -> std.json.Value fails { Fault } {
@@ -48,13 +70,20 @@ pub fn read_json(bytes: [u8], limits: Limits) -> std.json.Value fails { Fault } 
     value
 }
 
+/// Up to so many names, comparing each with each is cheaper than sorting copies.
+priv const FEW_NAMES: u64 = 16
+
 priv fn has_duplicate_names(v: std.json.Value) -> bool {
     match v {
         .Object { keys, values } => {
-            let names: Vec<str> = Vec.with_capacity(keys.len())
-            for i in 0..keys.len() { names.push(keys.get(i).clone()) }
-            names.sort()
-            for i in 1..names.len() { if names[i] == names[i - 1] { return true } }
+            if keys.len() <= FEW_NAMES {
+                for i in 1..keys.len() { for j in 0..i { if keys.get(i) == keys.get(j) { return true } } }
+            } else {
+                let names: Vec<str> = Vec.with_capacity(keys.len())
+                for i in 0..keys.len() { names.push(keys.get(i).clone()) }
+                names.sort()
+                for i in 1..names.len() { if names[i] == names[i - 1] { return true } }
+            }
             for i in 0..values.len() { if has_duplicate_names(values.get(i)) { return true } }
             false
         }
