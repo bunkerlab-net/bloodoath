@@ -1,0 +1,253 @@
+/// The prepared contexts against the plain steps, which [[NOTHING]] asks for.
+namespace helix
+
+/// What a call gives, or its fault, and what it has spent.
+struct Outcome { nquads: str, compacted: str, spent: [u64; 3] }
+
+priv fn outcome(context: std.json.Value, body: std.json.Value, options: Options, is_safe: bool, built: Built) -> Outcome needs { Contexts } {
+    let document = Members.new()
+    document.set("@context", context.clone())
+    document.set("@graph", body.clone())
+    let m = Machine.new(options, is_safe, built)
+    let compacted = ""
+    let nquads = try {
+        let expanded = m.expand_document(document.close(), options)?
+        compacted = m.compact_with(expanded, context, options, true)?.encode()
+        canonicalize(m.to_dataset(move expanded, options.direction, options.dialect)?, options)?.nquads
+    }
+    let text = match nquads { .Ok(own) => own, .Err(fault) => "$fault" }
+    Outcome { nquads: text, compacted, spent: [m.meter.values, m.meter.terms, m.meter.text] }
+}
+
+/// Fails if the two ways differ, and gives what both make without safe mode.
+priv fn same(context: std.json.Value, body: std.json.Value, options: Options) -> Outcome needs { Contexts } {
+    let last: Option<Outcome> = .None
+    for is_safe in [true, false] {
+        let fast = outcome(context, body, options, is_safe, BUILT)
+        let plain = outcome(context, body, options, is_safe, NOTHING)
+        assert fast.nquads == plain.nquads
+        assert fast.compacted == plain.compacted
+        assert fast.spent == plain.spent
+        last = .Some(fast)
+    }
+    let .Some(out) = last else { return Outcome { nquads: "", compacted: "", spent: [0, 0, 0] } }
+    out
+}
+
+/// [[same]] for all nodes at once, and for each alone if one of them is refused. It says whether there were quads.
+priv fn same_nodes(context: std.json.Value, body: std.json.Value, options: Options) -> bool needs { Contexts } {
+    let all = same(context, body, options).nquads
+    if !all.starts_with("Fault") { return !all.is_empty() }
+    let has_quads = false
+    for i in 0..count(body) {
+        let one = same(context, item_at(body, i), options).nquads
+        if !one.is_empty() && !one.starts_with("Fault") { has_quads = true }
+    }
+    has_quads
+}
+
+/// An object with each term of a built-in definition, and with the terms of the contexts inside of them. `types`
+/// gets an object for each term that has a context, with the term as its type.
+priv fn sample(m: Machine, definition: u32, mut types: Vec<std.json.Value>) -> Members {
+    let out = Members.new()
+    let terms = m.definition(definition).terms
+    for i in 0..terms.len() {
+        let name = terms.keys_view()[i].clone()
+        let t = terms.values_view()[i]
+        if is_keyword(t.iri ?? "@") { continue }
+        if t.scope == NONE || m.built_scope(t.scope).definition == NONE {
+            out.set(name, text_of("urn:value:$name"))
+            continue
+        }
+        let inner = sample(m, m.built_scope(t.scope).definition, mut types)
+        let typed = Members.new()
+        typed.set("@type", text_of(name.clone()))
+        for k in 0..inner.names.len() { typed.set(inner.names[k], inner.values[k].clone()) }
+        types.push(typed.close())
+        out.set(name, inner.close())
+    }
+    out
+}
+
+/// Nodes that use all terms of some built-in contexts, one node for each term.
+priv fn body_for(urls: [str]) -> std.json.Value {
+    let m = Machine.new(Options {}, false, BUILT)
+    let nodes: Vec<std.json.Value> = []
+    for context in BUILT.contexts {
+        if !urls.any({ url => url == context.url }) { continue }
+        for part in context.parts {
+            let .Terms { definition } = part else { continue }
+            let all = sample(m, definition, mut nodes)
+            for i in 0..all.names.len() { nodes.push(single(all.names[i], all.values[i].clone())) }
+        }
+    }
+    list_of(move nodes)
+}
+
+priv fn json(text: str) -> std.json.Value { parse_text(text, Limits {}) catch { e => text_of("$e") } }
+
+priv fn addresses(urls: [str]) -> std.json.Value {
+    let items: Vec<std.json.Value> = []
+    for url in urls { items.push(text_of(url.clone())) }
+    list_of(move items)
+}
+
+priv const V1: str = "https://www.w3.org/2018/credentials/v1"
+priv const V2: str = "https://www.w3.org/ns/credentials/v2"
+priv const ED_2018: str = "https://w3id.org/security/suites/ed25519-2018/v1"
+priv const ED_2020: str = "https://w3id.org/security/suites/ed25519-2020/v1"
+priv const INTEGRITY: str = "https://w3id.org/security/data-integrity/v2"
+priv const SECURITY_V1: str = "https://w3id.org/security/v1"
+priv const SECURITY_V2: str = "https://w3id.org/security/v2"
+priv const DID: str = "https://www.w3.org/ns/did/v1"
+priv const JWK: str = "https://w3id.org/security/jwk/v1"
+priv const MULTIKEY: str = "https://w3id.org/security/multikey/v1"
+priv const SUBMISSION: str = "https://identity.foundation/presentation-exchange/submission/v1"
+priv const BADGE: str = "https://purl.imsglobal.org/spec/ob/v3p0/context.json"
+priv const REVOCATION: str = "https://w3c-ccg.github.io/vc-status-rl-2020/contexts/vc-revocation-list-2020/v1.jsonld"
+priv const SCHEMA: str = "http://schema.org/"
+
+test "all built-in contexts and the contexts inside of them are prepared" {
+    let urls = BUILT.contexts.map({ one => one.url.clone() })
+    assert urls == bundled_urls()
+    let n: u64 = 0
+    for context in BUILT.contexts {
+        for own in context.scopes { if own.definition == NONE { assert own.scope.value.is_null(); n += 1 } }
+    }
+    // `verifiableCredential` of credentials v2.
+    assert n == 1
+}
+
+test "each built-in context means the same when it is prepared" {
+    provide { Contexts.Bundled } {
+        for url in bundled_urls() {
+            if url == SCHEMA { continue }
+            let own = [url.clone()]
+            assert same_nodes(addresses(own), body_for(own), Options { dialect: .Credo })
+        }
+    }
+}
+
+@tag("slow")
+test "schema.org means the same when it is prepared" {
+    provide { Contexts.Bundled } {
+        let out = same(addresses([SCHEMA]), body_for([SCHEMA]), Options {})
+        assert out.nquads.contains("http://schema.org/givenName")
+    }
+}
+
+test "the usual combinations of contexts mean the same when they are prepared" {
+    provide { Contexts.Bundled } {
+        for urls in [
+            [V1, ED_2020], [V1, SUBMISSION], [V1, REVOCATION], [V1, INTEGRITY], [V1, BADGE], [V2, ED_2020], [V2, SUBMISSION],
+            [DID, ED_2018], [DID, ED_2020], [DID, JWK], [DID, MULTIKEY], [SECURITY_V2, SECURITY_V1], [SECURITY_V1, V1],
+        ] {
+            assert same_nodes(addresses(urls), body_for(urls), Options { dialect: .Credo })
+        }
+        // These protect the same terms with other definitions, so nothing passes.
+        for urls in [[V1, ED_2018], [V1, SECURITY_V2], [V2, INTEGRITY], [V2, BADGE]] {
+            assert !same_nodes(addresses(urls), body_for(urls), Options { dialect: .Credo })
+        }
+    }
+}
+
+@tag("slow")
+test "all pairs of contexts mean the same when they are prepared" {
+    provide { Contexts.Bundled } {
+        let urls = bundled_urls()
+        for a in urls {
+            for b in urls {
+                if a == SCHEMA || b == SCHEMA { continue }
+                let both = [a.clone(), b.clone()]
+                let _ = same(addresses(both), body_for(both), Options {})
+            }
+        }
+    }
+}
+
+test "contexts around a built-in one change it as they do without preparation" {
+    provide { Contexts.Bundled } {
+        for (url, before, after) in [
+            // The document of the benchmark.
+            (V1, "", r#"{"@vocab":"https://issuer.example/terms#"}"#),
+            (V1, r#"{"@vocab":"https://issuer.example/terms#","@language":"de","@direction":"ltr","@base":"https://base.example/"}"#, ""),
+            // Prefixes that it has itself, with another meaning.
+            (V1, r#"{"cred":"urn:cred:","sec":"urn:sec:","xsd":"urn:xsd:","id":"@id"}"#, ""),
+            // A whole IRI that it uses, as a term.
+            (V1, r##"{"https://www.w3.org/2018/credentials#VerifiableCredential":null}"##, ""),
+            (V1, r##"{"cred:credentialSubject":{"@id":"https://www.w3.org/2018/credentials#credentialSubject"}}"##, ""),
+            (V1, r##"{"https":"urn:https:"}"##, ""),
+            // Protected terms, equal ones and others.
+            (V1, r#"{"@protected":true,"id":"@id","type":"@type"}"#, ""),
+            (V1, r#"{"@protected":true,"VerifiableCredential":"urn:mine"}"#, ""),
+            (V1, "", r#"{"VerifiableCredential":"urn:mine"}"#),
+            (V1, "", r#"{"issuer":null}"#),
+            (V1, "", "null"),
+            (V2, r#"{"@protected":true,"proof":"urn:mine"}"#, ""),
+            (V2, r#"{"@protected":true,"DataIntegrityProof":"urn:mine"}"#, ""),
+            (SECURITY_V2, r#"{"sec":"urn:sec:"}"#, ""),
+            (SECURITY_V2, r#"{"@protected":true,"sec":"https://w3id.org/security#"}"#, r#"{"sec":"urn:sec:"}"#),
+        ] {
+            let items: Vec<str> = []
+            if !before.is_empty() { items.push(before.clone()) }
+            items.push("\"$url\"")
+            if !after.is_empty() { items.push(after.clone()) }
+            let own = [url.clone()]
+            let _ = same(json("[${std.text.join(items, ",")}]"), body_for(own), Options {})
+        }
+    }
+}
+
+test "built-in contexts are the same inside of other contexts" {
+    provide { Contexts.Bundled } {
+        let body = json(r#"{"@type":"VerifiableCredential","x":{"@type":"VerifiableCredential","issuer":"urn:i","y":"z"},"issuer":"urn:j","nonce":"n"}"#)
+        for context in [
+            r#"{"x":{"@id":"urn:x","@context":"https://www.w3.org/2018/credentials/v1"}}"#,
+            r#"{"x":{"@id":"urn:x","@context":["https://www.w3.org/2018/credentials/v1",{"y":"urn:y"}]}}"#,
+            r#"{"@import":"https://www.w3.org/2018/credentials/v1","x":"urn:x"}"#,
+            r#"{"@import":"https://w3id.org/security/v2"}"#,
+            r#"["https://www.w3.org/2018/credentials/v1","https://www.w3.org/2018/credentials/v1#part",{"x":"urn:x"}]"#,
+            r#"["https://www.w3.org/2018/credentials/v1#part","https://www.w3.org/2018/credentials/v1",{"x":"urn:x"}]"#,
+        ] {
+            let _ = same(json(context), body, Options {})
+        }
+    }
+}
+
+test "limits count the same for prepared contexts" {
+    provide { Contexts.Bundled } {
+        for urls in [[V1, ED_2020], [SECURITY_V2, SECURITY_V1]] {
+            let (context, body) = (addresses(urls), body_for(urls))
+            let spent = same(context, body, Options {}).spent
+            for k in [0u64, 1, 3, 5, 6] {
+                let (values, terms, text) = (spent[0] * k / 6, spent[1] * k / 6, spent[2] * k / 6)
+                let _ = same(context, body, Options { limits: Limits { values } })
+                let _ = same(context, body, Options { limits: Limits { terms } })
+                let _ = same(context, body, Options { limits: Limits { text } })
+            }
+            for small in [0u64, 1, 2, 3, 5] {
+                let _ = same(context, body, Options { limits: Limits { depth: small } })
+                let _ = same(context, body, Options { limits: Limits { layers: small } })
+                let _ = same(context, body, Options { limits: Limits { chain: small, contexts: small } })
+                let _ = same(context, body, Options { limits: Limits { context_text: small * 2_000 } })
+            }
+        }
+    }
+}
+
+/// Other texts for the addresses of built-in contexts.
+priv layer Contexts.Changed: Contexts {
+    fn load(url: str) -> str fails { Missing } { "{\"@context\":{\"issuer\":\"urn:changed\"}}" }
+}
+
+test "a layer that gives another text for a built-in address is believed" {
+    provide { Contexts.Changed } {
+        let out = same(addresses([V1]), json(r#"{"@id":"urn:a","issuer":"x"}"#), Options {})
+        assert out.nquads == "<urn:a> <urn:changed> \"x\" .\n"
+    }
+}
+
+test "white space in an IRI is found as in JavaScript" {
+    let marks = ["", " ", "\t", "\n", "\u{b}", "\u{c}", "\r", "a", "\u{1f}", "\u{7f}", "\u{85}", "\u{a0}", "\u{1680}", "\u{180e}", "\u{2000}", "\u{200a}", "\u{200b}", "\u{2028}", "\u{202f}", "\u{205f}", "\u{3000}", "\u{feff}", "\u{1f600}", "é"]
+    for a in marks { for b in marks { assert has_space("urn:$a:$b") == has_space_among_all("urn:$a:$b") } }
+}

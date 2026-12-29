@@ -1,0 +1,309 @@
+/// The built-in contexts, prepared by the compiler. [[BUILT]] is made of the plain steps in `context.blood` and
+/// of the texts in `contexts.blood`, so nothing is prepared while a program runs.
+///
+/// What a definition makes of its terms can depend on the context below it. So each one here knows what it asked
+/// that context for. Where the answer would be another one, or where a limit is near, the plain steps run.
+namespace helix
+
+/// How deep a caller must let values nest for the prepared contexts. They were read with this limit.
+priv const READ_DEPTH: u64 = (Limits {}).depth
+
+/// A bit in the number of a scope that says that it is in [[Built]], and not in the machine.
+priv const BUILT_SCOPE: u32 = 0x4000_0000
+
+/// Definitions and scopes in [[Built]] have the number of their context above this many bits, and their place in
+/// it below.
+priv const PLACE_BITS: u32 = 16
+priv const PLACE: u32 = 0xffff
+
+/// The names of the terms that a definition uses and does not have, and what the context below said.
+struct Asked { name: str, iri: Option<str>, is_there: bool, is_prefix: bool }
+
+/// One context definition, applied.
+struct Definition {
+    terms: std.Map<str, Term>,
+    /// Its `@vocab`, if it has one.
+    vocab: Option<str>,
+    has_protected: bool,
+    asked: Vec<Asked>,
+    /// What the plain steps spend on it, also to check the scopes inside of it.
+    spent_terms: u64,
+    spent_text: u64,
+    /// How many layers they put on top of each other.
+    height: u64,
+}
+
+/// A context inside of a built-in term definition, and where its definition is.
+struct BuiltScope { scope: Scope, definition: u32 }
+
+/// An item of a built-in context.
+enum Part { Address { url: str }, Terms { definition: u32 } }
+
+struct BuiltContext {
+    url: str,
+    parts: Vec<Part> = [],
+    definitions: Vec<Definition> = [],
+    scopes: Vec<BuiltScope> = [],
+    /// How many JSON values its text has.
+    spent_values: u64 = 0,
+}
+
+/// In the order of [[bundled_urls]].
+struct Built { contexts: Vec<BuiltContext> = [] }
+
+/// Without it, all contexts go the plain way.
+priv const NOTHING: Built = Built {}
+
+priv const BUILT: Built = Built {
+    contexts: [
+        BUILT_0, BUILT_1, BUILT_2, BUILT_3, BUILT_4, BUILT_5, BUILT_6, BUILT_7, BUILT_8, BUILT_9, BUILT_10, BUILT_11, BUILT_12,
+        BUILT_13, BUILT_14, BUILT_15, BUILT_16, BUILT_17, BUILT_18, BUILT_19, BUILT_20,
+    ],
+}
+
+// The compiler limits the work for each constant, so each context has its own.
+priv const BUILT_0: BuiltContext = prepare(0)
+priv const BUILT_1: BuiltContext = prepare(1)
+priv const BUILT_2: BuiltContext = prepare(2)
+priv const BUILT_3: BuiltContext = prepare(3)
+priv const BUILT_4: BuiltContext = prepare(4)
+priv const BUILT_5: BuiltContext = prepare(5)
+priv const BUILT_6: BuiltContext = prepare(6)
+priv const BUILT_7: BuiltContext = prepare(7)
+priv const BUILT_8: BuiltContext = prepare(8)
+priv const BUILT_9: BuiltContext = prepare(9)
+priv const BUILT_10: BuiltContext = prepare(10)
+priv const BUILT_11: BuiltContext = prepare(11)
+priv const BUILT_12: BuiltContext = prepare(12)
+priv const BUILT_13: BuiltContext = prepare(13)
+priv const BUILT_14: BuiltContext = prepare(14)
+// schema.org has 2,716 terms.
+@budget(max_steps: 400_000_000)
+priv const BUILT_15: BuiltContext = prepare(15)
+priv const BUILT_16: BuiltContext = prepare(16)
+priv const BUILT_17: BuiltContext = prepare(17)
+priv const BUILT_18: BuiltContext = prepare(18)
+priv const BUILT_19: BuiltContext = prepare(19)
+priv const BUILT_20: BuiltContext = prepare(20)
+
+/// A context that can't be prepared has its fault instead of an address, so it goes the plain way. A test says
+/// that there is none.
+priv fn prepare(n: u32) -> BuiltContext {
+    let url = bundled_urls()[n.to_u64()].clone()
+    provide { Contexts.Bundled } { BuiltContext.make(n, url) catch { e => BuiltContext { url: "$e" } } }
+}
+
+priv fn BuiltContext.make(n: u32, url: str) -> BuiltContext needs { Contexts } fails { Fault } {
+    let m = Machine.new(Options {}, true, NOTHING)
+    let at = m.load(url)?.to_u64()
+    let out = BuiltContext { url: url.clone(), spent_values: m.meter.values }
+    let value = std.mem.replace(mut m.remotes[at].value, .Null)
+    let base_url: Option<str> = .Some(url.clone())
+    let ctx: u32 = 0
+    for i in 0..(if value.is_array() { count(value) } else { 1 }) {
+        let item: view std.json.Value = if value.is_array() { item_at(value, i) } else { value }
+        if item.as_str_view() is .Some(text) {
+            ctx = m.apply_remote(ctx, text, base_url, How { chain: 1 })?
+            out.parts.push(.Address { url: text.to_owned() })
+        } else {
+            ctx = out.define(n, mut m, ctx, item, base_url)?
+            out.parts.push(.Terms { definition: n << PLACE_BITS | (out.definitions.len() - 1).to_u32() })
+        }
+    }
+    out
+}
+
+priv fn unprepared(why: view str) -> Fault { invalid("not prepared", why) }
+
+/// Applies a definition the plain way, and keeps the result as the last one. It gives the layer. The plain steps
+/// check each scope once, and do the same for it as this does to prepare it.
+priv fn BuiltContext.define(mut b: BuiltContext, n: u32, mut m: Machine, ctx: u32, local: std.json.Value, base_url: Option<str>) -> u32 fails { Fault } {
+    if !local.is_object() { fail unprepared("no object") }
+    let names = asked_names(local)?
+    let (terms, text) = (m.meter.terms, m.meter.text)
+    let layer = m.define_terms(ctx, local, base_url, How { can_override: true, chain: 1 })?
+    let out = Definition { terms: std.Map.new(), vocab: .None, has_protected: false, asked: [], spent_terms: 0, spent_text: 0, height: 1 }
+    for i in 0..count(local) {
+        let name = name_at(local, i)
+        if name == "@vocab" { out.vocab = m.layers[layer.to_u64()].vocab.clone() }
+        if is_context_entry(name) { continue }
+        let .Some(found) = m.layers[layer.to_u64()].term(name) else { fail unprepared(name) }
+        let term = found.to_owned()
+        if term.is_protected { out.has_protected = true }
+        if term.scope != NONE {
+            let value = std.mem.replace(mut m.scopes[term.scope.to_u64()].value, .Null)
+            if value.is_null() {
+                // It goes the plain way, which counts one layer.
+                m.meter.spend_terms(1)?
+                term.scope = BUILT_SCOPE | n << PLACE_BITS | b.scopes.len().to_u32()
+                b.scopes.push(BuiltScope { scope: Scope { value: .Null, base_url: base_url.clone() }, definition: NONE })
+                let _ = out.terms.insert(name.to_owned(), move term)
+                continue
+            }
+            let _ = b.define(n, mut m, layer, value, base_url)?
+            let place = b.definitions.len() - 1
+            let inner = b.definitions[place]
+            for one in inner.asked { names.push(one.name.clone()) }
+            out.height = std.num.max(out.height, inner.height + 1)
+            term.scope = BUILT_SCOPE | n << PLACE_BITS | b.scopes.len().to_u32()
+            b.scopes.push(BuiltScope { scope: Scope { value: move value, base_url: base_url.clone() }, definition: n << PLACE_BITS | place.to_u32() })
+        }
+        let _ = out.terms.insert(name.to_owned(), move term)
+    }
+    for name in names {
+        if place_in(local, name).is_some() || out.asked.any({ one => one.name == name }) { continue }
+        out.asked.push(match m.term(ctx, name) {
+            .Some(t) => Asked { name: name.clone(), iri: t.iri.clone(), is_there: true, is_prefix: t.is_prefix },
+            .None => Asked { name: name.clone(), iri: .None, is_there: false, is_prefix: false },
+        })
+    }
+    out.spent_terms = m.meter.terms - terms
+    out.spent_text = m.meter.text - text
+    b.definitions.push(move out)
+    layer
+}
+
+/// The names that a definition looks up. It fails if the result can depend on more than these, such as the
+/// `@vocab` or the base of the context below.
+priv fn asked_names(local: std.json.Value) -> Vec<str> fails { Fault } {
+    let out: Vec<str> = []
+    let has_vocab = false
+    let needs_vocab = false
+    for i in 0..count(local) {
+        let name = name_at(local, i)
+        let value = item_at(local, i)
+        if is_context_entry(name) {
+            match name {
+                "@version" => if value.as_f64() != .Some(1.1) { fail unprepared(name) },
+                "@protected" => {}
+                "@vocab" => {
+                    if !is_whole(value.as_str_view() ?? "") { fail unprepared(name) }
+                    has_vocab = true
+                }
+                _ => fail unprepared(name),
+            }
+            continue
+        }
+        // Such a name is looked up in the context below while its term is made.
+        if name.contains(":") || name.contains("/") { fail unprepared(name) }
+        // A text stands for its `@id`, and null for an `@id` of null.
+        if value.is_object() && !has(value, "@id") && !has(value, "@reverse") && name != "@type" { needs_vocab = true }
+        for key in ["@id", "@index", "@reverse", "@type"] {
+            let .Some(text) = (if value.is_str() && key == "@id" { value.as_str() } else { look_text(value, key) }) else { continue }
+            if is_keyword(text) || is_whole(text) { continue }
+            if scheme_len(text) is .Some(colon) { out.push(text[0..colon].clone()); continue }
+            if place_in(local, text).is_none() || text == name { needs_vocab = true }
+            out.push(text)
+        }
+    }
+    if needs_vocab && !has_vocab { fail unprepared("@vocab") }
+    out
+}
+
+/// Whether a text is an IRI with an authority, which has no prefix.
+priv fn is_whole(text: view str) -> bool { if scheme_len(text) is .Some(n) { text[n + 1..].starts_with("//") } else { false } }
+
+/// The place of a built-in context, if the text is really that one. A layer may give another text for its address.
+priv fn Built.find(b: Built, url: str, text: str) -> Option<u32> {
+    let .Some(at) = b.contexts.find_index({ one => one.url == url }) else { return .None }
+    if bundled(url) is .Some(own) && own == text { .Some(at.to_u32()) } else { .None }
+}
+
+/// Whether the plain steps would make the same of a built-in definition on this context, and stay within the limits.
+fn Machine.fits(m: Machine, ctx: u32, definition: u32, how: How) -> bool {
+    let d = m.definition(definition)
+    let from = m.layers[ctx.to_u64()]
+    let limits = m.meter.limits
+    if from.has_colon || limits.depth < READ_DEPTH || from.height + d.height > limits.layers { return false }
+    if m.meter.terms + d.spent_terms > limits.terms || m.meter.text + d.spent_text > limits.text { return false }
+    for one in d.asked {
+        match m.term(ctx, one.name) {
+            .Some(t) => if !one.is_there || t.is_prefix != one.is_prefix || t.iri != one.iri { return false },
+            .None => if one.is_there { return false },
+        }
+    }
+    if how.can_override || !from.has_protected { return true }
+    for i in 0..d.terms.len() {
+        let .Some(old) = m.term(ctx, d.terms.keys_view()[i]) else { continue }
+        let new = d.terms.values_view()[i]
+        if old.is_protected && !(new.is_protected && m.is_same(old, new)) { return false }
+    }
+    true
+}
+
+/// Puts a built-in definition on a context that it [[Machine.fits]].
+fn Machine.place_built(mut m: Machine, ctx: u32, definition: u32) -> u32 fails { Fault } {
+    let layer = m.push_layer(ctx)?
+    let at = layer.to_u64()
+    let d = m.definition(definition)
+    let (terms, text, vocab, has_protected) = (d.spent_terms, d.spent_text, d.vocab.clone(), d.has_protected)
+    // `push_layer` has counted one of them.
+    m.meter.terms += terms - 1
+    m.meter.text += text
+    m.layers[at].definition = definition
+    if vocab.is_some() { m.layers[at].vocab = move vocab }
+    if has_protected { m.layers[at].has_protected = true }
+    layer
+}
+
+/// [[Machine.process]] for a built-in context.
+fn Machine.process_built(mut m: Machine, ctx: u32, remote: u32, built: u32, base_url: Option<str>, how: How) -> u32 needs { Contexts } fails { Fault } {
+    let result = m.enter(ctx, how)?
+    for i in 0..m.built.contexts[built.to_u64()].parts.len() {
+        result = match m.built.contexts[built.to_u64()].parts[i] {
+            .Address { url } => m.apply_remote(result, url.clone(), base_url, how)?
+            .Terms { definition } => {
+                let at = definition
+                if m.fits(result, at, how) { m.place_built(result, at)? } else {
+                    m.open_built(remote.to_u64())?
+                    let value = std.mem.replace(mut m.remotes[remote.to_u64()].value, .Null)
+                    let item: view std.json.Value = if value.is_array() { item_at(value, i) } else { value }
+                    let made = m.apply(result, item, base_url, how)?
+                    m.remotes[remote.to_u64()].value = move value
+                    made
+                }
+            }
+        }
+    }
+    result
+}
+
+/// [[Machine.apply_scope]] for a scope of a built-in context.
+fn Machine.apply_built_scope(mut m: Machine, ctx: u32, scope: u32, how: How) -> u32 needs { Contexts } fails { Fault } {
+    let from = m.enter(ctx, how)?
+    let definition = m.built_scope(scope).definition
+    if definition != NONE && m.fits(from, definition, how) { return m.place_built(from, definition)? }
+    let own = m.built_scope(scope).scope.clone()
+    m.apply(from, own.value, own.base_url, how)?
+}
+
+fn Machine.definition(m: Machine, at: u32) -> view Definition {
+    let context = m.built.contexts[(at >> PLACE_BITS).to_u64()]
+    context.definitions[(at & PLACE).to_u64()]
+}
+
+fn Machine.built_scope(m: Machine, scope: u32) -> view BuiltScope {
+    let at = scope & ~BUILT_SCOPE
+    let context = m.built.contexts[(at >> PLACE_BITS).to_u64()]
+    context.scopes[(at & PLACE).to_u64()]
+}
+
+fn Machine.scope_at(m: Machine, scope: u32) -> view Scope {
+    if scope & BUILT_SCOPE != 0 { m.built_scope(scope).scope } else { m.scopes[scope.to_u64()] }
+}
+
+/// The built-in context for what was loaded from an address, if reading its text stays within the limits.
+fn Machine.find_built(m: Machine, url: str, text: str) -> Option<u32> {
+    let limits = m.meter.limits
+    let .Some(at) = m.built.find(url, text) else { return .None }
+    let is_small = m.meter.values + m.built.contexts[at.to_u64()].spent_values <= limits.values && text.len() <= limits.text
+    if is_small && limits.depth >= READ_DEPTH { .Some(at) } else { .None }
+}
+
+/// Reads the text of a built-in context after all. [[Machine.load]] has counted its values.
+fn Machine.open_built(mut m: Machine, at: u64) fails { Fault } {
+    if m.remotes[at].built.is_none() || !m.remotes[at].value.is_null() { return }
+    let url = m.remotes[at].url.clone()
+    let meter = Meter { limits: m.meter.limits.clone() }
+    m.remotes[at].value = read_context(url, bundled(url) ?? "", mut meter)?
+}

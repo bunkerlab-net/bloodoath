@@ -32,6 +32,15 @@ priv fn utf16_len(text: view str) -> u64 {
     n
 }
 
+/// The names of the terms of one layer.
+fn Machine.names_of(m: Machine, at: u32) -> Vec<str> {
+    let layer = m.layers[at.to_u64()]
+    if layer.definition != NONE { return m.definition(layer.definition).terms.keys_view().to_vec() }
+    let out: Vec<str> = []
+    for i in 0..layer.names.len() { if layer.terms[i].is_some() { out.push(layer.names[i].clone()) } }
+    out
+}
+
 /// Makes the inverse of an active context at its first use.
 fn Machine.invert(mut m: Machine, ctx: u32) -> u64 fails { Fault } {
     if m.inverse_places.get_cloned(ctx) is .Some(at) { return at }
@@ -39,7 +48,7 @@ fn Machine.invert(mut m: Machine, ctx: u32) -> u64 fails { Fault } {
     let owners: std.BTreeMap<str, u32> = std.BTreeMap.new()
     let at = ctx
     while at != NONE {
-        for name in move m.layers[at.to_u64()].terms.keys_cloned() {
+        for name in move m.names_of(at) {
             m.meter.spend_terms(1)?
             if !owners.contains(name) { owners.insert(move name, at) }
         }

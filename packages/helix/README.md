@@ -38,6 +38,21 @@ pub layer Contexts.Fetched: helix.Contexts needs { helix.Contexts, Cannula } { .
 
 Each call loads an address once. Anything that lasts longer than a call is the layer's work.
 
+### Prepared contexts
+
+A credential uses a few terms of a context that defines a hundred, and reading the context used to take most of the time of a proof. So the compiler processes Credo's 21 contexts and the contexts inside of them, with the same steps that a call uses, and the program contains the finished definitions (`src/built.blood`). Nothing is prepared at start or during a request.
+
+This is no cache. The definitions are constants, follow from the source alone, and never change or grow. A context from a caller or from the network is read again in each call.
+
+A call uses a prepared definition only if the plain steps would give the same:
+
+- `Contexts` still decides what an address means. Its text must be equal to the built-in one, and the address must have no fragment.
+- The active context below must give the same answer for each name that the definition does not have itself, and must have no term with a colon in its name.
+- The definition must not change a protected term.
+- The limits must allow all that the plain steps would spend. A prepared context counts as much as one that was read.
+
+In any other case the plain steps run, and give the result or the error. Tests compare both ways for each context, for all pairs, inside and between other contexts, and at the limits.
+
 ## Safe mode
 
 JSON-LD drops what it does not understand: a property without a definition, or a relative identifier. A signature would then cover less than a reader sees. In safe mode this is an error, `Fault.Lossy`, with the library's name for it. `Options.safe` has the library's defaults: on for `to_rdf`, `canonize` and `digest`, and off for the other calls.

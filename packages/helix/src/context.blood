@@ -48,18 +48,25 @@ struct Layer {
     has_protected: bool,
     /// How many layers are below. A lookup may have to go through all of them.
     height: u64,
-    terms: std.BTreeMap<str, Term>,
+    /// The names in the definition that made this layer, in order, and the term for each name that has one.
+    names: Vec<str> = [],
+    terms: Vec<Option<Term>> = [],
+    /// The built-in definition that has the terms instead, or [[NONE]].
+    definition: u32 = NONE,
+    /// Whether a term here or below has a colon in its name. Then an IRI may mean another one.
+    has_colon: bool = false,
 }
 
 /// A context inside of a term definition, and the address that its relative addresses belong to.
 struct Scope { value: std.json.Value, base_url: Option<str> }
 
-/// The `@context` of a document that was loaded.
-struct Remote { url: str, value: std.json.Value, is_busy: bool }
+/// The `@context` of a document that was loaded. That of a built-in one is only read when it is needed.
+struct Remote { url: str, value: std.json.Value, is_busy: bool, built: Option<u32> = .None }
 
 /// The state of one call.
 struct Machine {
     meter: Meter,
+    built: view Built,
     /// The address of the document. Relative addresses of contexts belong to it.
     base: Option<str>,
     /// The base IRI of a new context.
@@ -91,9 +98,11 @@ struct How {
     chain: u64 = 0,
 }
 
-fn Machine.new(options: Options, is_safe: bool) -> Machine {
+/// `built` has the prepared contexts, [[BUILT]] except in tests.
+fn Machine.new(options: Options, is_safe: bool, built: Built) -> Machine {
     let m = Machine {
         meter: Meter { limits: options.limits.clone() },
+        built,
         base: options.base.clone(),
         start_base: options.base.clone(),
         is_safe,
@@ -106,7 +115,7 @@ fn Machine.new(options: Options, is_safe: bool) -> Machine {
 fn Machine.initial(m: Machine) -> Layer {
     Layer {
         parent: NONE, previous: NONE, base: m.start_base.clone(), vocab: .None, language: .None, direction: .None,
-        has_protected: false, height: 0, terms: std.BTreeMap.new(),
+        has_protected: false, height: 0,
     }
 }
 
@@ -115,12 +124,25 @@ fn Machine.lose(m: Machine, code: view str, at: view str) fails { Fault } {
     if m.is_safe { fail Fault.Lossy { code: code.to_owned(), at: excerpt(at) } }
 }
 
+/// The definition of a term in one layer.
+fn Layer.term(layer: Layer, name: view str) -> Option<view Term> {
+    let .Some(i) = place_of(layer.names.view_of(), name) else { return .None }
+    if layer.terms[i] is .Some(t) { .Some(t) } else { .None }
+}
+
 /// The definition of a term in an active context.
 fn Machine.term(m: Machine, ctx: u32, name: view str) -> Option<view Term> {
     let at = ctx
     while at != NONE {
-        if m.layers[at.to_u64()].terms.contains(name) { return m.layers[at.to_u64()].terms.get_view(name) }
-        at = m.layers[at.to_u64()].parent
+        let layer = m.layers[at.to_u64()]
+        if layer.definition != NONE {
+            let found = m.definition(layer.definition).terms.get_view_str(name)
+            if found.is_some() { return found }
+        } else {
+            let found = m.layers[at.to_u64()].term(name)
+            if found.is_some() { return found }
+        }
+        at = layer.parent
     }
     .None
 }
@@ -160,7 +182,8 @@ fn Machine.push_layer(mut m: Machine, parent: u32) -> u32 fails { Fault } {
     if from.height >= m.meter.limits.layers { fail too_much("layers") }
     let layer = Layer {
         parent, previous: from.previous, base: from.base.clone(), vocab: from.vocab.clone(), language: from.language.clone(),
-        direction: from.direction.clone(), has_protected: from.has_protected, height: from.height + 1, terms: std.BTreeMap.new(),
+        direction: from.direction.clone(), has_protected: from.has_protected, height: from.height + 1,
+        has_colon: from.has_colon,
     }
     m.layers.push(move layer)
     (m.layers.len() - 1).to_u32()
@@ -168,18 +191,22 @@ fn Machine.push_layer(mut m: Machine, parent: u32) -> u32 fails { Fault } {
 
 /// Applies a local context to an active one. The local context is tidy.
 fn Machine.process(mut m: Machine, ctx: u32, local: std.json.Value, base_url: Option<str>, how: How) -> u32 needs { Contexts } fails { Fault } {
-    let result = ctx
     let own = how
     if look(local, "@propagate") is .Some(flag) { own.propagate = flag.as_bool() ?? how.propagate }
-    if !own.propagate && m.layers[result.to_u64()].previous == NONE {
-        result = m.push_layer(ctx)?
-        m.layers[result.to_u64()].previous = ctx
-    }
+    let result = m.enter(ctx, own)?
     if local.is_array() {
         for i in 0..count(local) { result = m.apply(result, item_at(local, i), base_url, own)? }
         return result
     }
     m.apply(result, local, base_url, own)?
+}
+
+/// Remembers the active context if the next one does not reach into other nodes.
+fn Machine.enter(mut m: Machine, ctx: u32, how: How) -> u32 fails { Fault } {
+    if how.propagate || m.layers[ctx.to_u64()].previous != NONE { return ctx }
+    let made = m.push_layer(ctx)?
+    m.layers[made.to_u64()].previous = ctx
+    made
 }
 
 fn Machine.apply(mut m: Machine, ctx: u32, local: std.json.Value, base_url: Option<str>, how: How) -> u32 needs { Contexts } fails { Fault } {
@@ -222,11 +249,17 @@ fn Machine.apply_remote(mut m: Machine, ctx: u32, text: view str, base_url: Opti
         if how.is_check { return ctx }
         fail too_much("chain")
     }
-    let value = std.mem.replace(mut m.remotes[at.to_u64()].value, .Null)
     m.remotes[at.to_u64()].is_busy = true
-    let made = m.process(ctx, value, .Some(url), How { chain: how.chain + 1, ..how })?
+    let inner = How { chain: how.chain + 1, ..how }
+    let made = if m.remotes[at.to_u64()].built is .Some(built) {
+        m.process_built(ctx, at, built, .Some(url), inner)?
+    } else {
+        let value = std.mem.replace(mut m.remotes[at.to_u64()].value, .Null)
+        let made = m.process(ctx, value, .Some(url), inner)?
+        m.remotes[at.to_u64()].value = move value
+        made
+    }
     m.remotes[at.to_u64()].is_busy = false
-    m.remotes[at.to_u64()].value = move value
     if !how.is_check { m.made_remote.insert(key, made) }
     made
 }
@@ -235,6 +268,11 @@ fn Machine.apply_remote(mut m: Machine, ctx: u32, text: view str, base_url: Opti
 fn Machine.apply_scope(mut m: Machine, ctx: u32, scope: u32, how: How) -> u32 needs { Contexts } fails { Fault } {
     let key = cache_key(ctx, scope, how)
     if !how.is_check { if m.made_scope.get_cloned(key) is .Some(made) { return made } }
+    if scope & BUILT_SCOPE != 0 {
+        let made = m.apply_built_scope(ctx, scope, how)?
+        if !how.is_check { m.made_scope.insert(key, made) }
+        return made
+    }
     let value = std.mem.replace(mut m.scopes[scope.to_u64()].value, .Null)
     let base_url = m.scopes[scope.to_u64()].base_url.clone()
     let made = m.process(ctx, value, base_url, how)?
@@ -249,13 +287,23 @@ fn Machine.load(mut m: Machine, url: str) -> u32 needs { Contexts } fails { Faul
     if m.remotes.len() >= m.meter.limits.contexts { fail too_much("contexts") }
     let text = Contexts.load(url) catch { e => fail Fault.Unloadable { url: excerpt(url), why: e.why } }
     if text.len() > m.meter.limits.context_text { fail too_much("context_text") }
-    let parsed = parse_text(text, m.meter.limits) catch { _ => fail Fault.Unloadable { url: excerpt(url), why: "not JSON" } }
-    let document = Members.open(tidy(move parsed, mut m.meter, 0)?)
-    let .Some(value) = document.remove("@context") else { fail invalid("invalid remote context", url) }
     let at = m.remotes.len().to_u32()
-    m.remotes.push(Remote { url: url.clone(), value: move value, is_busy: false })
+    if m.find_built(url, text) is .Some(built) {
+        m.meter.values += m.built.contexts[built.to_u64()].spent_values
+        m.remotes.push(Remote { url: url.clone(), value: .Null, is_busy: false, built: .Some(built) })
+    } else {
+        let value = read_context(url, text, mut m.meter)?
+        m.remotes.push(Remote { url: url.clone(), value: move value, is_busy: false })
+    }
     m.remote_places.insert(url.clone(), at)
     at
+}
+
+/// The `@context` of the text of a document.
+fn read_context(url: str, text: str, mut meter: Meter) -> std.json.Value fails { Fault } {
+    let parsed = parse_text(text, meter.limits) catch { _ => fail Fault.Unloadable { url: excerpt(url), why: "not JSON" } }
+    let document = Members.open(tidy(move parsed, mut meter, 0)?)
+    document.remove("@context") ?? fail invalid("invalid remote context", url)
 }
 
 /// Reads JSON text within the limits.
@@ -293,8 +341,32 @@ fn Machine.apply_definition(mut m: Machine, ctx: u32, given: std.json.Value, bas
     if look(given, "@import") is .Some(source) { merged = m.import(given, source, base_url)? }
     let local: view std.json.Value = if merged.is_null() { given } else { merged }
 
+    let layer = m.define_terms(ctx, local, base_url, how)?
+    // Scopes are checked after all terms are there, as when they are used. In the order of the terms, an
+    // error would depend on the names.
+    for i in 0..count(local) {
+        if is_context_entry(name_at(local, i)) { continue }
+        let scope: u32 = if m.layers[layer.to_u64()].terms[i] is .Some(t) { t.scope } else { NONE }
+        if scope == NONE { continue }
+        let layers = m.layers.len()
+        let scopes = m.scopes.len()
+        let check = How { can_override: true, is_check: true, chain: how.chain }
+        let _ = try { m.apply_scope(layer, scope, check)? } catch {
+            Fault.Invalid { .. } => fail invalid("invalid scoped context", name_at(local, i)),
+            e => fail e,
+        }
+        m.layers.truncate(layers)
+        m.scopes.truncate(scopes)
+    }
+    layer
+}
+
+/// Puts a layer with the entries of a context definition on another one.
+fn Machine.define_terms(mut m: Machine, ctx: u32, local: std.json.Value, base_url: Option<str>, how: How) -> u32 fails { Fault } {
     let layer = m.push_layer(ctx)?
     let at = layer.to_u64()
+    m.layers[at].names = Vec.from_fn(count(local)) { i => name_at(local, i).to_owned() }
+    m.layers[at].terms = Vec.from_fn(count(local)) { _ => Option<Term>.None }
     // A remote context can't change the base of the document that uses it.
     if how.chain == 0 {
         if look(local, "@base") is .Some(value) {
@@ -348,22 +420,6 @@ fn Machine.apply_definition(mut m: Machine, ctx: u32, given: std.json.Value, bas
         if is_context_entry(name_at(local, i)) { continue }
         m.define(local, mut task, i, 0)?
     }
-    // Scopes are checked after all terms are there, as when they are used. In the order of the terms, an
-    // error would depend on the names.
-    for i in 0..count(local) {
-        if is_context_entry(name_at(local, i)) { continue }
-        let scope: u32 = if m.layers[at].terms.get_view(name_at(local, i)) is .Some(t) { t.scope } else { NONE }
-        if scope == NONE { continue }
-        let layers = m.layers.len()
-        let scopes = m.scopes.len()
-        let check = How { can_override: true, is_check: true, chain: how.chain }
-        let _ = try { m.apply_scope(layer, scope, check)? } catch {
-            Fault.Invalid { .. } => fail invalid("invalid scoped context", name_at(local, i)),
-            e => fail e,
-        }
-        m.layers.truncate(layers)
-        m.scopes.truncate(scopes)
-    }
     layer
 }
 
@@ -381,6 +437,7 @@ fn Machine.import(mut m: Machine, given: std.json.Value, source: std.json.Value,
     let url = address_of(text, base_url)?
     let at = m.load(url)?.to_u64()
     if m.remotes[at].is_busy { fail invalid("invalid context entry", url) }
+    m.open_built(at)?
     if !m.remotes[at].value.is_object() { fail invalid("invalid remote context", url) }
     if has(m.remotes[at].value, "@import") { fail invalid("invalid context entry", url) }
     m.meter.spend_terms(count(m.remotes[at].value) + count(given))?
@@ -560,7 +617,9 @@ fn Machine.define(mut m: Machine, local: std.json.Value, mut task: Task, i: u64,
         }
     }
     if out.is_protected { m.layers[task.layer.to_u64()].has_protected = true }
-    m.layers[task.layer.to_u64()].terms.insert(name.to_owned(), move out)
+    let at = task.layer.to_u64()
+    if colon > 0 || name.starts_with(":") { m.layers[at].has_colon = true }
+    m.layers[at].terms[i] = .Some(move out)
     task.states[i] = 2
 }
 
@@ -630,8 +689,9 @@ fn Machine.is_same(m: Machine, a: Term, b: Term) -> bool {
     if a.container != b.container || a.index != b.index || a.nest != b.nest { return false }
     if a.is_prefix != b.is_prefix || a.is_reverse != b.is_reverse { return false }
     if a.scope == NONE || b.scope == NONE { return a.scope == b.scope }
-    let one = m.scopes[a.scope.to_u64()]
-    let two = m.scopes[b.scope.to_u64()]
+    if a.scope == b.scope { return true }
+    let one = m.scope_at(a.scope)
+    let two = m.scope_at(b.scope)
     // Names are sorted, so their order in the text does not matter.
     one.value == two.value && one.base_url == two.base_url
 }
