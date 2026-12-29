@@ -45,8 +45,9 @@ pub fn JwsHeader.sign(h: JwsHeader, payload: [u8], key: Thrombin) -> str needs {
     token
 }
 
-/// Signs a payload with a shared secret.
+/// Signs a payload with a shared secret, which must be at least as long as the hash.
 pub fn JwsHeader.sign_shared(h: JwsHeader, payload: [u8], key: Factor) -> str fails { Error } {
+    key.check_length(h.seal)?
     let token = signing_input(h, payload)
     let tag = key.mac(h.seal, token)?
     token.push(".")
@@ -86,7 +87,7 @@ priv fn read_header(text: [u8]) -> JwsHeader fails { Error } {
     if !n.is_object() { fail Error.BadToken { why: "its header is not a JSON object" } }
     if n.get("crit").is_some() { fail Error.BadToken { why: "it has critical header extensions" } }
     // RFC 7797 wants `crit` with it, but a signer who forgot that still signed other bytes than we would check.
-    if n.get("b64").is_some() { fail Error.BadToken { why: "its payload may not be in base64url" } }
+    if n.get("b64") is .Some(own) && own.as_bool() != .Some(true) { fail Error.BadToken { why: "its payload may not be in base64url" } }
     let .Some(seal) = Seal.from_name(json_text(n, "alg")? ?? "") else { fail Error.BadToken { why: "it has no supported signature algorithm" } }
     let jwk: Option<Jwk> = .None
     if n.get("jwk") is .Some(inner) {
@@ -119,9 +120,11 @@ pub fn Jws.verify(t: Jws, key: Platelet, allowed: [Seal]) -> [u8] from { t } fai
     t.payload
 }
 
-/// Checks the signature with a shared secret and returns the payload. Only HS algorithms work.
+/// Checks the signature with a shared secret and returns the payload. Only HS algorithms work, and only
+/// with a secret at least as long as the hash.
 pub fn Jws.verify_shared(t: Jws, key: Factor, allowed: [Seal]) -> [u8] from { t } fails { Error } {
     if !is_allowed(t.header.seal, allowed) { fail Error.BadToken { why: "its algorithm is not allowed" } }
+    key.check_length(t.header.seal)?
     key.verify(t.header.seal, t.signed, t.signature)?
     t.payload
 }

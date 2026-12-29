@@ -6,9 +6,12 @@ const ALL_SEALS: [Seal; 18] = [
 const ALL_WRAPPINGS: [Wrapping; 11] = [.Dir, .A128KW, .A192KW, .A256KW, .RsaOaep, .RsaOaep256, .EcdhEs, .EcdhEsA128KW, .EcdhEsA192KW, .EcdhEsA256KW, .Ecdh1PuA256KW]
 const ALL_CIPHERS: [Cipher; 8] = [.A128GCM, .A192GCM, .A256GCM, .A128CbcHs256, .A192CbcHs384, .A256CbcHs512, .C20P, .XC20P]
 
-/// A token with this header and payload, signed with HS256 under the key `secret`.
+/// A shared secret that is long enough for every HS algorithm.
+const LONG_SECRET: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+/// A token with this header and payload, signed with HS256 under [[LONG_SECRET]].
 priv fn forged(header: str, payload: str) -> str fails { Error } {
-    let key = Factor.new("secret")?
+    let key = Factor.new(LONG_SECRET)?
     defer key.wipe()
     let signed = "${base64url_text(header)}.${base64url_text(payload)}"
     "$signed.${base64url_text(key.mac(.HS256, signed)?)}"
@@ -352,13 +355,35 @@ test "a public key never works as an HMAC secret" {
     }
 }
 
+test "a shared secret shorter than the hash neither signs nor verifies a token" {
+    for (seal, least) in [(Seal.HS256, 32u64), (.HS384, 48), (.HS512, 64)] {
+        let enough = Factor.new(LONG_SECRET[0..least])?
+        defer enough.wipe()
+        let short = Factor.new(LONG_SECRET[0..least - 1])?
+        defer short.wipe()
+        let token = JwsHeader { seal }.sign_shared("{}", enough)?
+        assert std.bytes.eq(Jws.parse(token)?.verify_shared(enough, [seal])?, "{}")
+        assert (try JwsHeader { seal }.sign_shared("{}", short)) is .Err(.BadKey { .. })
+        // Correctly signed, but with a key that RFC 7518 forbids.
+        let signed = "${base64url_text("{\"alg\":\"${seal.name()}\"}")}.${base64url_text("{}")}"
+        let weak = Jws.parse("$signed.${base64url_text(short.mac(seal, signed)?)}")?
+        assert (try weak.verify_shared(short, [seal])) is .Err(.BadKey { .. })
+    }
+}
+
+test "a header may say that the payload is in base64url, which is the default" {
+    let key = Factor.new(LONG_SECRET)?
+    defer key.wipe()
+    assert std.bytes.eq(Jws.parse(forged(r#"{"alg":"HS256","b64":true}"#, "ok")?)?.verify_shared(key, [.HS256])?, "ok")
+}
+
 test "headers that ask for trouble are refused" {
-    let key = Factor.new("secret")?
+    let key = Factor.new(LONG_SECRET)?
     defer key.wipe()
     assert std.bytes.eq(Jws.parse(forged(r#"{"alg":"HS256"}"#, "ok")?)?.verify_shared(key, [.HS256])?, "ok")
     let headers: Vec<str> = [
         r#"{"alg":"none"}"#, r#"{"alg":"None"}"#, r#"{"alg":"hs256"}"#, r#"{"alg":""}"#, r#"{"alg":null}"#, r#"{"alg":["HS256"]}"#, "{}",
-        r#"{"alg":"HS256","crit":["exp"],"exp":1}"#, r#"{"alg":"HS256","crit":[]}"#, r#"{"alg":"HS256","crit":null}"#, r#"{"alg":"HS256","b64":false}"#,
+        r#"{"alg":"HS256","crit":["exp"],"exp":1}"#, r#"{"alg":"HS256","crit":[]}"#, r#"{"alg":"HS256","crit":null}"#, r#"{"alg":"HS256","b64":false}"#, r#"{"alg":"HS256","b64":"true"}"#, r#"{"alg":"HS256","b64":null}"#,
         r#"{"alg":"none","alg":"HS256"}"#, r#"{"alg":"HS256","alg":"HS256"}"#, r#"{"alg":"HS256","a":{"b":1,"\u0062":2}}"#,
         r#"{"alg":"HS256","kid":7}"#, r#"{"alg":"HS256","x5c":"MII"}"#,
         r#"{"alg":"HS256","jwk":{"kty":"oct","k":"c2VjcmV0"}}"#,

@@ -89,7 +89,8 @@ pub fn Thrombin.generate_x25519() -> Thrombin needs { std.sys.Random } fails { E
 /// A key from its scalar, which may lack leading zero bytes.
 fn Thrombin.from_scalar(curve: Curve, scalar: [u8]) -> Thrombin fails { Error } {
     let len = curve.len()
-    let trimmed = trim_be(scalar)
+    // The usual length is copied as it is. How many zero bytes a private number starts with is nobody's business.
+    let trimmed = if scalar.len == len { scalar } else { trim_be(scalar) }
     if trimmed.len > len { fail Error.BadKey { why: "the private scalar is too long" } }
     let d: Vec<u8> = Vec.zeroed_u8(len)
     for i in 0..trimmed.len { d[len - trimmed.len + i] = trimmed[i] }
@@ -216,7 +217,9 @@ fn Thrombin.agree(t: Thrombin, peer: Platelet) -> Vec<u8> fails { Error } {
                 let shared = try std.crypto.x25519_shared(k, theirs)
                 std.mem.volatile_zero(mut k)
                 let .Ok(z) = shared else { fail Error.Undecryptable }
-                return std.slice.to_vec(z)
+                let out = std.slice.to_vec(z)
+                std.mem.volatile_zero(mut z)
+                return out
             }
         }
         _ => fail Error.Unsupported { what: "key agreement with this kind of key" }

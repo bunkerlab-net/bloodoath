@@ -183,6 +183,7 @@ priv fn HpkeContext.next_nonce(mut c: HpkeContext) -> Vec<u8> fails { Error } {
 /// Encrypts the next message. The tag is the last 16 bytes.
 pub fn HpkeContext.seal(mut c: HpkeContext, aad: [u8], plain: [u8]) -> Vec<u8> fails { Error } {
     let nonce = c.next_nonce()?
+    defer wipe_bytes(mut nonce)
     let out = c.suite.cipher().seal(c.key, nonce, aad, plain)?
     c.count += 1
     out
@@ -192,6 +193,7 @@ pub fn HpkeContext.seal(mut c: HpkeContext, aad: [u8], plain: [u8]) -> Vec<u8> f
 pub fn HpkeContext.open(mut c: HpkeContext, aad: [u8], sealed: [u8]) -> Vec<u8> fails { Error } {
     if sealed.len < 16 { fail Error.Undecryptable }
     let nonce = c.next_nonce()?
+    defer wipe_bytes(mut nonce)
     let body = sealed.len - 16
     let out = c.suite.cipher().open(c.key, nonce, aad, sealed[0..body], sealed[body..sealed.len])?
     c.count += 1
