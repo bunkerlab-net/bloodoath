@@ -26,9 +26,9 @@ for file in "$@" "${deleted[@]}"; do
 done
 if $compile; then
     blood check
-    # Only warnings make it fail. The rest is advice, which would hide them here.
-    if ! findings=$(blood lint 2>&1); then
-        grep -v ' advice lint' <<< "$findings"
+    # Advice fails it too, although Blood itself exits with 0 then.
+    if ! findings=$(blood lint 2>&1) || grep -q ' advice lint' <<< "$findings"; then
+        printf '%s\n' "$findings"
         exit 1
     fi
 fi
