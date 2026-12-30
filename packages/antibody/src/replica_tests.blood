@@ -79,7 +79,7 @@ priv fn act_on_file(path: str, what: str, writer: u64) -> Option<u64> needs { sp
 }
 
 priv fn act_on_server(pool: sql.pg.Pool, what: str, writer: u64) -> Option<u64>
-    needs { spleen.Keys, cannula.Cannula, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { spleen.Keys, cannula.Cannula, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, vial.Wire }
 {
     provide { sql.pg.Pooled(pool) } { act_safely(what, writer) }
 }
@@ -101,7 +101,7 @@ priv fn compete_on_file(first: str, what: str) needs { spleen.Keys, cannula.Cann
 }
 
 priv fn compete_on_server(pool: sql.pg.Pool, first: str, what: str)
-    needs { spleen.Keys, cannula.Cannula, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+    needs { spleen.Keys, cannula.Cannula, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, vial.Wire }
 {
     assert act_on_server(pool, first, 0) == .Some(1)
     judge(what, sorted(std.tasks.run_workers(WRITERS, |w: u64| -> Option<u64> { act_on_server(pool, what, w) })))
@@ -175,7 +175,7 @@ priv fn judge(what: str, got: Vec<u64>) {
 }
 
 test "writers at the same time never get one index twice" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } {
         for what in ["reserve", "choose"] { provide { vial.Keys.Memory(), cannula.Cannula.Canned([]) } { compete_on_file("seed", what)? } }
         if vial.postgres_url() is .Some(url) {
             let pool = vial.postgres(url)?
@@ -191,7 +191,7 @@ test "writers at the same time never get one index twice" {
 }
 
 test "writers at the same time lose no revocation" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } {
         provide { vial.Keys.Memory(), cannula.Cannula.Canned([]) } { compete_on_file("seed", "revoke")? }
         if vial.postgres_url() is .Some(url) {
             let pool = vial.postgres(url)?
@@ -203,7 +203,7 @@ test "writers at the same time lose no revocation" {
 }
 
 test "one key job done by many ends in one key" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } {
         provide { vial.Keys.Memory(), cannula.Cannula.Canned([]) } { compete_on_file("wish", "job")? }
         if vial.postgres_url() is .Some(url) {
             let pool = vial.postgres(url)?

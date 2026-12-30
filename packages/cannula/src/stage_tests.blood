@@ -6,10 +6,10 @@ priv const GLANCE_MS: u64 = 20
 priv const PATIENCE_MS: u64 = 2_000
 
 /// What the server needs from the machine.
-bundle Props = { std.sys.Net, std.sys.Poll, std.sys.Clock }
+bundle Props = { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
 
 /// What a function needs that provides [[Cannula.Live]] under a test's own names.
-bundle Machine = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+bundle Machine = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
 
 /// What the server does with one connection. `PORT` in a text becomes its own port.
 enum Act {
@@ -79,7 +79,7 @@ fn Stage.listen_more(s: Stage, mut socket: http.Socket, mut rx: std.bytes.Bytes)
     while !s.ended.try_wait() {
         let got = socket.read(mut rx, 65_536, deadline_in(GLANCE_MS)) catch {
             std.sys.IoError { kind, .. } => if kind is .TimedOut { continue } else { return false },
-            tls.Error.Io { .. } | tls.Error.Truncated { .. } | tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } => return false,
+            tls.Error.Io { .. } | tls.Error.Truncated { .. } | tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Disabled => return false,
         }
         return got > 0
     }

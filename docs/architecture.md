@@ -106,10 +106,11 @@ Records are stored unencrypted, as in Credo's Drizzle storage. Encrypt the datab
 
 ## Cryptography
 
-Blood's `std.crypto` and `tls` are pre-alpha and unaudited, and Bloodoath adds more of its own. All of it needs an independent audit before Bloodoath protects anything real. [Our own review](crypto-review.md) says what we checked, what we found, and what a quantum computer would break.
+Blood's `std.crypto` and `tls` are pre-alpha and unaudited, and Bloodoath adds more of its own. All of it needs an independent audit before Bloodoath protects anything real. The application chooses who does TLS and the password check of PostgreSQL, with the layers for `tls.Tls` and `crypto.Crypto`. The demo takes Blood's own, because AWS-LC has no archive for the static musl binary in its image. [Our own review](crypto-review.md) says what we checked, what we found, and what a quantum computer would break.
 
-## Known problems of Blood 0.0.26
+## Known problems of Blood 0.0.28
 
 - Clang 23.1.0 to 23.1.6 can translate loops wrongly when it optimizes. Blood warns about it and builds all the same. `mise.toml` pins 23.1.7, which is fixed. The image has Clang 21.
+- With the Clang that mise installs, Blood refuses packages that contain C, such as `tls.awslc`, because the compiler's headers are in the home folder. `BLOOD_CC=/usr/bin/clang` takes another one.
 - Its TLS speaks version 1.3 only, so Bloodoath can't reach a server that offers nothing newer than 1.2.
 - The system's resolver can't be interrupted, so a slow name server can hold a call beyond its time limit. Limit it in the system's settings, for example with `options timeout:2 attempts:1` in `resolv.conf`.

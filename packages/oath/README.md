@@ -75,6 +75,7 @@ These functions need `oath.Body`. From the outside to the inside:
 
 | Service | Layer |
 | --- | --- |
+| `tls.Tls`, `crypto.Crypto` | `tls.Unaudited` and `crypto.Unaudited`, which are Blood's own, or those of AWS-LC in Blood's packages `tls.awslc` and `crypto.awslc`. Provide them once in `main`, because a TLS connection works only inside of the `provide` that it began in |
 | `sql.Db` | `sql.pg.Pooled(pool)`, or `sql.sqlite.Open(path)` for one replica with SQLite, as [`ventricle`](../ventricle/README.md) describes |
 | `std.Log` | The application's |
 | `cannula.Cannula` | `Cannula.Live(config)`. It reaches no private address unless told to |

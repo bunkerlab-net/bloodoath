@@ -17,14 +17,13 @@ priv fn authority() -> Vec<u8> fails { tls.CertWriteError } {
 priv fn Stage.answer_sealed(s: Stage, certificate: Vec<u8>, answer: str) -> str needs { Props } {
     let key = match move try tls.ServerKey.p256(LEAF_SCALAR) { .Ok(key) => move key, .Err(_) => return "key" }
     let identity = tls.ServerIdentity { chain: [certificate.clone()], key: move key, names: [] }
-    let server = match move try tls.TlsServer.from_config(tls.ServerConfig { identities: [identity], fallback: .Some(0) }) {
-        .Ok(server) => move server,
-        .Err(_) => return "server",
-    }
-    defer server.close()
+    let made: Option<tls.Server> = try tls.Tls.open_server(tls.ServerConfig { identities: [identity], fallback: .Some(0) })
+    let .Some(server) = move made else { return "server" }
+    defer tls.Tls.close_server(move server)
     let .Some(fd) = s.accept_soon() else { return "nobody" }
     std.sys.Net.set_nonblocking(fd, true) ?? ()
-    let opened: Option<http.Socket> = try http.Socket.handshake(tls.io.Handshake.server_manual(server, move fd, [5; 32]), deadline_in(500))
+    let hs = match move try tls.io.Handshake.server_manual(server, move fd, [5; 32]) { .Ok(hs) => move hs, .Err(_) => return "handshake" }
+    let opened: Option<http.Socket> = try http.Socket.handshake(move hs, deadline_in(500))
     let .Some(socket) = move opened else { return "refused by the client" }
     defer http.Socket.close_before(move socket, deadline_in(100))
     let rx = std.bytes.Bytes.new()
@@ -53,7 +52,7 @@ priv fn ask_sealed(host: str, trusted: bool, answer: str) -> (str, str)
 }
 
 test "a server is believed only with a certificate for its name from a known authority" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, std.tasks.PoolTasks } {
         provide { Names } {
             let (seen, request) = ask_sealed("inside.example", true, OK)?
             assert seen == "200 hi" && request.starts_with("GET /x HTTP/1.1\r\nHost: inside.example:")
@@ -64,7 +63,7 @@ test "a server is believed only with a certificate for its name from a known aut
 }
 
 test "a redirect never leads from https to http" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, std.tasks.PoolTasks } {
         provide { Names } {
             assert ask_sealed("inside.example", true, redirect(302, "http://inside.example:PORT/"))?.0 == "bad_redirect"
         }

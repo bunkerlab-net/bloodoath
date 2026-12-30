@@ -6,7 +6,7 @@ pub const VERSION: str = "0.1.0"
 /// What the server needs from its host.
 bundle Host = {
     StopRequest, std.Log, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
-    std.sys.TlsRoots, std.sys.Process, marrow.SocketOptions,
+    std.sys.TlsRoots, std.sys.Process, marrow.SocketOptions, crypto.Crypto, tls.Tls,
 }
 
 fn help() -> str {
@@ -70,7 +70,7 @@ priv fn serve_stored(config: Config, assets: Vec<Asset>) needs { Host, cannula.C
     }
 }
 
-priv fn start() needs { std.sys.Host, std.tasks.Tasks, std.sys.Signals, marrow.SocketOptions } fails { Arrest } {
+priv fn start() needs { std.sys.Host, std.tasks.Tasks, std.sys.Signals, marrow.SocketOptions, crypto.Crypto, tls.Tls } fails { Arrest } {
     let config = Config.from_env()?
     let signals = std.sys.Signals.open([.Int, .Term]) catch { _ => fail arrest("the signals of the system can't be watched") }
     defer signals.close() ?? ()
@@ -86,7 +86,7 @@ priv fn start() needs { std.sys.Host, std.tasks.Tasks, std.sys.Signals, marrow.S
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, marrow.SocketOptions } {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.SocketOptions, crypto.Unaudited, tls.Unaudited } {
         let args = std.os.args()
         if args.len() == 1 && args[0] == "start" {
             try { start()?; return 0 } catch { Arrest { message } => { std.sys.Stdio.eprintln("oath-demo: $message"); return 1 } }

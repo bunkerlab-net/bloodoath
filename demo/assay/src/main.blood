@@ -16,7 +16,7 @@ bundle Marrow = { cannula.Cannula, spleen.Keys, sql.Db, std.Log, std.sys.Clock, 
 /// What the server needs from its host.
 bundle Host = {
     std.tasks.Tasks, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
-    std.sys.TlsRoots, marrow.SocketOptions,
+    std.sys.TlsRoots, marrow.SocketOptions, crypto.Crypto, tls.Tls,
 }
 
 /// The agent on the database that the environment chooses. Blood does not let threads share `sql.Db`, so each call takes a
@@ -139,7 +139,7 @@ priv layer Store.File(v: ventricle.Ventricle<Request, Reply>): Store {
 }
 
 priv layer Store.Postgres(settings: sql.pg.PoolConfig, pool: sql.pg.Pool): Store
-    needs { cannula.Cannula, spleen.Keys, std.Log, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, marrow.SocketOptions }
+    needs { cannula.Cannula, spleen.Keys, std.Log, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, marrow.SocketOptions, crypto.Crypto, tls.Tls }
 {
     fn settle(url: str) -> Actor fails { sql.Error, marrow.NotOnPath, Broken } {
         let _ = marrow.migrate_postgres(settings, marrow.Schema.standard())?
@@ -253,7 +253,7 @@ priv fn listen(port: u16, url: str, most: u64, wake: std.sync.Semaphore) needs {
 priv struct Broken { why: str }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, marrow.SocketOptions } {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.SocketOptions, crypto.Unaudited, tls.Unaudited } {
         provide { std.Log.Null, log.Stderr(log.Stderr.Config { format: .Auto, min_level: .Info }) } {
             let port = std.num.parse_u64(std.sys.Env.var("PORT") ?? "4100") ?? 4_100
             let url = std.sys.Env.var("PEER_URL") ?? "http://localhost:$port"

@@ -59,7 +59,7 @@ Blood fetches Bloodoath from GitHub. Start with the example:
 
 ```sh
 mkdir -p my-agent/src && cd my-agent
-mise use github:anomalyco/blood@0.0.26 clang@23.1.7
+mise use github:anomalyco/blood@0.0.28 clang@23.1.7
 curl -fsSL https://raw.githubusercontent.com/bunkerlab-net/bloodoath/master/demo/hello/src/main.blood -o src/main.blood
 ```
 
@@ -71,7 +71,7 @@ Package {
     version: "0.1.0"
     src: "src"
     entry: "hello.main"
-    toolchain: "0.0.26"
+    toolchain: "0.0.28"
     deps: [
         Dep { name: "cannula", source: .Git { url: "https://github.com/bunkerlab-net/bloodoath", branch: "master", path: "packages/cannula" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "capsid", source: .Git { url: "https://github.com/bunkerlab-net/bloodoath", branch: "master", path: "packages/capsid" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
@@ -83,26 +83,26 @@ Package {
         Dep { name: "serum", source: .Git { url: "https://github.com/bunkerlab-net/bloodoath", branch: "master", path: "packages/serum" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "spleen", source: .Git { url: "https://github.com/bunkerlab-net/bloodoath", branch: "master", path: "packages/spleen" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
-        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "vial", source: .Git { url: "https://github.com/bunkerlab-net/bloodoath", branch: "master", path: "packages/vial" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
     ]
     // What the packages behind these may use.
     grants: [
-        Grant { via: ["oath", "antibody"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
-        Grant { via: ["capsid", "clot"], caps: [.Clock, .Fs, .Random] }
-        Grant { via: ["oath", "tissue", "helix"], caps: [.Clock, .Random] }
-        Grant { via: ["oath", "antibody", "hemoglobin"], caps: [.Random] }
-        Grant { via: ["cannula", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Grant { via: ["oath", "nerve"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Grant { via: ["vial", "pg"], caps: [.Clock, .Fs, .Net, .Random] }
-        Grant { via: ["cannula", "http", "schedule"], caps: [.Clock] }
-        Grant { via: ["marrow", "sql.pg"], caps: [.Clock, .Fs, .Net, .Random] }
-        Grant { via: ["oath", "synapse"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Grant { via: ["oath", "tissue"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Grant { via: ["cannula", "tls"], caps: [.Fs] }
-        Grant { via: ["cannula", "tls.io"], caps: [.Fs, .Net] }
-        Grant { via: ["oath", "vein"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["oath", "antibody"], source: .Git { url: "https://github.com/bunkerlab-net/bloodoath", path: "packages/antibody" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["sql.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Grant { via: ["capsid", "clot"], source: .Git { url: "https://github.com/bunkerlab-net/bloodoath", path: "packages/clot" }, caps: [.Clock, .Fs, .Random] }
+        Grant { via: ["oath", "tissue", "helix"], source: .Git { url: "https://github.com/bunkerlab-net/bloodoath", path: "packages/helix" }, caps: [.Clock, .Random] }
+        Grant { via: ["oath", "antibody", "hemoglobin"], source: .Git { url: "https://github.com/bunkerlab-net/bloodoath", path: "packages/hemoglobin" }, caps: [.Random] }
+        Grant { via: ["cannula", "http"], source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["oath", "nerve"], source: .Git { url: "https://github.com/bunkerlab-net/bloodoath", path: "packages/nerve" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["vial", "pg"], source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Grant { via: ["cannula", "http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["marrow", "sql.pg"], source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Grant { via: ["oath", "synapse"], source: .Git { url: "https://github.com/bunkerlab-net/bloodoath", path: "packages/synapse" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["oath", "tissue"], source: .Git { url: "https://github.com/bunkerlab-net/bloodoath", path: "packages/tissue" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["cannula", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["cannula", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+        Grant { via: ["oath", "vein"], source: .Git { url: "https://github.com/bunkerlab-net/bloodoath", path: "packages/vein" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }
 ```

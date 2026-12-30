@@ -56,7 +56,7 @@ priv fn play_records() needs { sql.Db, std.sys.Random, std.test.Asserts } fails 
 }
 
 test "a key belongs to one receiver, and queues have an end" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, vial.Wire.Plain } {
         let path = vial.sqlite([m.up.clone() for m in marrow.migrations()])?
         provide { sql.sqlite.Open(path, trusted: true) } { play_records()? }
         if vial.postgres_url() is .Some(url) {
@@ -197,7 +197,7 @@ priv const REPLICAS: u64 = 12
 
 /// What one replica does. `.None` is a failure that no test here expects.
 priv fn act(pool: sql.pg.Pool, what: str, worker: u64, text: str) -> Option<str>
-    needs { spleen.Keys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log }
+    needs { spleen.Keys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log, vial.Wire }
 {
     provide { sql.pg.Pooled(pool), Shelf([]), cannula.Cannula.Canned([]) } {
         provide { Protocols() } {
@@ -227,7 +227,7 @@ priv fn act(pool: sql.pg.Pool, what: str, worker: u64, text: str) -> Option<str>
 }
 
 priv fn all_act(pool: sql.pg.Pool, what: str, text: str) -> Vec<str>
-    needs { spleen.Keys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log, std.tasks.Tasks }
+    needs { spleen.Keys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log, std.tasks.Tasks, vial.Wire }
 {
     let out: Vec<str> = []
     for result in std.tasks.run_workers(REPLICAS, |w: u64| -> Option<str> { act(pool, what, w, text) }) {
@@ -253,7 +253,7 @@ priv fn before_race() -> Vec<str> needs { Stage } fails { Fault, sql.Error, sple
 }
 
 test "of many replicas, one registers, one makes the key, and each message is handled once" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+    provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks, std.Log.Null } {
         if vial.postgres_url() is .Some(url) {
             let pool = vial.postgres(url)?
             defer pool.close()

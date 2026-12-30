@@ -2,7 +2,7 @@
 namespace cannula
 
 fn Ground.socket(g: Ground, request: Request) -> Socket
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Fault }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Fault }
 {
     let url = http.ws_parse_url(request.url) catch { _ => fail Fault.BadUrl }
     let limit_ms = std.num.min(g.config.total_timeout_ms, request.limit_ms)
@@ -37,7 +37,7 @@ priv fn broken(fault: http.WsConnError) -> Fault {
 }
 
 fn Socket.push(mut s: Socket, message: Message)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Fault }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Fault }
 {
     if s.closed is .Some(_) { fail Fault.Closed }
     let deadline = deadline_in(s.limit_ms)
@@ -62,7 +62,7 @@ fn Socket.push(mut s: Socket, message: Message)
 }
 
 fn Socket.pull(mut s: Socket, limit_ms: u64) -> Option<Incoming>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Fault }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Fault }
 {
     if s.closed is .Some(code) { return .Some(.Closed { code }) }
     let taken = move s.live
@@ -82,7 +82,7 @@ fn Socket.pull(mut s: Socket, limit_ms: u64) -> Option<Incoming>
 }
 
 priv fn pump(mut conn: http.WsConn, deadline: u64) -> Option<Incoming>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Fault }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Fault }
 {
     loop {
         match move try conn.next_event(deadline) {
@@ -112,7 +112,7 @@ priv fn close_code(how: http.WsClosed) -> u16 {
 }
 
 /// Says goodbye and waits for the answer, for no longer than the limit of the call that opened it.
-fn Socket.finish(move s: Socket) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+fn Socket.finish(move s: Socket) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     let Socket { live, limit_ms, .. } = move s
     if move live is .Some(conn) { conn.close(http.WsClose.normal(), limit_ms) }
 }

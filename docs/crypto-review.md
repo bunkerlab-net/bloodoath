@@ -66,6 +66,8 @@ This is left:
 | `clot`: decryption, unwrapping, loading a key | Whether the message or key is valid, and how long the message is |
 | `clot`: ECDSA and ML-DSA signatures, making a key | How many random candidates were thrown away |
 
+The machine code of Blood 0.0.28 reports the same places in our code as that of 0.0.26.
+
 This says nothing about generating RSA keys, about arm64 or other builds, or about instructions that take a variable time by themselves.
 
 ### `clot` read against its standards
@@ -96,7 +98,7 @@ On 2 December 2026 the NSA advised to move to post-quantum cryptography immediat
 | Use | Algorithms | Against a quantum computer |
 | --- | --- | --- |
 | Agreeing on a key for DIDComm, encrypted OpenID4VC messages and mdoc responses | X25519, P-256, P-384, P-521 | **Broken, also for messages recorded today** |
-| TLS | X25519, P-256, P-384 | **Broken, also for connections recorded today.** Blood 0.0.26 has no ML-KEM |
+| TLS | X25519, P-256, P-384 | **Broken, also for connections recorded today.** Blood 0.0.28 has no ML-KEM |
 | AnonCreds | RSA of 2048 bits and the pairing curve bn254 | Broken: signatures and revocation can be forged. No replacement is standardized |
 | Signatures | ES256, ES384, ES512, ES256K, EdDSA, RS256, PS256 | Broken: they can be forged once such a computer exists |
 | Signatures | ML-DSA-44, ML-DSA-65, ML-DSA-87 | Safe. `clot` has them, but Credo 0.7.5 does not, and `spleen` does not store such keys yet |

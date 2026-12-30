@@ -2,7 +2,7 @@
 namespace cannula
 
 test "private addresses are refused, however they are written" {
-    provide { std.sys.Host, Cannula.Live(Config {}) } {
+    provide { std.sys.Host, tls.Unaudited, Cannula.Live(Config {}) } {
         // The system's resolver reads the short and the hex forms as numbers, without asking anybody.
         for host in [
             "127.0.0.1", "10.1.2.3", "169.254.169.254", "0.0.0.0", "[::1]", "[::ffff:127.0.0.1]", "[0:0:0:0:0:ffff:7f00:1]", "[fe80::1]",
@@ -15,7 +15,7 @@ test "private addresses are refused, however they are written" {
 }
 
 test "a name is judged by all of its addresses" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         provide { Names, Cannula.Live(Config {}) } {
             for host in ["inside.example", "metadata.example", "six.example", "both.example", "zone.example"] {
                 assert fault_of(Request.get("http://$host/")) == Fault.Private { host: host.clone() }
@@ -36,7 +36,7 @@ priv layer Once: std.sys.Dns {
 }
 
 test "the mark and private_hosts allow a private address, and the address that was checked is dialed" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, std.tasks.PoolTasks } {
         provide { Once, Cannula.Live(Config { private_hosts: ["once.example"] }) } {
             let (seen, heard) = staged([.Say(OK), .Say(OK)], { port =>
                 [outcome(Request.get("http://once.example:$port/")), outcome(here(port)), outcome(strange(port))]
@@ -54,7 +54,7 @@ test "the mark and private_hosts allow a private address, and the address that w
 }
 
 test "a redirect cannot lead to a private address" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, std.tasks.PoolTasks } {
         provide { Names, Cannula.Live(Config { private_hosts: ["127.0.0.1"] }) } {
             let targets = ["http://127.0.0.2:1/", "http://metadata.example/latest", "//[::1]/", "http://inside.example:PORT/"]
             let (seen, _) = staged([.Say(redirect(302, target)) for target in targets], { port => [outcome(strange(port)) for _ in 0..4u64] })?
@@ -71,7 +71,7 @@ test "a redirect cannot lead to a private address" {
 }
 
 test "only a GET follows redirects, and at most three" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Cannula.Live(Config {}) } {
+    provide { std.sys.Host, tls.Unaudited, std.tasks.PoolTasks, Cannula.Live(Config {}) } {
         let hop = redirect(302, "/a")
         let script: Vec<Act> = [.Say(hop.clone()) for _ in 0..3u64]
         script.push(.Say(OK))
@@ -90,7 +90,7 @@ test "only a GET follows redirects, and at most three" {
 }
 
 test "Authorization and other secrets stay at their origin" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, std.tasks.PoolTasks } {
         provide { Names, Cannula.Live(Config { private_hosts: ["127.0.0.1", "inside.example"] }) } {
             let (seen, heard) = staged([.Say(redirect(302, "/b")), .Say(redirect(302, "http://inside.example:PORT/c")), .Say(OK)], { port =>
                 let request = here(port)
@@ -113,7 +113,7 @@ priv fn post_token(port: u16) -> str needs { Cannula } fails { http.InvalidHeade
 }
 
 test "the request arrives as it was made, and every framing of an answer is read" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Cannula.Live(Config {}) } {
+    provide { std.sys.Host, tls.Unaudited, std.tasks.PoolTasks, Cannula.Live(Config {}) } {
         let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2;x=1\r\nde\r\n0\r\nX-Sum: 1\r\n\r\n"
         let (seen, heard) = staged([
             .Say("HTTP/1.1 201 Created\r\nX-Id: 7\r\nContent-Length: 2\r\n\r\nhi"),
@@ -134,7 +134,7 @@ test "the request arrives as it was made, and every framing of an answer is read
 }
 
 test "a silent server costs no more than the total limit" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Cannula.Live(Config { total_timeout_ms: 250 }) } {
+    provide { std.sys.Host, tls.Unaudited, std.tasks.PoolTasks, Cannula.Live(Config { total_timeout_ms: 250 }) } {
         let (seen, _) = staged([.Mute, .Mute], { port =>
             let out: Vec<str> = Vec.new()
             // The last call asks for more time than the config allows.
@@ -151,7 +151,7 @@ test "a silent server costs no more than the total limit" {
 }
 
 test "a server that sends one byte at a time costs no more than the total limit" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, std.tasks.PoolTasks } {
         provide { std.sys.Clock.Test, Cannula.Live(Config { total_timeout_ms: 250 }) } {
             let stage = Stage.open()?
             let name = scope {
@@ -168,7 +168,7 @@ test "a server that sends one byte at a time costs no more than the total limit"
 }
 
 test "within lowers the time of one call" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Cannula.Live(Config {}) } {
+    provide { std.sys.Host, tls.Unaudited, std.tasks.PoolTasks, Cannula.Live(Config {}) } {
         let (seen, _) = staged([.Mute], { port =>
             let began = std.sys.Clock.now()
             let fault = fault_of(here(port).within(100))
@@ -187,7 +187,7 @@ priv layer Sleepy: std.sys.Dns needs { std.sys.Clock.TestControl } {
 }
 
 test "the connect limit covers the name, the connection and the TLS handshake" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, std.tasks.PoolTasks } {
         provide { Cannula.Live(Config { connect_timeout_ms: 150 }) } {
             let (seen, _) = staged([.Mute], { port =>
                 let began = std.sys.Clock.now()
@@ -204,7 +204,7 @@ test "the connect limit covers the name, the connection and the TLS handshake" {
 }
 
 test "an answer may only be as large as the limit, whatever its framing" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, std.tasks.PoolTasks } {
         provide { Cannula.Live(Config { max_response_bytes: 100_000 }) } {
             let (seen, _) = staged([
                 .Say("HTTP/1.1 200 OK\r\nContent-Length: 100001\r\n\r\n"),
@@ -227,7 +227,7 @@ test "an answer may only be as large as the limit, whatever its framing" {
 }
 
 test "a damaged or unclear answer is refused" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Cannula.Live(Config {}) } {
+    provide { std.sys.Host, tls.Unaudited, std.tasks.PoolTasks, Cannula.Live(Config {}) } {
         let cases: Vec<(str, str)> = [
             ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", "garbled"),
             ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nhi", "garbled"),
@@ -247,7 +247,7 @@ test "a damaged or unclear answer is refused" {
 }
 
 test "a failed call is not repeated" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Cannula.Live(Config {}) } {
+    provide { std.sys.Host, tls.Unaudited, std.tasks.PoolTasks, Cannula.Live(Config {}) } {
         let (seen, heard) = staged([.HangUp, .Say(OK)], { port => [outcome(here(port))] })?
         assert seen == ["dropped"] && heard.len() == 1
     }
@@ -255,7 +255,7 @@ test "a failed call is not repeated" {
 
 test "bad URLs, bad headers and closed ports are told apart, without saying what was sent" {
     assert (try Request.get("http://a.example/").with_header("X-A", "a\r\nX-Evil: 1")) is .Err(_)
-    provide { std.sys.Host, Cannula.Live(Config {}) } {
+    provide { std.sys.Host, tls.Unaudited, Cannula.Live(Config {}) } {
         for url in ["ftp://127.0.0.1/", "ws://127.0.0.1/", "http://user@127.0.0.1/", "/a", "http://127.0.0.1/a b", "http://127.0.0.1:0/", "http://a.example\r\n/"] {
             assert outcome(Request.get(url)) == "bad_url"
         }
@@ -290,7 +290,7 @@ priv fn by_both_names(port: u16) -> Vec<str> needs { Machine } {
 }
 
 test "the public URL is dialed at self_url, with its Host header unchanged" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, std.tasks.PoolTasks } {
         provide { Names } {
             let (seen, heard) = staged([.Say(OK), .Say(OK)], { port => by_both_names(port) })?
             // Only the public origin is rerouted: another private name is still refused.
@@ -304,14 +304,14 @@ test "the public URL is dialed at self_url, with its Host header unchanged" {
     }
 }
 
-priv fn start_error(config: Config) -> str needs { std.sys.Host } {
+priv fn start_error(config: Config) -> str needs { std.sys.Host, tls.Tls } {
     try {
         provide { Cannula.Live(config.clone()) } { "started" }
     } catch { error => "$error" }
 }
 
 test "a layer does not start with a config that it cannot keep" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         assert start_error(Config { public_url: .Some("app.example") }) == "BadConfig.PublicUrl"
         assert start_error(Config { self_url: .Some("ftp://app.example") }) == "BadConfig.SelfUrl"
         assert start_error(Config { authorities: [[1, 2, 3]] }) == "BadConfig.Authority"

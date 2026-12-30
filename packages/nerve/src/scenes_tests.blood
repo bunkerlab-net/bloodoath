@@ -145,7 +145,7 @@ priv fn act(name: str, world: World) needs { Stage, cannula.Recorded, std.tasks.
 
 bundle Backstage = { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.test.Asserts }
 
-priv fn run(name: str) needs { Backstage } fails { synapse.Fault, sql.Error, pg.Error, std.json.Bad, std.sys.IoError, std.os.Errno } {
+priv fn run(name: str) needs { Backstage, vial.Wire } fails { synapse.Fault, sql.Error, pg.Error, std.json.Bad, std.sys.IoError, std.os.Errno } {
     let world = world_of(name)
     // What a mediator's socket brings, for the scene that opens one with each version.
     let socket = [cannula.Reply.Accept([.Message(.Text("{}")), .Closed { code: 1000 }]) for _ in 0..4]
@@ -165,93 +165,93 @@ priv fn run(name: str) needs { Backstage } fails { synapse.Fault, sql.Error, pg.
     }
 }
 
-test "two people connect with DID Exchange" { provide { std.sys.Host, std.tasks.PoolTasks } { run("did exchange")? } }
-test "two people connect with Connections 1.0" { provide { std.sys.Host, std.tasks.PoolTasks } { run("connections 1.0")? } }
-test "both sides can have every kind of did:peer" { provide { std.sys.Host, std.tasks.PoolTasks } { run("kinds of peers")? } }
-test "a connection and an invitation can use a DID that we have" { provide { std.sys.Host, std.tasks.PoolTasks } { run("own dids")? } }
-test "each step of a handshake can wait for a person" { provide { std.sys.Host, std.tasks.PoolTasks } { run("by hand")? } }
-test "one invitation makes many connections" { provide { std.sys.Host, std.tasks.PoolTasks } { run("many uses")? } }
-test "somebody can connect with themselves" { provide { std.sys.Host, std.tasks.PoolTasks } { run("with self")? } }
-test "a public DID is an invitation" { provide { std.sys.Host, std.tasks.PoolTasks } { run("public did")? } }
-test "nobody else starts a connection that a tenant has no room for" { provide { std.sys.Host, std.tasks.PoolTasks } { for name in ["no room", "v2 no room"] { run(name)? } } }
-test "connections have types, and can be deleted by their owner" { provide { std.sys.Host, std.tasks.PoolTasks } { run("types and deletion")? } }
-test "a forged request changes nothing" { provide { std.sys.Host, std.tasks.PoolTasks } { run("forged requests")? } }
-test "a forged response changes nothing" { provide { std.sys.Host, std.tasks.PoolTasks } { run("forged responses")? } }
-test "a response with a wrong ~sig changes nothing" { provide { std.sys.Host, std.tasks.PoolTasks } { run("forged old responses")? } }
-test "a forged complete changes nothing" { provide { std.sys.Host, std.tasks.PoolTasks } { run("forged completes")? } }
-test "an invitation for one use works once" { provide { std.sys.Host, std.tasks.PoolTasks } { run("used twice")? } }
-test "invitations are read from every kind of URL" { provide { std.sys.Host, std.tasks.PoolTasks } { run("urls")? } }
-test "a damaged or oversized invitation is refused" { provide { std.sys.Host, std.tasks.PoolTasks } { run("damaged invitations")? } }
-test "an invitation can have a message in it" { provide { std.sys.Host, std.tasks.PoolTasks } { run("attached")? } }
-test "a connection is used again, or a new one is made" { provide { std.sys.Host, std.tasks.PoolTasks } { run("reused")? } }
-test "nobody can use an invitation that was deleted" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deleting invitations")? } }
-test "people write to each other" { provide { std.sys.Host, std.tasks.PoolTasks } { run("both texts")? } }
-test "people learn what the other side can do" { provide { std.sys.Host, std.tasks.PoolTasks } { run("both discovery")? } }
-test "pings are answered and problems are reported" { provide { std.sys.Host, std.tasks.PoolTasks } { run("both pings")? } }
-test "somebody chooses from a menu" { provide { std.sys.Host, std.tasks.PoolTasks } { run("menus")? } }
-test "a question takes only an answer that it offers" { provide { std.sys.Host, std.tasks.PoolTasks } { run("questions")? } }
-test "a call is answered once" { provide { std.sys.Host, std.tasks.PoolTasks } { run("calls")? } }
-test "a message without a proven sender changes nothing" { provide { std.sys.Host, std.tasks.PoolTasks } { run("both strangers")? } }
-test "a protocol does not run over the wrong version" { provide { std.sys.Host, std.tasks.PoolTasks } { run("both wrong versions")? } }
-test "the first message of version 2 makes the connection" { provide { std.sys.Host, std.tasks.PoolTasks } { run("v2 invitations")? } }
-test "each user of an invitation of version 2 gets a DID of their own" { provide { std.sys.Host, std.tasks.PoolTasks } { run("v2 many uses")? } }
-test "version 2 knows public DIDs, attached messages and reuse" { provide { std.sys.Host, std.tasks.PoolTasks } { run("v2 shortcuts")? } }
-test "each side can change its DID" { provide { std.sys.Host, std.tasks.PoolTasks } { run("both rotations")? } }
-test "each side can end a connection" { provide { std.sys.Host, std.tasks.PoolTasks } { run("both goodbyes")? } }
-test "a mediator keeps messages for Message Pickup 1.0" { provide { std.sys.Host, std.tasks.PoolTasks } { run("mediator, pickup 1.0")? } }
-test "a mediator keeps messages for Message Pickup 2.0" { provide { std.sys.Host, std.tasks.PoolTasks } { run("mediator, pickup 2.0")? } }
-test "a mediator of version 2 keeps messages for Message Pickup 4.0" { provide { std.sys.Host, std.tasks.PoolTasks } { run("mediator, pickup 4.0")? } }
-test "clients of a mediator can't reach each other's messages" { provide { std.sys.Host, std.tasks.PoolTasks } { run("mediator, neighbours")? } }
-test "a mediator can look at each request" { provide { std.sys.Host, std.tasks.PoolTasks } { run("mediator, decisions")? } }
-test "a mediator pushes messages on a socket" { provide { std.sys.Host, std.tasks.PoolTasks } { run("mediator, live")? } }
-test "a mediator answers as Credo's does" { provide { std.sys.Host, std.tasks.PoolTasks } { run("mediator, answers")? } }
-test "a DID that was replaced delivers late messages and changes nothing" { provide { std.sys.Host, std.tasks.PoolTasks } { run("mediator, replaced DIDs")? } }
-test "replicas that get the same request make one connection" { provide { std.sys.Host, std.tasks.PoolTasks } { run("race of requests")? } }
-test "of many people with one invitation, one gets a connection" { provide { std.sys.Host, std.tasks.PoolTasks } { run("race of many requests")? } }
-test "replicas that get the same response finish once" { provide { std.sys.Host, std.tasks.PoolTasks } { run("race of responses")? } }
-test "replicas accept a reuse once" { provide { std.sys.Host, std.tasks.PoolTasks } { run("race of reuse")? } }
-test "first messages at the same time make one connection" { provide { std.sys.Host, std.tasks.PoolTasks } { run("race of first messages")? } }
-test "a message in an invitation can't pretend to be from somebody else" { provide { std.sys.Host, std.tasks.PoolTasks } { run("both poisoned")? } }
-test "replicas that get the same message handle it once" { provide { std.sys.Host, std.tasks.PoolTasks } { run("race of everything else")? } }
-test "without the setting, a first message makes no connection" { provide { std.sys.Host, std.tasks.PoolTasks } { run("v2 strict")? } }
-test "a credential with a linked data proof is proposed, offered and issued" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal signed, linked")? } }
-test "a credential with Data Integrity is bound to the holder's key" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal signed, integrity")? } }
-test "SD-JWTs are issued with what the offer promised" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal signed, tokens")? } }
-test "a verifier gets what its presentation definition asks for" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal signed, then shown")? } }
-test "a verifier gets what its DCQL query asks for" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal signed, then queried")? } }
-test "a credential that is not what was agreed is refused" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal signed, wrong credentials")? } }
-test "either side can give up an exchange" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal signed, given up")? } }
-test "a presentation that is not what was asked for is refused" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal signed, wrong presentations")? } }
-test "a holder does not answer a request that somebody forwards" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal signed, forwarded")? } }
-test "an old presentation is refused" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal signed, stale")? } }
-test "the application decides about credentials and proofs" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal signed, decided")? } }
-test "what was said before is accepted, and something new waits" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal signed, approved")? } }
-test "replicas issue and verify once" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal signed, always at once")? } }
-test "every signed format runs over both versions of DIDComm" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal signed, each way")? } }
-test "a request with a proof that the offer does not allow is refused" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal signed, wrong bindings")? } }
-test "a credential of version 1.1 with a wrong proof is refused" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal signed, wrong proof")? } }
-test "we write signed credentials and their proofs as Credo does" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal, signed as recorded")? } }
+test "two people connect with DID Exchange" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("did exchange")? } }
+test "two people connect with Connections 1.0" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("connections 1.0")? } }
+test "both sides can have every kind of did:peer" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("kinds of peers")? } }
+test "a connection and an invitation can use a DID that we have" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("own dids")? } }
+test "each step of a handshake can wait for a person" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("by hand")? } }
+test "one invitation makes many connections" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("many uses")? } }
+test "somebody can connect with themselves" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("with self")? } }
+test "a public DID is an invitation" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("public did")? } }
+test "nobody else starts a connection that a tenant has no room for" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { for name in ["no room", "v2 no room"] { run(name)? } } }
+test "connections have types, and can be deleted by their owner" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("types and deletion")? } }
+test "a forged request changes nothing" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("forged requests")? } }
+test "a forged response changes nothing" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("forged responses")? } }
+test "a response with a wrong ~sig changes nothing" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("forged old responses")? } }
+test "a forged complete changes nothing" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("forged completes")? } }
+test "an invitation for one use works once" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("used twice")? } }
+test "invitations are read from every kind of URL" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("urls")? } }
+test "a damaged or oversized invitation is refused" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("damaged invitations")? } }
+test "an invitation can have a message in it" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("attached")? } }
+test "a connection is used again, or a new one is made" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("reused")? } }
+test "nobody can use an invitation that was deleted" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("deleting invitations")? } }
+test "people write to each other" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("both texts")? } }
+test "people learn what the other side can do" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("both discovery")? } }
+test "pings are answered and problems are reported" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("both pings")? } }
+test "somebody chooses from a menu" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("menus")? } }
+test "a question takes only an answer that it offers" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("questions")? } }
+test "a call is answered once" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("calls")? } }
+test "a message without a proven sender changes nothing" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("both strangers")? } }
+test "a protocol does not run over the wrong version" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("both wrong versions")? } }
+test "the first message of version 2 makes the connection" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("v2 invitations")? } }
+test "each user of an invitation of version 2 gets a DID of their own" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("v2 many uses")? } }
+test "version 2 knows public DIDs, attached messages and reuse" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("v2 shortcuts")? } }
+test "each side can change its DID" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("both rotations")? } }
+test "each side can end a connection" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("both goodbyes")? } }
+test "a mediator keeps messages for Message Pickup 1.0" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("mediator, pickup 1.0")? } }
+test "a mediator keeps messages for Message Pickup 2.0" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("mediator, pickup 2.0")? } }
+test "a mediator of version 2 keeps messages for Message Pickup 4.0" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("mediator, pickup 4.0")? } }
+test "clients of a mediator can't reach each other's messages" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("mediator, neighbours")? } }
+test "a mediator can look at each request" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("mediator, decisions")? } }
+test "a mediator pushes messages on a socket" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("mediator, live")? } }
+test "a mediator answers as Credo's does" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("mediator, answers")? } }
+test "a DID that was replaced delivers late messages and changes nothing" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("mediator, replaced DIDs")? } }
+test "replicas that get the same request make one connection" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("race of requests")? } }
+test "of many people with one invitation, one gets a connection" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("race of many requests")? } }
+test "replicas that get the same response finish once" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("race of responses")? } }
+test "replicas accept a reuse once" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("race of reuse")? } }
+test "first messages at the same time make one connection" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("race of first messages")? } }
+test "a message in an invitation can't pretend to be from somebody else" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("both poisoned")? } }
+test "replicas that get the same message handle it once" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("race of everything else")? } }
+test "without the setting, a first message makes no connection" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("v2 strict")? } }
+test "a credential with a linked data proof is proposed, offered and issued" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("deal signed, linked")? } }
+test "a credential with Data Integrity is bound to the holder's key" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("deal signed, integrity")? } }
+test "SD-JWTs are issued with what the offer promised" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("deal signed, tokens")? } }
+test "a verifier gets what its presentation definition asks for" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("deal signed, then shown")? } }
+test "a verifier gets what its DCQL query asks for" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("deal signed, then queried")? } }
+test "a credential that is not what was agreed is refused" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("deal signed, wrong credentials")? } }
+test "either side can give up an exchange" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("deal signed, given up")? } }
+test "a presentation that is not what was asked for is refused" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("deal signed, wrong presentations")? } }
+test "a holder does not answer a request that somebody forwards" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("deal signed, forwarded")? } }
+test "an old presentation is refused" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("deal signed, stale")? } }
+test "the application decides about credentials and proofs" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("deal signed, decided")? } }
+test "what was said before is accepted, and something new waits" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("deal signed, approved")? } }
+test "replicas issue and verify once" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("deal signed, always at once")? } }
+test "every signed format runs over both versions of DIDComm" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("deal signed, each way")? } }
+test "a request with a proof that the offer does not allow is refused" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("deal signed, wrong bindings")? } }
+test "a credential of version 1.1 with a wrong proof is refused" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("deal signed, wrong proof")? } }
+test "we write signed credentials and their proofs as Credo does" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("deal, signed as recorded")? } }
 
 // The arithmetic of AnonCreds takes seconds in a test build.
 @tag("slow")
-test "a credential goes from the proposal to the acknowledgement by hand" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal by hand")? } }
+test "a credential goes from the proposal to the acknowledgement by hand" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("deal by hand")? } }
 @tag("slow")
-test "a credential goes to its last state by itself" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal, always")? } }
+test "a credential goes to its last state by itself" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("deal, always")? } }
 @tag("slow")
-test "a revoked credential proves nothing" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal, then revoked")? } }
+test "a revoked credential proves nothing" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("deal, then revoked")? } }
 @tag("slow")
-test "Present Proof 1.0 goes from a proposal to the acknowledgement" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal, old proofs")? } }
+test "Present Proof 1.0 goes from a proposal to the acknowledgement" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("deal, old proofs")? } }
 @tag("slow")
-test "a credential with a link secret answers a presentation definition" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal, link secret")? } }
+test "a credential with a link secret answers a presentation definition" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("deal, link secret")? } }
 @tag("slow")
-test "offers and requests in invitations need no connection" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal, unconnected")? } }
+test "offers and requests in invitations need no connection" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("deal, unconnected")? } }
 @tag("slow")
-test "replicas never give out a revocation index twice" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal, places")? } }
+test "replicas never give out a revocation index twice" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("deal, places")? } }
 @tag("slow")
-test "every format with a link secret runs over both versions of DIDComm" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal, each way")? } }
+test "every format with a link secret runs over both versions of DIDComm" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("deal, each way")? } }
 @tag("slow")
-test "both protocols of version 1.0 refuse what does not belong to the exchange" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal, old refusals")? } }
+test "both protocols of version 1.0 refuse what does not belong to the exchange" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("deal, old refusals")? } }
 @tag("slow")
-test "what real Credo wrote is received" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal, recorded")? } }
+test "what real Credo wrote is received" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("deal, recorded")? } }
 @tag("slow")
-test "we write AnonCreds as Credo does" { provide { std.sys.Host, std.tasks.PoolTasks } { run("deal, written as recorded")? } }
+test "we write AnonCreds as Credo does" { provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } { run("deal, written as recorded")? } }

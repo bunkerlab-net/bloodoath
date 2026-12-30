@@ -14,7 +14,7 @@ Bloodoath is Credo 0.7.5 reimplemented in Blood, with a few features from a late
 - Name Docker images in full, such as `docker.io/postgres:19-alpine`, and prefer Alpine images. In workflows and the Dockerfile, pin images to a digest and GitHub Actions to a commit SHA.
 - Text files are UTF-8 with `\n` line endings, no trailing whitespace, and a final newline. `hk check --all` verifies this.
 
-## Blood 0.0.26 in practice
+## Blood 0.0.28 in practice
 
 - `x.id()` that returns `view str` can't be passed on when the result may hold it. Return an owned `str`, or call `.to_owned()`.
 - A trait can't extend another one. Write both bounds, `T: Kept + std.Json`, and call the trait's functions as `Kept.tags(x)`.
@@ -23,4 +23,5 @@ Bloodoath is Credo 0.7.5 reimplemented in Blood, with a few features from a late
 - A closure that captures can't be stored in a variable. Write a function.
 - Declare every package that the code names in its own `package.blood`, also one that a dependency brings along. `deps` is for the code, `test_deps` for tests only.
 - A generic value that is changed in place needs the bound `std.Storable`, as in `T: Kept + std.Json + std.Storable`. Otherwise `T` might hold a view.
+- `packages/*` ask for `crypto.Crypto` and `tls.Tls`, and never provide `crypto.Unaudited` or `tls.Unaudited`. The application chooses, once in its `main`. A test with PostgreSQL provides `vial.Wire.Plain`.
 - Private functions are visible only in the same namespace. Test helpers for several packages belong in `vial`.

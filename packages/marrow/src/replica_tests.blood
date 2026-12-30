@@ -15,7 +15,7 @@ impl marrow.record.Kept for Tally {
 
 /// What one replica does in a round. `.None` is a failed query, which no test here expects.
 priv fn act(pool: sql.pg.Pool, what: str, worker: u64) -> Option<bool>
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, vial.Wire }
 {
     provide { sql.pg.Pooled(pool) } {
         let won: Option<bool> = try {
@@ -40,7 +40,7 @@ priv fn act(pool: sql.pg.Pool, what: str, worker: u64) -> Option<bool>
 
 /// How many replicas got `true` when all act at once.
 priv fn winners(pool: sql.pg.Pool, what: str) -> u64
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, vial.Wire }
 {
     let won: u64 = 0
     for result in std.tasks.run_workers(REPLICAS, |w: u64| -> Option<bool> { act(pool, what, w) }) {
@@ -51,7 +51,7 @@ priv fn winners(pool: sql.pg.Pool, what: str) -> u64
 }
 
 test "of many replicas, one wins" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, vial.Wire.Plain, std.tasks.PoolTasks } {
         if vial.postgres_url() is .Some(url) {
             let pool = vial.postgres(url)?
             defer pool.close()

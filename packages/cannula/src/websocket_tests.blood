@@ -82,7 +82,7 @@ priv fn talk(request: Request, messages: Vec<Message>) -> Vec<str> needs { Cannu
 priv fn echo_at(port: u16) -> Request { Request.get("ws://127.0.0.1:$port/didcomm").from_administrator() }
 
 test "a WebSocket carries messages both ways, and answers pings" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Cannula.Live(Config {}) } {
+    provide { std.sys.Host, tls.Unaudited, std.tasks.PoolTasks, Cannula.Live(Config {}) } {
         let (seen, heard) = staged([.Echo], { port =>
             talk(echo_at(port).with_header("X-Id", "7") ?? echo_at(port), [.Text("hello"), .Binary([0, 1, 255]), .Text("ping"), .Text("x".repeat(70_000))])
         })?
@@ -112,7 +112,7 @@ priv fn quiet_and_closed(port: u16) -> Vec<str> needs { Cannula, std.sys.Clock }
 }
 
 test "receive waits no longer than its limit, and a close is told" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Cannula.Live(Config {}) } {
+    provide { std.sys.Host, tls.Unaudited, std.tasks.PoolTasks, Cannula.Live(Config {}) } {
         let (seen, _) = staged([.Echo], { port => quiet_and_closed(port) })?
         assert seen == ["nothing", "true", "text still here", "closed 4000", "closed 4000", "closed"]
         let (gone, _) = staged([.Echo], { port => talk(echo_at(port), [.Text("gone")]) })?
@@ -121,7 +121,7 @@ test "receive waits no longer than its limit, and a close is told" {
 }
 
 test "a WebSocket keeps the limits and the address rules" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, std.tasks.PoolTasks } {
         provide { Cannula.Live(Config {}) } {
             let (seen, _) = staged([.Echo, .Echo, .Say(OK), .Mute], { port =>
                 let out = talk(echo_at(port), [.Text("huge")])
@@ -152,7 +152,7 @@ priv fn talk_through_self(port: u16) -> Vec<str> needs { Machine } {
 }
 
 test "a WebSocket to the public URL is dialed at self_url" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, std.tasks.PoolTasks } {
         provide { Names } {
             let (seen, heard) = staged([.Echo], { port => talk_through_self(port) })?
             assert seen == ["text home"] && heard[0].starts_with("GET /didcomm HTTP/1.1\r\nHost: app.example\r\n")

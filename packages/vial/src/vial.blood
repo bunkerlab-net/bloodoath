@@ -31,13 +31,19 @@ pub fn sqlite(scripts: [str]) -> str
     path
 }
 
+/// What a connection to PostgreSQL needs besides the host. The test server takes a password and has no TLS, so
+/// a test that asks for TLS fails.
+pub bundle Wire = { crypto.Crypto, tls.Tls }
+
+pub layer Wire.Plain = { crypto.Unaudited, tls.Disabled }
+
 /// The PostgreSQL server to test on, when the environment names one. `scripts/test-marrow.sh` does.
 pub fn postgres_url() -> Option<str> needs { std.sys.Env } { std.sys.Env.var("OATH_TEST_PG_URL") }
 
 /// An empty schema of its own for one test, so that tests can run at the same time. The container
 /// disappears afterwards, so nothing drops the schema.
 pub fn postgres(url: str) -> sql.pg.Pool
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, Wire }
     fails { sql.Error, pg.Error, std.os.Errno }
 {
     let schema = "t_${plasma.new_id()?.replace("-", "")}"

@@ -102,6 +102,8 @@ let _ = marrow.migrate_postgres(settings, schema)?
 let pool = sql.pg.Pool.open(settings)?
 ```
 
+Both need layers for `tls.Tls` and `crypto.Crypto`, such as `tls.Unaudited` and `crypto.Unaudited`, provided once in `main`.
+
 - The schema comes last in the `search_path`. So tables that the application creates without naming a schema go where they
   went before, usually to `public`.
 - Settings that name a `search_path` already stay as they are, and then the schema must be on it.

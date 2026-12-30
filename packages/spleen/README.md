@@ -8,7 +8,7 @@ let config = spleen.Config {
     url: "https://openbao.example:8200",
     login: spleen.Login.kubernetes("oath", "/var/run/secrets/openbao/token"),
 }
-provide { cannula.Cannula.Live(cannula.Config {}), spleen.Keys.Bao(config) } {
+provide { tls.Unaudited, cannula.Cannula.Live(cannula.Config {}), spleen.Keys.Bao(config) } {
     let (key, public) = spleen.Keys.create(tenant, .None, .P256, .Sign)?
     let signature = spleen.Keys.sign(tenant, key, .ES256, "message")?
 }

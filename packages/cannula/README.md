@@ -3,14 +3,14 @@
 Every outbound HTTP and WebSocket call of Bloodoath goes through this package.
 
 ```blood
-provide { cannula.Cannula.Live(cannula.Config {}) } {
+provide { tls.Unaudited, cannula.Cannula.Live(cannula.Config {}) } {
     let answer = cannula.Cannula.send(cannula.Request.get("https://issuer.example/jwks"))?
 }
 ```
 
 ## Functions
 
-- `Cannula.Live(config)`: the layer that uses the network. It fails with `BadConfig`.
+- `Cannula.Live(config)`: the layer that uses the network. It fails with `BadConfig`. It needs a layer for `tls.Tls`, which the application chooses.
 - `Cannula.send(request)`: one request and its whole answer.
 - `Cannula.open(request)`, `transmit`, `receive`, `close`: a WebSocket. One task owns a `Socket`, and must close it.
 - `Request.get`, `post`, `with_header`, `from_administrator`, `within`, `at_most`, `without_redirects`.
@@ -60,4 +60,4 @@ A layer keeps the `Cannula` that it was provided with. So `Cannula.Budgeted()` h
 - Anybody whose URL the application fetches can name its public URL, and so reach `self_url` with any path. The application must not trust a request because it comes from itself.
 - A public address that leads to a private service, such as a NAT of the network, looks public.
 - The secrets in request headers are copied while the request is built. The copies of the whole request and answer are wiped, but not every passing one. The caller owns `Response.body` and wipes it.
-- TLS is Blood's, which is pre-alpha and unaudited. It speaks TLS 1.3 only.
+- It speaks TLS 1.3 only. `tls.Unaudited` is Blood's own TLS, which is pre-alpha and unaudited.

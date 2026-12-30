@@ -47,7 +47,7 @@ fn is_public(address: str) -> bool {
 
 /// A new connection for `url`. `trusted` says that an administrator chose it.
 fn Ground.dial(g: Ground, url: http.Url, trusted: bool, deadline: u64) -> http.Socket
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Fault }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Fault }
 {
     let connect_by = std.num.min(deadline, deadline_in(g.config.connect_timeout_ms))
     let name = unbracket(url.host)
@@ -97,7 +97,7 @@ priv fn reach(addresses: Vec<str>, host: str, port: u16, deadline: u64) -> std.o
 
 /// Makes the socket of a connection, and starts TLS for `https` and `wss`.
 priv fn secure(move fd: std.os.Fd, sealed: bool, name: str, roots: std.sync.Shared<tls.TrustStore>, deadline: u64) -> http.Socket
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Fault }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Fault }
 {
     if !sealed { return http.Socket.from_fd(move fd) catch { std.sys.IoError { .. } => fail Fault.Dropped } }
     let hs = start_handshake(move fd, name, roots)?
@@ -108,9 +108,17 @@ priv fn secure(move fd: std.os.Fd, sealed: bool, name: str, roots: std.sync.Shar
 }
 
 priv fn start_handshake(move fd: std.os.Fd, name: str, roots: std.sync.Shared<tls.TrustStore>) -> tls.io.Handshake
-    needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { Fault }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls } fails { Fault }
 {
-    errdefer std.sys.Net.close_quiet(move fd)
+    let (server, seed) = prepare(fd, name) catch { fault => { std.sys.Net.close_quiet(move fd); fail fault } }
+    defer std.mem.volatile_zero(mut seed)
+    let client = tls.Client.from_shared(move server, std.sync.Shared.share(roots), [], [])
+    defer client.close()
+    // This closes `fd` when it fails.
+    tls.io.Handshake.from_client_manual(client, move fd, seed, std.sys.Clock.wall()) catch { fault => fail sealed_fault(fault, name) }
+}
+
+priv fn prepare(fd: std.os.Fd, name: str) -> (tls.ServerName, [u8; 32]) needs { std.sys.Net, std.sys.Random } fails { Fault } {
     std.sys.Net.set_nonblocking(fd, true) catch { std.sys.IoError { .. } => fail Fault.Dropped }
     let server = tls.ServerName.parse(name) catch { tls.BadServerName {} => fail Fault.Tls { host: name.clone(), why: "the host cannot be on a certificate" } }
     let random = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => fail Fault.NoEntropy }
@@ -118,11 +126,7 @@ priv fn start_handshake(move fd: std.os.Fd, name: str, roots: std.sync.Shared<tl
     let seed: [u8; 32] = [0u8; 32]
     for i in 0..32u64 { seed[i] = random[i] }
     std.crypto.Wipe.wipe_in_place(mut random)
-    let client = tls.Client.from_shared(move server, std.sync.Shared.share(roots), [], [])
-    let hs = tls.io.Handshake.from_client_manual(client, move fd, seed, std.sys.Clock.wall())
-    std.mem.volatile_zero(mut seed)
-    client.close()
-    hs
+    (server, seed)
 }
 
 fn sealed_fault(fault: tls.Error, host: str) -> Fault {

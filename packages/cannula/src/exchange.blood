@@ -9,7 +9,7 @@ priv const MAX_REDIRECTS: u64 = 3
 priv const READ_CHUNK: u64 = 65_536
 
 fn Ground.call(g: Ground, request: Request) -> Response
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Fault }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Fault }
 {
     let deadline = deadline_in(std.num.min(g.config.total_timeout_ms, request.limit_ms))
     let url = http.parse_url(request.url) catch { http.BadUrl { .. } => fail Fault.BadUrl }
@@ -45,7 +45,7 @@ priv fn harmless(headers: http.ClientHeaders) -> http.ClientHeaders {
 
 /// Sends the request on a new connection and reads the answer.
 priv fn Ground.exchange(g: Ground, request: Request, headers: http.ClientHeaders, url: http.Url, trusted: bool, deadline: u64) -> Response
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Fault }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Fault }
 {
     // Before the connection, so that a bad header costs nothing.
     let message = compose(request.method, url, headers, request.body.view_of())?
@@ -109,7 +109,7 @@ priv fn compose(method: http.Method, url: http.Url, headers: http.ClientHeaders,
 }
 
 priv fn send_all(mut socket: http.Socket, message: std.bytes.Bytes, host: str, deadline: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Fault }
 {
     socket.write_all(message.view_of(), deadline) catch {
         std.sys.IoError { kind, .. } => fail if kind is .TimedOut { Fault.TimedOut { phase: .Write } } else { Fault.Dropped },
@@ -119,7 +119,7 @@ priv fn send_all(mut socket: http.Socket, message: std.bytes.Bytes, host: str, d
 
 /// Appends what arrives to `rx`. Returns false at the end of the connection.
 priv fn hear(mut socket: http.Socket, mut rx: std.bytes.Bytes, host: str, deadline: u64) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Fault }
 {
     // A server that never stops sending would otherwise never let a read wait.
     if std.sys.Clock.now() >= deadline { fail Fault.TimedOut { phase: .Read } }
@@ -132,7 +132,7 @@ priv fn hear(mut socket: http.Socket, mut rx: std.bytes.Bytes, host: str, deadli
 
 /// Reads until the head of the answer is whole. The body starts at `body_start` in `rx`.
 priv fn read_head(mut socket: http.Socket, mut rx: std.bytes.Bytes, bodiless: bool, host: str, deadline: u64) -> http.ReplyHead
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Fault }
 {
     let scanned: u64 = 0
     let interim: u64 = 0
@@ -155,7 +155,7 @@ priv fn read_head(mut socket: http.Socket, mut rx: std.bytes.Bytes, bodiless: bo
 }
 
 priv fn read_body(mut socket: http.Socket, mut rx: std.bytes.Bytes, framing: http.BodyFraming, limit: u64, host: str, deadline: u64) -> Vec<u8>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Fault }
 {
     match framing {
         .Empty => [],
