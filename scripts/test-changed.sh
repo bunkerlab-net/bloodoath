@@ -26,11 +26,7 @@ for file in "$@" "${deleted[@]}"; do
 done
 if $compile; then
     blood check
-    # Advice fails it too, although Blood itself exits with 0 then.
-    if ! findings=$(blood lint 2>&1) || grep -q ' advice lint' <<< "$findings"; then
-        printf '%s\n' "$findings"
-        exit 1
-    fi
+    scripts/lint.sh
 fi
 if [ "${#packages[@]}" -eq 0 ]; then exit 0; fi
 
