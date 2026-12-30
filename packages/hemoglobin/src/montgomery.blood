@@ -173,11 +173,11 @@ fn Ring.new(n: Int) -> Ring fails { Error } {
 
 // CRT also uses this with one extra word to keep the widths fixed.
 fn Ring.fixed(n: Int, k: u64) -> Ring {
-    let r = Ring { n, k, inv: coefficient(n.w[0]), one: small(1), rr: Int {} }
+    let r = Ring { n: n.clone(), k, inv: coefficient(n.w[0]), one: small(1), rr: Int {} }
     let start = if k == 1 { 0u64 } else { (k - 2) * 64 }
     let a = bit_at(start)
     for _ in start..64 * k { a = r.add(a, a) }
-    r.one = a
+    r.one = a.clone()
     for _: u64 in 0..k { a = r.add(a, a) }
     for _: u64 in 0..6 { a = r.product(a, a) }
     r.rr = a
@@ -403,12 +403,12 @@ fn Ring.power(r: Ring, base: Int, e: Int, width: u64) -> Int {
 fn Ring.window_power(r: Ring, base: Int, e: Int, width: u64, sparse: bool) -> Int {
     let t: [u64; 66] = [0; 66]
     defer std.mem.volatile_zero_slice(mut t)
-    let table: [Int; 16] = [Int {}; 16]
+    let table: [Int; 16] = [Int {}, Int {}, Int {}, Int {}, Int {}, Int {}, Int {}, Int {}, Int {}, Int {}, Int {}, Int {}, Int {}, Int {}, Int {}, Int {}]
     defer { for j: u64 in 0..16 { table[j].wipe() } }
-    table[0] = r.one
-    table[1] = base
+    table[0] = r.one.clone()
+    table[1] = base.clone()
     for j: u64 in 2..16 { table[j] = r.times_into(table[j - 1], base, mut t) }
-    let acc = r.one
+    let acc = r.one.clone()
     defer acc.wipe()
     let digit = (width + 3) / 4
     let pick = Int {}
@@ -487,7 +487,7 @@ priv fn grow(mut a: [u64], b: [u64]) -> bool {
 fn Ring.inverse(r: Ring, a: Int) -> Int fails { Error } {
     let k = r.k
     let u = r.leave(a)
-    let v = r.n
+    let v = r.n.clone()
     let x = small(1)
     let y = small(0)
     loop {

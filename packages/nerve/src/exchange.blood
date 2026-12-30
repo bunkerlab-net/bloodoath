@@ -235,10 +235,10 @@ fn admit(config: Config, i: synapse.Inbound, invited: Invited, document: genome.
         autoAcceptConnection: invited.body.autoAcceptConnection, threadId: .Some(i.message.thread_id()), mediatorId: invited.body.mediatorId.clone(), protocol: .Some(protocol.clone()),
         outOfBandId: .Some(invited.id.clone()), didcommVersion: .Some(.V1),
     }
-    change.state(synapse.CONNECTION_STATE_CHANGED, "connectionId", id, body.state, .None)
+    change.state(CONNECTION_NEWS, id, body.state, .None)
     if invited.body.autoAcceptConnection ?? config.auto_accept_connections {
         let message = respond(i.tenant, config, invited.body, mut body, mut change)?
-        change.state(synapse.CONNECTION_STATE_CHANGED, "connectionId", id, body.state, .Some(synapse.REQUEST_RECEIVED))
+        change.state(CONNECTION_NEWS, id, body.state, .Some(synapse.REQUEST_RECEIVED))
         change.writes.push(.NewConnection { id: id.clone(), body })
         change.reply(synapse.Outbound { message, connection_id: .Some(id) })
     } else { change.writes.push(.NewConnection { id, body }) }
@@ -297,7 +297,7 @@ fn conclude(config: Config, i: synapse.Inbound, own: Requested, document: genome
     invitation.body.state = OOB_DONE
     change.invitation(invitation, own.invitation.body.state)
     if next.body.autoAcceptConnection ?? config.auto_accept_connections {
-        change.state(synapse.CONNECTION_STATE_CHANGED, "connectionId", next.id, next.body.state, .Some(own.connection.body.state.clone()))
+        change.state(CONNECTION_NEWS, next.id, next.body.state, .Some(own.connection.body.state.clone()))
         let message = finish(mut next, own.invitation, mut change)?
         change.connection(next, synapse.RESPONSE_RECEIVED)
         change.reply(synapse.Outbound { message, connection_id: .Some(next.id.clone()) })

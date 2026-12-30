@@ -53,6 +53,17 @@ enum Write {
     ForgetMessages(str),
 }
 
+/// What kind of record an event is about. `member` has the record's id in the event.
+struct News { topic: str, member: str }
+
+const CONNECTION_NEWS: News = News { topic: synapse.CONNECTION_STATE_CHANGED, member: "connectionId" }
+const OUT_OF_BAND_NEWS: News = News { topic: OUT_OF_BAND_STATE_CHANGED, member: "outOfBandId" }
+const MEDIATION_NEWS: News = News { topic: MEDIATION_STATE_CHANGED, member: "mediationId" }
+const CREDENTIAL_NEWS: News = News { topic: CREDENTIAL_STATE_CHANGED, member: "credentialExchangeId" }
+const PROOF_NEWS: News = News { topic: PROOF_STATE_CHANGED, member: "proofExchangeId" }
+const ACTION_MENU_NEWS: News = News { topic: ACTION_MENU_STATE_CHANGED, member: "actionMenuId" }
+const QUESTION_ANSWER_NEWS: News = News { topic: QUESTION_ANSWER_STATE_CHANGED, member: "questionAnswerId" }
+
 pub struct Change {
     tenant: plasma.Tenant,
     /// The message that the step handles.
@@ -68,13 +79,13 @@ fn Change.after(i: synapse.Inbound) -> Change { Change { tenant: i.tenant.clone(
 
 fn Change.event(mut c: Change, topic: str, id: str, body: std.json.Value) { c.writes.push(.Event { topic: topic.clone(), id: id.clone(), body: body.encode() }) }
 
-/// An event that something has a new state. `name` is the member with its id, such as `connectionId`.
-fn Change.state(mut c: Change, topic: str, name: str, id: str, state: str, previous: Option<str>) {
+/// An event that something has a new state.
+fn Change.state(mut c: Change, news: News, id: str, state: str, previous: Option<str>) {
     let body = std.json.object()
-    body.push(name, genome.text_value(id))
+    body.push(news.member, genome.text_value(id))
     body.push("state", genome.text_value(state))
     body.push("previousState", if previous is .Some(text) { genome.text_value(text) } else { std.json.Value.Null })
-    c.event(topic, id, body.finish())
+    c.event(news.topic, id, body.finish())
 }
 
 fn Change.send(mut c: Change, own: synapse.Outbound) { c.writes.push(.Send(own.clone())) }
@@ -84,33 +95,33 @@ fn Change.reply(mut c: Change, own: synapse.Outbound) { c.writes.push(.Reply(own
 fn Change.errand(mut c: Change, kind: str, body: str, delay: i64 = 0, receiver: Option<str> = .None) { c.writes.push(.Errand { kind: kind.clone(), body: body.clone(), delay, receiver: receiver.clone() }) }
 
 fn Change.new_connection(mut c: Change, id: str, body: synapse.ConnectionRecord) {
-    c.state(synapse.CONNECTION_STATE_CHANGED, "connectionId", id, body.state, .None)
+    c.state(CONNECTION_NEWS, id, body.state, .None)
     c.writes.push(.NewConnection { id: id.clone(), body: body.clone() })
 }
 
 /// Stores a changed connection. It tells about the state if that is new.
 fn Change.connection(mut c: Change, own: marrow.record.Record<synapse.ConnectionRecord>, previous: str) {
-    if own.body.state != previous { c.state(synapse.CONNECTION_STATE_CHANGED, "connectionId", own.id, own.body.state, .Some(previous.clone())) }
+    if own.body.state != previous { c.state(CONNECTION_NEWS, own.id, own.body.state, .Some(previous.clone())) }
     c.writes.push(.Connection(own.clone()))
 }
 
 fn Change.new_invitation(mut c: Change, id: str, body: OutOfBandRecord) {
-    c.state(OUT_OF_BAND_STATE_CHANGED, "outOfBandId", id, body.state, .None)
+    c.state(OUT_OF_BAND_NEWS, id, body.state, .None)
     c.writes.push(.NewInvitation { id: id.clone(), body: body.clone() })
 }
 
 fn Change.invitation(mut c: Change, own: marrow.record.Record<OutOfBandRecord>, previous: str) {
-    if own.body.state != previous { c.state(OUT_OF_BAND_STATE_CHANGED, "outOfBandId", own.id, own.body.state, .Some(previous.clone())) }
+    if own.body.state != previous { c.state(OUT_OF_BAND_NEWS, own.id, own.body.state, .Some(previous.clone())) }
     c.writes.push(.Invitation(own.clone()))
 }
 
 fn Change.new_mediation(mut c: Change, id: str, body: synapse.MediationRecord) {
-    c.state(MEDIATION_STATE_CHANGED, "mediationId", id, body.state, .None)
+    c.state(MEDIATION_NEWS, id, body.state, .None)
     c.writes.push(.NewMediation { id: id.clone(), body: body.clone() })
 }
 
 fn Change.mediation(mut c: Change, own: marrow.record.Record<synapse.MediationRecord>, previous: str) {
-    if own.body.state != previous { c.state(MEDIATION_STATE_CHANGED, "mediationId", own.id, own.body.state, .Some(previous.clone())) }
+    if own.body.state != previous { c.state(MEDIATION_NEWS, own.id, own.body.state, .Some(previous.clone())) }
     c.writes.push(.Mediation(own.clone()))
 }
 

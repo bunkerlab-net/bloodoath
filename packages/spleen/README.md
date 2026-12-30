@@ -26,6 +26,7 @@ certificate comes from a private authority, name that in `cannula.Config.authori
 | `Keys.sign`, `agree`, `encrypt`, `decrypt` | Use a key |
 | `Keys.keep`, `reveal` | Store a secret that only its owner understands, and give it back |
 | `Keys.delete` | Delete a key |
+| `Keys.discard` | Delete a key after the step that made it failed. If that fails too, the log says which key stays |
 | `Keys.clear` | Delete all keys of a tenant. Call it before `marrow.tenant.delete` |
 | `Access.is_ready` | Whether there is a valid token, for the readiness check |
 | `Access.is_reachable` | Whether OpenBao answers and is not sealed |

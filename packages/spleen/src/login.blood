@@ -230,7 +230,7 @@ priv fn Pulp.sign_in(p: Pulp, mut token: Vec<u8>) -> u64 needs { Hilum } fails {
         .Kubernetes { role, jwt_file, mount } => {
             let jwt = read_credential(jwt_file)?
             defer wipe_bytes(mut jwt)
-            p.present(mount, "role", role, "jwt", jwt, mut token)? ?? fail Fault.Unavailable { why: "OpenBao refused the service account token" }
+            p.present(Badge { mount: mount.clone(), id_name: "role", id: role.clone(), secret_name: "jwt" }, jwt, mut token)? ?? fail Fault.Unavailable { why: "OpenBao refused the service account token" }
         }
         .AppRole { role_id, wrapped_secret_id_file, mount } => {
             // A new wrapped SecretID goes first. It lives for minutes, so waiting until the old SecretID is
@@ -240,7 +240,8 @@ priv fn Pulp.sign_in(p: Pulp, mut token: Vec<u8>) -> u64 needs { Hilum } fails {
             defer wipe_bytes(mut secret_id)
             p.held.with { h => if h.secret_id is .Some(secret) { secret_id.push_bytes(secret.expose_bytes()) } }
             if !secret_id.is_empty() {
-                if p.present(mount, "role_id", role_id, "secret_id", secret_id, mut token)? is .Some(lease_s) { return lease_s }
+                let badge = Badge { mount: mount.clone(), id_name: "role_id", id: role_id.clone(), secret_name: "secret_id" }
+                if p.present(badge, secret_id, mut token)? is .Some(lease_s) { return lease_s }
                 p.held.with { mut h => h.set_secret_id(.None) }
             }
             unwrapped?
@@ -274,18 +275,21 @@ priv fn Pulp.unwrap(p: Pulp, file: str) needs { Hilum } fails { Fault } {
     p.held.with { mut h => h.set_secret_id(.Some(std.crypto.Secret.from_mut(mut secret_id))) }
 }
 
+/// Who logs in where. The names are those of the two members in the request.
+priv struct Badge { mount: str, id_name: str, id: str, secret_name: str }
+
 /// Sends a credential to a login. `None` means that OpenBao refused it.
-priv fn Pulp.present(p: Pulp, mount: str, id_name: str, id: str, secret_name: str, secret: [u8], mut token: Vec<u8>) -> Option<u64>
+priv fn Pulp.present(p: Pulp, badge: Badge, secret: [u8], mut token: Vec<u8>) -> Option<u64>
     needs { Hilum } fails { Fault }
 {
     // With room for all of it, because a buffer that grows leaves copies behind.
-    let body = std.bytes.Bytes.with_capacity(6 * (id.len() + secret.len) + 64)
-    body.push_str("{\"$id_name\":")
-    std.json.push_str(mut body, id)
-    body.push_str(",\"$secret_name\":\"")
+    let body = std.bytes.Bytes.with_capacity(6 * (badge.id.len() + secret.len) + 64)
+    body.push_str("{\"${badge.id_name}\":")
+    std.json.push_str(mut body, badge.id)
+    body.push_str(",\"${badge.secret_name}\":\"")
     body.push_bytes(secret)
     body.push_str("\"}")
-    let request = p.request(.Post, "auth/$mount/login", std.bytes.Bytes.into_vec(move body))
+    let request = p.request(.Post, "auth/${badge.mount}/login", std.bytes.Bytes.into_vec(move body))
     defer clear(mut request)
     let answer = p.send(request)?
     defer wipe_bytes(mut answer.body)

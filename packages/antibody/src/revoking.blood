@@ -41,8 +41,8 @@ pub fn register_revocation_registry(tenant: plasma.Tenant, wanted: NewRevocation
     let made = NewRegistry.make(definition, wanted.cred_def_id, wanted.tag, wanted.max_cred_num)?
     defer made.wipe()
 
-    // The record comes before the key, so that no key is without a record. If this replica dies before the end, the
-    // errand removes both.
+    // The record comes before the key, so that no key is without a record. If this fails, the key goes at once and the
+    // errand removes the record. If this replica dies before the end, the errand removes both.
     let private_id = fresh_id()?
     let key = kv_key("revocation-registry-$private_id")?
     let private_record = AnonCredsRevocationRegistryDefinitionPrivateRecord {
@@ -55,7 +55,7 @@ pub fn register_revocation_registry(tenant: plasma.Tenant, wanted: NewRevocation
         }
     })?
     let is_done = false
-    defer { if !is_done { forget_registry(tenant, private_id, key) } }
+    defer { if !is_done { spleen.Keys.discard(tenant, key) } }
     let sealed = made.secret.encode()
     defer sealed.wipe()
     let _ = spleen.Keys.keep(tenant, .Some(key.id.clone()), sealed) catch { e => fail key_fault(e, "private key of the revocation registry") }
@@ -79,15 +79,6 @@ pub fn register_revocation_registry(tenant: plasma.Tenant, wanted: NewRevocation
 }
 
 priv fn now_seconds() -> u64 needs { std.sys.Clock } { (plasma.now_ms() / 1_000).to_u64() }
-
-/// Removes what an attempt that failed has left. If that fails too, the errand does it later.
-priv fn forget_registry(tenant: plasma.Tenant, private_id: str, key: plasma.KeyRef) needs { spleen.Keys, sql.Db } {
-    // If this fails, the errand that calls [[check_registry]] does it later.
-    let _: Option<()> = try {
-        forget_key(tenant, key)?
-        let _ = marrow.record.delete<AnonCredsRevocationRegistryDefinitionPrivateRecord>(tenant, private_id)?
-    }
-}
 
 /// Removes a registry that nobody finished, and its key. Safe to repeat. The record goes first, so if somebody finishes
 /// the registry at this moment, only one of the two succeeds.

@@ -63,6 +63,10 @@ priv fn Pulp.empty(p: Pulp, tenant: plasma.Tenant) -> u64 needs { Hilum } fails 
     count
 }
 
+priv fn delete_in(p: Pulp, tenant: plasma.Tenant, key: plasma.KeyRef) -> bool needs { Hilum } fails { Fault } {
+    if key.vault is .Kv { p.shelf_delete(tenant, key)? } else { p.transit_delete(tenant, key)? }
+}
+
 /// [[Keys]] in OpenBao. It logs in with the first call, and not at the start, so an OpenBao that is not there
 /// yet doesn't stop the application.
 pub layer Keys.Bao(config: Config): Keys, Access needs { Hilum } fails { BadConfig } {
@@ -106,7 +110,16 @@ pub layer Keys.Bao(config: Config): Keys, Access needs { Hilum } fails { BadConf
         pulp.shelf_reveal(tenant, key)?
     }
     fn delete(tenant: plasma.Tenant, key: plasma.KeyRef) -> bool fails { Fault } {
-        if key.vault is .Kv { pulp.shelf_delete(tenant, key)? } else { pulp.transit_delete(tenant, key)? }
+        delete_in(pulp, tenant, key)?
+    }
+    fn discard(tenant: plasma.Tenant, key: plasma.KeyRef) {
+        let _ = delete_in(pulp, tenant, key) catch {
+            fault => {
+                let why = "$fault"
+                std.Log.warn("spleen: a key that nobody uses could not be deleted", [.Str("tenant", tenant.id()), .Str("key", key.text()), .Str("why", why)])
+                false
+            }
+        }
     }
     fn clear(tenant: plasma.Tenant) -> u64 fails { Fault } { pulp.empty(tenant)? }
     fn is_ready() -> bool { pulp.is_ready() }

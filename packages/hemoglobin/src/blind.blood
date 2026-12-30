@@ -23,7 +23,7 @@ pub fn blind(key: PublicKey, proof: KeyProof, values: Values, offer: str) -> (Bl
         defer mask.wipe()
         u = r.product(u, r.exp(base, lookup(values.hidden, name)?, 256)?)
         t = r.product(t, r.power(base, mask, 593))
-        masks.insert(name.clone(), mask)
+        masks.insert(name.clone(), mask.clone())
     }
     let b = std.bytes.Bytes.new()
     let commitments = Map.new<str, str>()
@@ -40,8 +40,8 @@ pub fn blind(key: PublicKey, proof: KeyProof, values: Values, offer: str) -> (Bl
         r.leave(k.commitment(mask, 593, opening, 593)?).append(mut b)
         x.append(mut b)
         commitments.insert(name.clone(), x.text())
-        masks.insert(name.clone(), mask)
-        openings.insert(name.clone(), opening)
+        masks.insert(name.clone(), mask.clone())
+        openings.insert(name.clone(), opening.clone())
     }
     r.leave(u).append(mut b); r.leave(t).append(mut b); nonce.append(mut b)
     let c = digest(b)
@@ -63,7 +63,7 @@ pub fn blind(key: PublicKey, proof: KeyProof, values: Values, offer: str) -> (Bl
     }
     let blinded = Blinded { u: r.leave(u).text(), ur: move ur, hidden_attributes: move hidden, committed_attributes: move commitments }
     let answer = BlindProof { c: c.text(), v_dash_cap: vt.plus(c.times(v)).text(), m_caps: move responses, r_caps: move r_caps }
-    (move blinded, Factors { v, vr, revocable: key.r_key.is_some() }, move answer)
+    (move blinded, Factors { v: v.clone(), vr, revocable: key.r_key.is_some() }, move answer)
 }
 
 priv fn check_blind(k: Primary, b: Blinded, proof: BlindProof, offer: str) -> (Int, Combs) fails { Error } {

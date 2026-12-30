@@ -304,16 +304,15 @@ test "the public URL is dialed at self_url, with its Host header unchanged" {
     }
 }
 
-priv fn start_error(config: Config) -> str needs { std.sys.Host, tls.Tls } {
-    try {
-        provide { Cannula.Live(config.clone()) } { "started" }
-    } catch { error => "$error" }
-}
-
 test "a layer does not start with a config that it cannot keep" {
     provide { std.sys.Host, tls.Unaudited } {
-        assert start_error(Config { public_url: .Some("app.example") }) == "BadConfig.PublicUrl"
-        assert start_error(Config { self_url: .Some("ftp://app.example") }) == "BadConfig.SelfUrl"
-        assert start_error(Config { authorities: [[1, 2, 3]] }) == "BadConfig.Authority"
+        for (config, want) in [
+            (Config { public_url: .Some("app.example") }, "BadConfig.PublicUrl"),
+            (Config { self_url: .Some("ftp://app.example") }, "BadConfig.SelfUrl"),
+            (Config { authorities: [[1, 2, 3]] }, "BadConfig.Authority"),
+        ] {
+            let said = try { provide { Cannula.Live(config.clone()) } { "started" } } catch { error => "$error" }
+            assert said == want
+        }
     }
 }

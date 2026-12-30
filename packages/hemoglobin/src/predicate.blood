@@ -71,8 +71,12 @@ priv fn squares(n: u64) -> [u64; 4] {
 
 struct PendingPredicate {
     predicate: Predicate,
-    u: [u64; 4], r: [Int; 5] = [Int {}; 5], t: [Int; 5] = [Int {}; 5],
-    ut: [Int; 4] = [Int {}; 4], rt: [Int; 5] = [Int {}; 5], alpha: Int,
+    u: [u64; 4],
+    r: [Int; 5] = [Int {}, Int {}, Int {}, Int {}, Int {}],
+    t: [Int; 5] = [Int {}, Int {}, Int {}, Int {}, Int {}],
+    ut: [Int; 4] = [Int {}, Int {}, Int {}, Int {}],
+    rt: [Int; 5] = [Int {}, Int {}, Int {}, Int {}, Int {}],
+    alpha: Int,
 }
 fn PendingPredicate.wipe(mut p: PendingPredicate) {
     std.mem.volatile_zero_slice(mut p.u)
@@ -92,7 +96,7 @@ priv fn prepare_predicate(ring: Ring, combs: Combs, far: Int, spec: Predicate,
     // Collect the exponents of the four commitments before raising
     // their common bases. Each square root has at most 16 bits.
     let z_exp = Int {}
-    let s_exp = p.alpha
+    let s_exp = p.alpha.clone()
     defer z_exp.wipe()
     defer s_exp.wipe()
     for i: u64 in 0..5 {
@@ -112,7 +116,7 @@ priv fn prepare_predicate(ring: Ring, combs: Combs, far: Int, spec: Predicate,
     }
     // Only the public predicate direction chooses the negative power, as
     // s^(2^704 - rt) times the inverse of s^(2^704).
-    let rest = if spec.less() { bit_at(704).minus(p.rt[4]) } else { p.rt[4] }
+    let rest = if spec.less() { bit_at(704).minus(p.rt[4]) } else { p.rt[4].clone() }
     defer rest.wipe()
     let bounded = combs.power(ring, mj, 592, rest, 705)
     if spec.less() { bounded = ring.product(bounded, far) }
@@ -125,7 +129,7 @@ fn PendingPredicate.respond(p: PendingPredicate, c: Int, mj: str) -> Inequality 
     let u = Map.new<str, str>()
     let r = Map.new<str, str>()
     let t = Map.new<str, str>()
-    let diff = p.r[4]
+    let diff = p.r[4].clone()
     defer diff.wipe()
     for i: u64 in 0..5 {
         r.insert(factor_name(i), p.rt[i].plus(c.times(p.r[i])).text())

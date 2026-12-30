@@ -74,14 +74,23 @@ pub fn SessionTranscript.openid4vp(client_id: str, response_uri: str, nonce: str
     hashed("OpenID4VPHandover", info)
 }
 
-/// The older form, which Credo uses for every draft of OpenID4VP. `mdoc_nonce` is from the wallet, and the
-/// verifier finds it in the member `apu` of the header of the encrypted answer.
-pub fn SessionTranscript.openid4vp_draft18(client_id: str, response_uri: str, nonce: str, mdoc_nonce: str) -> SessionTranscript {
+/// What [[SessionTranscript.openid4vp_draft18]] binds an answer to.
+pub struct Draft18Handover {
+    pub client_id: str,
+    pub response_uri: str,
+    /// From the verifier.
+    pub nonce: str,
+    /// From the wallet. The verifier finds it in the member `apu` of the header of the encrypted answer.
+    pub mdoc_nonce: str,
+}
+
+/// The older form, which Credo uses for every draft of OpenID4VP.
+pub fn SessionTranscript.openid4vp_draft18(own: Draft18Handover) -> SessionTranscript {
     let out = cbor.Encoder.new()
     out.array(3)
-    push_pair_hash(mut out, client_id, mdoc_nonce)
-    push_pair_hash(mut out, response_uri, mdoc_nonce)
-    out.text(nonce)
+    push_pair_hash(mut out, own.client_id, own.mdoc_nonce)
+    push_pair_hash(mut out, own.response_uri, own.mdoc_nonce)
+    out.text(own.nonce)
     online(out.view_of())
 }
 

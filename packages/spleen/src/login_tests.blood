@@ -300,6 +300,44 @@ priv fn start_fault(url: str, login: Login) -> Option<BadConfig> {
     } catch { fault => .Some(fault) }
 }
 
+/// The warnings, each with its texts.
+priv shareable service Diary { fn lines() -> Vec<str> }
+
+priv fn blank() -> std.sync.Mutex<Vec<str>> { std.sync.Mutex.new([]) }
+priv fn burn(move pages: std.sync.Mutex<Vec<str>>) { let _ = std.sync.Mutex.into_inner(move pages) }
+
+priv layer Written(): std.Log, Diary {
+    let pages: std.sync.Mutex<Vec<str>> = blank()
+    defer burn(move pages)
+
+    fn enabled(level: std.log.Level, _target: str) -> bool { level is .Warn }
+    fn emit(_level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let out = msg.clone()
+        for one in fields { if one is .Str(name, value) { out.push(" $name=$value") } }
+        pages.with { mut p => p.push(out.clone()) }
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+    fn lines() -> Vec<str> { pages.with { mut p => p.clone() } }
+}
+
+test "a key that can't be discarded is in the log" {
+    let replies: Vec<cannula.Reply> = [granted("b.one"), missing(), answer(500, "{\"errors\":[]}")]
+    provide { std.sys.Host, Written() } {
+        provide { std.sys.Clock.Test, std.sys.MemFs, cannula.Cannula.Canned(replies), Keys.Bao(by_jwt()) } {
+            std.sys.write_text(JWT_FILE, "jwt.one\n")?
+            let key = plasma.KeyRef { vault: .Kv, id: "a" }
+            // A key that is gone already is fine.
+            Keys.discard(plasma.Tenant.root(), key)
+            assert Diary.lines().is_empty()
+            Keys.discard(plasma.Tenant.root(), key)
+            assert trail().len() == 3
+            let lines = Diary.lines()
+            assert lines.len() == 1 && lines[0].starts_with("spleen: a key that nobody uses could not be deleted tenant=root key=k:a why=Fault.Unavailable")
+        }
+    }
+}
+
 test "a config that can't work stops the start" {
     let login = Login.kubernetes("oath", JWT_FILE)
     for url in ["", "bao.test:8200", "ftp://bao.test", "http://bao.test/?a=b", "https://bao.test/#a"] { assert start_fault(url, login) == .Some(.Url) }
